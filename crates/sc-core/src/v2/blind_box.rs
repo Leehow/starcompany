@@ -385,27 +385,195 @@ impl BlindBoxWeightTable {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BlindBoxDailyCfg {
+    rem_missing_sys_bp: u32,
+    rem_capital_score_bp: u32,
+    rem_unowned_base_bp: u32,
+    rem_owned_base_bp: u32,
+    rem_no_op_planet_add_bp: u32,
+    rem_unowned_hops: u32,
+    rem_max_extra_hops: u32,
+    rem_per_extra_hop_bp: u32,
+    rem_max_unowned_nbrs: u32,
+    rem_per_unowned_nbr_bp: u32,
+    rem_max_endpoint_weight: u64,
+    rem_min_endpoint_weight: u64,
+    min_remoteness_bp: u32,
+    decision_days: u64,
+    cooldown_days: u64,
+    safe_below_min_weight: u64,
+    min_sensor_bp: u64,
+    safe_scale_target: u64,
+    safe_ref_base: u64,
+    safe_passage_weight_scaled: u64,
+    pirate_base_term: u64,
+    pirate_val_div_cr: u64,
+    pirate_val_cap: u64,
+    lev_base_term: u64,
+    lev_therm_div: u64,
+    lev_therm_cap: u64,
+    lev_grav_div: u64,
+    lev_grav_cap: u64,
+    der_base_term: u64,
+    der_sensor_mult: u64,
+    storm_base_term: u64,
+    storm_grav_div: u64,
+    storm_grav_cap: u64,
+    pirate_min: u64,
+    pirate_max: u64,
+    pirate_base_weight: i64,
+    pirate_ref_base: u64,
+    lev_min: u64,
+    lev_max: u64,
+    leviathan_base_weight: i64,
+    lev_ref_base: u64,
+    der_min: u64,
+    der_max: u64,
+    derelict_base_weight: i64,
+    der_ref_base: u64,
+    storm_min: u64,
+    storm_max: u64,
+    storm_base_weight: i64,
+    storm_ref_base: u64,
+    detour_small_fuel_bp: u16,
+    detour_medium_fuel_bp: u16,
+    detour_capital_fuel_bp: u16,
+    detour_titan_fuel_bp: u16,
+    detour_high_sensor_bp: i64,
+    detour_mid_sensor_bp: u32,
+    detour_high_sensor_days: u32,
+    detour_low_sensor_days: u32,
+}
+
+impl BlindBoxDailyCfg {
+    fn from_luts(bank: &BakedLutBank) -> Self {
+        Self {
+            rem_missing_sys_bp: bank.rule_i64("/blind_box_daily/rem_missing_sys_bp", 0) as u32,
+            rem_capital_score_bp: bank.rule_i64("/blind_box_daily/rem_capital_score_bp", 0) as u32,
+            rem_unowned_base_bp: bank.rule_i64("/blind_box_daily/rem_unowned_base_bp", 0) as u32,
+            rem_owned_base_bp: bank.rule_i64("/blind_box_daily/rem_owned_base_bp", 0) as u32,
+            rem_no_op_planet_add_bp: bank.rule_i64("/blind_box_daily/rem_no_op_planet_add_bp", 0)
+                as u32,
+            rem_unowned_hops: bank.rule_i64("/blind_box_daily/rem_unowned_hops", 1) as u32,
+            rem_max_extra_hops: bank.rule_i64("/blind_box_daily/rem_max_extra_hops", 0) as u32,
+            rem_per_extra_hop_bp: bank.rule_i64("/blind_box_daily/rem_per_extra_hop_bp", 0) as u32,
+            rem_max_unowned_nbrs: bank.rule_i64("/blind_box_daily/rem_max_unowned_nbrs", 0) as u32,
+            rem_per_unowned_nbr_bp: bank.rule_i64("/blind_box_daily/rem_per_unowned_nbr_bp", 0)
+                as u32,
+            rem_max_endpoint_weight: bank
+                .rule_i64("/blind_box_daily/rem_max_endpoint_weight", 0)
+                .max(0) as u64,
+            rem_min_endpoint_weight: bank
+                .rule_i64("/blind_box_daily/rem_min_endpoint_weight", 0)
+                .max(0) as u64,
+            min_remoteness_bp: bank.rule_i64("/blind_box_daily/min_remoteness_bp", 0) as u32,
+            decision_days: bank
+                .rule_i64("/blind_box_daily/anomaly_decision_window_days", 0)
+                .max(0) as u64,
+            cooldown_days: bank
+                .rule_i64("/blind_box_daily/vessel_cooldown_days", 0)
+                .max(0) as u64,
+            safe_below_min_weight: bank.rule_i64("/blind_box_daily/safe_below_min_weight", 1)
+                as u64,
+            min_sensor_bp: bank.rule_i64("/blind_box_daily/min_sensor_bp", 0) as u64,
+            safe_scale_target: bank.rule_i64("/blind_box_daily/safe_scale_target", 0) as u64,
+            safe_ref_base: bank.rule_i64("/blind_box_daily/safe_ref_base", 1) as u64,
+            safe_passage_weight_scaled: bank
+                .rule_i64("/blind_box_daily/safe_passage_weight_scaled", 1)
+                as u64,
+            pirate_base_term: bank.rule_i64("/blind_box_daily/pirate_base_term", 0) as u64,
+            pirate_val_div_cr: bank.rule_i64("/blind_box_daily/pirate_val_div_cr", 1) as u64,
+            pirate_val_cap: bank.rule_i64("/blind_box_daily/pirate_val_cap", 0) as u64,
+            lev_base_term: bank.rule_i64("/blind_box_daily/lev_base_term", 0) as u64,
+            lev_therm_div: bank.rule_i64("/blind_box_daily/lev_therm_div", 1) as u64,
+            lev_therm_cap: bank.rule_i64("/blind_box_daily/lev_therm_cap", 0) as u64,
+            lev_grav_div: bank.rule_i64("/blind_box_daily/lev_grav_div", 1) as u64,
+            lev_grav_cap: bank.rule_i64("/blind_box_daily/lev_grav_cap", 0) as u64,
+            der_base_term: bank.rule_i64("/blind_box_daily/der_base_term", 0) as u64,
+            der_sensor_mult: bank.rule_i64("/blind_box_daily/der_sensor_mult", 0) as u64,
+            storm_base_term: bank.rule_i64("/blind_box_daily/storm_base_term", 0) as u64,
+            storm_grav_div: bank.rule_i64("/blind_box_daily/storm_grav_div", 1) as u64,
+            storm_grav_cap: bank.rule_i64("/blind_box_daily/storm_grav_cap", 0) as u64,
+            pirate_min: bank.rule_i64("/blind_box_daily/pirate_min", 0) as u64,
+            pirate_max: bank.rule_i64("/blind_box_daily/pirate_max", 0) as u64,
+            pirate_base_weight: bank.rule_i64("/blind_box_daily/pirate_base_weight", 0),
+            pirate_ref_base: bank.rule_i64("/blind_box_daily/pirate_ref_base", 1) as u64,
+            lev_min: bank.rule_i64("/blind_box_daily/lev_min", 0) as u64,
+            lev_max: bank.rule_i64("/blind_box_daily/lev_max", 0) as u64,
+            leviathan_base_weight: bank.rule_i64("/blind_box_daily/leviathan_base_weight", 0),
+            lev_ref_base: bank.rule_i64("/blind_box_daily/lev_ref_base", 1) as u64,
+            der_min: bank.rule_i64("/blind_box_daily/der_min", 0) as u64,
+            der_max: bank.rule_i64("/blind_box_daily/der_max", 0) as u64,
+            derelict_base_weight: bank.rule_i64("/blind_box_daily/derelict_base_weight", 0),
+            der_ref_base: bank.rule_i64("/blind_box_daily/der_ref_base", 1) as u64,
+            storm_min: bank.rule_i64("/blind_box_daily/storm_min", 0) as u64,
+            storm_max: bank.rule_i64("/blind_box_daily/storm_max", 0) as u64,
+            storm_base_weight: bank.rule_i64("/blind_box_daily/storm_base_weight", 0),
+            storm_ref_base: bank.rule_i64("/blind_box_daily/storm_ref_base", 1) as u64,
+            detour_small_fuel_bp: bank.rule_i64("/blind_box_daily/detour_small_fuel_bp", 0) as u16,
+            detour_medium_fuel_bp: bank.rule_i64("/blind_box_daily/detour_medium_fuel_bp", 0)
+                as u16,
+            detour_capital_fuel_bp: bank.rule_i64("/blind_box_daily/detour_capital_fuel_bp", 0)
+                as u16,
+            detour_titan_fuel_bp: bank.rule_i64("/blind_box_daily/detour_titan_fuel_bp", 0) as u16,
+            detour_high_sensor_bp: bank.rule_i64("/blind_box_daily/detour_high_sensor_bp", 0),
+            detour_mid_sensor_bp: bank.rule_i64("/blind_box_daily/detour_mid_sensor_bp", 0) as u32,
+            detour_high_sensor_days: bank.rule_i64("/blind_box_daily/detour_high_sensor_days", 0)
+                as u32,
+            detour_low_sensor_days: bank.rule_i64("/blind_box_daily/detour_low_sensor_days", 0)
+                as u32,
+        }
+    }
+
+    #[inline]
+    fn from_world(world: &WorldV2) -> std::sync::Arc<Self> {
+        use super::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<BlindBoxDailyCfg>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        LAST.with(|cached| {
+            DerivedRules::load(cached, world, |_data, luts| {
+                let bank = luts.expect(
+                    "WorldV2.runtime_luts is unbound — construct via new_world_v2 or into_bound_world!",
+                );
+                Self::from_luts(bank)
+            })
+        })
+    }
+}
+
 /// Compute `route_remoteness_bp` (`0..=10_000`) for a deep-space transit leg `(from_sys, to_sys)`.
 /// - Core capital-adjacent owned systems with operational starports return `< 2_500 bp` (safe lanes);
 /// - Unowned neutral frontier systems, outer-rim borderlands (`capital_hops >= 2`), and sparsely
 ///   settled regions return `2_500..=10_000 bp`.
 pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str) -> u32 {
-    let rules = world.luts();
+    let cfg = BlindBoxDailyCfg::from_world(world);
+    compute_route_remoteness_bp_with_cfg(world, &cfg, from_sys, to_sys)
+}
+
+fn compute_route_remoteness_bp_with_cfg(
+    world: &WorldV2,
+    cfg: &BlindBoxDailyCfg,
+    from_sys: &str,
+    to_sys: &str,
+) -> u32 {
     let score_sys = |sid: &str| -> u32 {
         let Some(sys) = world.galaxy.systems.get(sid) else {
-            return rules.rule_i64("/blind_box_daily/rem_missing_sys_bp", 0) as u32;
+            return cfg.rem_missing_sys_bp;
         };
         let is_capital = world
             .polities
             .values()
             .any(|p| !p.defeated && p.capital_system_id == sid);
         if is_capital {
-            return rules.rule_i64("/blind_box_daily/rem_capital_score_bp", 0) as u32;
+            return cfg.rem_capital_score_bp;
         }
         let mut score: u32 = if sys.owner_polity.is_none() {
-            rules.rule_i64("/blind_box_daily/rem_unowned_base_bp", 0) as u32
+            cfg.rem_unowned_base_bp
         } else {
-            rules.rule_i64("/blind_box_daily/rem_owned_base_bp", 0) as u32
+            cfg.rem_owned_base_bp
         };
         let has_operational_planet = sys.planet_ids.iter().any(|pid| {
             world
@@ -415,9 +583,7 @@ pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str
                 .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
         });
         if !has_operational_planet {
-            score = score.saturating_add(
-                rules.rule_i64("/blind_box_daily/rem_no_op_planet_add_bp", 0) as u32,
-            );
+            score = score.saturating_add(cfg.rem_no_op_planet_add_bp);
         }
         let max_gov_hops = sys
             .planet_ids
@@ -426,15 +592,13 @@ pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str
             .map(|g| g.cached_hops)
             .max()
             .unwrap_or(if sys.owner_polity.is_none() {
-                rules.rule_i64("/blind_box_daily/rem_unowned_hops", 1) as u32
+                cfg.rem_unowned_hops
             } else {
                 1
             });
         if max_gov_hops >= 2 {
             score = score.saturating_add(
-                ((max_gov_hops - 1)
-                    .min(rules.rule_i64("/blind_box_daily/rem_max_extra_hops", 0) as u32))
-                    * rules.rule_i64("/blind_box_daily/rem_per_extra_hop_bp", 0) as u32,
+                (max_gov_hops - 1).min(cfg.rem_max_extra_hops) * cfg.rem_per_extra_hop_bp,
             );
         }
         let unowned_neighbors = sys
@@ -449,9 +613,7 @@ pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str
             })
             .count() as u32;
         score = score.saturating_add(
-            unowned_neighbors
-                .min(rules.rule_i64("/blind_box_daily/rem_max_unowned_nbrs", 0) as u32)
-                * rules.rule_i64("/blind_box_daily/rem_per_unowned_nbr_bp", 0) as u32,
+            unowned_neighbors.min(cfg.rem_max_unowned_nbrs) * cfg.rem_per_unowned_nbr_bp,
         );
         score.min(10_000)
     };
@@ -459,12 +621,8 @@ pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str
     let a = score_sys(from_sys);
     let b = score_sys(to_sys);
     // Dominated by the more remote endpoint so outbound frontier expeditions feel remote immediately.
-    let high = rules
-        .rule_i64("/blind_box_daily/rem_max_endpoint_weight", 0)
-        .max(0) as u64;
-    let low = rules
-        .rule_i64("/blind_box_daily/rem_min_endpoint_weight", 0)
-        .max(0) as u64;
+    let high = cfg.rem_max_endpoint_weight;
+    let low = cfg.rem_min_endpoint_weight;
     ((u64::from(a.max(b)) * high + u64::from(a.min(b)) * low) / (high + low).max(1)).min(10_000)
         as u32
 }
@@ -584,6 +742,7 @@ struct BlindBoxChassisScanCfg {
 struct BlindBoxDailyScanParams {
     min_ship_cr: i64,
     trade_price_cr: i64,
+    convoy_price_cr: i64,
     marine_div: i64,
     min_marines: i64,
     weapon_heat_div: i64,
@@ -729,6 +888,7 @@ impl BlindBoxDailyScanParams {
         Self {
             min_ship_cr: coeff("min_ship_cr"),
             trade_price_cr: coeff("trade_price_cr"),
+            convoy_price_cr: coeff("convoy_price_cr"),
             marine_div: coeff("marine_div").max(1),
             min_marines: coeff("min_marines"),
             weapon_heat_div: coeff("weapon_heat_div").max(1),
@@ -1040,8 +1200,11 @@ pub fn extract_vessel_blind_box_profile(
     ))
 }
 
-fn daily_contact(world: &WorldV2, cand: &InTransitCandidate) -> Option<Contact> {
-    let scan_params = BlindBoxDailyScanParams::from_world(world);
+fn daily_contact_with_params(
+    world: &WorldV2,
+    scan_params: &BlindBoxDailyScanParams,
+    cand: &InTransitCandidate,
+) -> Option<Contact> {
     let id = &cand.primary_ship_id;
     let ship = world.assets.ships.get(id)?;
     let bp = || {
@@ -1061,14 +1224,14 @@ fn daily_contact(world: &WorldV2, cand: &InTransitCandidate) -> Option<Contact> 
     };
     let (total, ..) = group_manifest_with_params(
         world,
-        &scan_params,
+        scan_params,
         id,
         &cand.group_ship_ids,
         cand.extra_cargo_value,
         layout,
     )?;
     Some(scan_layout_with_params(
-        &scan_params,
+        scan_params,
         layout,
         eval,
         &ship.specs,
@@ -1205,13 +1368,31 @@ fn encounter_weights(
     gravity: i64,
     sensor: u32,
 ) -> BlindBoxWeightTable {
-    let min = overrides.map_or_else(
-        || bank.rule_i64("/blind_box_daily/min_remoteness_bp", 0) as u32,
-        |c| c.min_remoteness_bp,
-    );
+    let daily_cfg = BlindBoxDailyCfg::from_luts(bank);
+    encounter_weights_with_cfg(
+        &daily_cfg,
+        overrides,
+        route_remoteness_bp,
+        value,
+        thermal,
+        gravity,
+        sensor,
+    )
+}
+
+fn encounter_weights_with_cfg(
+    cfg: &BlindBoxDailyCfg,
+    overrides: Option<&sc_v2_data::types::BlindBoxData>,
+    route_remoteness_bp: u32,
+    value: Milli,
+    thermal: i64,
+    gravity: i64,
+    sensor: u32,
+) -> BlindBoxWeightTable {
+    let min = overrides.map_or(cfg.min_remoteness_bp, |c| c.min_remoteness_bp);
     if route_remoteness_bp < min {
         return BlindBoxWeightTable {
-            safe_passage_weight: bank.rule_i64("/blind_box_daily/safe_below_min_weight", 1) as u64,
+            safe_passage_weight: cfg.safe_below_min_weight,
             pirate_ambush_weight: 0,
             void_leviathan_weight: 0,
             ancient_derelict_weight: 0,
@@ -1222,16 +1403,12 @@ fn encounter_weights(
     let val_cr = value.raw().max(0) as u64 / 1_000;
     let therm = thermal.max(0) as u64;
     let grav = gravity.max(0) as u64;
-    let sens = u64::from(sensor).clamp(
-        bank.rule_i64("/blind_box_daily/min_sensor_bp", 0) as u64,
-        10_000,
-    );
+    let sens = u64::from(sensor).clamp(cfg.min_sensor_bp, 10_000);
     let safe_passage_weight = if let Some(c) = overrides {
-        (c.safe_passage_base_weight.max(1) as u64)
-            .saturating_mul(bank.rule_i64("/blind_box_daily/safe_scale_target", 0) as u64)
-            / bank.rule_i64("/blind_box_daily/safe_ref_base", 1) as u64
+        (c.safe_passage_base_weight.max(1) as u64).saturating_mul(cfg.safe_scale_target)
+            / cfg.safe_ref_base
     } else {
-        bank.rule_i64("/blind_box_daily/safe_passage_weight_scaled", 1) as u64
+        cfg.safe_passage_weight_scaled
     };
     let weighted = |raw: u64, lo: u64, hi: u64, base: i64, reference: u64| {
         let scaled = raw.saturating_mul(rem) / 10_000;
@@ -1240,60 +1417,41 @@ fn encounter_weights(
             .saturating_mul(base.max(0) as u64)
             / reference.max(1)
     };
-    let pirate = bank.rule_i64("/blind_box_daily/pirate_base_term", 0) as u64
-        + (val_cr / bank.rule_i64("/blind_box_daily/pirate_val_div_cr", 1) as u64)
-            .min(bank.rule_i64("/blind_box_daily/pirate_val_cap", 0) as u64);
-    let leviathan = bank.rule_i64("/blind_box_daily/lev_base_term", 0) as u64
-        + (therm / bank.rule_i64("/blind_box_daily/lev_therm_div", 1) as u64)
-            .min(bank.rule_i64("/blind_box_daily/lev_therm_cap", 0) as u64)
-        + (grav / bank.rule_i64("/blind_box_daily/lev_grav_div", 1) as u64)
-            .min(bank.rule_i64("/blind_box_daily/lev_grav_cap", 0) as u64);
-    let derelict = bank.rule_i64("/blind_box_daily/der_base_term", 0) as u64
-        + (sens * bank.rule_i64("/blind_box_daily/der_sensor_mult", 0) as u64) / 10_000;
-    let storm = bank.rule_i64("/blind_box_daily/storm_base_term", 0) as u64
-        + (grav / bank.rule_i64("/blind_box_daily/storm_grav_div", 1) as u64)
-            .min(bank.rule_i64("/blind_box_daily/storm_grav_cap", 0) as u64);
+    let pirate = cfg.pirate_base_term + (val_cr / cfg.pirate_val_div_cr).min(cfg.pirate_val_cap);
+    let leviathan = cfg.lev_base_term
+        + (therm / cfg.lev_therm_div).min(cfg.lev_therm_cap)
+        + (grav / cfg.lev_grav_div).min(cfg.lev_grav_cap);
+    let derelict = cfg.der_base_term + (sens * cfg.der_sensor_mult) / 10_000;
+    let storm = cfg.storm_base_term + (grav / cfg.storm_grav_div).min(cfg.storm_grav_cap);
     BlindBoxWeightTable {
         safe_passage_weight,
         pirate_ambush_weight: weighted(
             pirate,
-            bank.rule_i64("/blind_box_daily/pirate_min", 0) as u64,
-            bank.rule_i64("/blind_box_daily/pirate_max", 0) as u64,
-            overrides.map_or_else(
-                || bank.rule_i64("/blind_box_daily/pirate_base_weight", 0),
-                |c| c.pirate_base_weight,
-            ),
-            bank.rule_i64("/blind_box_daily/pirate_ref_base", 1) as u64,
+            cfg.pirate_min,
+            cfg.pirate_max,
+            overrides.map_or(cfg.pirate_base_weight, |c| c.pirate_base_weight),
+            cfg.pirate_ref_base,
         ),
         void_leviathan_weight: weighted(
             leviathan,
-            bank.rule_i64("/blind_box_daily/lev_min", 0) as u64,
-            bank.rule_i64("/blind_box_daily/lev_max", 0) as u64,
-            overrides.map_or_else(
-                || bank.rule_i64("/blind_box_daily/leviathan_base_weight", 0),
-                |c| c.leviathan_base_weight,
-            ),
-            bank.rule_i64("/blind_box_daily/lev_ref_base", 1) as u64,
+            cfg.lev_min,
+            cfg.lev_max,
+            overrides.map_or(cfg.leviathan_base_weight, |c| c.leviathan_base_weight),
+            cfg.lev_ref_base,
         ),
         ancient_derelict_weight: weighted(
             derelict,
-            bank.rule_i64("/blind_box_daily/der_min", 0) as u64,
-            bank.rule_i64("/blind_box_daily/der_max", 0) as u64,
-            overrides.map_or_else(
-                || bank.rule_i64("/blind_box_daily/derelict_base_weight", 0),
-                |c| c.derelict_base_weight,
-            ),
-            bank.rule_i64("/blind_box_daily/der_ref_base", 1) as u64,
+            cfg.der_min,
+            cfg.der_max,
+            overrides.map_or(cfg.derelict_base_weight, |c| c.derelict_base_weight),
+            cfg.der_ref_base,
         ),
         radiation_storm_weight: weighted(
             storm,
-            bank.rule_i64("/blind_box_daily/storm_min", 0) as u64,
-            bank.rule_i64("/blind_box_daily/storm_max", 0) as u64,
-            overrides.map_or_else(
-                || bank.rule_i64("/blind_box_daily/storm_base_weight", 0),
-                |c| c.storm_base_weight,
-            ),
-            bank.rule_i64("/blind_box_daily/storm_ref_base", 1) as u64,
+            cfg.storm_min,
+            cfg.storm_max,
+            overrides.map_or(cfg.storm_base_weight, |c| c.storm_base_weight),
+            cfg.storm_ref_base,
         ),
     }
 }
@@ -1419,7 +1577,25 @@ fn synthesize_fuzzy_sensor_warning_with_luts(
     thermal_sig: i64,
     gravity_sig: i64,
 ) -> (String, String, String) {
-    if sensor_rating_bp >= bank.rule_i64("/blind_box_daily/detour_high_sensor_bp", 0) as u32 {
+    synthesize_fuzzy_sensor_warning_with_thresholds(
+        bank.rule_i64("/blind_box_daily/detour_high_sensor_bp", 0) as u32,
+        bank.rule_i64("/blind_box_daily/detour_mid_sensor_bp", 0) as u32,
+        archetype,
+        sensor_rating_bp,
+        thermal_sig,
+        gravity_sig,
+    )
+}
+
+fn synthesize_fuzzy_sensor_warning_with_thresholds(
+    high_sensor_bp: u32,
+    mid_sensor_bp: u32,
+    archetype: BlindBoxArchetype,
+    sensor_rating_bp: u32,
+    thermal_sig: i64,
+    gravity_sig: i64,
+) -> (String, String, String) {
+    if sensor_rating_bp >= high_sensor_bp {
         // High-precision FireControlSupercomputer / Survey array: narrowed dual-hypothesis fuzzy signature
         let (title, hint) = match archetype {
             BlindBoxArchetype::PirateBoardingAmbush => (
@@ -1447,7 +1623,7 @@ fn synthesize_fuzzy_sensor_warning_with_luts(
             hint,
             "高分辨火控传感锁定 (双假设模糊研判)".to_string(),
         )
-    } else if sensor_rating_bp >= bank.rule_i64("/blind_box_daily/detour_mid_sensor_bp", 0) as u32 {
+    } else if sensor_rating_bp >= mid_sensor_bp {
         // Standard naval bridge sensor: broad category hint
         let (title, hint) = match archetype {
             BlindBoxArchetype::PirateBoardingAmbush
@@ -1488,7 +1664,10 @@ struct InTransitCandidate {
     extra_cargo_value: Milli,
 }
 
-fn collect_in_transit_candidates(world: &WorldV2) -> Vec<InTransitCandidate> {
+fn collect_in_transit_candidates(
+    world: &WorldV2,
+    convoy_fallback_price: Milli,
+) -> Vec<InTransitCandidate> {
     let mut out = Vec::new();
 
     // 1. Polity Fleets in inter-system transit (`travel_days_left > 0` and `!route.is_empty()`)
@@ -1557,11 +1736,7 @@ fn collect_in_transit_candidates(world: &WorldV2) -> Vec<InTransitCandidate> {
                 .prices
                 .get(&cv.item.item_id)
                 .copied()
-                .unwrap_or(Milli::from_int(
-                    blind_box_rules(world.data())["signature"]["convoy_price_cr"]
-                        .as_i64()
-                        .unwrap(),
-                ));
+                .unwrap_or(convoy_fallback_price);
             let cargo_val =
                 Milli(((cv.quantity.raw() as i128 * unit_p.raw() as i128) / 1_000) as i64);
             out.push(InTransitCandidate {
@@ -1754,17 +1929,11 @@ pub(super) fn settle_automatic_anomalies(world: &mut WorldV2) -> Result<Vec<Stri
 pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     let now_day = world.clock.day;
-    let min_remoteness_bp = world
-        .luts()
-        .rule_i64("/blind_box_daily/min_remoteness_bp", 0) as u32;
-    let decision_days = world
-        .luts()
-        .rule_i64("/blind_box_daily/anomaly_decision_window_days", 0)
-        .max(0) as u64;
-    let cooldown_days = world
-        .luts()
-        .rule_i64("/blind_box_daily/vessel_cooldown_days", 0)
-        .max(0) as u64;
+    let daily_cfg = BlindBoxDailyCfg::from_world(world);
+    let scan_params = BlindBoxDailyScanParams::from_world(world);
+    let min_remoteness_bp = daily_cfg.min_remoteness_bp;
+    let decision_days = daily_cfg.decision_days;
+    let cooldown_days = daily_cfg.cooldown_days;
     let active_pending_ships: BTreeSet<String> = world
         .contracts
         .blind_box_book
@@ -1773,7 +1942,8 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
         .map(|a| a.primary_ship_id.clone())
         .collect();
 
-    let candidates = collect_in_transit_candidates(world);
+    let candidates =
+        collect_in_transit_candidates(world, Milli::from_int(scan_params.convoy_price_cr));
     for cand in candidates {
         if active_pending_ships.contains(&cand.primary_ship_id) {
             continue;
@@ -1788,15 +1958,16 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
             continue;
         }
 
-        let remoteness_bp = compute_route_remoteness_bp(world, &cand.from_sys, &cand.to_sys);
+        let remoteness_bp =
+            compute_route_remoteness_bp_with_cfg(world, &daily_cfg, &cand.from_sys, &cand.to_sys);
         if remoteness_bp < min_remoteness_bp {
             continue;
         }
-        let Some(profile) = daily_contact(world, &cand) else {
+        let Some(profile) = daily_contact_with_params(world, &scan_params, &cand) else {
             continue;
         };
-        let weights = encounter_weights(
-            world.luts(),
+        let weights = encounter_weights_with_cfg(
+            &daily_cfg,
             None,
             remoteness_bp,
             profile.ship_and_cargo_value,
@@ -1840,30 +2011,27 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
         };
 
         let anom_id = world.ids.alloc("bbx");
-        let (fuzzy_title, fuzzy_hint, conf_band) = synthesize_fuzzy_sensor_warning_with_luts(
-            world.luts(),
+        let (fuzzy_title, fuzzy_hint, conf_band) = synthesize_fuzzy_sensor_warning_with_thresholds(
+            daily_cfg.detour_high_sensor_bp as u32,
+            daily_cfg.detour_mid_sensor_bp,
             archetype,
             profile.sensor_rating_bp,
             profile.thermal_signature_from_blocks,
             profile.self_gravity_mass_from_blocks,
         );
         // Larger/slower ships spend slightly less fuel % on high-Isp torch vector detour
-        let rules = world.luts();
         let detour_extra_fuel_bp = match profile.chassis {
-            BlockChassisTier::Small => rules.rule_i64("/blind_box_daily/detour_small_fuel_bp", 0),
-            BlockChassisTier::Medium => rules.rule_i64("/blind_box_daily/detour_medium_fuel_bp", 0),
-            BlockChassisTier::Capital => {
-                rules.rule_i64("/blind_box_daily/detour_capital_fuel_bp", 0)
-            }
-            BlockChassisTier::Titan => rules.rule_i64("/blind_box_daily/detour_titan_fuel_bp", 0),
-        } as u16;
-        let detour_extra_days = if i64::from(profile.sensor_rating_bp)
-            >= rules.rule_i64("/blind_box_daily/detour_high_sensor_bp", 0)
-        {
-            rules.rule_i64("/blind_box_daily/detour_high_sensor_days", 0)
-        } else {
-            rules.rule_i64("/blind_box_daily/detour_low_sensor_days", 0)
-        } as u32;
+            BlockChassisTier::Small => daily_cfg.detour_small_fuel_bp,
+            BlockChassisTier::Medium => daily_cfg.detour_medium_fuel_bp,
+            BlockChassisTier::Capital => daily_cfg.detour_capital_fuel_bp,
+            BlockChassisTier::Titan => daily_cfg.detour_titan_fuel_bp,
+        };
+        let detour_extra_days =
+            if i64::from(profile.sensor_rating_bp) >= daily_cfg.detour_high_sensor_bp {
+                daily_cfg.detour_high_sensor_days
+            } else {
+                daily_cfg.detour_low_sensor_days
+            };
 
         let pending = PendingBlindBoxAnomaly {
             id: anom_id.clone(),

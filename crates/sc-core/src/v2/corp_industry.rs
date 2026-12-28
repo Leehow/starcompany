@@ -25,7 +25,6 @@ pub(super) use yard_orders::{contract_demand, stage_prepaid_phase3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use rayon::prelude::*;
 use sc_v2_data::ops::lut::BakedLutBank;
 use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
@@ -288,13 +287,44 @@ pub fn migrate_corp_v23(corp: &mut CorpState, rng_secret: &str) {
 }
 
 #[inline]
+fn has_starter_survey_bp_fast(corp: &CorpState) -> bool {
+    if corp
+        .blueprints
+        .get("bp_survey_mk1")
+        .is_some_and(|b| b.hull_class == HullClass::Survey && b.specs.valid)
+    {
+        return true;
+    }
+    if let Some(suffix) = corp.id.strip_prefix("corp_") {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            let prefix = b"bp_c";
+            let tail = b"_survey_mk1";
+            let total = prefix.len() + suffix.len() + tail.len();
+            let mut buf = [0u8; 32];
+            if total <= buf.len() {
+                buf[..prefix.len()].copy_from_slice(prefix);
+                buf[prefix.len()..prefix.len() + suffix.len()].copy_from_slice(suffix.as_bytes());
+                buf[prefix.len() + suffix.len()..total].copy_from_slice(tail);
+                if let Ok(key) = std::str::from_utf8(&buf[..total]) {
+                    if corp
+                        .blueprints
+                        .get(key)
+                        .is_some_and(|b| b.hull_class == HullClass::Survey && b.specs.valid)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
 fn is_corp_migrated_v23_fast(corp: &CorpState) -> bool {
     !corp.science.physics_laws.is_empty()
         && !corp.assembly_yards.is_empty()
-        && corp
-            .blueprints
-            .get("bp_survey_mk1")
-            .is_some_and(|b| b.hull_class == HullClass::Survey && b.specs.valid)
+        && has_starter_survey_bp_fast(corp)
         && corp
             .science
             .components
@@ -4514,7 +4544,6 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
         .clone()
         .expect("WorldV2.runtime_luts must be bound");
     let ind_params = IndustryDailyParams::from_world(world);
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
 
     let mut notes = Vec::new();
     let now_day = world.clock.day;
@@ -4526,11 +4555,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
     if needs_corp_migration {
         let rng_secret = world.rng_secret.clone();
         if world.corps.len() >= PAR_CORP_DAILY_THRESHOLD {
-            let corps = &mut world.corps;
-            corps.par_iter_mut().for_each(|(_, corp)| {
-                daily_tok.run(|| {
-                    migrate_corp_v23_with_data(&rules_data, corp, &rng_secret);
-                });
+            let mut corps: Vec<&mut CorpState> = world.corps.values_mut().collect();
+            crate::v2::daily_pool::daily_par_for_each_mut(&mut corps, |corp| {
+                migrate_corp_v23_with_data(&rules_data, *corp, &rng_secret);
             });
         } else {
             for corp in world.corps.values_mut() {
@@ -4541,18 +4568,13 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
 
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
     let pre_corp_inputs: Vec<(String, u32, [u32; 3])> = if corp_ids.len() >= PAR_CORP_DAILY_THRESHOLD {
-        corp_ids
-            .par_iter()
-            .with_max_len(1)
-            .map(|cid| {
-                daily_tok.run(|| {
-                    let c = &world.corps[cid];
-                    let wf = compute_corp_workforce_efficiency_bp_with_params(&*world, &ind_params, c);
-                    let yr = ind_params.all_yard_daily_labor(c, wf);
-                    (cid.clone(), wf, yr)
-                })
-            })
-            .collect()
+        let world_ref: &WorldV2 = &*world;
+        crate::v2::daily_pool::daily_par_map(&corp_ids, |cid| {
+            let c = &world_ref.corps[cid];
+            let wf = compute_corp_workforce_efficiency_bp_with_params(world_ref, &ind_params, c);
+            let yr = ind_params.all_yard_daily_labor(c, wf);
+            (cid.clone(), wf, yr)
+        })
     } else {
         corp_ids
             .iter()
@@ -4565,13 +4587,16 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
             .collect()
     };
 
-    let active_po_corps: BTreeSet<String> = world
-        .ledger
-        .material_orders
-        .values()
-        .filter(|po| yard_orders::material_order_is_active(po))
-        .map(|po| po.corp_id.clone())
-        .collect();
+    let mut supply_cache = crate::v2::locked_supply::DailySupplyCache::build_for_day(world);
+    let mut active_procurements_by_corp: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for p in world.contracts.procurements.values() {
+        if p.seller_is_player_corp && p.status == ProcurementStatus::Active {
+            active_procurements_by_corp
+                .entry(p.seller_id.clone())
+                .or_default()
+                .push(p.id.clone());
+        }
+    }
 
     let layup_trigger_days = ind_params.layup_trigger_days;
     let stage_p1_max = ind_params.stage_p1_max;
@@ -4585,7 +4610,18 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
     let mut any_delivery_completed = false;
 
     for (cid, pre_wf_eff_bp, pre_yard_rates) in pre_corp_inputs {
-        yard_orders::stage_with_active_pos(world, &cid, Some(&active_po_corps), &mut notes)?;
+        yard_orders::stage_with_supply_cache(
+            world,
+            &cid,
+            &mut supply_cache,
+            Some(
+                active_procurements_by_corp
+                    .get(&cid)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            ),
+            &mut notes,
+        )?;
         let (wf_eff_bp, yard_rates) = if any_delivery_completed {
             world
                 .corps
@@ -4947,7 +4983,8 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
             contracts::release_lot_progress(world, &ctr_id, &lid)?;
         }
 
-        if !completed_builds.is_empty() {
+        let had_completed_builds = !completed_builds.is_empty();
+        if had_completed_builds {
             any_delivery_completed = true;
         }
         for (mut job, bp, host_polity, was_proto) in completed_builds {
@@ -5201,6 +5238,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                 world.ledger.offers.insert(ship_id.clone(), price);
                 notes.push(format!("「{ship_name}」完工挂牌，待买家验收，报价 {}", fmt_milli(price)));
             }
+        }
+        if had_completed_builds {
+            supply_cache.invalidate_routes();
         }
     }
 

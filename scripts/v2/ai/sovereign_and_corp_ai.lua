@@ -117,8 +117,10 @@ function M.evaluate_corp_strategy(ctx)
   end
 
   local min_jobs = w_cfg("macro_corp_expand_min_jobs", 2)
+  local total_berths = math.max(1, ctx.total_berths or 1)
+  local required_jobs = math.max(min_jobs, total_berths)
   local lic_priv = w_cfg("macro_corp_vendor_lic_priv_cap_bp", 8500)
-  local should_expand_yards = (cash_cr >= expand_floor_cr) and ((ctx.active_backlog_jobs or 0) >= min_jobs)
+  local should_expand_yards = (cash_cr >= expand_floor_cr) and ((ctx.active_backlog_jobs or 0) >= required_jobs)
   local prefer_vendor_licensing = (not forced_broad) and (priv_cap_bp >= lic_priv)
 
   return {

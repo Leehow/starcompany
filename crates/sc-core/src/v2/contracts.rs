@@ -2228,12 +2228,57 @@ pub fn resolve_receivership(
     let corp_id = world
         .host_corp_id_for_polity(polity_id)
         .ok_or_else(|| CoreError::InvalidAction("找不到国家垄断公司".into()))?;
-    let (active, wages_due, bays) = {
+    let (
+        active,
+        wages_due,
+        distress_months,
+        small_berths,
+        med_berths,
+        cap_berths,
+        busy_small,
+        busy_med,
+        busy_cap,
+    ) = {
         let corp = world
             .corps
             .get(&corp_id)
             .ok_or_else(|| CoreError::InvalidAction("找不到国家垄断公司".into()))?;
-        (corp.receivership_active, corp.wages_payable, corp.shipyard_bays)
+        let small = crate::v2::types::YardScale::Small;
+        let med = crate::v2::types::YardScale::Medium;
+        let cap = crate::v2::types::YardScale::Capital;
+        let (sb, mb, cb) = if corp.assembly_yards.is_empty() || corp.shipyard_bays <= 1 {
+            (corp.shipyard_bays, 0, 0)
+        } else {
+            (
+                corp.assembly_yards.get(&small).map_or(0, |y| y.berths),
+                corp.assembly_yards.get(&med).map_or(0, |y| y.berths),
+                corp.assembly_yards.get(&cap).map_or(0, |y| y.berths),
+            )
+        };
+        let mut bs = 0u32;
+        let mut bm = 0u32;
+        let mut bc = 0u32;
+        for j in &corp.shipyard_jobs {
+            if j.is_in_layup_mooring() {
+                continue;
+            }
+            match j.yard_scale.unwrap_or(small) {
+                crate::v2::types::YardScale::Small => bs = bs.saturating_add(1),
+                crate::v2::types::YardScale::Medium => bm = bm.saturating_add(1),
+                crate::v2::types::YardScale::Capital => bc = bc.saturating_add(1),
+            }
+        }
+        (
+            corp.receivership_active,
+            corp.wages_payable,
+            corp.distress_months,
+            sb,
+            mb,
+            cb,
+            bs,
+            bm,
+            bc,
+        )
     };
     if !active {
         return Err(CoreError::InvalidAction(
@@ -2249,6 +2294,7 @@ pub fn resolve_receivership(
         corp_id: corp_id.clone(),
     };
     let debt = super::banking::view(world, &seat).map_or(Milli::ZERO, |v| v.overdue);
+    let pol_cash = world.ledger.balance(&pol_acc);
     let plan_out = crate::v2::policy_host::eval_world_lua_policy(
         world,
         "economy/finance_and_contracts.lua",
@@ -2256,8 +2302,16 @@ pub fn resolve_receivership(
         &serde_json::json!({
             "branch": branch,
             "wages_due_milli": wages_due.raw(),
+            "distress_months": distress_months,
             "bank_overdue_milli": debt.raw(),
             "current_profit_share_bp": world.charter.profit_share_bp,
+            "small_berths": small_berths,
+            "med_berths": med_berths,
+            "cap_berths": cap_berths,
+            "busy_small": busy_small,
+            "busy_med": busy_med,
+            "busy_cap": busy_cap,
+            "polity_cash_milli": pol_cash.raw(),
         }),
     )?;
 
@@ -2313,42 +2367,78 @@ pub fn resolve_receivership(
             let mut raised = liquidate_corp_excess_stock(world, &corp_id, polity_id, discount)?;
             let proceeds = Milli(plan_out["bay_sale_proceeds_milli"].as_i64().unwrap_or(1_000_000));
             let suspend_months = plan_out["matching_suspend_months"].as_u64().unwrap_or(12) as u32;
-            let corp = &world.corps[&corp_id];
-            let small = crate::v2::types::YardScale::Small;
-            let spare = corp.assembly_yards.is_empty()
-                || corp
-                    .assembly_yards
-                    .get(&small)
-                    .is_some_and(|y| y.berths > 1);
-            if branch == 3
-                && world.ledger.balance(&corp_acc) < wages_due
-                && bays > 1
-                && spare
-                && corp.shipyard_jobs.is_empty()
-                && world.ledger.balance(&pol_acc) >= proceeds
-            {
-                world.ledger.transfer(
-                    pol_acc,
-                    corp_acc.clone(),
-                    proceeds,
-                    "托管分支3：国库收购闲置船坞泊位",
-                    None,
-                )?;
-                let corp = world.corps.get_mut(&corp_id).unwrap();
-                corp.shipyard_bays -= 1;
-                if let Some(yard) = corp.assembly_yards.get_mut(&small) {
-                    yard.berths -= 1;
+            let shed_small = plan_out["shed_small_berths"].as_u64().unwrap_or(0) as u32;
+            let shed_med = plan_out["shed_med_berths"].as_u64().unwrap_or(0) as u32;
+            let shed_cap = plan_out["shed_cap_berths"].as_u64().unwrap_or(0) as u32;
+            let total_shed = shed_small.saturating_add(shed_med).saturating_add(shed_cap);
+            let state_buy_bays = (plan_out["state_buy_bays"].as_u64().unwrap_or(0) as u32)
+                .min(total_shed);
+            let discharge_residual = plan_out["restructure_discharge_residual"]
+                .as_bool()
+                .unwrap_or(false);
+            let restructure_share_bp = plan_out["restructure_next_profit_share_bp"]
+                .as_u64()
+                .unwrap_or(u64::from(world.charter.profit_share_bp)) as u16;
+
+            if branch == 3 && total_shed > 0 {
+                // If liquidating stock did not already cover wages, state acquires affordable shed berths
+                // and remaining excess idle berths are mothballed/decommissioned to cut bloated fixed opex!
+                let buy_cnt = if world.ledger.balance(&corp_acc) < wages_due {
+                    let max_afford = if proceeds.raw() > 0 {
+                        (world.ledger.balance(&pol_acc).raw().max(0) / proceeds.raw()) as u32
+                    } else {
+                        0
+                    };
+                    state_buy_bays.min(max_afford)
+                } else {
+                    0
+                };
+                if buy_cnt > 0 {
+                    let total_proceeds = Milli(proceeds.raw().saturating_mul(i64::from(buy_cnt)));
+                    world.ledger.transfer(
+                        pol_acc,
+                        corp_acc.clone(),
+                        total_proceeds,
+                        "托管分支3：国库收购闲置船坞泊位",
+                        None,
+                    )?;
+                    let polity = world.polities.get_mut(polity_id).unwrap();
+                    polity.last_monthly_expense += total_proceeds;
+                    world.assets.add_stock(
+                        OwnerId::Polity(polity_id.to_owned()),
+                        LocationId::System(polity.capital_system_id.clone()),
+                        crate::v2::types::ItemKey::resource("shipyard_bay"),
+                        None,
+                        Milli::from_int(i64::from(buy_cnt)),
+                    )?;
+                    raised += total_proceeds;
                 }
-                let polity = world.polities.get_mut(polity_id).unwrap();
-                polity.last_monthly_expense += proceeds;
-                world.assets.add_stock(
-                    OwnerId::Polity(polity_id.to_owned()),
-                    LocationId::System(polity.capital_system_id.clone()),
-                    crate::v2::types::ItemKey::resource("shipyard_bay"),
-                    None,
-                    Milli::from_int(1),
-                )?;
-                raised += proceeds;
+
+                let corp = world.corps.get_mut(&corp_id).unwrap();
+                let small = crate::v2::types::YardScale::Small;
+                let med = crate::v2::types::YardScale::Medium;
+                let cap = crate::v2::types::YardScale::Capital;
+                if corp.assembly_yards.is_empty() {
+                    corp.shipyard_bays = corp.shipyard_bays.saturating_sub(shed_small).max(1);
+                } else {
+                    if shed_small > 0 {
+                        if let Some(y) = corp.assembly_yards.get_mut(&small) {
+                            y.berths = y.berths.saturating_sub(shed_small).max(1);
+                        }
+                    }
+                    if shed_med > 0 {
+                        if let Some(y) = corp.assembly_yards.get_mut(&med) {
+                            y.berths = y.berths.saturating_sub(shed_med);
+                        }
+                    }
+                    if shed_cap > 0 {
+                        if let Some(y) = corp.assembly_yards.get_mut(&cap) {
+                            y.berths = y.berths.saturating_sub(shed_cap);
+                        }
+                    }
+                    let sum_berths: u32 = corp.assembly_yards.values().map(|y| y.berths).sum();
+                    corp.shipyard_bays = sum_berths.max(1);
+                }
             }
             let paid = wages_due.min(world.ledger.balance(&corp_acc));
             if paid.raw() > 0 {
@@ -2356,8 +2446,8 @@ pub fn resolve_receivership(
                     .ledger
                     .transfer(corp_acc.clone(), hh_acc, paid, "托管变现清偿欠薪", None)?;
             }
-            let remaining = wages_due - paid;
-            if remaining == Milli::ZERO && world.ledger.balance(&corp_acc).raw() > 0 {
+            let mut remaining = wages_due - paid;
+            if world.ledger.balance(&corp_acc).raw() > 0 {
                 let bank_due = super::banking::view(world, &seat).map_or(Milli::ZERO, |v| v.overdue);
                 if bank_due.raw() > 0 {
                     let _ = super::banking::operate(world, &seat, "repay", Milli::ZERO, 0);
@@ -2365,8 +2455,21 @@ pub fn resolve_receivership(
             }
             let overdue = super::banking::view(world, &seat).map_or(Milli::ZERO, |v| v.overdue);
             let month = world.clock.month_index();
+            let mut discharged = Milli::ZERO;
+            if branch == 3 && discharge_residual && remaining.raw() > 0 && overdue == Milli::ZERO {
+                discharged = remaining;
+                remaining = Milli::ZERO;
+                if let Some(book) = world.ledger.mobilization.get_mut(polity_id) {
+                    book.unpaid.remove(&corp_id);
+                }
+                world.charter.profit_share_bp =
+                    world.charter.profit_share_bp.max(restructure_share_bp);
+            }
             let c = world.corps.get_mut(&corp_id).unwrap();
             c.wages_payable = remaining;
+            if discharged.raw() > 0 {
+                c.dividend_payable = Milli::ZERO;
+            }
             c.receivership_active = remaining.raw() > 0 || overdue.raw() > 0;
             if remaining == Milli::ZERO {
                 c.distress_months = 0;
@@ -2375,7 +2478,7 @@ pub fn resolve_receivership(
                 c.matching_suspended_until_month =
                     c.matching_suspended_until_month.max(month + suspend_months);
             }
-            if branch == 3 && remaining.raw() > 0 && raised.raw() > 0 && c.rd_team_capacity > 1 {
+            if branch == 3 && (remaining.raw() > 0 || discharged.raw() > 0) && c.rd_team_capacity > 1 {
                 c.rd_team_capacity -= 1;
             }
             let status = if c.receivership_active {
@@ -2384,9 +2487,10 @@ pub fn resolve_receivership(
                 "解除托管"
             };
             Ok(format!(
-                "托管分支 {branch}：变现 {}，实付工资 {}，欠薪 {}，逾期贷款 {}，{status}",
+                "托管分支 {branch}：变现 {}，实付工资 {}，重组核销 {}，欠薪 {}，逾期贷款 {}，{status}",
                 fmt_milli(raised),
                 fmt_milli(paid),
+                fmt_milli(discharged),
                 fmt_milli(remaining),
                 fmt_milli(overdue)
             ))
@@ -4480,6 +4584,90 @@ mod tests {
         resolve_receivership(&mut w, "empire_0", 3).unwrap();
         assert!(!w.corps["corp_0"].receivership_active);
         assert_eq!(w.corps["corp_0"].shipyard_bays, 1);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn receivership_branch3_sheds_multiscale_idle_berths_and_respects_json_hot_reload() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use crate::v2::types::YardScale;
+        use std::sync::Arc;
+
+        let (mut w, _cap_sys, _cap_pl, _dep_id) = make_contract_world();
+        // Drain BOTH corp_0 AND empire_0 cash to 0 Cr to simulate severe mid-century fiscal exhaustion,
+        // while corp_0 is bloated to 12 idle berths across Small/Medium/Capital with 45,000 Cr unpaid wages.
+        for acc in [
+            AccountId::Corp("corp_0".into()),
+            AccountId::Polity("empire_0".into()),
+        ] {
+            let bal = w.ledger.balance(&acc);
+            if bal > Milli::ZERO {
+                w.ledger
+                    .transfer(
+                        acc,
+                        AccountId::Households("empire_0".into()),
+                        bal,
+                        "test_drain",
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        {
+            let c = w.corps.get_mut("corp_0").unwrap();
+            if let Some(y) = c.assembly_yards.get_mut(&YardScale::Small) {
+                y.berths = 6;
+            }
+            if let Some(y) = c.assembly_yards.get_mut(&YardScale::Medium) {
+                y.berths = 4;
+            }
+            if let Some(y) = c.assembly_yards.get_mut(&YardScale::Capital) {
+                y.berths = 2;
+            }
+            c.shipyard_bays = 12;
+            c.receivership_active = true;
+            c.wages_payable = Milli::from_int(45_000);
+            c.dividend_payable = Milli::from_int(8_000);
+            c.distress_months = 12;
+        }
+
+        // 1. Hot-reload JSON override disabling residual discharge -> corp sheds idle berths down to 1 Small
+        //    but stays in receivership when residual discharge is disabled!
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-recv-nodischarge", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/economy/finance_contracts_supply/receivership/branch3_restructure_discharge_residual",
+            )
+            .unwrap() = serde_json::json!(false);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        resolve_receivership(&mut w, "empire_0", 3).unwrap();
+        assert_eq!(w.corps["corp_0"].shipyard_bays, 1);
+        assert_eq!(w.corps["corp_0"].assembly_yards[&YardScale::Medium].berths, 0);
+        assert_eq!(w.corps["corp_0"].assembly_yards[&YardScale::Capital].berths, 0);
+        assert!(
+            w.corps["corp_0"].receivership_active,
+            "Disabling branch3_restructure_discharge_residual via JSON hot-reload must keep residual receivership active"
+        );
+
+        // 2. Restore official JSON/Lua bundle (`branch3_restructure_discharge_residual = true`):
+        //    Chapter 11 restructuring discharges uncollectible residual wages/dividends and lifts receivership with 0 mCr SFC drift!
+        let official = sc_v2_data::types::CompiledV2Data::official_base();
+        let host_off = V2LuaPolicyHost::compile_and_bake(official.clone()).unwrap();
+        w.bundle_hash = official.bundle_hash.clone();
+        w.bind_runtime(official, host_off.luts());
+
+        let share_before = w.charter.profit_share_bp;
+        resolve_receivership(&mut w, "empire_0", 3).unwrap();
+        assert!(!w.corps["corp_0"].receivership_active);
+        assert_eq!(w.corps["corp_0"].wages_payable, Milli::ZERO);
+        assert_eq!(w.corps["corp_0"].dividend_payable, Milli::ZERO);
+        assert!(w.charter.profit_share_bp > share_before);
         w.ledger.verify_invariants().unwrap();
     }
 

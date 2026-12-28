@@ -3,14 +3,12 @@
 //!
 //! Engineering invariants:
 //! - Pure integer fixed-point arithmetic and deterministic ordered collections.
-//! - Parallel BFS capital-distance calculation across polities via `rayon::par_iter()`,
+//! - Parallel BFS capital-distance calculation across polities via `daily_pool::daily_par_map`,
 //!   committed back in strictly sorted `PlanetId` order for bit-exact determinism.
 //! - Zero `Uuid::new_v4()`, daily ticks use baked rules.
 //! - Every monetary flow routes through `world.ledger` honoring I1–I4 (`close_account` on closure).
 
 use std::collections::{BTreeMap, VecDeque};
-
-use rayon::prelude::*;
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
@@ -29,14 +27,12 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn court(data: &CompiledV2Data) -> &Value {
-    data.merged_json_root
-        .pointer("/governance/court_dynasty_policy/court")
+    data.section("/governance/court_dynasty_policy/court")
         .expect("court data")
 }
 
 fn noble_ships(data: &CompiledV2Data) -> &Value {
-    data.merged_json_root
-        .pointer("/governance/planetary_catalogs/noble_ships")
+    data.section("/governance/planetary_catalogs/noble_ships")
         .expect("noble ship catalog")
 }
 
@@ -321,23 +317,26 @@ pub(crate) fn settle_and_close_local_admin(
 /// Freeze current effective empire tax settings onto a delegated planet (`use_empire_default = false`)
 /// so central default tax changes cannot bypass Governor or Feudal Fief fiscal autonomy.
 fn snapshot_delegated_planet_tax(world: &mut WorldV2, polity_id: &str, planet_id: &str) {
-    let Some(pl_snap) = world.galaxy.planets.get(planet_id).cloned() else {
-        return;
+    let (tier, ind_bp, cons_goods, city_bp, sector_map) = {
+        let Some(pl) = world.galaxy.planets.get(planet_id) else {
+            return;
+        };
+        if !pl.tax.use_empire_default {
+            return;
+        }
+        let (tier, _, ind_bp, cons_goods) =
+            crate::v2::planetary::effective_planet_tax(world, polity_id, pl);
+        let city_bp =
+            crate::v2::planetary::effective_city_consumption_tax_bp(world, polity_id, pl);
+        let mut sector_map = BTreeMap::new();
+        for sec in crate::v2::types::FirmSector::ALL {
+            sector_map.insert(
+                sec,
+                crate::v2::planetary::effective_sector_tax_bp(world, polity_id, pl, sec),
+            );
+        }
+        (tier, ind_bp, cons_goods, city_bp, sector_map)
     };
-    if !pl_snap.tax.use_empire_default {
-        return;
-    }
-    let (tier, _, ind_bp, cons_goods) =
-        crate::v2::planetary::effective_planet_tax(world, polity_id, &pl_snap);
-    let city_bp =
-        crate::v2::planetary::effective_city_consumption_tax_bp(world, polity_id, &pl_snap);
-    let mut sector_map = BTreeMap::new();
-    for sec in crate::v2::types::FirmSector::ALL {
-        sector_map.insert(
-            sec,
-            crate::v2::planetary::effective_sector_tax_bp(world, polity_id, &pl_snap, sec),
-        );
-    }
     if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
         pl.tax.use_empire_default = false;
         pl.tax.poll_tax_tier = tier;
@@ -1096,7 +1095,7 @@ fn bfs_hop_distances(world: &WorldV2, start_sys: &str, open_only: bool) -> BTree
     dist
 }
 
-/// Parallel BFS capital-distance refresh across all polities (`rayon::par_iter()`),
+/// Parallel BFS capital-distance refresh across all polities (`daily_pool::daily_par_map`),
 /// writing back into `world.governance.planets` in strictly sorted `PlanetId` order
 /// with 3-month blockade hysteresis.
 pub fn refresh_capital_distances(world: &mut WorldV2) {
@@ -1111,7 +1110,7 @@ pub fn refresh_capital_distances(world: &mut WorldV2) {
         .map(|(pid, p)| (pid.clone(), p.capital_system_id.clone()))
         .collect();
 
-    // Adaptive Parallel Map across polities (sequential when < 2 polities to avoid Rayon barrier cost).
+    // Adaptive Parallel Map across polities (sequential when < 2 polities).
     const PAR_BFS_POLITY_THRESHOLD: usize = 2;
     let bfs_one = |(pid, cap_sys): &(String, String)| {
         let static_d = bfs_hop_distances(world, cap_sys, false);
@@ -1120,12 +1119,7 @@ pub fn refresh_capital_distances(world: &mut WorldV2) {
     };
     let per_polity_maps: Vec<(String, BTreeMap<String, u32>, BTreeMap<String, u32>)> =
         if polity_caps.len() >= PAR_BFS_POLITY_THRESHOLD {
-            let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-            polity_caps
-                .par_iter()
-                .with_max_len(1)
-                .map(|pc| daily_tok.run(|| bfs_one(pc)))
-                .collect()
+            crate::v2::daily_pool::daily_par_map(&polity_caps, bfs_one)
         } else {
             polity_caps.iter().map(bfs_one).collect()
         };
@@ -3764,7 +3758,6 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     let planet_ids: Vec<String> = world.galaxy.planets.keys().cloned().collect();
     let h0 = world.rules_cfg.gov_olson_h0;
     let ema_milli = world.governance.lord_tenure_ema_milli;
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
 
     let mut running_domain_by_polity: BTreeMap<String, crate::v2::planetary::PolityDomainStats> =
         BTreeMap::new();
@@ -3950,40 +3943,419 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         };
         let entries: Vec<(String, Result<PrecomputedPlanetGovEval, CoreError>)> =
             if eligible_gov_planets.len() >= 4 {
-                eligible_gov_planets
-                    .par_iter()
-                    .with_max_len(1)
-                    .map(|it| daily_tok.run(|| eval_one_planet(it)))
-                    .collect()
+                crate::v2::daily_pool::daily_par_map(&eligible_gov_planets, eval_one_planet)
             } else {
                 eligible_gov_planets.iter().map(eval_one_planet).collect()
             };
         entries.into_iter().collect()
     };
 
-    for planet_id in planet_ids {
-        let Some(planet) = world.galaxy.planets.get(&planet_id).cloned() else {
-            continue;
-        };
-        if planet.stage != ColonizationStage::Operational {
-            continue;
+    // Pre-evaluate `land::collect` / `land::collect_to` (`evaluate_land_rent` Lua) in parallel
+    // across independent polities while tracking exact per-polity virtual ledger balances
+    // (`Households`, `Polity`, `DomesticCorpPool`) across each polity's sorted planets so every
+    // FeudalFief / AppointedGov planet observes bit-exact `hh_surplus` (verified on commit).
+    let hh_reserves_by_polity = super::land::household_reserves_by_polity(world);
+    let mut precomputed_land_by_planet: BTreeMap<
+        String,
+        Result<Option<super::land::PreEvalLandRent>, CoreError>,
+    > = {
+        let mut eligible_by_polity: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (planet_id, _) in &eligible_gov_planets {
+            let pid = world.galaxy.planets[planet_id]
+                .owner_polity
+                .as_ref()
+                .expect("eligible planet has owner_polity");
+            eligible_by_polity
+                .entry(pid.clone())
+                .or_default()
+                .push(planet_id.clone());
         }
-        let Some(pid) = planet.owner_polity.clone() else {
-            continue;
-        };
-        if crate::v2::wild_factions::is_non_civilized_polity(&pid) {
-            continue;
+        let mut polities_with_rent: Vec<(String, Vec<String>, usize)> = Vec::new();
+        for (pid, planets) in eligible_by_polity {
+            let mut rent_count = 0usize;
+            let mut last_rent_idx: Option<usize> = None;
+            for (idx, planet_id) in planets.iter().enumerate() {
+                if matches!(
+                    world
+                        .governance
+                        .planets
+                        .get(planet_id)
+                        .map(|r| &r.governance),
+                    Some(
+                        PlanetGovernance::FeudalFief { .. }
+                            | PlanetGovernance::AppointedGov { .. }
+                    )
+                ) {
+                    rent_count += 1;
+                    last_rent_idx = Some(idx);
+                }
+            }
+            if let Some(last_idx) = last_rent_idx {
+                polities_with_rent.push((pid, planets[..=last_idx].to_vec(), rent_count));
+            }
         }
-        let occupied = world
-            .galaxy
-            .systems
-            .get(&planet.system_id)
-            .and_then(|s| s.occupied_by.as_ref())
-            .is_some();
-        if occupied {
-            continue;
-        }
+        polities_with_rent.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
+        if polities_with_rent.len() >= 2 {
+            let world_ref: &WorldV2 = &*world;
+            let gov_evals_ref = &precomputed_gov_by_planet;
+            let reserves_ref = &hh_reserves_by_polity;
+            let data_ref = &data;
+            let eval_polity_land_rent =
+                |(pid, planets, _): &(String, Vec<String>, usize)| -> Vec<(
+                    String,
+                    Result<Option<super::land::PreEvalLandRent>, CoreError>,
+                )> {
+                    let mut out = Vec::new();
+                    let hh_reserve = reserves_ref
+                        .get(pid)
+                        .copied()
+                        .unwrap_or_else(|| super::land::household_reserve_milli(world_ref, pid));
+                    let mut hh_bal = world_ref
+                        .ledger
+                        .balance(&AccountId::Households(pid.clone()));
+                    let mut pol_bal = world_ref.ledger.balance(&AccountId::Polity(pid.clone()));
+                    let mut corp_pool_bal = world_ref
+                        .ledger
+                        .balance(&AccountId::DomesticCorpPool(pid.clone()));
+
+                    for (idx, planet_id) in planets.iter().enumerate() {
+                        let Some(planet) = world_ref.galaxy.planets.get(planet_id) else {
+                            continue;
+                        };
+                        let Some(rec) = world_ref.governance.planets.get(planet_id) else {
+                            continue;
+                        };
+                        let is_last = idx + 1 == planets.len();
+                        let mut rent = Milli::ZERO;
+                        let mut farm_paid = Milli::ZERO;
+                        match &rec.governance {
+                            PlanetGovernance::FeudalFief { .. }
+                            | PlanetGovernance::AppointedGov { .. } => {
+                                let hh_surplus = (hh_bal - hh_reserve).max(Milli::ZERO);
+                                match super::land::pre_eval_collect_lua_with_hh_surplus(
+                                    world_ref,
+                                    data_ref,
+                                    planet_id,
+                                    pid,
+                                    hh_surplus,
+                                ) {
+                                    Ok(Some(pre_land)) => {
+                                        if pre_land.urban.raw() > 0 {
+                                            hh_bal -= pre_land.urban;
+                                        }
+                                        farm_paid = pre_land.farm;
+                                        rent = pre_land.total;
+                                        out.push((planet_id.clone(), Ok(Some(pre_land))));
+                                    }
+                                    Ok(None) => {
+                                        out.push((planet_id.clone(), Ok(None)));
+                                    }
+                                    Err(err) => {
+                                        out.push((planet_id.clone(), Err(err)));
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+
+                        if is_last {
+                            break;
+                        }
+
+                        let Some(Ok(pre_eval)) = gov_evals_ref.get(planet_id) else {
+                            break;
+                        };
+                        let waterfall = &pre_eval.waterfall;
+                        let poll = Milli(waterfall["poll_milli"].as_i64().unwrap());
+                        let vacancy_bp = waterfall["vacancy_collection_bp"].as_i64().unwrap();
+
+                        let city_tax_base = planet.dev.economy.city_consumption_tax;
+                        let mut corp_tax_base = planet.dev.economy.corporate_tax_total;
+                        let mut agri_post_tax_override: Option<(Milli, Milli)> = None;
+                        if farm_paid.raw() > 0 {
+                            if let Some(f) = planet
+                                .dev
+                                .firms
+                                .get(&crate::v2::types::FirmSector::AgriFood)
+                            {
+                                let old_tax = f.last_tax_paid;
+                                let new_gross = f.last_gross_profit - farm_paid;
+                                let new_tax = new_gross
+                                    .max(Milli::ZERO)
+                                    .mul_bp_floor(i64::from(f.last_tax_rate_bp));
+                                corp_tax_base =
+                                    (corp_tax_base + new_tax - old_tax).max(Milli::ZERO);
+                                let new_bal = world_ref
+                                    .ledger
+                                    .balance(&AccountId::DomesticFirm(f.id.clone()))
+                                    - farm_paid;
+                                agri_post_tax_override = Some((new_tax, new_bal));
+                            }
+                        }
+                        let t_p = city_tax_base + corp_tax_base;
+
+                        let firm_tax_dues: Vec<(Milli, Milli)> = planet
+                            .dev
+                            .firms
+                            .iter()
+                            .filter_map(|(sec, f)| {
+                                let (due, bal) = if *sec == crate::v2::types::FirmSector::AgriFood {
+                                    if let Some((new_tax, new_bal)) = agri_post_tax_override {
+                                        (new_tax, new_bal)
+                                    } else {
+                                        (
+                                            f.last_tax_paid,
+                                            world_ref
+                                                .ledger
+                                                .balance(&AccountId::DomesticFirm(f.id.clone())),
+                                        )
+                                    }
+                                } else {
+                                    (
+                                        f.last_tax_paid,
+                                        world_ref
+                                            .ledger
+                                            .balance(&AccountId::DomesticFirm(f.id.clone())),
+                                    )
+                                };
+                                if due.raw() > 0 {
+                                    Some((due, bal))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+
+                        match &rec.governance {
+                            PlanetGovernance::DirectRule => {
+                                let eta = pre_eval.eta_bp;
+                                let city_due = city_tax_base.min(hh_bal);
+                                let city_col = city_due.mul_bp_floor(eta);
+                                let mut corp_col = Milli::ZERO;
+                                let mut friction_total = Milli::ZERO;
+                                if !firm_tax_dues.is_empty() {
+                                    for &(due, fbal) in &firm_tax_dues {
+                                        let full_paid = due.min(fbal);
+                                        let to_polity = full_paid.mul_bp_floor(eta);
+                                        let friction_to_hh = full_paid - to_polity;
+                                        if to_polity.raw() > 0 {
+                                            corp_col += to_polity;
+                                        }
+                                        if friction_to_hh.raw() > 0 {
+                                            friction_total += friction_to_hh;
+                                        }
+                                    }
+                                } else {
+                                    let full_corp = corp_tax_base.min(corp_pool_bal);
+                                    let fallback_corp = full_corp.mul_bp_floor(eta);
+                                    let friction_to_hh = full_corp - fallback_corp;
+                                    if fallback_corp.raw() > 0 {
+                                        corp_pool_bal -= fallback_corp;
+                                        corp_col += fallback_corp;
+                                    }
+                                    if friction_to_hh.raw() > 0 {
+                                        corp_pool_bal -= friction_to_hh;
+                                        friction_total += friction_to_hh;
+                                    }
+                                }
+                                if city_col.raw() > 0 {
+                                    hh_bal -= city_col;
+                                    pol_bal += city_col;
+                                }
+                                pol_bal += corp_col;
+                                hh_bal += friction_total;
+
+                                let admin_paid = pre_eval.direct_admin_cost.min(pol_bal);
+                                if admin_paid.raw() > 0 {
+                                    pol_bal -= admin_paid;
+                                    hh_bal += admin_paid;
+                                }
+
+                                let levy = poll.mul_bp_floor(eta).min(hh_bal);
+                                if levy.raw() > 0 {
+                                    hh_bal -= levy;
+                                    pol_bal += levy;
+                                }
+                            }
+                            PlanetGovernance::FeudalFief { due_bp, .. } => {
+                                let eta = pre_eval.eta_bp;
+                                let city_col = city_tax_base.mul_bp_floor(eta).min(hh_bal);
+                                let mut corp_col = Milli::ZERO;
+                                if !firm_tax_dues.is_empty() {
+                                    for &(due, fbal) in &firm_tax_dues {
+                                        let paid = due.mul_bp_floor(eta).min(fbal);
+                                        if paid.raw() > 0 {
+                                            corp_col += paid;
+                                        }
+                                    }
+                                } else {
+                                    let fallback_corp =
+                                        corp_tax_base.mul_bp_floor(eta).min(corp_pool_bal);
+                                    if fallback_corp.raw() > 0 {
+                                        corp_pool_bal -= fallback_corp;
+                                        corp_col += fallback_corp;
+                                    }
+                                }
+                                let collected = city_col + corp_col;
+                                let head_tax = poll
+                                    .mul_bp_floor(eta)
+                                    .min((hh_bal - city_col).max(Milli::ZERO));
+                                if city_col.raw() > 0 {
+                                    hh_bal -= city_col;
+                                }
+                                if head_tax > Milli::ZERO {
+                                    hh_bal -= head_tax;
+                                }
+                                let taxes = collected + head_tax;
+                                let stat_due = (rent + taxes).mul_bp_floor(i64::from(*due_bp));
+                                let withhold_bp = waterfall["noble_withhold_bp"].as_i64().unwrap();
+                                let withheld = stat_due.mul_bp_floor(withhold_bp);
+                                let remitted = stat_due - withheld;
+                                if remitted > Milli::ZERO {
+                                    pol_bal += remitted;
+                                }
+                            }
+                            PlanetGovernance::AppointedGov {
+                                salary,
+                                local_retention_bp,
+                                ..
+                            } => {
+                                let ret_bp = (*local_retention_bp)
+                                    .min(data_ref.vassal_governor.governor_retention_max_bp)
+                                    as i64;
+                                let eta = pre_eval.eta_bp;
+                                let city_col = city_tax_base.mul_bp_floor(eta).min(hh_bal);
+                                let mut corp_col = Milli::ZERO;
+                                let mut fallback_corp_paid = Milli::ZERO;
+                                if !firm_tax_dues.is_empty() {
+                                    for &(due, fbal) in &firm_tax_dues {
+                                        let paid = due.mul_bp_floor(eta).min(fbal);
+                                        if paid.raw() > 0 {
+                                            corp_col += paid;
+                                        }
+                                    }
+                                } else {
+                                    let fallback_corp =
+                                        corp_tax_base.mul_bp_floor(eta).min(corp_pool_bal);
+                                    if fallback_corp.raw() > 0 {
+                                        fallback_corp_paid = fallback_corp;
+                                        corp_col += fallback_corp;
+                                    }
+                                }
+                                let head_tax = poll
+                                    .mul_bp_floor(eta)
+                                    .min((hh_bal - city_col).max(Milli::ZERO));
+                                let collected = city_col + corp_col + rent + head_tax;
+                                let s_bp = pre_eval.gov_skim_bp;
+                                let local_retained = collected.mul_bp_floor(ret_bp);
+                                let remittable = collected - local_retained;
+                                let skim = remittable.mul_bp_floor(s_bp);
+                                let remitted = remittable - skim;
+                                if collected.raw() > 0 {
+                                    if city_col.raw() > 0 {
+                                        hh_bal -= city_col;
+                                    }
+                                    if head_tax > Milli::ZERO {
+                                        hh_bal -= head_tax;
+                                    }
+                                    if fallback_corp_paid.raw() > 0 {
+                                        corp_pool_bal -= fallback_corp_paid;
+                                    }
+                                    if remitted.raw() > 0 {
+                                        pol_bal += remitted;
+                                    }
+                                }
+                                let admin_base =
+                                    Milli(waterfall["gov_admin_base_milli"].as_i64().unwrap());
+                                let admin_paid = admin_base.min(pol_bal);
+                                if admin_paid.raw() > 0 {
+                                    pol_bal -= admin_paid;
+                                    hh_bal += admin_paid;
+                                }
+                                let sal_paid = (*salary).min(pol_bal);
+                                if sal_paid.raw() > 0 {
+                                    pol_bal -= sal_paid;
+                                }
+                            }
+                            PlanetGovernance::Vacancy { since_month } => {
+                                let collected = t_p.mul_bp_floor(vacancy_bp).min(hh_bal);
+                                if collected.raw() > 0 {
+                                    hh_bal -= collected;
+                                    pol_bal += collected;
+                                }
+                                if now_month >= *since_month + 1 {
+                                    let local_bal = world_ref
+                                        .ledger
+                                        .balance(&AccountId::LocalAdmin(planet_id.clone()));
+                                    if local_bal.raw() > 0 {
+                                        pol_bal += local_bal;
+                                    }
+                                }
+                                let levy = poll.mul_bp_floor(vacancy_bp).min(hh_bal);
+                                if levy.raw() > 0 {
+                                    hh_bal -= levy;
+                                    pol_bal += levy;
+                                }
+                            }
+                            PlanetGovernance::Revolt { .. } => {
+                                let collected = t_p
+                                    .mul_bp_floor(
+                                        waterfall["revolt_collection_bp"].as_i64().unwrap(),
+                                    )
+                                    .min(hh_bal);
+                                if collected.raw() > 0 {
+                                    hh_bal -= collected;
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+            let entries: Vec<
+                Vec<(
+                    String,
+                    Result<Option<super::land::PreEvalLandRent>, CoreError>,
+                )>,
+            > = crate::v2::daily_pool::daily_par_map(&polities_with_rent, eval_polity_land_rent);
+            entries.into_iter().flatten().collect()
+        } else {
+            BTreeMap::new()
+        }
+    };
+
+    for planet_id in planet_ids {
+        let pid = {
+            let Some(planet) = world.galaxy.planets.get(&planet_id) else {
+                continue;
+            };
+            if planet.stage != ColonizationStage::Operational {
+                continue;
+            }
+            let Some(ref pid) = planet.owner_polity else {
+                continue;
+            };
+            if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+                continue;
+            }
+            let occupied = world
+                .galaxy
+                .systems
+                .get(&planet.system_id)
+                .and_then(|s| s.occupied_by.as_ref())
+                .is_some();
+            if occupied {
+                continue;
+            }
+            pid.clone()
+        };
+
+        let pre_land_opt = match precomputed_land_by_planet.remove(&planet_id) {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => return Err(err),
+            None => None,
+        };
         let rent = match world
             .governance
             .planets
@@ -3991,20 +4363,45 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             .map(|r| r.governance.clone())
         {
             Some(PlanetGovernance::FeudalFief { house_id, .. }) => {
-                super::land::collect(world, &planet_id, &pid, &house_id)?
+                super::land::collect_with_pre_eval(
+                    world,
+                    &planet_id,
+                    &pid,
+                    &house_id,
+                    pre_land_opt.as_ref(),
+                )?
             }
-            Some(PlanetGovernance::AppointedGov { .. }) => super::land::collect_to(
+            Some(PlanetGovernance::AppointedGov { .. }) => super::land::collect_to_with_pre_eval(
                 world,
                 &planet_id,
                 &pid,
                 AccountId::LocalAdmin(planet_id.clone()),
+                pre_land_opt.as_ref(),
             )?,
             _ => Milli::ZERO,
         };
-        // Read post-rent operating profit and tax liabilities.
-        let planet = world.galaxy.planets[&planet_id].clone();
-        let city_tax_base = planet.dev.economy.city_consumption_tax;
-        let corp_tax_base = planet.dev.economy.corporate_tax_total;
+        // Read post-rent operating profit and tax liabilities without deep-cloning `PlanetNode`.
+        let (planet_name, city_tax_base, corp_tax_base, firm_tax_dues) = {
+            let planet = &world.galaxy.planets[&planet_id];
+            let firm_tax_dues: Vec<(crate::v2::types::FirmSector, String, Milli)> = planet
+                .dev
+                .firms
+                .iter()
+                .filter_map(|(sec, f)| {
+                    if f.last_tax_paid.raw() > 0 {
+                        Some((*sec, f.id.clone(), f.last_tax_paid))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (
+                planet.name.clone(),
+                planet.dev.economy.city_consumption_tax,
+                planet.dev.economy.corporate_tax_total,
+                firm_tax_dues,
+            )
+        };
         let t_p = city_tax_base + corp_tax_base;
 
         let rec_snapshot = match world.governance.planets.get(&planet_id) {
@@ -4021,21 +4418,6 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let corp_pool_acc = AccountId::DomesticCorpPool(pid.clone());
         let pol_acc = AccountId::Polity(pid.clone());
         let local_acc = AccountId::LocalAdmin(planet_id.clone());
-
-        // Per-firm tax collection helper (single authoritative tax collector — closes M2!).
-        // Collects directly from each profitable firm's real `AccountId::DomesticFirm(firm.id)` SFC account.
-        let firm_tax_dues: Vec<(crate::v2::types::FirmSector, String, Milli)> = planet
-            .dev
-            .firms
-            .iter()
-            .filter_map(|(sec, f)| {
-                if f.last_tax_paid.raw() > 0 {
-                    Some((*sec, f.id.clone(), f.last_tax_paid))
-                } else {
-                    None
-                }
-            })
-            .collect();
 
         match rec_snapshot.governance.clone() {
             PlanetGovernance::DirectRule => {
@@ -4054,7 +4436,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         from: hh_acc.clone(),
                         to: pol_acc.clone(),
                         amount: city_col,
-                        reason: format!("直辖星 {} 城市消费税", planet.name),
+                        reason: format!("直辖星 {} 城市消费税", planet_name),
                         external_kind: None,
                     });
                 }
@@ -4071,7 +4453,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                                 from: facc.clone(),
                                 to: pol_acc.clone(),
                                 amount: to_polity,
-                                reason: format!("直辖星 {} 企业税 ({fid})", planet.name),
+                                reason: format!("直辖星 {} 企业税 ({fid})", planet_name),
                                 external_kind: None,
                             });
                             corp_col += to_polity;
@@ -4081,7 +4463,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                                 from: facc,
                                 to: hh_acc.clone(),
                                 amount: friction_to_hh,
-                                reason: format!("直辖星 {} 远端征管摩擦损耗 ({fid})", planet.name),
+                                reason: format!("直辖星 {} 远端征管摩擦损耗 ({fid})", planet_name),
                                 external_kind: None,
                             });
                         }
@@ -4097,7 +4479,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             from: corp_pool_acc.clone(),
                             to: pol_acc.clone(),
                             amount: fallback_corp,
-                            reason: format!("直辖星 {} 行业公司企业税", planet.name),
+                            reason: format!("直辖星 {} 行业公司企业税", planet_name),
                             external_kind: None,
                         });
                         corp_col += fallback_corp;
@@ -4107,7 +4489,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             from: corp_pool_acc.clone(),
                             to: hh_acc.clone(),
                             amount: friction_to_hh,
-                            reason: format!("直辖星 {} 行业公司税远端征管损耗", planet.name),
+                            reason: format!("直辖星 {} 行业公司税远端征管损耗", planet_name),
                             external_kind: None,
                         });
                     }
@@ -4140,14 +4522,14 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             from: pol_acc.clone(),
                             to: local_acc.clone(),
                             amount: admin_paid,
-                            reason: format!("直辖行政拨款 {}", planet.name),
+                            reason: format!("直辖行政拨款 {}", planet_name),
                             external_kind: None,
                         },
                         Posting {
                             from: local_acc.clone(),
                             to: hh_acc.clone(),
                             amount: admin_paid,
-                            reason: format!("直辖地方行政支出 {}", planet.name),
+                            reason: format!("直辖地方行政支出 {}", planet_name),
                             external_kind: None,
                         },
                     ])?;
@@ -4177,7 +4559,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         from: hh_acc.clone(),
                         to: local_acc.clone(),
                         amount: city_col,
-                        reason: format!("封地 {} 城市消费税征缴", planet.name),
+                        reason: format!("封地 {} 城市消费税征缴", planet_name),
                         external_kind: None,
                     });
                 }
@@ -4193,7 +4575,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                                 from: facc,
                                 to: local_acc.clone(),
                                 amount: paid,
-                                reason: format!("封地 {} 企业税 ({fid})", planet.name),
+                                reason: format!("封地 {} 企业税 ({fid})", planet_name),
                                 external_kind: None,
                             });
                             corp_col += paid;
@@ -4209,7 +4591,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             from: corp_pool_acc.clone(),
                             to: local_acc.clone(),
                             amount: fallback_corp,
-                            reason: format!("封地 {} 行业公司税征缴", planet.name),
+                            reason: format!("封地 {} 行业公司税征缴", planet_name),
                             external_kind: None,
                         });
                         corp_col += fallback_corp;
@@ -4225,7 +4607,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         from: hh_acc.clone(),
                         to: local_acc.clone(),
                         amount: head_tax,
-                        reason: format!("封地 {} 人口税", planet.name),
+                        reason: format!("封地 {} 人口税", planet_name),
                         external_kind: None,
                     });
                 }
@@ -4250,7 +4632,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         from: local_acc.clone(),
                         to: house.clone(),
                         amount: taxes,
-                        reason: format!("封地 {} 地方税入账", planet.name),
+                        reason: format!("封地 {} 地方税入账", planet_name),
                         external_kind: None,
                     });
                 }
@@ -4259,7 +4641,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         from: house,
                         to: pol_acc.clone(),
                         amount: remitted,
-                        reason: format!("封地 {} 税租合并解缴", planet.name),
+                        reason: format!("封地 {} 税租合并解缴", planet_name),
                         external_kind: None,
                     });
                 }
@@ -4318,7 +4700,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         from: hh_acc.clone(),
                         to: local_acc.clone(),
                         amount: city_col,
-                        reason: format!("总督区 {} 城市消费税", planet.name),
+                        reason: format!("总督区 {} 城市消费税", planet_name),
                         external_kind: None,
                     });
                 }
@@ -4334,7 +4716,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                                 from: facc,
                                 to: local_acc.clone(),
                                 amount: paid,
-                                reason: format!("总督区 {} 企业税 ({fid})", planet.name),
+                                reason: format!("总督区 {} 企业税 ({fid})", planet_name),
                                 external_kind: None,
                             });
                             corp_col += paid;
@@ -4350,7 +4732,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             from: corp_pool_acc.clone(),
                             to: local_acc.clone(),
                             amount: fallback_corp,
-                            reason: format!("总督区 {} 行业公司税", planet.name),
+                            reason: format!("总督区 {} 行业公司税", planet_name),
                             external_kind: None,
                         });
                         corp_col += fallback_corp;
@@ -4364,7 +4746,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         from: hh_acc.clone(),
                         to: local_acc.clone(),
                         amount: head_tax,
-                        reason: format!("总督区 {} 人口税", planet.name),
+                        reason: format!("总督区 {} 人口税", planet_name),
                         external_kind: None,
                     });
                 }
@@ -4383,7 +4765,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             from: local_acc.clone(),
                             to: AccountId::GovernorEstate(gov_id.clone()),
                             amount: skim,
-                            reason: format!("总督截留 {}", planet.name),
+                            reason: format!("总督截留 {}", planet_name),
                             external_kind: None,
                         });
                     }
@@ -4392,7 +4774,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             from: local_acc.clone(),
                             to: pol_acc.clone(),
                             amount: remitted,
-                            reason: format!("总督区 {} 解缴国库", planet.name),
+                            reason: format!("总督区 {} 解缴国库", planet_name),
                             external_kind: None,
                         });
                     }
@@ -4443,14 +4825,14 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             from: pol_acc.clone(),
                             to: local_acc.clone(),
                             amount: admin_paid,
-                            reason: format!("总督府行政开销 {}", planet.name),
+                            reason: format!("总督府行政开销 {}", planet_name),
                             external_kind: None,
                         },
                         Posting {
                             from: local_acc.clone(),
                             to: hh_acc.clone(),
                             amount: admin_paid,
-                            reason: format!("总督府吏员薪俸 {}", planet.name),
+                            reason: format!("总督府吏员薪俸 {}", planet_name),
                             external_kind: None,
                         },
                     ])?;
@@ -4461,7 +4843,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         pol_acc.clone(),
                         AccountId::GovernorEstate(gov_id.clone()),
                         sal_paid,
-                        format!("总督月俸 {}", planet.name),
+                        format!("总督月俸 {}", planet_name),
                         None,
                     )?;
                 }
@@ -4489,7 +4871,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         hh_acc.clone(),
                         pol_acc.clone(),
                         collected,
-                        format!("空缺看守期税入 {}", planet.name),
+                        format!("空缺看守期税入 {}", planet_name),
                         None,
                     )?;
                 }
@@ -4526,7 +4908,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         hh_acc.clone(),
                         AccountId::NobleHouse(house_id.clone()),
                         collected,
-                        format!("叛乱行星 {} 叛军征税", planet.name),
+                        format!("叛乱行星 {} 叛军征税", planet_name),
                         None,
                     )?;
                 }
@@ -4539,7 +4921,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 if now_month >= since_month + detach_months {
                     logs.push(format!(
                         "叛乱持续满 {detach_months} 个月：行星 {} 叛军已事实上脱离中央管辖！",
-                        planet.name
+                        planet_name
                     ));
                 }
             }
@@ -4559,7 +4941,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 hh_acc,
                 pol_acc,
                 levy,
-                format!("{} 人口税", planet.name),
+                format!("{} 人口税", planet_name),
                 None,
             )?;
             world.ledger.poll.insert(planet_id.clone(), levy);
@@ -4827,11 +5209,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 },
             ))
         };
-        let entries: Vec<(String, PrecomputedHouseMonth)> = house_ids
-            .par_iter()
-            .with_max_len(1)
-            .filter_map(|hid| daily_tok.run(|| eval_house(hid)))
-            .collect();
+        let entries: Vec<(String, PrecomputedHouseMonth)> =
+            crate::v2::daily_pool::daily_par_filter_map(&house_ids, eval_house);
         entries.into_iter().collect()
     } else {
         BTreeMap::new()

@@ -24,6 +24,7 @@ pub mod corp_science;
 // --- [p5c-corp-regret-ai] ---
 pub mod ai_corp_game;
 pub mod corporate_market;
+pub(crate) mod daily_pool;
 pub mod engine;
 pub mod exchange;
 pub mod galaxy_gen;

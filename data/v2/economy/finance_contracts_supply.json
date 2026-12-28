@@ -196,7 +196,13 @@
     "branch2_stock_discount_bp": 7500,
     "branch3_stock_discount_bp": 7000,
     "branch3_bay_sale_proceeds_cr": 1000,
-    "branch2_matching_suspend_months": 12
+    "branch2_matching_suspend_months": 12,
+    "branch3_min_small_berths": 1,
+    "branch3_polity_reserve_floor_cr": 400,
+    "branch3_chapter11_min_distress_months": 12,
+    "branch3_restructure_discharge_residual": true,
+    "branch3_restructure_profit_share_add_bp": 500,
+    "branch3_restructure_profit_share_cap_bp": 4500
   },
   "concessions": {
     "min_term_months": 24,

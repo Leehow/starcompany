@@ -3303,24 +3303,54 @@ fn with_world_thread_policy_host<R>(
         .clone()
         .unwrap_or_else(super::policy_host::official_base_luts);
     let key = data.bundle_hash.clone();
-    BUNDLE_THREAD_POLICY_HOSTS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if !map.contains_key(&key) {
-            if map.len() >= 4 {
-                if let Some(oldest) = map.keys().next().cloned() {
-                    map.remove(&oldest);
-                }
+    // Take ownership out of the thread-local map BEFORE calling `f` so Rayon work-stealing
+    // re-entering `with_world_thread_policy_host` on the same worker thread NEVER hits RefCell
+    // borrow contention!
+    let cached_host = BUNDLE_THREAD_POLICY_HOSTS.with(|cell| cell.borrow_mut().remove(&key));
+    let host = match cached_host {
+        Some(h) => h,
+        None => super::policy_host::V2LuaPolicyHost::from_compiled_with_luts(data, luts)?,
+    };
+    struct ReturnHostGuard {
+        key: String,
+        host: Option<super::policy_host::V2LuaPolicyHost>,
+    }
+    impl Drop for ReturnHostGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.host.take() {
+                let key = std::mem::take(&mut self.key);
+                BUNDLE_THREAD_POLICY_HOSTS.with(|cell| {
+                    let mut map = cell.borrow_mut();
+                    if map.len() >= 4 && !map.contains_key(&key) {
+                        if let Some(oldest) = map.keys().next().cloned() {
+                            map.remove(&oldest);
+                        }
+                    }
+                    map.insert(key, h);
+                });
             }
-            let host = super::policy_host::V2LuaPolicyHost::from_compiled_with_luts(data, luts)?;
-            map.insert(key.clone(), host);
         }
-        let host = map.get_mut(&key).expect("policy host inserted above");
-        f(world, host)
-    })
+    }
+    let mut guard = ReturnHostGuard {
+        key,
+        host: Some(host),
+    };
+    let host_ref = guard.host.as_mut().expect("policy host present");
+    f(world, host_ref)
+}
+
+/// Execute `f` directly on the caller thread so all simulation parallel barriers share the
+/// single unified zero-`swtch_pri` `daily_pool` (caller as Worker 0 + `N - 1` persistent
+/// Condvar workers) without spawning a second competing Rayon thread pool.
+#[inline]
+pub fn run_in_sim_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    f()
 }
 
 pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<String>, CoreError> {
-    with_world_thread_policy_host(world, |w, host| step_day_v2_inner(w, ai_weights, host, None))
+    run_in_sim_pool(|| {
+        with_world_thread_policy_host(world, |w, host| step_day_v2_inner(w, ai_weights, host, None))
+    })
 }
 
 pub fn step_day_v2_profiled(
@@ -3328,8 +3358,10 @@ pub fn step_day_v2_profiled(
     ai_weights: &V2AiWeights,
     timings: &mut StepDayPhaseTimings,
 ) -> Result<Vec<String>, CoreError> {
-    with_world_thread_policy_host(world, |w, host| {
-        step_day_v2_inner(w, ai_weights, host, Some(timings))
+    run_in_sim_pool(|| {
+        with_world_thread_policy_host(world, |w, host| {
+            step_day_v2_inner(w, ai_weights, host, Some(timings))
+        })
     })
 }
 
@@ -3438,13 +3470,10 @@ fn step_day_v2_inner(
         notes.extend(super::wild_factions::step_wild_factions_day(world)?);
         prof_add!(t0, wild_swarm_us);
 
-        // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
+        // 4. Pure-Rust daily tactical AI reactor fused with ground invasion AI (`daily_pool::daily_par_map`)
         let t0 = prof_mark!();
-        let mut daily_ai_cmds = ai::react_daily(world);
+        let daily_ai_cmds = ai::react_daily_with_ground(world);
         prof_add!(t0, ai_react_us);
-        let t0 = prof_mark!();
-        daily_ai_cmds.extend(super::ground_warfare::step_ai_daily_ground_invasions(world));
-        prof_add!(t0, ai_ground_us);
         let t0 = prof_mark!();
         for (seat, cmd) in daily_ai_cmds {
             // Guarded AI commands (e.g. insufficient cash or duplicate bid) may legitimately reject;

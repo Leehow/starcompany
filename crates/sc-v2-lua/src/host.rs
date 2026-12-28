@@ -7,6 +7,7 @@
 //! - 0-Tick dry-run validation runs strictly on a throwaway validation VM.
 //! - Pre-verified bytecode chunks are cached immutably so every call runs cleanly and deterministically.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,7 +26,8 @@ use crate::cosmos::{
 };
 use crate::sandbox::{
     compile_and_verify_chunk, create_hardened_v2_lua, eval_verified_chunk, from_lua_value,
-    json_to_lua_value, GasController, DEFAULT_HOOK_GAS_INSTRUCTIONS, DEFAULT_VM_MEMORY_LIMIT_BYTES,
+    json_to_lua_value_cached, GasController, DEFAULT_HOOK_GAS_INSTRUCTIONS,
+    DEFAULT_VM_MEMORY_LIMIT_BYTES,
 };
 use crate::LuaHostError;
 
@@ -163,12 +165,18 @@ struct LuaBakedMatrixDef {
 pub struct V2LuaRuntime {
     data: Arc<CompiledV2Data>,
     luts: Arc<BakedLutBank>,
-    seat_vm: Lua,
-    seat_gas: GasController,
-    verified_chunks: BTreeMap<String, Vec<u8>>,
+    /// Interned Lua object field-name keys (`<= 48` bytes, capped at `4096`) for `seat_vm`.
+    /// CRITICAL DROP ORDER: `key_cache`, `cached_fns`, and `cached_modules` MUST be declared
+    /// BEFORE `seat_vm` so every `mlua::String` and `RegistryKey` handle drops while `seat_vm` is alive.
+    key_cache: RefCell<BTreeMap<String, mlua::String>>,
+    /// Two-level `(script_path -> fn_name -> RegistryKey)` cache avoiding tuple `String` allocation on hit.
+    cached_fns: RefCell<BTreeMap<String, BTreeMap<String, RegistryKey>>>,
     /// Pre-evaluated pure immutable module tables (safe by `OP_SETUPVAL == 0` bytecode gate)
     /// so monthly policy hooks invoke module functions in O(1) without reloading bytecode.
     cached_modules: BTreeMap<String, RegistryKey>,
+    seat_vm: Lua,
+    seat_gas: GasController,
+    verified_chunks: BTreeMap<String, Vec<u8>>,
 }
 
 impl V2LuaRuntime {
@@ -222,10 +230,12 @@ impl V2LuaRuntime {
         Ok(Self {
             data,
             luts,
+            key_cache: RefCell::new(BTreeMap::new()),
+            cached_fns: RefCell::new(BTreeMap::new()),
+            cached_modules,
             seat_vm,
             seat_gas,
             verified_chunks,
-            cached_modules,
         })
     }
 
@@ -238,6 +248,43 @@ impl V2LuaRuntime {
         self.seat_vm
             .registry_value::<Table>(key)
             .map_err(|e| LuaHostError::Lua(format!("load cached module {script_path}: {e}")))
+    }
+
+    #[inline]
+    fn get_cached_function(
+        &self,
+        script_path: &str,
+        fn_name: &str,
+    ) -> Result<Function, LuaHostError> {
+        let cached = self
+            .cached_fns
+            .borrow()
+            .get(script_path)
+            .and_then(|fns| fns.get(fn_name))
+            .map(|key| {
+                self.seat_vm.registry_value::<Function>(key).map_err(|e| {
+                    LuaHostError::Lua(format!("load cached fn {script_path}:{fn_name}: {e}"))
+                })
+            });
+        if let Some(res) = cached {
+            return res;
+        }
+        let module: Table = self.get_cached_module(script_path)?;
+        let func: Function = module
+            .get(fn_name)
+            .map_err(|e| LuaHostError::Lua(format!("{script_path} missing {fn_name}: {e}")))?;
+        let key = self
+            .seat_vm
+            .create_registry_value(&func)
+            .map_err(|e| {
+                LuaHostError::Lua(format!("cache fn {script_path}:{fn_name} failed: {e}"))
+            })?;
+        self.cached_fns
+            .borrow_mut()
+            .entry(script_path.to_owned())
+            .or_default()
+            .insert(fn_name.to_owned(), key);
+        Ok(func)
     }
 
     /// Run full bytecode validation, batch LUT baking, and 0-Tick smoke probes on a throwaway
@@ -665,24 +712,22 @@ impl V2LuaRuntime {
         &self,
         input: &MonthlyNarrativeInput,
     ) -> Result<Vec<String>, LuaHostError> {
-        let module: Table = self.get_cached_module("narrative/events.lua")?;
-        let eval_fn: Function = module
-            .get("evaluate_month")
-            .map_err(|e| LuaHostError::Lua(format!("narrative/events.lua missing evaluate_month: {e}")))?;
+        let eval_fn: Function =
+            self.get_cached_function("narrative/events.lua", "evaluate_month")?;
 
         let ctx_tbl = self
             .seat_vm
-            .create_table()
+            .create_table_with_capacity(0, 8)
             .map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("month", i64::from(input.month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("month_roll", i64::from(input.month_roll)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("system_count", i64::from(input.system_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("operational_planets", i64::from(input.operational_planets)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("governor_count", i64::from(input.governor_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("noble_house_count", i64::from(input.noble_house_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("corp_shipyard_bays", i64::from(input.corp_shipyard_bays)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("month", i64::from(input.month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("month_roll", i64::from(input.month_roll)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("system_count", i64::from(input.system_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("operational_planets", i64::from(input.operational_planets)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("governor_count", i64::from(input.governor_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("noble_house_count", i64::from(input.noble_house_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("corp_shipyard_bays", i64::from(input.corp_shipyard_bays)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
         if let Some(ref last) = input.last_monthly_event_id {
-            ctx_tbl.set("last_monthly_event_id", last.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            ctx_tbl.raw_set("last_monthly_event_id", last.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
         }
 
         self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
@@ -704,30 +749,28 @@ impl V2LuaRuntime {
         &self,
         input: &SwarmDirectorInput,
     ) -> Result<SwarmDirectorDecision, LuaHostError> {
-        let module: Table = self.get_cached_module("directors/swarm_director.lua")?;
-        let eval_fn: Function = module.get("evaluate_month").map_err(|e| {
-            LuaHostError::Lua(format!("directors/swarm_director.lua missing evaluate_month: {e}"))
-        })?;
+        let eval_fn: Function =
+            self.get_cached_function("directors/swarm_director.lua", "evaluate_month")?;
 
         let ctx_tbl = self
             .seat_vm
-            .create_table()
+            .create_table_with_capacity(0, 15)
             .map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("enabled", input.enabled).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("month", i64::from(input.month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("stage", input.stage.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("trigger_month", i64::from(input.trigger_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("next_trigger_month", i64::from(input.next_trigger_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("cycle_count", i64::from(input.cycle_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("intensity_bp", i64::from(input.intensity_bp)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("active_strain_id", input.active_strain_id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("active_warship_power", input.active_warship_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("composite_power", input.composite_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("avg_tech_fom_bp", input.avg_tech_fom_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("unscaled_wave_power", input.unscaled_wave_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("wave_divider", input.wave_divider).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("recurrence_roll_bp", input.recurrence_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("strain_roll_bp", input.strain_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("enabled", input.enabled).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("month", i64::from(input.month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("stage", input.stage.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("trigger_month", i64::from(input.trigger_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("next_trigger_month", i64::from(input.next_trigger_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("cycle_count", i64::from(input.cycle_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("intensity_bp", i64::from(input.intensity_bp)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("active_strain_id", input.active_strain_id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("active_warship_power", input.active_warship_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("composite_power", input.composite_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("avg_tech_fom_bp", input.avg_tech_fom_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("unscaled_wave_power", input.unscaled_wave_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("wave_divider", input.wave_divider).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("recurrence_roll_bp", input.recurrence_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("strain_roll_bp", input.strain_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
 
         self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
         let raw: Value = eval_fn.call(ctx_tbl).map_err(|e| {
@@ -741,23 +784,21 @@ impl V2LuaRuntime {
         &self,
         input: &WildDirectorInput,
     ) -> Result<Vec<WildDirectorDecision>, LuaHostError> {
-        let module: Table = self.get_cached_module("directors/wild_director.lua")?;
-        let eval_fn: Function = module.get("evaluate_month").map_err(|e| {
-            LuaHostError::Lua(format!("directors/wild_director.lua missing evaluate_month: {e}"))
-        })?;
+        let eval_fn: Function =
+            self.get_cached_function("directors/wild_director.lua", "evaluate_month")?;
 
         let ctx_tbl = self
             .seat_vm
-            .create_table()
+            .create_table_with_capacity(0, 10)
             .map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("enabled", input.enabled).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("awakened", input.awakened).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("month", i64::from(input.month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("composite_power", input.composite_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("avg_tech_fom_bp", input.avg_tech_fom_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("swarm_active_or_tremors", input.swarm_active_or_tremors).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("max_half_slots", i64::from(input.max_half_slots)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-        ctx_tbl.set("used_half_slots", i64::from(input.used_half_slots)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("enabled", input.enabled).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("awakened", input.awakened).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("month", i64::from(input.month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("composite_power", input.composite_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("avg_tech_fom_bp", input.avg_tech_fom_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("swarm_active_or_tremors", input.swarm_active_or_tremors).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("max_half_slots", i64::from(input.max_half_slots)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("used_half_slots", i64::from(input.used_half_slots)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
 
         let rq_tbl = self
             .seat_vm
@@ -766,7 +807,7 @@ impl V2LuaRuntime {
         for (i, fid) in input.rotation_queue.iter().enumerate() {
             rq_tbl.raw_set((i + 1) as i64, fid.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
         }
-        ctx_tbl.set("rotation_queue", rq_tbl).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("rotation_queue", rq_tbl).map_err(|e| LuaHostError::Lua(e.to_string()))?;
 
         let fac_tbl = self
             .seat_vm
@@ -775,17 +816,17 @@ impl V2LuaRuntime {
         for (fid, f) in &input.factions {
             let row = self
                 .seat_vm
-                .create_table()
+                .create_table_with_capacity(0, 6)
                 .map_err(|e| LuaHostError::Lua(e.to_string()))?;
-            row.set("id", f.id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-            row.set("purged", f.purged).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-            row.set("ready_to_launch", f.ready_to_launch).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-            row.set("half_slot_cost", i64::from(f.half_slot_cost)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-            row.set("resurgence_due_month", i64::from(f.resurgence_due_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-            row.set("resurgence_roll_bp", f.resurgence_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
-            fac_tbl.set(fid.as_str(), row).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("id", f.id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("purged", f.purged).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("ready_to_launch", f.ready_to_launch).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("half_slot_cost", i64::from(f.half_slot_cost)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("resurgence_due_month", i64::from(f.resurgence_due_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("resurgence_roll_bp", f.resurgence_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            fac_tbl.raw_set(fid.as_str(), row).map_err(|e| LuaHostError::Lua(e.to_string()))?;
         }
-        ctx_tbl.set("factions", fac_tbl).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.raw_set("factions", fac_tbl).map_err(|e| LuaHostError::Lua(e.to_string()))?;
 
         self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
         let raw: Value = eval_fn.call(ctx_tbl).map_err(|e| {
@@ -799,10 +840,8 @@ impl V2LuaRuntime {
         &self,
         input: &CorpScienceAiInput,
     ) -> Result<CorpScienceAiPlan, LuaHostError> {
-        let module: Table = self.get_cached_module(CORP_SCIENCE_AI_SCRIPT)?;
-        let decide_fn: Function = module.get("decide_month").map_err(|e| {
-            LuaHostError::Lua(format!("{CORP_SCIENCE_AI_SCRIPT} missing decide_month: {e}"))
-        })?;
+        let decide_fn: Function =
+            self.get_cached_function(CORP_SCIENCE_AI_SCRIPT, "decide_month")?;
 
         let ctx_tbl = science_ai_input_to_lua_table(&self.seat_vm, input)?;
         self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
@@ -840,11 +879,11 @@ impl V2LuaRuntime {
         fn_name: &str,
         ctx_json: &serde_json::Value,
     ) -> Result<serde_json::Value, LuaHostError> {
-        let module: Table = self.get_cached_module(script_path)?;
-        let func: Function = module
-            .get(fn_name)
-            .map_err(|e| LuaHostError::Lua(format!("{script_path} missing {fn_name}: {e}")))?;
-        let ctx_val = json_to_lua_value(&self.seat_vm, ctx_json)?;
+        let func: Function = self.get_cached_function(script_path, fn_name)?;
+        let ctx_val = {
+            let mut key_cache = self.key_cache.borrow_mut();
+            json_to_lua_value_cached(&self.seat_vm, &mut key_cache, ctx_json)?
+        };
         self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
         let raw: Value = func
             .call(ctx_val)
@@ -852,9 +891,15 @@ impl V2LuaRuntime {
         from_lua_value(&self.seat_vm, raw)
     }
 
-    /// Run deterministic month-end GC sweep on the single resident `SeatHost` VM (`< 0.2 ms`).
+    /// Run deterministic month-end GC sweep on the single resident `SeatHost` VM when heap usage
+    /// reaches the high-water threshold (avoiding wasted full mark-sweep over frozen `DATA` tables).
     pub fn gc_collect(&self) {
-        let _ = self.seat_vm.gc_collect();
+        // Frozen DATA tables sit permanently in Lua memory (~1.5-3 MiB); avoid full mark-sweep
+        // over static DATA every single month when transient heap usage is far below the 32 MiB cap.
+        const GC_COLLECT_TRIGGER_BYTES: usize = 8 * 1024 * 1024;
+        if self.seat_vm.used_memory() >= GC_COLLECT_TRIGGER_BYTES {
+            let _ = self.seat_vm.gc_collect();
+        }
     }
 }
 
@@ -1069,7 +1114,9 @@ pub fn bake_luts_on_transient_truth_host(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::{compile_and_verify_chunk, create_hardened_v2_lua, eval_verified_chunk};
+    use crate::sandbox::{
+        compile_and_verify_chunk, create_hardened_v2_lua, eval_verified_chunk, json_to_lua_value,
+    };
 
     #[test]
     fn official_base_bakes_luts_fast_and_matches_exact_formulas() {
@@ -1186,5 +1233,67 @@ mod tests {
             })
             .unwrap();
         assert!(evs2.is_empty());
+    }
+
+    #[test]
+    fn cached_key_and_fn_marshalling_is_send_deterministic_and_gc_safe() {
+        fn assert_send<T: Send>() {}
+        assert_send::<V2LuaRuntime>();
+
+        let base = CompiledV2Data::official_base();
+        let rt = V2LuaRuntime::compile_and_bake(base).unwrap();
+        let sample = serde_json::json!({
+            "is_feudal": true,
+            "retention_bp": 4500,
+            "population": 1400,
+            "infra_score_bp": 11800,
+            "academy_level": 1,
+            "at_war": false,
+            "has_unrest": false
+        });
+        let first = rt
+            .eval_json_policy_value("governance/vassal_governor.lua", "evaluate_planet_plan", &sample)
+            .unwrap();
+        assert!(rt.key_cache.borrow().contains_key("retention_bp"));
+        assert!(rt
+            .cached_fns
+            .borrow()
+            .get("governance/vassal_governor.lua")
+            .and_then(|m| m.get("evaluate_planet_plan"))
+            .is_some());
+
+        // Cached keys and RegistryKey functions must survive both threshold-guarded month-end
+        // `gc_collect()` and a forced full Lua GC sweep identically.
+        rt.gc_collect();
+        let _ = rt.seat_vm.gc_collect();
+        let second = rt
+            .eval_json_policy_value("governance/vassal_governor.lua", "evaluate_planet_plan", &sample)
+            .unwrap();
+        assert_eq!(first, second);
+
+        // Long keys (> 48 bytes) bypass key_cache while still marshalling identically,
+        // and float numbers remain strictly rejected.
+        let long_key = "k".repeat(64);
+        let mut obj = serde_json::Map::new();
+        obj.insert(long_key.clone(), serde_json::json!(42));
+        obj.insert("short_k".to_string(), serde_json::json!(7));
+        let payload = serde_json::Value::Object(obj);
+        let lv_cached = {
+            let mut kc = rt.key_cache.borrow_mut();
+            json_to_lua_value_cached(&rt.seat_vm, &mut kc, &payload).unwrap()
+        };
+        let lv_plain = json_to_lua_value(&rt.seat_vm, &payload).unwrap();
+        let out_cached: serde_json::Value = from_lua_value(&rt.seat_vm, lv_cached).unwrap();
+        let out_plain: serde_json::Value = from_lua_value(&rt.seat_vm, lv_plain).unwrap();
+        assert_eq!(out_cached, out_plain);
+        assert!(rt.key_cache.borrow().contains_key("short_k"));
+        assert!(!rt.key_cache.borrow().contains_key(&long_key));
+
+        let bad_float: serde_json::Value = serde_json::from_str(r#"{"bad": 1.5}"#).unwrap();
+        let float_err = {
+            let mut kc = rt.key_cache.borrow_mut();
+            json_to_lua_value_cached(&rt.seat_vm, &mut kc, &bad_float)
+        };
+        assert!(float_err.is_err());
     }
 }

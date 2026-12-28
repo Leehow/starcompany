@@ -14,8 +14,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rayon::prelude::*;
-
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::ledger::Posting;
@@ -311,22 +309,82 @@ pub fn trade_hops(w: &WorldV2, home: &str, partner: &str) -> Option<u32> {
     super::corporate_market::system_hop_distance(w, home, from, to).map(|h| h.max(1))
 }
 
-pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
+/// Return deterministic sorted list of civilizations that currently have an active
+/// mutual Open-Market treaty (`DiplomaticState::TradePact`) with `polity_id`, paired with
+/// their unblocked hop count (`>= 1`), using at most ONE multi-target BFS from `polity_id`'s capital.
+pub(in crate::v2) fn open_market_partners_with_hops_using_enemies(
+    world: &WorldV2,
+    polity_id: &str,
+    enemies: Option<&BTreeSet<String>>,
+) -> Vec<(String, u32)> {
     let Some(pol) = world.polities.get(polity_id) else {
         return Vec::new();
     };
-    pol.diplomacy
-        .iter()
-        .filter_map(|(other, state)| {
-            if matches!(state, DiplomaticState::TradePact)
-                && world.polities.get(other).is_some_and(|p| !p.defeated)
-                && trade_hops(world, polity_id, other).is_some()
-            {
-                Some(other.clone())
-            } else {
-                None
+    let mut candidates: Vec<(&str, &str)> = Vec::new();
+    for (other, state) in &pol.diplomacy {
+        if matches!(state, DiplomaticState::TradePact) {
+            if let Some(other_pol) = world.polities.get(other) {
+                if !other_pol.defeated {
+                    candidates.push((other.as_str(), other_pol.capital_system_id.as_str()));
+                }
             }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let from_sys = pol.capital_system_id.as_str();
+    if candidates.len() == 1 {
+        let (other, to_sys) = candidates[0];
+        let dist = match enemies {
+            Some(en) => super::corporate_market::system_hop_distance_with_enemies(
+                world, polity_id, from_sys, to_sys, en,
+            ),
+            None => super::corporate_market::system_hop_distance(world, polity_id, from_sys, to_sys),
+        };
+        return dist
+            .map(|h| vec![(other.to_string(), h.max(1))])
+            .unwrap_or_default();
+    }
+    let owned_enemies;
+    let enemies_ref = match enemies {
+        Some(en) => en,
+        None => {
+            owned_enemies =
+                super::corporate_market::compute_hostile_systems_for_polity(world, polity_id);
+            &owned_enemies
+        }
+    };
+    let targets: Vec<&str> = candidates.iter().map(|(_, sys)| *sys).collect();
+    let dists = super::corporate_market::system_hop_distances_multi_target(
+        world,
+        polity_id,
+        from_sys,
+        &targets,
+        enemies_ref,
+    );
+    candidates
+        .into_iter()
+        .filter_map(|(other, to_sys)| {
+            dists
+                .get(to_sys)
+                .copied()
+                .map(|h| (other.to_string(), h.max(1)))
         })
+        .collect()
+}
+
+pub(in crate::v2) fn open_market_partners_with_hops(
+    world: &WorldV2,
+    polity_id: &str,
+) -> Vec<(String, u32)> {
+    open_market_partners_with_hops_using_enemies(world, polity_id, None)
+}
+
+pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
+    open_market_partners_with_hops(world, polity_id)
+        .into_iter()
+        .map(|(id, _)| id)
         .collect()
 }
 
@@ -353,7 +411,7 @@ fn freight_days_per_hop(world: &WorldV2) -> u64 {
 }
 
 #[inline]
-fn min_landed_price(world: &WorldV2) -> Milli {
+pub(in crate::v2) fn min_landed_price(world: &WorldV2) -> Milli {
     Milli(
         vic3_rule_i64(
             world,
@@ -367,11 +425,12 @@ fn min_landed_price(world: &WorldV2) -> Milli {
 
 /// Compute pure-integer interstellar shipping cost per unit for `polity_id`
 /// using `macro_and_sectors.json` + `baked_economy.lua`.
+#[allow(dead_code)]
 fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
     let fallback_hops = default_unknown_hops(world);
-    let hops = open_market_partners(world, polity_id)
-        .iter()
-        .filter_map(|id| trade_hops(world, polity_id, id))
+    let hops = open_market_partners_with_hops(world, polity_id)
+        .into_iter()
+        .map(|(_, h)| h)
         .min()
         .unwrap_or(fallback_hops);
     route_cost(world, polity_id, hops)
@@ -430,12 +489,16 @@ pub fn international_price(world: &WorldV2, res: &str) -> Milli {
         .unwrap_or_else(|| default_base_price_with_data(world.data(), res))
 }
 
-/// Bilateral landed unit import price from a specific open-market partner civilization.
-pub fn partner_import_quote(
+/// Bilateral landed unit import price from a specific open-market partner civilization,
+/// using precomputed `shipping` and `min_landed` to avoid repeated BFS and rule lookups.
+#[inline]
+pub(in crate::v2) fn partner_import_quote_with_shipping(
     world: &WorldV2,
     host_pid: &str,
     partner_pid: &str,
     res: &str,
+    shipping: Milli,
+    min_landed: Milli,
 ) -> (Milli, Milli, Milli) {
     let p_partner = domestic_price(world, partner_pid, res);
     let import_bp = world
@@ -445,18 +508,55 @@ pub fn partner_import_quote(
         .map(|t| t.import_bp)
         .unwrap_or(world.rules_cfg.tariff_import_bp[1]);
     let tariff_signed = p_partner.mul_bp(import_bp as i64);
-    let hops = trade_hops(world, host_pid, partner_pid).unwrap_or_else(|| default_unknown_hops(world));
-    let shipping = route_cost(world, host_pid, hops);
-    let total = (p_partner + tariff_signed + shipping).max(min_landed_price(world));
+    let total = (p_partner + tariff_signed + shipping).max(min_landed);
     (total, tariff_signed, shipping)
 }
 
-/// Bilateral net unit export proceeds to a specific open-market partner civilization.
-pub fn partner_export_quote(
+/// Bilateral landed unit import price from a specific open-market partner civilization,
+/// reusing an optional precomputed `trade_hops(world, host_pid, partner_pid)` result
+/// (`None` = uncached, `Some(opt_hops)` = cached result of `trade_hops`).
+pub(in crate::v2) fn partner_import_quote_with_cached_hops(
     world: &WorldV2,
     host_pid: &str,
     partner_pid: &str,
     res: &str,
+    cached_hops: Option<Option<u32>>,
+) -> (Milli, Milli, Milli) {
+    let hops = match cached_hops {
+        Some(Some(h)) => h,
+        Some(None) => default_unknown_hops(world),
+        None => trade_hops(world, host_pid, partner_pid)
+            .unwrap_or_else(|| default_unknown_hops(world)),
+    };
+    let shipping = route_cost(world, host_pid, hops);
+    partner_import_quote_with_shipping(
+        world,
+        host_pid,
+        partner_pid,
+        res,
+        shipping,
+        min_landed_price(world),
+    )
+}
+
+/// Bilateral landed unit import price from a specific open-market partner civilization.
+pub fn partner_import_quote(
+    world: &WorldV2,
+    host_pid: &str,
+    partner_pid: &str,
+    res: &str,
+) -> (Milli, Milli, Milli) {
+    partner_import_quote_with_cached_hops(world, host_pid, partner_pid, res, None)
+}
+
+/// Bilateral net unit export proceeds to a specific open-market partner civilization,
+/// reusing an optional precomputed `trade_hops(world, host_pid, partner_pid)` result.
+pub(in crate::v2) fn partner_export_quote_with_cached_hops(
+    world: &WorldV2,
+    host_pid: &str,
+    partner_pid: &str,
+    res: &str,
+    cached_hops: Option<Option<u32>>,
 ) -> (Milli, Milli, Milli) {
     let p_partner = domestic_price(world, partner_pid, res);
     let export_bp = world
@@ -466,19 +566,38 @@ pub fn partner_export_quote(
         .map(|t| t.export_bp)
         .unwrap_or(world.rules_cfg.tariff_export_bp[1]);
     let tariff_signed = p_partner.mul_bp(export_bp as i64);
-    let hops = trade_hops(world, host_pid, partner_pid).unwrap_or_else(|| default_unknown_hops(world));
+    let hops = match cached_hops {
+        Some(Some(h)) => h,
+        Some(None) => default_unknown_hops(world),
+        None => trade_hops(world, host_pid, partner_pid)
+            .unwrap_or_else(|| default_unknown_hops(world)),
+    };
     let shipping = route_cost(world, host_pid, hops);
     let net = (p_partner - tariff_signed - shipping).max(min_landed_price(world));
     (net, tariff_signed, shipping)
 }
 
-/// Landed unit price when importing `res` via best open-market partner (or reference quote when closed):
-/// returns `(total_landed, tariff_signed, shipping)`.
-pub fn effective_import_quote(world: &WorldV2, polity_id: &str, res: &str) -> (Milli, Milli, Milli) {
-    let partners = open_market_partners(world, polity_id);
+/// Bilateral net unit export proceeds to a specific open-market partner civilization.
+pub fn partner_export_quote(
+    world: &WorldV2,
+    host_pid: &str,
+    partner_pid: &str,
+    res: &str,
+) -> (Milli, Milli, Milli) {
+    partner_export_quote_with_cached_hops(world, host_pid, partner_pid, res, None)
+}
+
+fn effective_import_quote_with_partners(
+    world: &WorldV2,
+    polity_id: &str,
+    res: &str,
+    partners: &[(String, u32)],
+) -> (Milli, Milli, Milli) {
     if let Some(best) = partners
         .iter()
-        .map(|p| partner_import_quote(world, polity_id, p, res))
+        .map(|(p, h)| {
+            partner_import_quote_with_cached_hops(world, polity_id, p, res, Some(Some(*h)))
+        })
         .min_by_key(|q| q.0.raw())
     {
         return best;
@@ -491,18 +610,27 @@ pub fn effective_import_quote(world: &WorldV2, polity_id: &str, res: &str) -> (M
         .map(|t| t.import_bp)
         .unwrap_or(world.rules_cfg.tariff_import_bp[1]);
     let tariff_signed = p_intl.mul_bp(import_bp as i64);
-    let shipping = intl_shipping_cost(world, polity_id);
+    let shipping = route_cost(world, polity_id, default_unknown_hops(world));
     let total = (p_intl + tariff_signed + shipping).max(min_landed_price(world));
     (total, tariff_signed, shipping)
+}
+
+/// Landed unit price when importing `res` via best open-market partner (or reference quote when closed):
+/// returns `(total_landed, tariff_signed, shipping)`.
+pub fn effective_import_quote(world: &WorldV2, polity_id: &str, res: &str) -> (Milli, Milli, Milli) {
+    let partners = open_market_partners_with_hops(world, polity_id);
+    effective_import_quote_with_partners(world, polity_id, res, &partners)
 }
 
 /// Net unit proceeds when exporting `res` via best open-market partner (or reference quote when closed):
 /// returns `(net_proceeds, tariff_signed, shipping)`.
 pub fn effective_export_quote(world: &WorldV2, polity_id: &str, res: &str) -> (Milli, Milli, Milli) {
-    let partners = open_market_partners(world, polity_id);
+    let partners = open_market_partners_with_hops(world, polity_id);
     if let Some(best) = partners
         .iter()
-        .map(|p| partner_export_quote(world, polity_id, p, res))
+        .map(|(p, h)| {
+            partner_export_quote_with_cached_hops(world, polity_id, p, res, Some(Some(*h)))
+        })
         .max_by_key(|q| q.0.raw())
     {
         return best;
@@ -515,7 +643,7 @@ pub fn effective_export_quote(world: &WorldV2, polity_id: &str, res: &str) -> (M
         .map(|t| t.export_bp)
         .unwrap_or(world.rules_cfg.tariff_export_bp[1]);
     let tariff_signed = p_intl.mul_bp(export_bp as i64);
-    let shipping = intl_shipping_cost(world, polity_id);
+    let shipping = route_cost(world, polity_id, default_unknown_hops(world));
     let net = (p_intl - tariff_signed - shipping).max(min_landed_price(world));
     (net, tariff_signed, shipping)
 }
@@ -662,7 +790,6 @@ pub(crate) fn refresh_polities_planet_mood_parallel(world: &mut WorldV2, polity_
     if jobs.is_empty() {
         return;
     }
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
     let eval_one = |ctx: &serde_json::Value| {
         crate::v2::policy_host::eval_data_lua_policy(
             &data_arc,
@@ -672,10 +799,7 @@ pub(crate) fn refresh_polities_planet_mood_parallel(world: &mut WorldV2, polity_
         )
     };
     let results: Vec<Result<serde_json::Value, CoreError>> = if jobs.len() >= 2 {
-        jobs.par_iter()
-            .with_max_len(1)
-            .map(|ctx| daily_tok.run(|| eval_one(ctx)))
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&jobs, eval_one)
     } else {
         jobs.iter().map(eval_one).collect()
     };
@@ -958,6 +1082,29 @@ pub fn jit_quote_material_line_with_budget(
     lien_contract_id: Option<&str>,
     remaining_subsidy_budget: &mut Milli,
 ) -> MaterialQuoteLineV2 {
+    jit_quote_material_line_inner(
+        world,
+        corp_id,
+        res,
+        need,
+        channel_pref,
+        lien_contract_id,
+        remaining_subsidy_budget,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn jit_quote_material_line_inner(
+    world: &WorldV2,
+    corp_id: &str,
+    res: &str,
+    need: Milli,
+    channel_pref: JitProcurementChannel,
+    lien_contract_id: Option<&str>,
+    remaining_subsidy_budget: &mut Milli,
+    cached_partners: Option<&[(String, u32)]>,
+) -> MaterialQuoteLineV2 {
     let (host_pid, hq_sys, smug_lvl) = match world.corps.get(corp_id) {
         Some(c) => (c.host_polity_id.clone(), c.hq_system_id.clone(), c.smuggling_level),
         None => {
@@ -1039,10 +1186,19 @@ pub fn jit_quote_material_line_with_budget(
         .and_then(|p| p.fiscal.tariffs.get(res))
         .cloned()
         .unwrap_or_default();
-    let disconnected = open_market_partners(world, &host_pid).is_empty();
+    let owned_partners;
+    let partners: &[(String, u32)] = match cached_partners {
+        Some(ps) => ps,
+        None => {
+            owned_partners = open_market_partners_with_hops(world, &host_pid);
+            &owned_partners
+        }
+    };
+    let disconnected = partners.is_empty();
     let intl_embargoed = tariff_cfg.import_embargo || disconnected;
 
-    let (landed, raw_tariff_unit, ship_unit) = effective_import_quote(world, &host_pid, res);
+    let (landed, raw_tariff_unit, ship_unit) =
+        effective_import_quote_with_partners(world, &host_pid, res, partners);
     let p_intl = (landed - ship_unit - raw_tariff_unit).max(Milli(1));
     let (smug_keep_bp, _, _) = smuggling_posture_params(world, smug_lvl);
     let intl_ext_total =
@@ -1197,12 +1353,16 @@ pub fn jit_quote_materials_batch(
     let mut lines = Vec::new();
     let mut total_cash_due = Milli::ZERO;
     let mut net_tariff_total = Milli::ZERO;
+    if demands.values().all(|q| q.raw() <= 0) {
+        return Ok((lines, total_cash_due, net_tariff_total));
+    }
+    let partners_with_hops = open_market_partners_with_hops(world, &host_pid);
     for (res, &need) in demands {
         if need.raw() <= 0 {
             continue;
         }
         let subsidy_before = remaining_subsidy_budget;
-        let mut line = jit_quote_material_line_with_budget(
+        let mut line = jit_quote_material_line_inner(
             world,
             corp_id,
             res,
@@ -1210,6 +1370,7 @@ pub fn jit_quote_materials_batch(
             channel_pref,
             lien_contract_id,
             &mut remaining_subsidy_budget,
+            Some(&partners_with_hops),
         );
         let mut next = space;
         match super::mobilization::plan(
@@ -1225,7 +1386,7 @@ pub fn jit_quote_materials_batch(
                     && line.channel == "international"
                 {
                     let mut dom_budget = subsidy_before;
-                    let dom_line = jit_quote_material_line_with_budget(
+                    let dom_line = jit_quote_material_line_inner(
                         world,
                         corp_id,
                         res,
@@ -1233,6 +1394,7 @@ pub fn jit_quote_materials_batch(
                         JitProcurementChannel::DomesticOnly,
                         lien_contract_id,
                         &mut dom_budget,
+                        Some(&partners_with_hops),
                     );
                     let mut dom_next = space;
                     if super::mobilization::plan(
@@ -1833,49 +1995,58 @@ pub fn execute_corp_market_trade(
         }
     }
 
-    let partners = open_market_partners(world, &host_pid);
+    let partners = open_market_partners_with_hops(world, &host_pid);
     if partners.is_empty() {
         return Err(CoreError::InvalidAction(
             "星际市场尚未开启：请先在星图探明其他文明并在「列强外交」签署『互开市场条约』后方可进行跨星际贸易！".into(),
         ));
     }
-    let partner_pid = if let Some(req_p) = explicit_partner {
-        if !partners.contains(&req_p) {
-            return Err(CoreError::InvalidAction(format!(
-                "尚未与文明 {req_p} 签署互开市场条约，禁止跨国交易"
-            )));
-        }
-        req_p
+    let (partner_pid, hops) = if let Some(req_p) = explicit_partner {
+        partners
+            .iter()
+            .find(|(p, _)| p.as_str() == req_p.as_str())
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::InvalidAction(format!(
+                    "尚未与文明 {req_p} 签署互开市场条约，禁止跨国交易"
+                ))
+            })?
     } else if side == "buy" {
         partners
             .iter()
-            .filter(|p| {
+            .filter(|(p, _)| {
                 world.assets.stock(
-                    &OwnerId::Market((*p).clone()),
-                    &LocationId::System(world.polities[*p].capital_system_id.clone()),
+                    &OwnerId::Market(p.clone()),
+                    &LocationId::System(world.polities[p].capital_system_id.clone()),
                     &item,
                     None,
                 ) >= qty
             })
-            .min_by_key(|p| partner_import_quote(world, &host_pid, p, res).0.raw())
+            .min_by_key(|(p, h)| {
+                partner_import_quote_with_cached_hops(world, &host_pid, p, res, Some(Some(*h)))
+                    .0
+                    .raw()
+            })
             .cloned()
             .ok_or_else(|| CoreError::InvalidAction("贸易伙伴实际库存不足".into()))?
     } else {
         partners
             .iter()
-            .filter(|p| {
+            .filter(|(p, _)| {
                 import_gap(world, p, res) >= qty
                     && world
                         .ledger
-                        .balance(&AccountId::DomesticCorpPool((*p).clone()))
+                        .balance(&AccountId::DomesticCorpPool(p.clone()))
                         >= mul_milli(qty, domestic_price(world, p, res))
             })
-            .max_by_key(|p| partner_export_quote(world, &host_pid, p, res).0.raw())
+            .max_by_key(|(p, h)| {
+                partner_export_quote_with_cached_hops(world, &host_pid, p, res, Some(Some(*h)))
+                    .0
+                    .raw()
+            })
             .cloned()
             .ok_or_else(|| CoreError::InvalidAction("没有足额出资且缺货的进口商".into()))?
     };
-    let hops = trade_hops(world, &host_pid, &partner_pid)
-        .ok_or_else(|| CoreError::InvalidAction("跨国航道中断".into()))?;
     if qty > super::mobilization::free(world, &host_pid) {
         return Err(CoreError::InvalidAction("国际运输舱位不足".into()));
     }
@@ -1920,7 +2091,7 @@ pub fn execute_corp_market_trade(
 
     if side == "buy" {
         let (_total_unit, tariff_unit_signed, shipping_unit) =
-            partner_import_quote(world, &host_pid, &partner_pid, res);
+            partner_import_quote_with_cached_hops(world, &host_pid, &partner_pid, res, Some(Some(hops)));
         let base_total = mul_milli(qty, p_partner);
         let ship_total = mul_milli(qty, shipping_unit);
         let partner_leg = (base_total + ship_total).max(Milli(1));
@@ -2032,7 +2203,7 @@ pub fn execute_corp_market_trade(
             )));
         }
         let (_net_unit, tariff_unit_signed, shipping_unit) =
-            partner_export_quote(world, &host_pid, &partner_pid, res);
+            partner_export_quote_with_cached_hops(world, &host_pid, &partner_pid, res, Some(Some(hops)));
         let gross_partner = mul_milli(qty, p_partner);
         let ship_total = mul_milli(qty, shipping_unit);
         if gross_partner <= ship_total || import_gap(world, &partner_pid, res) < qty {
@@ -2154,6 +2325,8 @@ struct PlanetRoutingPlan {
     polity_id: String,
     cap_sys_id: String,
     depot_system_id: String,
+    domestic_hops: Option<u32>,
+    depot_hops: Option<u32>,
     deposits: Vec<DepositRoutingPlan>,
 }
 
@@ -2161,15 +2334,48 @@ struct PlanetRoutingPlan {
 pub fn settle_planetary_routing_and_production(
     world: &mut WorldV2,
 ) -> Result<Vec<String>, CoreError> {
+    let mut active_polity_set: BTreeSet<String> = BTreeSet::new();
     let planet_ids: Vec<String> = world
         .galaxy
         .planets
         .iter()
         .filter_map(|(pid, p)| {
-            (p.stage == ColonizationStage::Operational && p.owner_polity.is_some())
-                .then(|| pid.clone())
+            if p.stage == ColonizationStage::Operational {
+                if let Some(ref own) = p.owner_polity {
+                    active_polity_set.insert(own.clone());
+                    return Some(pid.clone());
+                }
+            }
+            None
         })
         .collect();
+    let active_polities: Vec<String> = active_polity_set.into_iter().collect();
+    let polity_route_entries: Vec<(String, BTreeSet<String>, Vec<(String, u32, Milli)>)> = {
+        let world_ref: &WorldV2 = &*world;
+        let build_pol = |pid: &String| {
+            let enemies = super::corporate_market::compute_hostile_systems_for_polity(world_ref, pid);
+            let partners: Vec<(String, u32, Milli)> =
+                open_market_partners_with_hops_using_enemies(world_ref, pid, Some(&enemies))
+                    .into_iter()
+                    .map(|(p, h)| {
+                        let ship = route_cost(world_ref, pid, h);
+                        (p, h, ship)
+                    })
+                    .collect();
+            (pid.clone(), enemies, partners)
+        };
+        if active_polities.len() >= 2 {
+            crate::v2::daily_pool::daily_par_map(&active_polities, build_pol)
+        } else {
+            active_polities.iter().map(build_pol).collect()
+        }
+    };
+    let mut hostile_by_polity: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut open_partners_by_polity: BTreeMap<String, Vec<(String, u32, Milli)>> = BTreeMap::new();
+    for (pid, enemies, partners) in polity_route_entries {
+        hostile_by_polity.insert(pid.clone(), enemies);
+        open_partners_by_polity.insert(pid, partners);
+    }
     let state_eff_bp = i128::from(vic3_rule_i64(
         world,
         "/vic3_daily/state_extraction/state_extraction_eff_bp",
@@ -2269,6 +2475,9 @@ pub fn settle_planetary_routing_and_production(
         let infra_score_bp = planet.infra_score_bp.clamp(infra_min_bp, infra_max_bp) as i128;
         let blockade_bp: i128 = if blockaded { blockaded_mult_bp } else { 10_000 };
 
+        let has_open_intl = open_partners_by_polity
+            .get(pid)
+            .is_some_and(|ps| !ps.is_empty());
         let mut dep_ids = planet.deposits.clone();
         dep_ids.sort();
         let mut dep_plans = Vec::with_capacity(dep_ids.len());
@@ -2304,7 +2513,6 @@ pub fn settle_planetary_routing_and_production(
                 .get(&dep.resource_id)
                 .map(|t| t.export_embargo)
                 .unwrap_or(false);
-            let has_open_intl = !open_market_partners(world, pid).is_empty();
             if (!has_open_intl || exp_embargo) && q_intl.raw() > 0 {
                 q_dom += q_intl;
                 q_intl = Milli::ZERO;
@@ -2320,20 +2528,58 @@ pub fn settle_planetary_routing_and_production(
             });
         }
 
+        let (domestic_hops, depot_hops) = if dep_plans.is_empty() {
+            (None, None)
+        } else {
+            let domestic = match hostile_by_polity.get(pid) {
+                Some(enemies) => super::corporate_market::system_hop_distance_with_enemies(
+                    world,
+                    pid,
+                    &planet.system_id,
+                    &cap_sys_id,
+                    enemies,
+                ),
+                None => super::corporate_market::system_hop_distance(
+                    world,
+                    pid,
+                    &planet.system_id,
+                    &cap_sys_id,
+                ),
+            };
+            let depot = if routing.depot_system_id == cap_sys_id {
+                domestic
+            } else {
+                match hostile_by_polity.get(pid) {
+                    Some(enemies) => super::corporate_market::system_hop_distance_with_enemies(
+                        world,
+                        pid,
+                        &planet.system_id,
+                        &routing.depot_system_id,
+                        enemies,
+                    ),
+                    None => super::corporate_market::system_hop_distance(
+                        world,
+                        pid,
+                        &planet.system_id,
+                        &routing.depot_system_id,
+                    ),
+                }
+            };
+            (domestic, depot)
+        };
+
         Some(PlanetRoutingPlan {
             planet_id: planet.id.clone(),
             polity_id: pid.clone(),
             cap_sys_id,
             depot_system_id: routing.depot_system_id,
+            domestic_hops,
+            depot_hops,
             deposits: dep_plans,
         })
     };
     let mut plans: Vec<PlanetRoutingPlan> = if planet_ids.len() >= PAR_PLANET_THRESHOLD {
-        planet_ids
-            .par_iter()
-            .with_max_len(1)
-            .filter_map(plan_planet)
-            .collect()
+        crate::v2::daily_pool::daily_par_filter_map(&planet_ids, plan_planet)
     } else {
         planet_ids.iter().filter_map(plan_planet).collect()
     };
@@ -2343,32 +2589,27 @@ pub fn settle_planetary_routing_and_production(
     let data_arc = world.data_arc();
     let logs = Vec::new();
     for plan in plans {
+        let domestic = plan.domestic_hops;
+        let depot = plan.depot_hops;
+        let partners_slice = open_partners_by_polity
+            .get(&plan.polity_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         for mut dp in plan.deposits {
             let id = &plan.polity_id;
-            let source = &world.galaxy.planets[&plan.planet_id].system_id.clone();
-            let domestic =
-                super::corporate_market::system_hop_distance(world, id, source, &plan.cap_sys_id);
-            let depot = super::corporate_market::system_hop_distance(
-                world,
-                id,
-                source,
-                &plan.depot_system_id,
-            );
-            let buyer = open_market_partners(world, id)
-                .into_iter()
-                .filter_map(|p| {
-                    let hops = trade_hops(world, id, &p)?;
-                    let price = domestic_price(world, &p, &dp.resource_id);
-                    let shipping = route_cost(world, id, hops);
+            let buyer = partners_slice
+                .iter()
+                .filter_map(|(p, hops, shipping)| {
+                    let price = domestic_price(world, p, &dp.resource_id);
                     let funds = world.ledger.balance(&AccountId::DomesticCorpPool(p.clone()));
-                    if price <= shipping {
+                    if price <= *shipping {
                         return None;
                     }
                     let affordable =
                         Milli(super::corporate_market::mul_div_floor(funds.raw(), 1000, price.raw()))
-                            .min(import_gap(world, &p, &dp.resource_id));
-                    (price > shipping && affordable > Milli::ZERO)
-                        .then_some((p, hops, price, shipping, affordable))
+                            .min(import_gap(world, p, &dp.resource_id));
+                    (price > *shipping && affordable > Milli::ZERO)
+                        .then_some((p.clone(), *hops, price, *shipping, affordable))
                 })
                 .max_by_key(|(_, _, price, shipping, _)| *price - *shipping);
             let foreign = buyer.as_ref().map(|(_, hops, _, _, affordable)| {
@@ -2853,7 +3094,6 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     // 3. Domestic population baseline demand, mood refresh & Vic3 targeted consumption taxes
     //    via `scripts/v2/economy/macro_and_market.lua::compute_civilian_demand_and_ctax`.
     let data_arc = world.data_arc();
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
     let civ_polity_ids: Vec<String> = polity_ids
         .iter()
@@ -2910,18 +3150,16 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             ctax_ctx,
         )
     };
-    let ctax_results: Vec<Result<serde_json::Value, CoreError>> = if ctax_jobs.len() >= 2 {
-        ctax_jobs
-            .par_iter()
-            .with_max_len(1)
-            .map(|job| daily_tok.run(|| eval_ctax(job)))
-            .collect()
+    let ctax_results: Vec<serde_json::Value> = if ctax_jobs.len() >= 2 {
+        crate::v2::daily_pool::daily_par_try_map(&ctax_jobs, eval_ctax)?
     } else {
-        ctax_jobs.iter().map(eval_ctax).collect()
+        ctax_jobs
+            .iter()
+            .map(eval_ctax)
+            .collect::<Result<Vec<_>, _>>()?
     };
 
-    for ((pid, _), ctax_res) in ctax_jobs.into_iter().zip(ctax_results) {
-        let ctax_val = ctax_res?;
+    for ((pid, _), ctax_val) in ctax_jobs.into_iter().zip(ctax_results) {
         if let Some(arr) = ctax_val.get("demands").and_then(serde_json::Value::as_array) {
             let book = world
                 .markets
@@ -2999,28 +3237,24 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
 
     let market_luts = world.luts().market_price_target_1d.clone();
     {
-        let mut all_books: Vec<&mut MarketBook> =
+        let mut all_books: Vec<(&mut MarketBook, u32)> =
             Vec::with_capacity(1 + world.markets.domestic.len());
-        all_books.push(&mut world.markets.international);
-        all_books.extend(world.markets.domestic.values_mut());
-        let book_results: Vec<Result<u32, CoreError>> = if all_books.len() >= 2 {
-            all_books
-                .par_iter_mut()
-                .with_max_len(1)
-                .map(|b| {
-                    daily_tok.run(|| {
-                        clear_market_book_counted(b, floor_bp, ceil_bp, &market_luts, &data_arc)
-                    })
-                })
-                .collect()
+        all_books.push((&mut world.markets.international, 0));
+        all_books.extend(world.markets.domestic.values_mut().map(|b| (b, 0)));
+        if all_books.len() >= 2 {
+            crate::v2::daily_pool::daily_par_try_for_each_mut(&mut all_books, |(b, count)| {
+                *count =
+                    clear_market_book_counted(*b, floor_bp, ceil_bp, &market_luts, &data_arc)?;
+                Ok(())
+            })?;
         } else {
-            all_books
-                .into_iter()
-                .map(|b| clear_market_book_counted(b, floor_bp, ceil_bp, &market_luts, &data_arc))
-                .collect()
-        };
-        for res in book_results {
-            interventions = interventions.saturating_add(res?);
+            for (b, count) in &mut all_books {
+                *count =
+                    clear_market_book_counted(*b, floor_bp, ceil_bp, &market_luts, &data_arc)?;
+            }
+        }
+        for (_, count) in all_books {
+            interventions = interventions.saturating_add(count);
         }
     }
     world.markets.trade_gate_interventions = interventions;
@@ -3308,18 +3542,16 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             &prep.filing_ctx,
         )
     };
-    let filing_results: Vec<Result<serde_json::Value, CoreError>> = if prepared_filings.len() >= 2 {
-        prepared_filings
-            .par_iter()
-            .with_max_len(1)
-            .map(|p| daily_tok.run(|| eval_filing(p)))
-            .collect()
+    let filing_results: Vec<serde_json::Value> = if prepared_filings.len() >= 2 {
+        crate::v2::daily_pool::daily_par_try_map(&prepared_filings, eval_filing)?
     } else {
-        prepared_filings.iter().map(eval_filing).collect()
+        prepared_filings
+            .iter()
+            .map(eval_filing)
+            .collect::<Result<Vec<_>, _>>()?
     };
 
-    for (prep, f_res) in prepared_filings.into_iter().zip(filing_results) {
-        let f_val = f_res?;
+    for (prep, f_val) in prepared_filings.into_iter().zip(filing_results) {
         let cid = &prep.cid;
         let host_pid = prep.host_pid;
         let revenue = prep.revenue;

@@ -547,6 +547,93 @@ function M.evaluate_dynasty_influence(ctx)
   end
 end
 
+local function eval_burden_step_core(fpp, ctx)
+  local unit = ctx.local_wage_milli or 0
+  if unit <= 0 then
+    unit = fpp.fallback_wage_milli or 6500
+  end
+  local firm_health_bp = CTX.clamp(ctx.firm_health_bp or 10000, fpp.min_firm_health_bp or 2000, 10000)
+  local pop = math.max(1, ctx.population or 1)
+  local gross_wages = math.max(1, mul_div_floor(unit * pop, firm_health_bp, 1000000))
+  local payroll_bp = CTX.clamp(ctx.payroll_tax_bp or 0, 0, 10000)
+  local after_tax = mul_bp_floor(gross_wages, math.max(0, 10000 - payroll_bp))
+  local basket_raw = math.max(1, CTX.mul_bp(math.max(1, ctx.basket_base_milli or 1), 10000 + (ctx.city_tax_bp or 0)))
+  local real_pp = mul_div_floor(after_tax, 1000000, pop * basket_raw)
+
+  local baseline_pp = ctx.baseline_real_pp or 0
+  local pp_loss_bp = 0
+  if baseline_pp > 0 and baseline_pp > real_pp then
+    pp_loss_bp = CTX.clamp(((baseline_pp - real_pp) * 10000) // baseline_pp, 0, 10000)
+  end
+  local pp_burden = (pp_loss_bp * (ctx.pp_weight_bp or 0)) // 10000
+  local pop_persons = math.max(1, ctx.pop_persons or (pop * 100000))
+  local mil_pool = math.max(1, pop_persons // math.max(1, fpp.military_pool_pop_div or 100))
+  local draft_burden = (math.max(0, ctx.drafted_persons or 0) * 10000) // mil_pool
+  local cas = math.max(0, ctx.monthly_casualties or 0)
+  local cas_burden = 0
+  if cas > 0 then
+    local num = cas * math.max(0, ctx.casualty_weight_bp or 0) + mil_pool - 1
+    cas_burden = CTX.clamp(num // mil_pool, 1, fpp.max_casualty_burden_bp or 4000)
+  end
+  local lack = math.min(fpp.max_shortage_tags or 3, math.max(0, ctx.shortage_tags_len or 0))
+  local war = ctx.war == true
+  local local_blk = ctx.local_blockade == true
+  local plan_mode = ctx.plan_mode or "peace"
+  local mobilized = (plan_mode ~= "peace") or (payroll_bp > (fpp.mobilized_payroll_cutoff_bp or 1500))
+  local shortage_burden = 0
+  if war or local_blk or mobilized then
+    shortage_burden = lack * (ctx.shortage_weight_bp or 0)
+  end
+  local local_burden = 0
+  if local_blk then
+    local_burden = fpp.local_blockade_burden_bp or 650
+  end
+  local base_burden = pp_burden + draft_burden + cas_burden + shortage_burden + local_burden
+
+  local war_amp = 0
+  if war and base_burden > 0 then
+    war_amp = (base_burden * math.max(0, ctx.war_amp_bp or 0)) // 10000
+  end
+  local cur_fatigue = ctx.cur_fatigue_bp or 0
+  local base_rec = math.max(1, ctx.recovery_bp or 1)
+  local eff_rec = base_rec
+  if (not war) and (not local_blk) and (not mobilized) then
+    eff_rec = base_rec * (fpp.peace_recovery_mult or 2)
+      + (math.max(0, cur_fatigue) // math.max(1, fpp.peace_recovery_cur_div or 10))
+  end
+  local net_delta = base_burden + war_amp - eff_rec
+  local next_fatigue = CTX.clamp(cur_fatigue + net_delta, 0, 10000)
+  local rec_est = 0
+  if next_fatigue > 0 then
+    rec_est = (next_fatigue + eff_rec - 1) // eff_rec
+  end
+  local sec_floor = fpp.security_fatigue_floor_bp or 1500
+  local need_milli = (math.max(0, next_fatigue - sec_floor) * math.max(0, ctx.population or 0)) // 1000
+
+  local next_baseline_pp = baseline_pp
+  if (not war) and payroll_bp <= (fpp.mobilized_payroll_cutoff_bp or 1500) and real_pp > 0 and baseline_pp > 0 then
+    local keep = fpp.baseline_ema_keep_pct or 50
+    next_baseline_pp = math.max(1, (baseline_pp * keep + real_pp * (100 - keep)) // 100)
+  end
+
+  return {
+    real_pp = real_pp,
+    pp_loss_bp = pp_loss_bp,
+    pp_burden = pp_burden,
+    draft_burden = draft_burden,
+    casualty_burden = cas_burden,
+    shortage_burden = shortage_burden,
+    local_burden = local_burden,
+    base_burden = base_burden,
+    eff_recovery_bp = eff_rec,
+    net_delta = net_delta,
+    next_fatigue_bp = next_fatigue,
+    recovery_months_est = rec_est,
+    need_milli = need_milli,
+    next_baseline_pp = next_baseline_pp,
+  }
+end
+
 -- 8. 经济政策：实际购买力、社会负担、人口队列与月结动荡阶梯 (`evaluate_policy_planet`)
 function M.evaluate_policy_planet(ctx)
   local pol = cdp().policy or {}
@@ -597,90 +684,113 @@ function M.evaluate_policy_planet(ctx)
       security_fatigue_floor_bp = fpp.security_fatigue_floor_bp or 1500,
     }
   elseif mode == "burden_and_step" then
-    local unit = ctx.local_wage_milli or 0
-    if unit <= 0 then
-      unit = fpp.fallback_wage_milli or 6500
-    end
-    local firm_health_bp = CTX.clamp(ctx.firm_health_bp or 10000, fpp.min_firm_health_bp or 2000, 10000)
-    local pop = math.max(1, ctx.population or 1)
-    local gross_wages = math.max(1, mul_div_floor(unit * pop, firm_health_bp, 1000000))
-    local payroll_bp = CTX.clamp(ctx.payroll_tax_bp or 0, 0, 10000)
-    local after_tax = mul_bp_floor(gross_wages, math.max(0, 10000 - payroll_bp))
-    local basket_raw = math.max(1, CTX.mul_bp(math.max(1, ctx.basket_base_milli or 1), 10000 + (ctx.city_tax_bp or 0)))
-    local real_pp = mul_div_floor(after_tax, 1000000, pop * basket_raw)
-
-    local baseline_pp = ctx.baseline_real_pp or 0
-    local pp_loss_bp = 0
-    if baseline_pp > 0 and baseline_pp > real_pp then
-      pp_loss_bp = CTX.clamp(((baseline_pp - real_pp) * 10000) // baseline_pp, 0, 10000)
-    end
-    local pp_burden = (pp_loss_bp * (ctx.pp_weight_bp or 0)) // 10000
-    local pop_persons = math.max(1, ctx.pop_persons or (pop * 100000))
-    local mil_pool = math.max(1, pop_persons // math.max(1, fpp.military_pool_pop_div or 100))
-    local draft_burden = (math.max(0, ctx.drafted_persons or 0) * 10000) // mil_pool
-    local cas = math.max(0, ctx.monthly_casualties or 0)
-    local cas_burden = 0
-    if cas > 0 then
-      local num = cas * math.max(0, ctx.casualty_weight_bp or 0) + mil_pool - 1
-      cas_burden = CTX.clamp(num // mil_pool, 1, fpp.max_casualty_burden_bp or 4000)
-    end
-    local lack = math.min(fpp.max_shortage_tags or 3, math.max(0, ctx.shortage_tags_len or 0))
+    return eval_burden_step_core(fpp, ctx)
+  elseif mode == "preview_polity_batch" then
+    local plans = ctx.plans or {}
+    local planets = ctx.planets or {}
+    local n_plans = #plans
+    local n_planets = #planets
+    local cur_payroll_bp = ctx.cur_payroll_bp or 0
+    local cur_mode = ctx.cur_mode or "peace"
     local war = ctx.war == true
-    local local_blk = ctx.local_blockade == true
-    local plan_mode = ctx.plan_mode or "peace"
-    local mobilized = (plan_mode ~= "peace") or (payroll_bp > (fpp.mobilized_payroll_cutoff_bp or 1500))
-    local shortage_burden = 0
-    if war or local_blk or mobilized then
-      shortage_burden = lack * (ctx.shortage_weight_bp or 0)
-    end
-    local local_burden = 0
-    if local_blk then
-      local_burden = fpp.local_blockade_burden_bp or 650
-    end
-    local base_burden = pp_burden + draft_burden + cas_burden + shortage_burden + local_burden
+    local mobilized_cutoff_bp = ctx.mobilized_cutoff_bp or 1500
+    local cur_raw_bp = ctx.cur_raw_bp or 0
+    local cur_alloy_bp = ctx.cur_alloy_bp or 0
+    local cur_goods_bp = ctx.cur_goods_bp or 0
+    local cur_parts_bp = ctx.cur_parts_bp or 0
+    local pp_weight_bp = ctx.pp_weight_bp or 0
+    local casualty_weight_bp = ctx.casualty_weight_bp or 0
+    local shortage_weight_bp = ctx.shortage_weight_bp or 0
+    local war_amp_bp = ctx.war_amp_bp or 0
+    local recovery_bp = ctx.recovery_bp or 1
 
-    local war_amp = 0
-    if war and base_burden > 0 then
-      war_amp = (base_burden * math.max(0, ctx.war_amp_bp or 0)) // 10000
-    end
-    local cur_fatigue = ctx.cur_fatigue_bp or 0
-    local base_rec = math.max(1, ctx.recovery_bp or 1)
-    local eff_rec = base_rec
-    if (not war) and (not local_blk) and (not mobilized) then
-      eff_rec = base_rec * (fpp.peace_recovery_mult or 2)
-        + (math.max(0, cur_fatigue) // math.max(1, fpp.peace_recovery_cur_div or 10))
-    end
-    local net_delta = base_burden + war_amp - eff_rec
-    local next_fatigue = CTX.clamp(cur_fatigue + net_delta, 0, 10000)
-    local rec_est = 0
-    if next_fatigue > 0 then
-      rec_est = (next_fatigue + eff_rec - 1) // eff_rec
-    end
-    local sec_floor = fpp.security_fatigue_floor_bp or 1500
-    local need_milli = (math.max(0, next_fatigue - sec_floor) * math.max(0, ctx.population or 0)) // 1000
-
-    local next_baseline_pp = baseline_pp
-    if (not war) and payroll_bp <= (fpp.mobilized_payroll_cutoff_bp or 1500) and real_pp > 0 and baseline_pp > 0 then
-      local keep = fpp.baseline_ema_keep_pct or 50
-      next_baseline_pp = math.max(1, (baseline_pp * keep + real_pp * (100 - keep)) // 100)
+    local max_delta = {}
+    local sec_need = {}
+    for i = 1, n_plans do
+      max_delta[i] = 0
+      sec_need[i] = 0
     end
 
-    return {
-      real_pp = real_pp,
-      pp_loss_bp = pp_loss_bp,
-      pp_burden = pp_burden,
-      draft_burden = draft_burden,
-      casualty_burden = cas_burden,
-      shortage_burden = shortage_burden,
-      local_burden = local_burden,
-      base_burden = base_burden,
-      eff_recovery_bp = eff_rec,
-      net_delta = net_delta,
-      next_fatigue_bp = next_fatigue,
-      recovery_months_est = rec_est,
-      need_milli = need_milli,
-      next_baseline_pp = next_baseline_pp,
-    }
+    local baseline_payroll_bp = math.min(cur_payroll_bp, mobilized_cutoff_bp)
+    for p_idx = 1, n_planets do
+      local pl = planets[p_idx]
+      local step_ctx = {
+        local_wage_milli = pl.local_wage_milli or 0,
+        firm_health_bp = pl.firm_health_bp or 10000,
+        population = pl.population or 0,
+        pop_persons = pl.pop_persons or 1,
+        basket_base_milli = pl.basket_base_milli or 1,
+        city_tax_bp = pl.city_tax_bp or 0,
+        pp_weight_bp = pp_weight_bp,
+        drafted_persons = pl.drafted_persons or 0,
+        casualty_weight_bp = casualty_weight_bp,
+        shortage_tags_len = pl.shortage_tags_len or 0,
+        shortage_weight_bp = shortage_weight_bp,
+        local_blockade = pl.local_blockade == true,
+        war_amp_bp = war_amp_bp,
+        recovery_bp = recovery_bp,
+        payroll_tax_bp = baseline_payroll_bp,
+        baseline_real_pp = 0,
+        monthly_casualties = 0,
+        cur_fatigue_bp = 0,
+        war = false,
+        plan_mode = "peace",
+      }
+      local baseline_pp = pl.baseline_real_pp or 0
+      if baseline_pp <= 0 then
+        baseline_pp = eval_burden_step_core(fpp, step_ctx).real_pp
+      end
+
+      step_ctx.payroll_tax_bp = cur_payroll_bp
+      step_ctx.baseline_real_pp = baseline_pp
+      step_ctx.monthly_casualties = pl.monthly_casualties or 0
+      step_ctx.cur_fatigue_bp = pl.cur_fatigue_bp or 0
+      step_ctx.war = war
+      step_ctx.plan_mode = cur_mode
+      local cur_eval = eval_burden_step_core(fpp, step_ctx)
+
+      for i = 1, n_plans do
+        local plan = plans[i]
+        step_ctx.payroll_tax_bp = plan.payroll_bp or 0
+        step_ctx.plan_mode = plan.mode or "peace"
+        local new_eval = eval_burden_step_core(fpp, step_ctx)
+        local delta = new_eval.next_fatigue_bp - cur_eval.next_fatigue_bp
+        if math.abs(delta) > math.abs(max_delta[i]) then
+          max_delta[i] = delta
+        end
+        sec_need[i] = sec_need[i] + math.max(0, new_eval.need_milli)
+      end
+    end
+
+    local ship_raw_wt = fpp.ship_cost_raw_wt or 15
+    local ship_alloy_wt = fpp.ship_cost_alloy_wt or 45
+    local ship_parts_wt = fpp.ship_cost_parts_wt or 40
+    local liv_raw_wt = fpp.living_price_raw_wt or 50
+    local liv_goods_wt = fpp.living_price_goods_wt or 50
+
+    local out_plans = {}
+    for i = 1, n_plans do
+      local plan = plans[i]
+      local d_raw = (plan.raw_bp or 0) - cur_raw_bp
+      local d_alloy = (plan.alloy_bp or 0) - cur_alloy_bp
+      local d_goods = (plan.goods_bp or 0) - cur_goods_bp
+      local d_parts = (plan.parts_bp or 0) - cur_parts_bp
+      local ship_delta = trunc_div(
+        d_raw * ship_raw_wt + d_alloy * ship_alloy_wt + d_parts * ship_parts_wt,
+        100
+      )
+      local liv_delta = trunc_div(
+        d_raw * liv_raw_wt + d_goods * liv_goods_wt,
+        100
+      )
+      out_plans[i] = {
+        max_fatigue_delta_bp = max_delta[i],
+        projected_security_need_milli = sec_need[i],
+        ship_cost_delta_bp = ship_delta,
+        living_price_delta_bp = liv_delta,
+      }
+    end
+    return { plans = out_plans }
   else
     -- unrest risk & stage escalation
     local fatigue = ctx.fatigue_bp or 0

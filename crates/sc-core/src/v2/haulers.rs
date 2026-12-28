@@ -2,7 +2,6 @@
 //! The initial common capacity is unchanged. Only delivered assets add slots.
 use super::{buyers, corporate_market, mobilization, types::*};
 use crate::{hooks::CoreError, milli::Milli};
-use rayon::prelude::*;
 use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -251,58 +250,55 @@ pub(super) fn precompute_hauler_month_inputs(
         "proc_standard",
     );
     let std_labor = Milli(std_specs.labor_hours as i64 * wage_per_hr);
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
 
     let compute_one = |id: &String| -> Option<(String, PrecomputedHaulerMonthInput)> {
-        daily_tok.run(|| {
-            let pol = w.polities.get(id)?;
-            let cap_pl = w.galaxy.planets.get(&pol.capital_planet_id)?;
-            let ind_tax_bp = cap_pl.tax.industry_tax_bp;
-            let opening = w.ledger.balance(&account(id));
-            let (closing, prior_profit) = w
-                .ledger
-                .mobilization
-                .get(id)
-                .map(|b| (b.carrier.closing, b.carrier.prior_profit))
-                .unwrap_or((Milli::ZERO, Milli::ZERO));
-            let yard_quote = resolve_player_freighter_quote_with_data(w, &rules_data, id);
-            let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
-            let raw_contractor_cost =
-                quote_assembly_raw_cost(w, id, &std_specs.material_bom, std_labor);
-            let initial_waterfall_wf = crate::v2::policy_host::eval_data_lua_policy(
-                &rules_data,
-                "economy/finance_and_contracts.lua",
-                "evaluate_hauler_economics",
-                &serde_json::json!({
-                    "mode": "monthly_waterfall",
-                    "opening_milli": opening.raw(),
-                    "closing_milli": closing.raw(),
-                    "capital_industry_tax_bp": ind_tax_bp,
-                    "prior_profit_milli": prior_profit.raw(),
-                    "player_quote_milli": quote.raw(),
-                    "contractor_cost_raw_milli": raw_contractor_cost.raw(),
-                    "std_estimated_cost_milli": std_specs.estimated_cost.raw(),
-                }),
-            )
-            .ok();
-            Some((
-                id.clone(),
-                PrecomputedHaulerMonthInput {
-                    opening,
-                    closing,
-                    prior_profit,
-                    ind_tax_bp,
-                    specs: std_specs.clone(),
-                    yard_quote,
-                    raw_contractor_cost,
-                    initial_waterfall_wf,
-                },
-            ))
-        })
+        let pol = w.polities.get(id)?;
+        let cap_pl = w.galaxy.planets.get(&pol.capital_planet_id)?;
+        let ind_tax_bp = cap_pl.tax.industry_tax_bp;
+        let opening = w.ledger.balance(&account(id));
+        let (closing, prior_profit) = w
+            .ledger
+            .mobilization
+            .get(id)
+            .map(|b| (b.carrier.closing, b.carrier.prior_profit))
+            .unwrap_or((Milli::ZERO, Milli::ZERO));
+        let yard_quote = resolve_player_freighter_quote_with_data(w, &rules_data, id);
+        let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
+        let raw_contractor_cost =
+            quote_assembly_raw_cost(w, id, &std_specs.material_bom, std_labor);
+        let initial_waterfall_wf = crate::v2::policy_host::eval_data_lua_policy(
+            &rules_data,
+            "economy/finance_and_contracts.lua",
+            "evaluate_hauler_economics",
+            &serde_json::json!({
+                "mode": "monthly_waterfall",
+                "opening_milli": opening.raw(),
+                "closing_milli": closing.raw(),
+                "capital_industry_tax_bp": ind_tax_bp,
+                "prior_profit_milli": prior_profit.raw(),
+                "player_quote_milli": quote.raw(),
+                "contractor_cost_raw_milli": raw_contractor_cost.raw(),
+                "std_estimated_cost_milli": std_specs.estimated_cost.raw(),
+            }),
+        )
+        .ok();
+        Some((
+            id.clone(),
+            PrecomputedHaulerMonthInput {
+                opening,
+                closing,
+                prior_profit,
+                ind_tax_bp,
+                specs: std_specs.clone(),
+                yard_quote,
+                raw_contractor_cost,
+                initial_waterfall_wf,
+            },
+        ))
     };
 
     let entries: Vec<(String, PrecomputedHaulerMonthInput)> = if polity_ids.len() >= 2 {
-        polity_ids.par_iter().filter_map(compute_one).collect()
+        crate::v2::daily_pool::daily_par_filter_map(polity_ids, compute_one)
     } else {
         polity_ids.iter().filter_map(compute_one).collect()
     };

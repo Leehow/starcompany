@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -5144,28 +5143,21 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             .runtime_luts
             .clone()
             .expect("WorldV2.runtime_luts must be bound");
-        const PAR_BOARDING_SNAP_THRESHOLD: usize = 16;
+        const PAR_BOARDING_SNAP_THRESHOLD: usize = 8;
         let prebuilt_snaps: Vec<(ShipId, PrebuiltBoardingCampaignSnap)> =
             if boarded_ship_ids.len() >= PAR_BOARDING_SNAP_THRESHOLD {
-                let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-                boarded_ship_ids
-                    .par_iter()
-                    .with_max_len(1)
-                    .map(|sid| {
-                        daily_tok.run(|| {
-                            (
-                                sid.clone(),
-                                build_boarding_campaign_snap(
-                                    &*world,
-                                    &rules_data,
-                                    &rules_luts,
-                                    &bd_params,
-                                    sid,
-                                ),
-                            )
-                        })
-                    })
-                    .collect()
+                crate::v2::daily_pool::daily_par_map(&boarded_ship_ids, |sid| {
+                    (
+                        sid.clone(),
+                        build_boarding_campaign_snap(
+                            &*world,
+                            &rules_data,
+                            &rules_luts,
+                            &bd_params,
+                            sid,
+                        ),
+                    )
+                })
             } else {
                 boarded_ship_ids
                     .iter()

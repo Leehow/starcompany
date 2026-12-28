@@ -4,6 +4,7 @@
 //! and Data+Lua Placement Rule Validation (`data/v2/shipbuilding/hull_topologies.json` +
 //! `scripts/v2/shipbuilding/hull_topology_rules.lua`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -178,9 +179,34 @@ pub fn fusion_scale_bp_with_data(data: &CompiledV2Data, chassis: BlockChassisTie
     chassis_topology_def(data, chassis).fusion_scale_bp
 }
 
-/// Build exact deterministic `(row, col, z) <-> CellId` bijection from `data.hull_topologies`
-/// preserving legacy `z=0` IDs and Titan `#15=(2,1,-1)`.
-pub fn build_coord_id_maps_with_data(
+/// Cached per-`(bundle_hash, BlockChassisTier)` 3D geometry canvas, coordinate maps, and v1/v2 edges.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedChassisGeometry {
+    pub canvas: DeckGeometryCanvas,
+    pub coord_to_id: BTreeMap<(u8, u8, i8), CellId>,
+    pub id_to_coord: BTreeMap<CellId, (u8, u8, i8)>,
+    pub edges_v2: Vec<(CellId, CellId, bool)>,
+    pub edges_v1: Vec<(CellId, CellId, bool)>,
+}
+
+#[inline]
+fn chassis_cache_index(chassis: BlockChassisTier) -> usize {
+    match chassis {
+        BlockChassisTier::Small => 0,
+        BlockChassisTier::Medium => 1,
+        BlockChassisTier::Capital => 2,
+        BlockChassisTier::Titan => 3,
+    }
+}
+
+thread_local! {
+    /// Deterministic per-thread 3D chassis geometry cache keyed by `data.bundle_hash` (max 4 bundles).
+    static CHASSIS_GEOMETRY_CACHE: RefCell<
+        BTreeMap<String, [Option<Arc<CachedChassisGeometry>>; 4]>,
+    > = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn build_coord_id_maps_uncached(
     data: &CompiledV2Data,
     chassis: BlockChassisTier,
 ) -> (BTreeMap<(u8, u8, i8), CellId>, BTreeMap<CellId, (u8, u8, i8)>) {
@@ -240,17 +266,11 @@ pub fn build_coord_id_maps_with_data(
     (coord_to_id, id_to_coord)
 }
 
-pub fn build_coord_id_maps(
-    chassis: BlockChassisTier,
-) -> (BTreeMap<(u8, u8, i8), CellId>, BTreeMap<CellId, (u8, u8, i8)>) {
-    build_coord_id_maps_with_data(CompiledV2Data::official_base_static(), chassis)
-}
-
-/// Build the complete canonical single-source `DeckGeometryCanvas` from `data.hull_topologies`,
-/// honoring `deck_zs`, `deck_labels_zh`, `backdrop_asset`, and `forced_enclosed_core_cells`!
-pub fn build_deck_geometry_with_data(
+fn build_deck_geometry_uncached(
     data: &CompiledV2Data,
     chassis: BlockChassisTier,
+    coord_to_id: &BTreeMap<(u8, u8, i8), CellId>,
+    id_to_coord: &BTreeMap<CellId, (u8, u8, i8)>,
 ) -> DeckGeometryCanvas {
     let topo = chassis_topology_def(data, chassis);
     let rows = topo.rows.max(1);
@@ -258,7 +278,6 @@ pub fn build_deck_geometry_with_data(
     let zs = topo.deck_zs.as_slice();
     let max_z = *zs.first().unwrap_or(&0);
     let min_z = *zs.last().unwrap_or(&0);
-    let (coord_to_id, id_to_coord) = build_coord_id_maps_with_data(data, chassis);
     let backdrop = topo.backdrop_asset.clone();
     let forced_cores: BTreeSet<CellId> = topo.forced_enclosed_core_cells.iter().copied().collect();
 
@@ -334,7 +353,7 @@ pub fn build_deck_geometry_with_data(
     let mut exposed_face_count: u16 = 0;
     let mut enclosed_core_count: u8 = 0;
 
-    for (&cid, &(r, c, z)) in &id_to_coord {
+    for (&cid, &(r, c, z)) in id_to_coord {
         let deck_index = zs.iter().position(|&dz| dz == z).unwrap_or(0) as u8;
         let mut exposed_dirs = Vec::new();
         if !forced_cores.contains(&cid) {
@@ -417,6 +436,156 @@ pub fn build_deck_geometry_with_data(
     }
 }
 
+fn build_3d_structural_edges_uncached(
+    data: &CompiledV2Data,
+    chassis: BlockChassisTier,
+    legacy_topology_v1: bool,
+    coord_to_id: &BTreeMap<(u8, u8, i8), CellId>,
+    id_to_coord: &BTreeMap<CellId, (u8, u8, i8)>,
+) -> Vec<(CellId, CellId, bool)> {
+    let topo = chassis_topology_def(data, chassis);
+    let mut edges: BTreeMap<(CellId, CellId), bool> = BTreeMap::new();
+
+    for (&cid, &(r, c, z)) in id_to_coord {
+        for d in [Dir6::Aft, Dir6::Starboard, Dir6::Dorsal] {
+            let (dx, dy, dz) = d.delta();
+            let nr = i16::from(r) + i16::from(dx);
+            let nc = i16::from(c) + i16::from(dy);
+            let nz = i16::from(z) + i16::from(dz);
+            if nr >= 0 && nc >= 0 {
+                if let Some(&nb) = coord_to_id.get(&(nr as u8, nc as u8, nz as i8)) {
+                    let (u, v) = if cid < nb { (cid, nb) } else { (nb, cid) };
+                    edges.insert((u, v), dz != 0);
+                }
+            }
+        }
+    }
+
+    if legacy_topology_v1 && chassis == BlockChassisTier::Titan {
+        let dc_id = data.u16_at(
+            "/shipbuilding/hull_topologies/legacy_titan/deep_core_cell_id",
+            15,
+        ) as u8;
+        if let Some(arr) = data
+            .section("/shipbuilding/hull_topologies/legacy_titan/bracing_neighbors")
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(nb_i) = item.as_i64() {
+                    let nb = nb_i as u8;
+                    if nb != dc_id && id_to_coord.contains_key(&nb) && id_to_coord.contains_key(&dc_id)
+                    {
+                        let (u, v) = if nb < dc_id {
+                            (nb, dc_id)
+                        } else {
+                            (dc_id, nb)
+                        };
+                        edges.insert((u, v), true);
+                    }
+                }
+            }
+        }
+    } else if !legacy_topology_v1 {
+        for &[a, b] in &topo.blocked_edges {
+            if a != b {
+                let pair = if a < b { (a, b) } else { (b, a) };
+                edges.remove(&pair);
+            }
+        }
+        for &[a, b] in &topo.extra_edges {
+            if a != b {
+                if let (Some(&(_, _, za)), Some(&(_, _, zb))) =
+                    (id_to_coord.get(&a), id_to_coord.get(&b))
+                {
+                    let pair = if a < b { (a, b) } else { (b, a) };
+                    edges.insert(pair, za != zb);
+                }
+            }
+        }
+    }
+
+    edges.into_iter().map(|((u, v), cross)| (u, v, cross)).collect()
+}
+
+fn build_cached_chassis_geometry_uncached(
+    data: &CompiledV2Data,
+    chassis: BlockChassisTier,
+) -> CachedChassisGeometry {
+    let (coord_to_id, id_to_coord) = build_coord_id_maps_uncached(data, chassis);
+    let canvas = build_deck_geometry_uncached(data, chassis, &coord_to_id, &id_to_coord);
+    let edges_v2 =
+        build_3d_structural_edges_uncached(data, chassis, false, &coord_to_id, &id_to_coord);
+    let edges_v1 =
+        build_3d_structural_edges_uncached(data, chassis, true, &coord_to_id, &id_to_coord);
+    CachedChassisGeometry {
+        canvas,
+        coord_to_id,
+        id_to_coord,
+        edges_v2,
+        edges_v1,
+    }
+}
+
+/// Return cached `Arc<CachedChassisGeometry>` for `(data.bundle_hash, chassis)` with zero per-call JSON/format overhead.
+pub(crate) fn cached_chassis_geometry_with_data(
+    data: &CompiledV2Data,
+    chassis: BlockChassisTier,
+) -> Arc<CachedChassisGeometry> {
+    if data.bundle_hash.is_empty() {
+        return Arc::new(build_cached_chassis_geometry_uncached(data, chassis));
+    }
+    let idx = chassis_cache_index(chassis);
+    if let Some(hit) = CHASSIS_GEOMETRY_CACHE.with(|cell| {
+        cell.borrow()
+            .get(data.bundle_hash.as_str())
+            .and_then(|slots| slots[idx].as_ref())
+            .map(Arc::clone)
+    }) {
+        return hit;
+    }
+    let built = Arc::new(build_cached_chassis_geometry_uncached(data, chassis));
+    CHASSIS_GEOMETRY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(data.bundle_hash.as_str()) {
+            if cache.len() >= 4 {
+                if let Some(oldest) = cache.keys().next().cloned() {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(data.bundle_hash.clone(), [None, None, None, None]);
+        }
+        if let Some(slots) = cache.get_mut(data.bundle_hash.as_str()) {
+            slots[idx] = Some(Arc::clone(&built));
+        }
+    });
+    built
+}
+
+/// Build exact deterministic `(row, col, z) <-> CellId` bijection from `data.hull_topologies`
+/// preserving legacy `z=0` IDs and Titan `#15=(2,1,-1)`.
+pub fn build_coord_id_maps_with_data(
+    data: &CompiledV2Data,
+    chassis: BlockChassisTier,
+) -> (BTreeMap<(u8, u8, i8), CellId>, BTreeMap<CellId, (u8, u8, i8)>) {
+    let cached = cached_chassis_geometry_with_data(data, chassis);
+    (cached.coord_to_id.clone(), cached.id_to_coord.clone())
+}
+
+pub fn build_coord_id_maps(
+    chassis: BlockChassisTier,
+) -> (BTreeMap<(u8, u8, i8), CellId>, BTreeMap<CellId, (u8, u8, i8)>) {
+    build_coord_id_maps_with_data(CompiledV2Data::official_base_static(), chassis)
+}
+
+/// Build the complete canonical single-source `DeckGeometryCanvas` from `data.hull_topologies`,
+/// honoring `deck_zs`, `deck_labels_zh`, `backdrop_asset`, and `forced_enclosed_core_cells`!
+pub fn build_deck_geometry_with_data(
+    data: &CompiledV2Data,
+    chassis: BlockChassisTier,
+) -> DeckGeometryCanvas {
+    cached_chassis_geometry_with_data(data, chassis).canvas.clone()
+}
+
 pub fn build_deck_geometry(chassis: BlockChassisTier) -> DeckGeometryCanvas {
     build_deck_geometry_with_data(CompiledV2Data::official_base_static(), chassis)
 }
@@ -479,69 +648,12 @@ pub fn build_3d_structural_edges_with_data(
     chassis: BlockChassisTier,
     legacy_topology_v1: bool,
 ) -> Vec<(CellId, CellId, bool)> {
-    let topo = chassis_topology_def(data, chassis);
-    let (coord_to_id, id_to_coord) = build_coord_id_maps_with_data(data, chassis);
-    let mut edges: BTreeMap<(CellId, CellId), bool> = BTreeMap::new();
-
-    for (&cid, &(r, c, z)) in &id_to_coord {
-        for d in [Dir6::Aft, Dir6::Starboard, Dir6::Dorsal] {
-            let (dx, dy, dz) = d.delta();
-            let nr = i16::from(r) + i16::from(dx);
-            let nc = i16::from(c) + i16::from(dy);
-            let nz = i16::from(z) + i16::from(dz);
-            if nr >= 0 && nc >= 0 {
-                if let Some(&nb) = coord_to_id.get(&(nr as u8, nc as u8, nz as i8)) {
-                    let (u, v) = if cid < nb { (cid, nb) } else { (nb, cid) };
-                    edges.insert((u, v), dz != 0);
-                }
-            }
-        }
+    let cached = cached_chassis_geometry_with_data(data, chassis);
+    if legacy_topology_v1 {
+        cached.edges_v1.clone()
+    } else {
+        cached.edges_v2.clone()
     }
-
-    if legacy_topology_v1 && chassis == BlockChassisTier::Titan {
-        let dc_id = data.u16_at(
-            "/shipbuilding/hull_topologies/legacy_titan/deep_core_cell_id",
-            15,
-        ) as u8;
-        if let Some(arr) = data
-            .section("/shipbuilding/hull_topologies/legacy_titan/bracing_neighbors")
-            .and_then(|v| v.as_array())
-        {
-            for item in arr {
-                if let Some(nb_i) = item.as_i64() {
-                    let nb = nb_i as u8;
-                    if nb != dc_id && id_to_coord.contains_key(&nb) && id_to_coord.contains_key(&dc_id)
-                    {
-                        let (u, v) = if nb < dc_id {
-                            (nb, dc_id)
-                        } else {
-                            (dc_id, nb)
-                        };
-                        edges.insert((u, v), true);
-                    }
-                }
-            }
-        }
-    } else if !legacy_topology_v1 {
-        for &[a, b] in &topo.blocked_edges {
-            if a != b {
-                let pair = if a < b { (a, b) } else { (b, a) };
-                edges.remove(&pair);
-            }
-        }
-        for &[a, b] in &topo.extra_edges {
-            if a != b {
-                if let (Some(&(_, _, za)), Some(&(_, _, zb))) =
-                    (id_to_coord.get(&a), id_to_coord.get(&b))
-                {
-                    let pair = if a < b { (a, b) } else { (b, a) };
-                    edges.insert(pair, za != zb);
-                }
-            }
-        }
-    }
-
-    edges.into_iter().map(|((u, v), cross)| (u, v, cross)).collect()
 }
 
 pub fn build_3d_structural_edges(
@@ -561,7 +673,9 @@ pub fn map_cells_to_blocks_with_data(
     geo: &DeckGeometryCanvas,
     layout: &DeckLayout,
 ) -> Result<BTreeMap<CellId, usize>, Vec<String>> {
-    let (coord_to_id, id_to_coord) = build_coord_id_maps_with_data(data, geo.chassis);
+    let cached = cached_chassis_geometry_with_data(data, geo.chassis);
+    let coord_to_id = &cached.coord_to_id;
+    let id_to_coord = &cached.id_to_coord;
     let max_sr = data
         .hull_topologies
         .placement_rules
@@ -738,7 +852,12 @@ pub fn validate_deck_topology_with_data(
         }
     }
 
-    let edges = build_3d_structural_edges_with_data(data, geo.chassis, layout.legacy_topology_v1);
+    let cached_geo = cached_chassis_geometry_with_data(data, geo.chassis);
+    let edges: &[(CellId, CellId, bool)] = if layout.legacy_topology_v1 {
+        &cached_geo.edges_v1
+    } else {
+        &cached_geo.edges_v2
+    };
     let bridge_adjacent_to_magazine = edges.iter().any(|&(u, v, _)| {
         let cu = cell_comp.get(&u);
         let cv = cell_comp.get(&v);
@@ -806,7 +925,7 @@ pub fn validate_deck_topology_with_data(
     }
 
     // Validate Domain 2 (External Hardpoint Mounts): strictly vacuum-exposed faces ONLY + directional rules!
-    let (coord_to_id, _) = build_coord_id_maps_with_data(data, geo.chassis);
+    let coord_to_id = &cached_geo.coord_to_id;
     for (&face, &mount) in &layout.external_mounts {
         let Some(cdef) = cell_def_map.get(&face.cell) else {
             errs.push(format!("外挂模块绑定了无效舱格 #{}", face.cell));

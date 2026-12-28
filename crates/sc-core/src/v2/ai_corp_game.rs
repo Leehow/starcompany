@@ -22,12 +22,11 @@
 //! - Deterministic `BTreeMap` / `BTreeSet` ONLY (ZERO `HashMap`/`HashSet`), zero `Uuid::new_v4()`.
 //! - Strict `vtruth` isolation: NEVER reads `world.rng_secret`, hidden `true_*` physics/material
 //!   constants, or rival Corps' private un-showcased draft blueprints.
-//! - Stateless read-only `&WorldV2` evaluation 100% compatible with `rayon::par_iter()`.
+//! - Stateless read-only `&WorldV2` evaluation 100% compatible with `daily_pool::daily_par_map`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::milli::Milli;
@@ -1037,7 +1036,149 @@ pub fn compute_corp_deployed_doctrine_mix_bp(world: &WorldV2, corp: &CorpState) 
     compute_corp_deployed_doctrine_mix_bp_impl(world, corp, false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ShipThreatSig {
+    Swarm {
+        is_swarm: bool,
+        is_active_enemy: bool,
+        accel_milli: i64,
+    },
+    Layout {
+        is_swarm: bool,
+        is_active_enemy: bool,
+        accel_milli: i64,
+        open_bays: i64,
+        honeycomb_bays: i64,
+        hangars: i64,
+        marines: i64,
+        pd_bays: i64,
+        radiators: i64,
+        heavy_guns: i64,
+        cargo_ind: i64,
+        total_cells: i64,
+        is_med_or_larger: bool,
+    },
+    Spec {
+        is_swarm: bool,
+        is_active_enemy: bool,
+        accel_milli: i64,
+        fp_tot: i64,
+        kinetic_fp: i64,
+        thermal_fp: i64,
+        missile_fp: i64,
+        is_assault_carrier_doc: bool,
+        cargo_cap_milli: i64,
+        is_capital: bool,
+        is_small_screen: bool,
+        pd_intercept_milli: i64,
+        damage_control_bp: u32,
+        evasion_bp: u32,
+        thermal_resist_bp: u32,
+        kinetic_resist_bp: u32,
+        armor_milli: i64,
+        penetration_milli: i64,
+    },
+}
+
+fn emit_ship_threat_json(sig: &ShipThreatSig, command_size: i64) -> serde_json::Value {
+    match *sig {
+        ShipThreatSig::Swarm {
+            is_swarm,
+            is_active_enemy,
+            accel_milli,
+        } => serde_json::json!({
+            "is_swarm": is_swarm,
+            "is_active_enemy": is_active_enemy,
+            "command_size": command_size,
+            "accel_milli": accel_milli,
+            "is_swarm_signature": true,
+        }),
+        ShipThreatSig::Layout {
+            is_swarm,
+            is_active_enemy,
+            accel_milli,
+            open_bays,
+            honeycomb_bays,
+            hangars,
+            marines,
+            pd_bays,
+            radiators,
+            heavy_guns,
+            cargo_ind,
+            total_cells,
+            is_med_or_larger,
+        } => serde_json::json!({
+            "is_swarm": is_swarm,
+            "is_active_enemy": is_active_enemy,
+            "command_size": command_size,
+            "accel_milli": accel_milli,
+            "is_swarm_signature": false,
+            "has_layout": true,
+            "open_bays": open_bays,
+            "honeycomb_bays": honeycomb_bays,
+            "hangars": hangars,
+            "marines": marines,
+            "pd_bays": pd_bays,
+            "radiators": radiators,
+            "heavy_guns": heavy_guns,
+            "cargo_ind": cargo_ind,
+            "total_cells": total_cells,
+            "is_med_or_larger": is_med_or_larger,
+        }),
+        ShipThreatSig::Spec {
+            is_swarm,
+            is_active_enemy,
+            accel_milli,
+            fp_tot,
+            kinetic_fp,
+            thermal_fp,
+            missile_fp,
+            is_assault_carrier_doc,
+            cargo_cap_milli,
+            is_capital,
+            is_small_screen,
+            pd_intercept_milli,
+            damage_control_bp,
+            evasion_bp,
+            thermal_resist_bp,
+            kinetic_resist_bp,
+            armor_milli,
+            penetration_milli,
+        } => serde_json::json!({
+            "is_swarm": is_swarm,
+            "is_active_enemy": is_active_enemy,
+            "command_size": command_size,
+            "accel_milli": accel_milli,
+            "is_swarm_signature": false,
+            "has_layout": false,
+            "fp_tot": fp_tot,
+            "kinetic_fp": kinetic_fp,
+            "thermal_fp": thermal_fp,
+            "missile_fp": missile_fp,
+            "is_assault_carrier_doc": is_assault_carrier_doc,
+            "cargo_cap_milli": cargo_cap_milli,
+            "is_capital": is_capital,
+            "is_small_screen": is_small_screen,
+            "pd_intercept_milli": pd_intercept_milli,
+            "damage_control_bp": damage_control_bp,
+            "evasion_bp": evasion_bp,
+            "thermal_resist_bp": thermal_resist_bp,
+            "kinetic_resist_bp": kinetic_resist_bp,
+            "armor_milli": armor_milli,
+            "penetration_milli": penetration_milli,
+        }),
+    }
+}
+
 fn build_observable_threat_facts_json(world: &WorldV2, corp: &CorpState) -> serde_json::Value {
+    build_observable_threat_facts_json_impl(world, corp, true)
+}
+
+fn build_observable_threat_facts_json_impl(
+    world: &WorldV2,
+    corp: &CorpState,
+    aggregate: bool,
+) -> serde_json::Value {
     let mut clients = BTreeSet::new();
     clients.insert(corp.host_polity_id.clone());
     let mut active_enemies = BTreeSet::new();
@@ -1100,6 +1241,7 @@ fn build_observable_threat_facts_json(world: &WorldV2, corp: &CorpState) -> serd
     }
 
     let mut visible_ships = Vec::new();
+    let mut ship_sig_cmd_sizes: BTreeMap<ShipThreatSig, i64> = BTreeMap::new();
     for ship in world.assets.ships.values() {
         if ship.hp_milli <= 0 {
             continue;
@@ -1121,19 +1263,25 @@ fn build_observable_threat_facts_json(world: &WorldV2, corp: &CorpState) -> serd
         if !is_warship(ship.specs.hull_class) && ship.specs.cargo_cap_milli <= 0 {
             continue;
         }
-        let is_swarm_sig = ship_pid == VOID_SWARM_POLITY_ID
+        let is_swarm = ship_pid == VOID_SWARM_POLITY_ID;
+        let is_swarm_sig = is_swarm
             || ship.name.contains("噬星")
             || ship.name.contains("战虫")
             || ship.name.contains("母巢");
+        let cmd_size = i64::from(
+            ship.specs
+                .hull_class
+                .command_size_with_data(world.data())
+                .max(1),
+        );
+        let accel_milli = ship.specs.accel_milli.max(500);
 
-        if is_swarm_sig {
-            visible_ships.push(serde_json::json!({
-                "is_swarm": ship_pid == VOID_SWARM_POLITY_ID,
-                "is_active_enemy": is_active_enemy,
-                "command_size": ship.specs.hull_class.command_size_with_data(world.data()).max(1),
-                "accel_milli": ship.specs.accel_milli.max(500),
-                "is_swarm_signature": true,
-            }));
+        let sig = if is_swarm_sig {
+            ShipThreatSig::Swarm {
+                is_swarm,
+                is_active_enemy,
+                accel_milli,
+            }
         } else if let Some(layout) = world.assets.ship_block_layouts.get(&ship.id) {
             let mut open_bays = 0i64;
             let mut honeycomb_bays = 0i64;
@@ -1167,56 +1315,63 @@ fn build_observable_threat_facts_json(world: &WorldV2, corp: &CorpState) -> serd
                     }
                 }
             }
-            visible_ships.push(serde_json::json!({
-                "is_swarm": ship_pid == VOID_SWARM_POLITY_ID,
-                "is_active_enemy": is_active_enemy,
-                "command_size": ship.specs.hull_class.command_size_with_data(world.data()).max(1),
-                "accel_milli": ship.specs.accel_milli.max(500),
-                "is_swarm_signature": false,
-                "has_layout": true,
-                "open_bays": open_bays,
-                "honeycomb_bays": honeycomb_bays,
-                "hangars": hangars,
-                "marines": marines,
-                "pd_bays": pd_bays,
-                "radiators": radiators,
-                "heavy_guns": heavy_guns,
-                "cargo_ind": cargo_ind,
-                "total_cells": total_cells,
-                "is_med_or_larger": matches!(
+            ShipThreatSig::Layout {
+                is_swarm,
+                is_active_enemy,
+                accel_milli,
+                open_bays,
+                honeycomb_bays,
+                hangars,
+                marines,
+                pd_bays,
+                radiators,
+                heavy_guns,
+                cargo_ind,
+                total_cells,
+                is_med_or_larger: matches!(
                     layout.chassis,
                     BlockChassisTier::Medium | BlockChassisTier::Capital | BlockChassisTier::Titan
                 ),
-            }));
+            }
         } else {
             let sp = &ship.specs;
             let fp_tot = (sp.kinetic_firepower_milli.max(0)
                 + sp.thermal_firepower_milli.max(0)
                 + sp.missile_firepower_milli.max(0))
             .max(sp.firepower_milli.max(1));
-            visible_ships.push(serde_json::json!({
-                "is_swarm": ship_pid == VOID_SWARM_POLITY_ID,
-                "is_active_enemy": is_active_enemy,
-                "command_size": sp.hull_class.command_size_with_data(world.data()).max(1),
-                "accel_milli": sp.accel_milli.max(500),
-                "is_swarm_signature": false,
-                "has_layout": false,
-                "fp_tot": fp_tot,
-                "kinetic_fp": sp.kinetic_firepower_milli,
-                "thermal_fp": sp.thermal_firepower_milli,
-                "missile_fp": sp.missile_firepower_milli,
-                "is_assault_carrier_doc": sp.weapon_doctrine == "assault_carrier",
-                "cargo_cap_milli": sp.cargo_cap_milli,
-                "is_capital": sp.hull_class.is_capital(),
-                "is_small_screen": sp.hull_class.is_small_screen(),
-                "pd_intercept_milli": sp.pd_intercept_milli,
-                "damage_control_bp": sp.damage_control_bp,
-                "evasion_bp": sp.evasion_bp,
-                "thermal_resist_bp": sp.thermal_resist_bp,
-                "kinetic_resist_bp": sp.kinetic_resist_bp,
-                "armor_milli": sp.armor_milli,
-                "penetration_milli": sp.penetration_milli,
-            }));
+            ShipThreatSig::Spec {
+                is_swarm,
+                is_active_enemy,
+                accel_milli,
+                fp_tot,
+                kinetic_fp: sp.kinetic_firepower_milli,
+                thermal_fp: sp.thermal_firepower_milli,
+                missile_fp: sp.missile_firepower_milli,
+                is_assault_carrier_doc: sp.weapon_doctrine == "assault_carrier",
+                cargo_cap_milli: sp.cargo_cap_milli,
+                is_capital: sp.hull_class.is_capital(),
+                is_small_screen: sp.hull_class.is_small_screen(),
+                pd_intercept_milli: sp.pd_intercept_milli,
+                damage_control_bp: sp.damage_control_bp,
+                evasion_bp: sp.evasion_bp,
+                thermal_resist_bp: sp.thermal_resist_bp,
+                kinetic_resist_bp: sp.kinetic_resist_bp,
+                armor_milli: sp.armor_milli,
+                penetration_milli: sp.penetration_milli,
+            }
+        };
+
+        if aggregate {
+            let entry = ship_sig_cmd_sizes.entry(sig).or_insert(0);
+            *entry = entry.saturating_add(cmd_size);
+        } else {
+            visible_ships.push(emit_ship_threat_json(&sig, cmd_size));
+        }
+    }
+    if aggregate {
+        visible_ships.reserve(ship_sig_cmd_sizes.len());
+        for (sig, cmd_size) in &ship_sig_cmd_sizes {
+            visible_ships.push(emit_ship_threat_json(sig, *cmd_size));
         }
     }
 
@@ -1228,49 +1383,157 @@ fn build_observable_threat_facts_json(world: &WorldV2, corp: &CorpState) -> serd
     }
 
     let mut battle_reports = Vec::new();
-    for rep in &world.battle_reports {
-        let client_is_att = clients.contains(&rep.attacker_polity);
-        let client_is_def = clients.contains(&rep.defender_polity);
-        if !client_is_att && !client_is_def {
-            continue;
+    if aggregate {
+        let data = world.data();
+        let recent_days = data.i64_at(
+            "/ai/corp_doctrine_templates/threat_telemetry/recent_report_days",
+            90,
+        );
+        let mid_days = data.i64_at(
+            "/ai/corp_doctrine_templates/threat_telemetry/mid_report_days",
+            360,
+        );
+        let board_crew_per_ship = data.i64_at(
+            "/ai/corp_doctrine_templates/threat_telemetry/report_board_crew_per_ship",
+            1_500,
+        );
+        // Lossless exact integer bucketing by `(rec_bucket, eff_tag)` (`<= 15` rows total instead of 1,000+!).
+        let mut buckets: BTreeMap<(u8, &'static str), (i64, i64, i64)> = BTreeMap::new();
+        for rep in &world.battle_reports {
+            let client_is_att = clients.contains(&rep.attacker_polity);
+            let client_is_def = clients.contains(&rep.defender_polity);
+            if !client_is_att && !client_is_def {
+                continue;
+            }
+            let enemy_pid = if client_is_att {
+                rep.defender_polity.as_str()
+            } else {
+                rep.attacker_polity.as_str()
+            };
+            let (client_ships_lost, client_crew_lost) = if client_is_att {
+                (
+                    i64::from(rep.attacker_ships_lost),
+                    rep.attacker_crew_lost.max(0),
+                )
+            } else {
+                (
+                    i64::from(rep.defender_ships_lost),
+                    rep.defender_crew_lost.max(0),
+                )
+            };
+            let is_swarm_report = enemy_pid == VOID_SWARM_POLITY_ID
+                || rep.summary.contains("噬星")
+                || rep.summary.contains("虫巢")
+                || rep.summary.contains("战虫");
+            let tag = if is_swarm_report {
+                "swarm"
+            } else if rep.summary.contains("跳帮") || rep.summary.contains("夺舰") {
+                "boarding"
+            } else if rep.summary.contains("导弹")
+                || rep.summary.contains("狼群")
+                || (rep.rounds <= 2 && client_ships_lost > 0)
+            {
+                "wolfpack"
+            } else if rep.summary.contains("脊柱") || rep.summary.contains("穿甲") {
+                "kiter"
+            } else if rep.summary.contains("蜂窝") || rep.rounds >= 6 {
+                "armor"
+            } else {
+                "none"
+            };
+            let eff_tag: &'static str = if tag == "swarm" {
+                "swarm"
+            } else if tag == "boarding"
+                || client_crew_lost
+                    > (client_ships_lost + 1).saturating_mul(board_crew_per_ship)
+            {
+                "boarding"
+            } else if matches!(tag, "wolfpack" | "kiter" | "armor") {
+                tag
+            } else {
+                continue;
+            };
+            let age = world.clock.day.saturating_sub(rep.day) as i64;
+            let rec_bucket: u8 = if age <= recent_days {
+                0
+            } else if age <= mid_days {
+                1
+            } else {
+                2
+            };
+            let entry = buckets.entry((rec_bucket, eff_tag)).or_insert((0, 0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(client_ships_lost);
+            entry.2 = entry.2.saturating_add(i64::from(rep.rounds));
         }
-        let enemy_pid = if client_is_att {
-            rep.defender_polity.as_str()
-        } else {
-            rep.attacker_polity.as_str()
-        };
-        let (client_ships_lost, client_crew_lost) = if client_is_att {
-            (i64::from(rep.attacker_ships_lost), rep.attacker_crew_lost.max(0))
-        } else {
-            (i64::from(rep.defender_ships_lost), rep.defender_crew_lost.max(0))
-        };
-        let is_swarm_report = enemy_pid == VOID_SWARM_POLITY_ID
-            || rep.summary.contains("噬星")
-            || rep.summary.contains("虫巢")
-            || rep.summary.contains("战虫");
-        let tag = if is_swarm_report {
-            "swarm"
-        } else if rep.summary.contains("跳帮") || rep.summary.contains("夺舰") {
-            "boarding"
-        } else if rep.summary.contains("导弹")
-            || rep.summary.contains("狼群")
-            || (rep.rounds <= 2 && client_ships_lost > 0)
-        {
-            "wolfpack"
-        } else if rep.summary.contains("脊柱") || rep.summary.contains("穿甲") {
-            "kiter"
-        } else if rep.summary.contains("蜂窝") || rep.rounds >= 6 {
-            "armor"
-        } else {
-            "none"
-        };
-        battle_reports.push(serde_json::json!({
-            "age_days": world.clock.day.saturating_sub(rep.day),
-            "client_ships_lost": client_ships_lost,
-            "client_crew_lost": client_crew_lost,
-            "rounds": rep.rounds,
-            "archetype_tag": tag,
-        }));
+        battle_reports.reserve(buckets.len());
+        let old_age = recent_days.max(mid_days).saturating_add(1);
+        for ((rec_bucket, eff_tag), (count, lost_sum, rounds_sum)) in buckets {
+            let rep_age = match rec_bucket {
+                0 => 0,
+                1 => mid_days,
+                _ => old_age,
+            };
+            battle_reports.push(serde_json::json!({
+                "age_days": rep_age,
+                "client_ships_lost": lost_sum,
+                "client_crew_lost": 0,
+                "rounds": rounds_sum,
+                "archetype_tag": eff_tag,
+                "count": count,
+            }));
+        }
+    } else {
+        for rep in &world.battle_reports {
+            let client_is_att = clients.contains(&rep.attacker_polity);
+            let client_is_def = clients.contains(&rep.defender_polity);
+            if !client_is_att && !client_is_def {
+                continue;
+            }
+            let enemy_pid = if client_is_att {
+                rep.defender_polity.as_str()
+            } else {
+                rep.attacker_polity.as_str()
+            };
+            let (client_ships_lost, client_crew_lost) = if client_is_att {
+                (
+                    i64::from(rep.attacker_ships_lost),
+                    rep.attacker_crew_lost.max(0),
+                )
+            } else {
+                (
+                    i64::from(rep.defender_ships_lost),
+                    rep.defender_crew_lost.max(0),
+                )
+            };
+            let is_swarm_report = enemy_pid == VOID_SWARM_POLITY_ID
+                || rep.summary.contains("噬星")
+                || rep.summary.contains("虫巢")
+                || rep.summary.contains("战虫");
+            let tag = if is_swarm_report {
+                "swarm"
+            } else if rep.summary.contains("跳帮") || rep.summary.contains("夺舰") {
+                "boarding"
+            } else if rep.summary.contains("导弹")
+                || rep.summary.contains("狼群")
+                || (rep.rounds <= 2 && client_ships_lost > 0)
+            {
+                "wolfpack"
+            } else if rep.summary.contains("脊柱") || rep.summary.contains("穿甲") {
+                "kiter"
+            } else if rep.summary.contains("蜂窝") || rep.rounds >= 6 {
+                "armor"
+            } else {
+                "none"
+            };
+            battle_reports.push(serde_json::json!({
+                "age_days": world.clock.day.saturating_sub(rep.day),
+                "client_ships_lost": client_ships_lost,
+                "client_crew_lost": client_crew_lost,
+                "rounds": rep.rounds,
+                "archetype_tag": tag,
+            }));
+        }
     }
 
     let tremor_warned = !swarm_alive
@@ -1465,9 +1728,10 @@ fn fold_threat_facts_from_rules<F: Fn(&str, i64) -> i64>(
             let lost = r.get("client_ships_lost").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
             let crew_lost = r.get("client_crew_lost").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
             let rounds = r.get("rounds").and_then(|v| v.as_i64()).unwrap_or(1) as i128;
+            let cnt = r.get("count").and_then(|v| v.as_i64()).unwrap_or(1) as i128;
             let intensity = (lost * (tel_i64("report_ship_lost_weight", 600) as i128)
                 + rounds * (tel_i64("report_round_weight", 120) as i128)
-                + (tel_i64("report_base_intensity", 400) as i128))
+                + cnt * (tel_i64("report_base_intensity", 400) as i128))
                 * rec_w;
             let tag = r.get("archetype_tag").and_then(|v| v.as_str()).unwrap_or("none");
             if tag == "swarm" {
@@ -1888,10 +2152,13 @@ fn synthesize_layout_from_json_fallback(
     let material_family = serde_json::from_value::<MaterialFamily>(serde_json::json!(mat_str))
         .unwrap_or(MaterialFamily::Superalloy);
 
-    let tpl_ptr = format!("/ai/corp_doctrine_templates/templates/{doc_key}/{ch_key}");
     let tpl_val = data
         .merged_json_root
-        .pointer(&tpl_ptr)
+        .get("ai")
+        .and_then(|v| v.get("corp_doctrine_templates"))
+        .and_then(|v| v.get("templates"))
+        .and_then(|v| v.get(doc_key))
+        .and_then(|v| v.get(ch_key))
         .cloned()
         .unwrap_or_default();
     let blocks_val = if span2_ok
@@ -2429,13 +2696,28 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
     world: &WorldV2,
     corp: &CorpState,
 ) -> Vec<(Seat, SeatCommand)> {
+    plan_corp_prm_plus_ship_design_and_sales_month_with_prm(world, corp, None)
+}
+
+pub(crate) fn plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
+    world: &WorldV2,
+    corp: &CorpState,
+    precomputed_prm: Option<&(ObservedThreatVector, PrmPlusRegretState)>,
+) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
     let seat = Seat::Corp {
         corp_id: corp.id.clone(),
     };
     let data_arc = world.data_arc();
 
-    let (threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
+    let owned_prm;
+    let (threat, prm) = match precomputed_prm {
+        Some((t, p)) => (t, p),
+        None => {
+            owned_prm = evaluate_corp_prm_plus_from_world(world, corp);
+            (&owned_prm.0, &owned_prm.1)
+        }
+    };
     let d_star = prm.chosen_doctrine;
     let tech_bonuses = compute_corp_own_doctrine_tech_bonuses_bp(world, corp);
     let cur_month = world.clock.month_index();
@@ -2547,7 +2829,7 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
                 d_star,
                 Some(&cand_eval),
                 &cand_eval.synthesized_specs,
-                &threat,
+                threat,
                 &tech_bonuses,
             )
         } else {
@@ -2571,7 +2853,7 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
                     d_star,
                     b.block_eval.as_ref(),
                     &b.specs,
-                    &threat,
+                    threat,
                     &tech_bonuses,
                 ) + improve_margin_bp
                     >= new_util
@@ -2587,7 +2869,7 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
                     blueprint_doctrine_with_data(&data_arc, b),
                     b.block_eval.as_ref(),
                     &b.specs,
-                    &threat,
+                    threat,
                     &tech_bonuses,
                 )
             })
@@ -2650,7 +2932,7 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
     let pitch_candidates = if has_open_pitch {
         Vec::new()
     } else {
-        build_pitch_candidates_json(world, corp, d_star, &threat, &tech_bonuses)
+        build_pitch_candidates_json(world, corp, d_star, threat, &tech_bonuses)
     };
     let commission_candidates = build_commission_candidates_json(world, corp);
     let host_at_war = world
@@ -2817,7 +3099,7 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
     }
 
     if corp.dividend_payable == Milli::ZERO {
-        if let Some(refit_cmd) = select_in_port_counter_fitout_refit(world, corp, d_star, &threat) {
+        if let Some(refit_cmd) = select_in_port_counter_fitout_refit(world, corp, d_star, threat) {
             cmds.push((seat, refit_cmd));
         }
     }
@@ -2954,23 +3236,37 @@ fn select_in_port_counter_fitout_refit(
 /// Zero-Lua daily corporate game-theoretic checks (`DailyLuaCalls == 0`), driven 100% by
 /// pre-baked `/daily_corp/*` rules from `scripts/v2/formulas/baked_ai.lua`.
 pub fn react_corp_game_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand)> {
+    react_corp_game_daily_with_pitches(world, corp, None)
+}
+
+pub(crate) fn react_corp_game_daily_with_pitches(
+    world: &WorldV2,
+    corp: &CorpState,
+    pre_filtered_pitches: Option<&[&crate::v2::ship_pitch::BlueprintPitchProposal]>,
+) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
     let seat = Seat::Corp {
         corp_id: corp.id.clone(),
     };
-    let luts = world.luts();
 
     cmds.extend(plan_layup_mooring_and_foreclosure_commands(world, corp));
 
+    if pre_filtered_pitches.is_some_and(|s| s.is_empty())
+        || world.contracts.pitch_book.proposals.is_empty()
+    {
+        return cmds;
+    }
+
+    let luts = world.luts();
     let pol_buf = Milli(luts.rule_i64("/daily_corp/rect_polity_buffer_milli", 600_000));
     let corp_buf = Milli(luts.rule_i64("/daily_corp/rect_corp_buffer_milli", 400_000));
     let share_min = luts.rule_i64("/daily_corp/rect_share_min_bp", 3_000);
     let share_max = luts.rule_i64("/daily_corp/rect_share_max_bp", 8_000);
 
     let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
-    for prop in world.contracts.pitch_book.proposals.values() {
+    let mut process_prop = |prop: &crate::v2::ship_pitch::BlueprintPitchProposal| {
         if prop.corp_id != corp.id {
-            continue;
+            return;
         }
         match &prop.stage {
             PitchStage::RectificationOffered { rect_cost, .. } => {
@@ -3026,6 +3322,15 @@ pub fn react_corp_game_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, Se
                 }
             }
             _ => {}
+        }
+    };
+    if let Some(pitches) = pre_filtered_pitches {
+        for prop in pitches {
+            process_prop(prop);
+        }
+    } else {
+        for prop in world.contracts.pitch_book.proposals.values() {
+            process_prop(prop);
         }
     }
 
@@ -3904,8 +4209,19 @@ pub fn score_corp_comparative_advantage_frontiers(
     world: &WorldV2,
     corp: &CorpState,
 ) -> Vec<(TechFrontier, i64)> {
-    let (_threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
-    let ctx = build_frontier_scoring_ctx_json(world, corp, prm.chosen_doctrine);
+    score_corp_comparative_advantage_frontiers_with_prm(world, corp, None)
+}
+
+pub(crate) fn score_corp_comparative_advantage_frontiers_with_prm(
+    world: &WorldV2,
+    corp: &CorpState,
+    precomputed_prm: Option<&(ObservedThreatVector, PrmPlusRegretState)>,
+) -> Vec<(TechFrontier, i64)> {
+    let chosen_doctrine = match precomputed_prm {
+        Some((_, prm)) => prm.chosen_doctrine,
+        None => evaluate_corp_prm_plus_from_world(world, corp).1.chosen_doctrine,
+    };
+    let ctx = build_frontier_scoring_ctx_json(world, corp, chosen_doctrine);
     if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
         world,
         CORP_PRM_SCRIPT,
@@ -3986,6 +4302,15 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     corp: &CorpState,
     reserved_cash: &mut Milli,
 ) -> Vec<(Seat, SeatCommand)> {
+    plan_corp_rd_patents_and_vendors_month_with_prm(world, corp, reserved_cash, None)
+}
+
+pub(crate) fn plan_corp_rd_patents_and_vendors_month_with_prm(
+    world: &WorldV2,
+    corp: &CorpState,
+    reserved_cash: &mut Milli,
+    precomputed_prm: Option<&(ObservedThreatVector, PrmPlusRegretState)>,
+) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
     let seat = Seat::Corp {
         corp_id: corp.id.clone(),
@@ -3994,7 +4319,14 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     let book = &world.contracts.patent_ecosystem;
     let plan_opt = book.corp_rd_plans.get(&corp.id);
 
-    let (threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
+    let owned_prm;
+    let (threat, prm) = match precomputed_prm {
+        Some((t, p)) => (t, p),
+        None => {
+            owned_prm = evaluate_corp_prm_plus_from_world(world, corp);
+            (&owned_prm.0, &owned_prm.1)
+        }
+    };
     let void_swarm_alive = world
         .polities
         .get(VOID_SWARM_POLITY_ID)
@@ -4356,7 +4688,7 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     cmds
 }
 
-/// Evaluate all AI MegaCorps (`corp_0..corp_6`) concurrently via `rayon::par_iter()` over
+/// Evaluate all AI MegaCorps (`corp_0..corp_6`) concurrently via `daily_pool::daily_par_map` over
 /// read-only `&WorldV2`, followed by deterministic sorted merge (`100%` bit-exact!).
 pub fn plan_all_ai_corps_parallel(
     world: &WorldV2,
@@ -4367,26 +4699,30 @@ pub fn plan_all_ai_corps_parallel(
         .values()
         .filter(|c| matches!(c.controller, ControllerKind::Ai { .. }))
         .collect();
-    let mut buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> = ai_corps
-        .par_iter()
-        .map(|c| {
+    let mut buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
+        crate::v2::daily_pool::daily_par_map(&ai_corps, |c| {
             let mut reserved = Milli::ZERO;
             let mut cmds = Vec::new();
+            let precomputed_prm = evaluate_corp_prm_plus_from_world(world, c);
             cmds.extend(plan_corp_production_and_capacity_month(
                 world,
                 c,
                 weights,
                 &mut reserved,
             ));
-            cmds.extend(plan_corp_rd_patents_and_vendors_month(
+            cmds.extend(plan_corp_rd_patents_and_vendors_month_with_prm(
                 world,
                 c,
                 &mut reserved,
+                Some(&precomputed_prm),
             ));
-            cmds.extend(plan_corp_prm_plus_ship_design_and_sales_month(world, c));
+            cmds.extend(plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
+                world,
+                c,
+                Some(&precomputed_prm),
+            ));
             (c.id.clone(), cmds)
-        })
-        .collect();
+        });
     buckets.sort_by(|a, b| a.0.cmp(&b.0));
     buckets.into_iter().flat_map(|(_, cmds)| cmds).collect()
 }
@@ -5743,6 +6079,7 @@ mod tests {
         );
         let _ = baseline_eval;
 
+        use rayon::prelude::*;
         let ref_par = serde_json::to_string(&plan_all_ai_corps_parallel(&w_a, &weights)).unwrap();
         let repeated: Vec<String> = (0..16)
             .into_par_iter()
@@ -6125,5 +6462,269 @@ mod tests {
             ]
         );
         assert_eq!(w.daily_lua_calls, 0);
+    }
+
+    #[test]
+    fn observable_threat_ship_signature_aggregation_is_bit_exact_across_all_ship_kinds() {
+        let mut w = make_7civ_7corp_world("ship_sig_agg_parity_seed");
+        let host_cap = w.polities["empire_0"].capital_system_id.clone();
+
+        // Active war enemy empire_1; neutral visible polity empire_2 in host_cap.
+        w.polities
+            .get_mut("empire_0")
+            .unwrap()
+            .diplomacy
+            .insert("empire_1".into(), DiplomaticState::War { war_score_bp: 0 });
+        w.polities
+            .get_mut("empire_1")
+            .unwrap()
+            .diplomacy
+            .insert("empire_0".into(), DiplomaticState::War { war_score_bp: 0 });
+
+        // 1) Duplicate layout ships across multiple doctrines & hostilities.
+        spawn_test_enemy_lego_fleet(
+            &mut w,
+            "empire_1",
+            &host_cap,
+            BlockChassisTier::Capital,
+            AiShipDoctrine::HoneycombPDWall,
+            6,
+            "重甲铁壁",
+        );
+        spawn_test_enemy_lego_fleet(
+            &mut w,
+            "empire_1",
+            &host_cap,
+            BlockChassisTier::Medium,
+            AiShipDoctrine::BoardingAssaultCarrier,
+            5,
+            "跳帮母舰",
+        );
+        spawn_test_enemy_lego_fleet(
+            &mut w,
+            "empire_2",
+            &host_cap,
+            BlockChassisTier::Capital,
+            AiShipDoctrine::ArmedLogisticsArk,
+            4,
+            "中立巨舱商舰",
+        );
+
+        // 2) Duplicate swarm ships (VOID_SWARM_POLITY_ID) + duplicate non-layout spec ships.
+        let (_, base_eval) = synthesize_doctrine_macro_layout(
+            None,
+            None,
+            BlockChassisTier::Small,
+            AiShipDoctrine::SpinalKineticKiter,
+        );
+        let mut spec_wolf = base_eval.synthesized_specs.clone();
+        spec_wolf.missile_firepower_milli = 9_000;
+        spec_wolf.kinetic_firepower_milli = 1_000;
+        spec_wolf.thermal_firepower_milli = 0;
+
+        let mut spec_carrier = base_eval.synthesized_specs.clone();
+        spec_carrier.weapon_doctrine = "assault_carrier".to_string();
+        spec_carrier.thermal_firepower_milli = 8_000;
+        spec_carrier.kinetic_firepower_milli = 1_000;
+        spec_carrier.missile_firepower_milli = 1_000;
+
+        let push_non_layout = |w: &mut WorldV2,
+                               owner_pid: &str,
+                               name: &str,
+                               specs: crate::v2::types::FrozenShipSpecs,
+                               count: usize| {
+                for k in 0..count {
+                    let sid = w.ids.alloc("shp");
+                    w.assets
+                        .register_ship(ShipInstance {
+                            id: sid,
+                            name: format!("{name}_{k}"),
+                            owner: OwnerId::Polity(owner_pid.to_string()),
+                            blueprint_id: "bp_agg_test".into(),
+                            specs: specs.clone(),
+                            hp_milli: specs.max_hp_milli.max(1_000),
+                            crew_assigned: specs.crew_nominal,
+                            training_bp: 10_000,
+                            remaining_dv_milli: specs.delta_v_milli,
+                            fuel_ratio_bp: 10_000,
+                            supply_ratio_bp: 10_000,
+                            location: LocationId::System(host_cap.clone()),
+                            fleet_id: None,
+                            damage_remainder: 0,
+                            age_months: 0,
+                            origin: None,
+                        })
+                        .unwrap();
+                }
+            };
+
+        push_non_layout(&mut w, VOID_SWARM_POLITY_ID, "噬星战虫", spec_wolf.clone(), 8);
+        push_non_layout(&mut w, "empire_1", "狼群护卫", spec_wolf, 7);
+        push_non_layout(&mut w, "empire_2", "中立热能航母", spec_carrier, 5);
+
+        let corp = &w.corps["corp_0"];
+        let agg_ctx = build_observable_threat_facts_json_impl(&w, corp, true);
+        let unagg_ctx = build_observable_threat_facts_json_impl(&w, corp, false);
+
+        let agg_len = agg_ctx["visible_ships"].as_array().unwrap().len();
+        let unagg_len = unagg_ctx["visible_ships"].as_array().unwrap().len();
+        assert!(
+            agg_len < unagg_len && unagg_len >= 35,
+            "Expected significant aggregation of duplicate ships: agg={agg_len}, unagg={unagg_len}"
+        );
+
+        let data = w.data();
+        let tv_rust_agg = fold_threat_facts_from_rules(&agg_ctx, |k, fb| {
+            data.i64_at(
+                &format!("/ai/corp_doctrine_templates/threat_telemetry/{k}"),
+                fb,
+            )
+        });
+        let tv_rust_unagg = fold_threat_facts_from_rules(&unagg_ctx, |k, fb| {
+            data.i64_at(
+                &format!("/ai/corp_doctrine_templates/threat_telemetry/{k}"),
+                fb,
+            )
+        });
+        assert_eq!(
+            tv_rust_agg, tv_rust_unagg,
+            "Rust folded ObservedThreatVector must be 100% bit-exact after signature aggregation"
+        );
+
+        let tv_daily = build_observed_threat_vector_daily(&w, corp);
+        assert_eq!(tv_daily, tv_rust_unagg);
+
+        let tv_lua_agg = build_observed_threat_vector(&w, corp);
+        assert_eq!(
+            tv_lua_agg, tv_rust_unagg,
+            "Lua build_observed_threat_vector must be 100% bit-exact with unaggregated reference"
+        );
+        if let Ok(unagg_val) = crate::v2::policy_host::eval_world_lua_policy(
+            &w,
+            CORP_PRM_SCRIPT,
+            "fold_observed_threat_vector",
+            &unagg_ctx,
+        ) {
+            let tv_lua_unagg: ObservedThreatVector = serde_json::from_value(unagg_val).unwrap();
+            assert_eq!(tv_lua_agg, tv_lua_unagg);
+        }
+    }
+
+    #[test]
+    fn observable_threat_battle_report_aggregation_is_bit_exact_across_recency_and_tags() {
+        let mut w = make_7civ_7corp_world("battle_report_agg_parity_seed");
+        w.clock.day = 1_000;
+        let cap_sys = w.polities["empire_0"].capital_system_id.clone();
+
+        // Construct reports covering all 3 recency buckets (recent <= 90d, mid <= 360d, old > 360d)
+        // and all 6 tags (swarm, boarding, wolfpack, kiter, armor, none) plus crew-triggered boarding!
+        let ages: [u64; 6] = [0, 45, 90, 91, 360, 700];
+        let specs: [(&str, &str, u32, u32, i64, &str); 9] = [
+            // (attacker, defender, rounds, client_ships_lost, client_crew_lost, summary)
+            ("empire_0", VOID_SWARM_POLITY_ID, 4, 2, 12_000, "遭遇噬星战虫"),
+            (VOID_SWARM_POLITY_ID, "empire_0", 5, 3, 500, "虫巢伏击"),
+            ("empire_0", "empire_1", 3, 1, 200, "敌军跳帮夺舰"),
+            ("empire_1", "empire_0", 2, 2, 100, "导弹狼群齐射"),
+            ("empire_0", "empire_1", 4, 1, 300, "远程脊柱穿甲炮战"),
+            ("empire_1", "empire_0", 7, 2, 400, "蜂窝重甲拉锯"),
+            // Crew-triggered boarding on an otherwise "none" report: crew_lost > (lost + 1) * 1500
+            ("empire_0", "empire_1", 4, 0, 2_000, "近距离常规交火"),
+            // Crew-triggered boarding on an otherwise "armor" report: crew_lost > (lost + 1) * 1500
+            ("empire_1", "empire_0", 6, 1, 4_000, "重甲近战"),
+            // Plain "none" report (contributes 0 in Lua and is skipped in aggregated buckets)
+            ("empire_0", "empire_1", 4, 0, 100, "例行巡逻摩擦"),
+        ];
+
+        let mut seq = 0usize;
+        for &age in &ages {
+            for repeat in 0..3 {
+                for &(att, def, rounds, ships_lost, crew_lost, summary) in &specs {
+                    seq += 1;
+                    let (a_ships, d_ships, a_crew, d_crew) = if att == "empire_0" {
+                        (ships_lost + repeat as u32, 0, crew_lost, 0)
+                    } else {
+                        (0, ships_lost + repeat as u32, 0, crew_lost)
+                    };
+                    w.battle_reports.push(crate::v2::types::BattleReport {
+                        id: format!("br_agg_{seq}"),
+                        system_id: cap_sys.clone(),
+                        system_name: "TestSys".into(),
+                        attacker_polity: att.into(),
+                        defender_polity: def.into(),
+                        winner_polity: None,
+                        day: w.clock.day.saturating_sub(age),
+                        rounds: rounds + repeat as u32,
+                        attacker_ships_lost: a_ships,
+                        defender_ships_lost: d_ships,
+                        attacker_crew_lost: a_crew,
+                        defender_crew_lost: d_crew,
+                        summary: summary.into(),
+                    });
+                }
+            }
+        }
+        // Unrelated polity battle report must be excluded in both paths
+        w.battle_reports.push(crate::v2::types::BattleReport {
+            id: "br_unrelated".into(),
+            system_id: cap_sys,
+            system_name: "TestSys".into(),
+            attacker_polity: "empire_2".into(),
+            defender_polity: "empire_3".into(),
+            winner_polity: None,
+            day: w.clock.day,
+            rounds: 5,
+            attacker_ships_lost: 4,
+            defender_ships_lost: 3,
+            attacker_crew_lost: 9_000,
+            defender_crew_lost: 9_000,
+            summary: "导弹跳帮".into(),
+        });
+
+        let corp = &w.corps["corp_0"];
+        let agg_ctx = build_observable_threat_facts_json_impl(&w, corp, true);
+        let unagg_ctx = build_observable_threat_facts_json_impl(&w, corp, false);
+
+        let agg_reps = agg_ctx["battle_reports"].as_array().unwrap().len();
+        let unagg_reps = unagg_ctx["battle_reports"].as_array().unwrap().len();
+        assert!(
+            agg_reps <= 15 && unagg_reps >= 150,
+            "Expected lossless battle_reports compression <= 15 rows: agg={agg_reps}, unagg={unagg_reps}"
+        );
+
+        let data = w.data();
+        let tv_rust_agg = fold_threat_facts_from_rules(&agg_ctx, |k, fb| {
+            data.i64_at(
+                &format!("/ai/corp_doctrine_templates/threat_telemetry/{k}"),
+                fb,
+            )
+        });
+        let tv_rust_unagg = fold_threat_facts_from_rules(&unagg_ctx, |k, fb| {
+            data.i64_at(
+                &format!("/ai/corp_doctrine_templates/threat_telemetry/{k}"),
+                fb,
+            )
+        });
+        assert_eq!(
+            tv_rust_agg, tv_rust_unagg,
+            "Rust folded ObservedThreatVector must be 100% bit-exact after battle_reports aggregation"
+        );
+
+        let tv_daily = build_observed_threat_vector_daily(&w, corp);
+        assert_eq!(tv_daily, tv_rust_unagg);
+
+        let tv_lua_agg = build_observed_threat_vector(&w, corp);
+        assert_eq!(
+            tv_lua_agg, tv_rust_unagg,
+            "Lua build_observed_threat_vector must be 100% bit-exact after battle_reports aggregation"
+        );
+        let unagg_val = crate::v2::policy_host::eval_world_lua_policy(
+            &w,
+            CORP_PRM_SCRIPT,
+            "fold_observed_threat_vector",
+            &unagg_ctx,
+        )
+        .expect("Lua fold_observed_threat_vector must succeed on unaggregated reports");
+        let tv_lua_unagg: ObservedThreatVector = serde_json::from_value(unagg_val).unwrap();
+        assert_eq!(tv_lua_agg, tv_lua_unagg);
     }
 }

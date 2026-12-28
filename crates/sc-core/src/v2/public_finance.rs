@@ -1,30 +1,30 @@
 //! Sovereign operating reserves and settlement of completed subcontract lots.
 use super::{banking, mobilization, types::*, vic3_economy::domestic_price};
 use crate::{hooks::CoreError, milli::Milli};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[inline]
-fn pf_rule_i64(w: &WorldV2, field: &str, banking_alias: Option<&str>, fallback: i64) -> i64 {
-    let contracts_ptr = format!("/contracts_daily/public_finance/{field}");
-    if let Some(v) = w
-        .try_luts()
-        .and_then(|l| l.rule_at(&contracts_ptr))
-        .and_then(serde_json::Value::as_i64)
-    {
-        return v;
-    }
-    if let Some(alias) = banking_alias {
-        if let Some(v) = w
-            .try_luts()
-            .and_then(|l| l.rule_at(alias))
+fn pf_rule_i64_ptrs(
+    w: &WorldV2,
+    contracts_ptr: &str,
+    banking_alias: Option<&str>,
+    data_ptr: &str,
+    fallback: i64,
+) -> i64 {
+    if let Some(luts) = w.try_luts() {
+        if let Some(v) = luts
+            .rule_at(contracts_ptr)
             .and_then(serde_json::Value::as_i64)
         {
             return v;
         }
+        if let Some(alias) = banking_alias {
+            if let Some(v) = luts.rule_at(alias).and_then(serde_json::Value::as_i64) {
+                return v;
+            }
+        }
     }
-    w.data().i64_at(
-        &format!("/economy/finance_contracts_supply/public_finance/{field}"),
-        fallback,
-    )
+    w.data().i64_at(data_ptr, fallback)
 }
 
 pub(super) fn settle_yard(
@@ -57,7 +57,13 @@ pub(super) fn settle_yard(
     };
 
     // Zero-Lua daily-safe settlement matching `finance_and_contracts.lua::evaluate_npc_yard_settlement`.
-    let wage_rate = pf_rule_i64(w, "npc_yard_labor_wage_milli", None, 60);
+    let wage_rate = pf_rule_i64_ptrs(
+        w,
+        "/contracts_daily/public_finance/npc_yard_labor_wage_milli",
+        None,
+        "/economy/finance_contracts_supply/public_finance/npc_yard_labor_wage_milli",
+        60,
+    );
     let avail = avail_yard.raw().max(0);
     let proc_raw = proceeds.raw().max(0);
     let labor_bill = i64::from(specs.labor_hours).saturating_mul(wage_rate);
@@ -168,45 +174,204 @@ pub(super) fn remit_yard_tax(w: &mut WorldV2) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn compute_sla_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
-    let owner = OwnerId::Polity(p.id.clone());
+#[inline]
+fn component_category_idx(cat: ComponentCategory) -> usize {
+    match cat {
+        ComponentCategory::Thruster => 0,
+        ComponentCategory::Reactor => 1,
+        ComponentCategory::HullShell => 2,
+        ComponentCategory::Cabin => 3,
+        ComponentCategory::Control => 4,
+        ComponentCategory::Radiator => 5,
+        ComponentCategory::Weapon => 6,
+    }
+}
+
+#[inline]
+fn hull_class_idx(hc: HullClass) -> usize {
+    match hc {
+        HullClass::Corvette => 0,
+        HullClass::Destroyer => 1,
+        HullClass::Cruiser => 2,
+        HullClass::Battleship => 3,
+        HullClass::Mining => 4,
+        HullClass::Freighter => 5,
+        HullClass::Colony => 6,
+        HullClass::Survey => 7,
+    }
+}
+
+struct SlaUpkeepTables<'a> {
+    parts_floor_bp: i64,
+    part_unit_upkeep: [i64; 7],
+    hull_base_sla: [Milli; 8],
+    titan_base_sla: Milli,
+    eff_rel_min_bp: i64,
+    eff_rel_max_bp: i64,
+    rel_upkeep_lut: Option<&'a sc_v2_data::ops::lut::BakedLut1D>,
+}
+
+impl<'a> SlaUpkeepTables<'a> {
+    fn new(
+        data: &'a sc_v2_data::types::CompiledV2Data,
+        luts: &'a sc_v2_data::ops::lut::BakedLutBank,
+    ) -> Self {
+        let parts_floor_bp = luts.rule_i64(
+            "/banking_daily/pf_parts_sla_floor_bp",
+            data.i64_at(
+                "/economy/finance_contracts_supply/public_finance/parts_sla_floor_bp",
+                13_500,
+            ),
+        );
+        let part_unit_upkeep = [
+            base_part_unit_monthly_upkeep_milli_with_data(data, ComponentCategory::Thruster),
+            base_part_unit_monthly_upkeep_milli_with_data(data, ComponentCategory::Reactor),
+            base_part_unit_monthly_upkeep_milli_with_data(data, ComponentCategory::HullShell),
+            base_part_unit_monthly_upkeep_milli_with_data(data, ComponentCategory::Cabin),
+            base_part_unit_monthly_upkeep_milli_with_data(data, ComponentCategory::Control),
+            base_part_unit_monthly_upkeep_milli_with_data(data, ComponentCategory::Radiator),
+            base_part_unit_monthly_upkeep_milli_with_data(data, ComponentCategory::Weapon),
+        ];
+        let hull_base_sla = [
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Corvette, false),
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Destroyer, false),
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Cruiser, false),
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Battleship, false),
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Mining, false),
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Freighter, false),
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Colony, false),
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Survey, false),
+        ];
+        let titan_base_sla =
+            base_hull_monthly_sla_milli_with_data(data, HullClass::Battleship, true);
+        let cfg = &data.maintenance_and_reliability.reliability_upkeep;
+        Self {
+            parts_floor_bp,
+            part_unit_upkeep,
+            hull_base_sla,
+            titan_base_sla,
+            eff_rel_min_bp: cfg.eff_rel_min_bp,
+            eff_rel_max_bp: cfg.eff_rel_max_bp,
+            rel_upkeep_lut: luts.extra_1d.get("reliability_upkeep_mult_1d"),
+        }
+    }
+
+    #[inline]
+    fn ship_sla(
+        &self,
+        ship: &ShipInstance,
+        m: &ShipMaintenanceLedgerRecord,
+        is_titan: bool,
+    ) -> Milli {
+        let mut billable_parts_base_sum: i64 = 0;
+        for part in &m.active_parts {
+            if part.condition.bills_monthly_upkeep() {
+                billable_parts_base_sum += self.part_unit_upkeep
+                    [component_category_idx(part.category)]
+                .saturating_mul(i64::from(part.quantity.max(1)));
+            }
+        }
+        let hull_base = if is_titan {
+            self.titan_base_sla
+        } else {
+            self.hull_base_sla[hull_class_idx(ship.specs.hull_class)]
+        };
+        let parts_floor = Milli(
+            ((billable_parts_base_sum as i128 * self.parts_floor_bp as i128) / 10_000) as i64,
+        );
+        let data_base_sla = hull_base.max(parts_floor);
+        let eff_rel = (m.hull_reliability_bp as i64).clamp(self.eff_rel_min_bp, self.eff_rel_max_bp);
+        let rel_mult_bp = self
+            .rel_upkeep_lut
+            .expect("validated reliability_upkeep_mult_1d curve")
+            .eval(eff_rel) as i64;
+        let projected_sla = data_base_sla.mul_bp(rel_mult_bp);
+        m.last_month_sla_due.max(data_base_sla).max(projected_sla)
+    }
+}
+
+fn collect_titan_blueprint_ids(w: &WorldV2) -> BTreeSet<&str> {
+    let mut ids = BTreeSet::new();
+    for c in w.corps.values() {
+        for (bp_id, bp) in &c.blueprints {
+            if bp
+                .block_layout
+                .as_ref()
+                .is_some_and(|l| l.chassis == super::ship_blocks::BlockChassisTier::Titan)
+            {
+                ids.insert(bp_id.as_str());
+            }
+        }
+    }
+    ids
+}
+
+pub(super) fn compute_sla_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
+    if w.assets.ship_maintenance.is_empty() {
+        return Milli::ZERO;
+    }
     let data = w.data();
     let luts = w.luts();
-    let parts_floor_bp = luts.rule_i64(
-        "/banking_daily/pf_parts_sla_floor_bp",
-        data.i64_at(
-            "/economy/finance_contracts_supply/public_finance/parts_sla_floor_bp",
-            13_500,
-        ),
-    );
-    w.assets
-        .ship_maintenance
-        .iter()
-        .filter_map(|(sid, m)| {
-            let ship = w.assets.ships.get(sid)?;
-            if ship.owner != owner || ship.hp_milli <= 0 {
-                return None;
-            }
-            let is_titan = super::ship_pitch::is_ship_titan_chassis(w, sid, &ship.blueprint_id);
-            let billable_parts_base_sum: i64 = m
-                .active_parts
-                .iter()
-                .filter(|part| part.condition.bills_monthly_upkeep())
-                .map(|part| {
-                    base_part_unit_monthly_upkeep_milli_with_data(data, part.category)
-                        .saturating_mul(i64::from(part.quantity.max(1)))
-                })
-                .sum();
-            let data_base_sla =
-                base_hull_monthly_sla_milli_with_data(data, ship.specs.hull_class, is_titan).max(
-                    Milli(((billable_parts_base_sum as i128 * parts_floor_bp as i128) / 10_000) as i64),
-                );
-            let rel_mult_bp =
-                reliability_upkeep_mult_bp_with_bundle(data, luts, m.hull_reliability_bp, 0);
-            let projected_sla = data_base_sla.mul_bp(rel_mult_bp);
-            Some(m.last_month_sla_due.max(data_base_sla).max(projected_sla))
-        })
-        .fold(Milli::ZERO, |acc, v| acc + v)
+    let tables = SlaUpkeepTables::new(data, luts);
+    let has_ship_layouts = !w.assets.ship_block_layouts.is_empty();
+    let titan_bp_ids = collect_titan_blueprint_ids(w);
+
+    let mut total = Milli::ZERO;
+    for (sid, m) in &w.assets.ship_maintenance {
+        let Some(ship) = w.assets.ships.get(sid) else {
+            continue;
+        };
+        if ship.hp_milli <= 0 {
+            continue;
+        }
+        let OwnerId::Polity(ref pid) = ship.owner else {
+            continue;
+        };
+        if pid != &p.id {
+            continue;
+        }
+        let is_titan = (has_ship_layouts
+            && w.assets
+                .ship_block_layouts
+                .get(sid)
+                .is_some_and(|l| l.chassis == super::ship_blocks::BlockChassisTier::Titan))
+            || (!titan_bp_ids.is_empty() && titan_bp_ids.contains(ship.blueprint_id.as_str()));
+        total += tables.ship_sla(ship, m, is_titan);
+    }
+    total
+}
+
+pub(super) fn compute_all_polity_sla_upkeeps(w: &WorldV2) -> BTreeMap<PolityId, Milli> {
+    let mut totals: BTreeMap<PolityId, Milli> = BTreeMap::new();
+    if w.assets.ship_maintenance.is_empty() {
+        return totals;
+    }
+    let data = w.data();
+    let luts = w.luts();
+    let tables = SlaUpkeepTables::new(data, luts);
+    let has_ship_layouts = !w.assets.ship_block_layouts.is_empty();
+    let titan_bp_ids = collect_titan_blueprint_ids(w);
+
+    for (sid, m) in &w.assets.ship_maintenance {
+        let Some(ship) = w.assets.ships.get(sid) else {
+            continue;
+        };
+        if ship.hp_milli <= 0 {
+            continue;
+        }
+        let OwnerId::Polity(ref pid) = ship.owner else {
+            continue;
+        };
+        let is_titan = (has_ship_layouts
+            && w.assets
+                .ship_block_layouts
+                .get(sid)
+                .is_some_and(|l| l.chassis == super::ship_blocks::BlockChassisTier::Titan))
+            || (!titan_bp_ids.is_empty() && titan_bp_ids.contains(ship.blueprint_id.as_str()));
+        let ship_sla = tables.ship_sla(ship, m, is_titan);
+        *totals.entry(pid.clone()).or_insert(Milli::ZERO) += ship_sla;
+    }
+    totals
 }
 
 fn fleet_ships_json(w: &WorldV2, p: &PolityState) -> Vec<serde_json::Value> {
@@ -228,53 +393,67 @@ fn fleet_ships_json(w: &WorldV2, p: &PolityState) -> Vec<serde_json::Value> {
 /// Zero-Lua daily-safe fleet upkeep projection consuming shared `/contracts_daily/public_finance/*`
 /// and `/banking_daily/pf_*` rules (`DailyLuaCalls == 0` inside `ai::react_daily`, identical to
 /// `finance_and_contracts.lua::evaluate_polity_upkeep_and_payroll`).
-fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
+fn monthly_upkeep_with_sla(w: &WorldV2, p: &PolityState, sla_upkeep: Milli) -> Milli {
     use super::vic3_economy::mul_milli;
-    let sla_upkeep = compute_sla_upkeep(w, p);
-    let e_div = pf_rule_i64(
+    let e_div = pf_rule_i64_ptrs(
         w,
-        "ship_daily_energy_supply_div",
+        "/contracts_daily/public_finance/ship_daily_energy_supply_div",
         Some("/banking_daily/pf_ship_daily_energy_supply_div"),
+        "/economy/finance_contracts_supply/public_finance/ship_daily_energy_supply_div",
         12,
     )
     .max(1);
-    let e_min = pf_rule_i64(
+    let e_min = pf_rule_i64_ptrs(
         w,
-        "ship_daily_min_energy_milli",
+        "/contracts_daily/public_finance/ship_daily_min_energy_milli",
         Some("/banking_daily/pf_ship_daily_min_energy_milli"),
+        "/economy/finance_contracts_supply/public_finance/ship_daily_min_energy_milli",
         50,
     );
-    let f_per_1k = pf_rule_i64(
+    let f_per_1k = pf_rule_i64_ptrs(
         w,
-        "ship_daily_food_per_1k_crew_milli",
+        "/contracts_daily/public_finance/ship_daily_food_per_1k_crew_milli",
         Some("/banking_daily/pf_ship_daily_food_per_1k_crew_milli"),
+        "/economy/finance_contracts_supply/public_finance/ship_daily_food_per_1k_crew_milli",
         8,
     );
-    let a_add = pf_rule_i64(
+    let a_add = pf_rule_i64_ptrs(
         w,
-        "ship_daily_alloys_round_add",
+        "/contracts_daily/public_finance/ship_daily_alloys_round_add",
         Some("/banking_daily/pf_ship_daily_alloys_round_add"),
+        "/economy/finance_contracts_supply/public_finance/ship_daily_alloys_round_add",
         40_000,
     );
-    let a_div = pf_rule_i64(
+    let a_div = pf_rule_i64_ptrs(
         w,
-        "ship_daily_alloys_div",
+        "/contracts_daily/public_finance/ship_daily_alloys_div",
         Some("/banking_daily/pf_ship_daily_alloys_div"),
+        "/economy/finance_contracts_supply/public_finance/ship_daily_alloys_div",
         80_000,
     )
     .max(1);
-    let month_days = pf_rule_i64(w, "month_days", Some("/banking_daily/pf_month_days"), 30).max(1);
+    let month_days = pf_rule_i64_ptrs(
+        w,
+        "/contracts_daily/public_finance/month_days",
+        Some("/banking_daily/pf_month_days"),
+        "/economy/finance_contracts_supply/public_finance/month_days",
+        30,
+    )
+    .max(1);
 
-    let owner = OwnerId::Polity(p.id.clone());
     let mut food = Milli::ZERO;
     let mut energy = Milli::ZERO;
     let mut alloys = Milli::ZERO;
-    for ship in w
-        .assets
-        .ships
-        .values()
-        .filter(|s| s.owner == owner && s.fleet_id.is_some())
-    {
+    for ship in w.assets.ships.values() {
+        if ship.fleet_id.is_none() {
+            continue;
+        }
+        let OwnerId::Polity(ref pid) = ship.owner else {
+            continue;
+        };
+        if pid != &p.id {
+            continue;
+        }
         let sup = ship.specs.supply_per_day_milli;
         let crew = i64::from(ship.specs.crew_nominal);
         let rel = i64::from(ship.specs.reliability_bp.min(10_000));
@@ -288,7 +467,7 @@ fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
     Milli(daily.raw().saturating_mul(month_days)) + sla_upkeep
 }
 
-pub(super) fn recurring_expense(w: &WorldV2, p: &PolityState) -> Milli {
+pub(super) fn recurring_expense_with_sla(w: &WorldV2, p: &PolityState, sla_upkeep: Milli) -> Milli {
     let admin = w
         .governance
         .planets
@@ -311,17 +490,26 @@ pub(super) fn recurring_expense(w: &WorldV2, p: &PolityState) -> Milli {
                 .fold(Milli::ZERO, |a, v| a + v.paid)
         });
     admin
-        + monthly_upkeep(w, p)
+        + monthly_upkeep_with_sla(w, p, sla_upkeep)
         + p.fiscal.rd_monthly_subsidy
         + mobilization::report(w, &p.id).debt_service
         + security_paid
 }
 
-pub(super) fn monthly_savings(w: &WorldV2, p: &PolityState) -> Milli {
-    (p.last_monthly_tax_revenue - recurring_expense(w, p)).max(Milli::ZERO)
+pub(super) fn recurring_expense(w: &WorldV2, p: &PolityState) -> Milli {
+    recurring_expense_with_sla(w, p, compute_sla_upkeep(w, p))
 }
 
-pub(super) fn reserve(w: &WorldV2, p: &PolityState) -> Milli {
+pub(super) fn monthly_savings_with_sla(w: &WorldV2, p: &PolityState, sla_upkeep: Milli) -> Milli {
+    (p.last_monthly_tax_revenue - recurring_expense_with_sla(w, p, sla_upkeep)).max(Milli::ZERO)
+}
+
+#[allow(dead_code)]
+pub(super) fn monthly_savings(w: &WorldV2, p: &PolityState) -> Milli {
+    monthly_savings_with_sla(w, p, compute_sla_upkeep(w, p))
+}
+
+pub(super) fn reserve_with_sla(w: &WorldV2, p: &PolityState, sla_upkeep: Milli) -> Milli {
     let b = mobilization::report(w, &p.id);
     let payable = if b
         .next_due_month
@@ -331,16 +519,21 @@ pub(super) fn reserve(w: &WorldV2, p: &PolityState) -> Milli {
     } else {
         b.overdue
     };
-    payable + monthly_upkeep(w, p)
+    payable + monthly_upkeep_with_sla(w, p, sla_upkeep)
+}
+
+pub(super) fn reserve(w: &WorldV2, p: &PolityState) -> Milli {
+    reserve_with_sla(w, p, compute_sla_upkeep(w, p))
 }
 
 // Spread replenishment of the treasury over a quarter. A low household
 // liquidity margin reduces the levy, even during a military emergency.
-pub(super) fn payroll_plan(
+pub(super) fn payroll_plan_with_sla(
     w: &WorldV2,
     p: &PolityState,
     floor: Milli,
     next_order: Milli,
+    sla_upkeep: Milli,
 ) -> Option<SeatCommand> {
     let b = mobilization::report(w, &p.id);
     let gross = w
@@ -354,7 +547,6 @@ pub(super) fn payroll_plan(
     if gross <= 0 {
         return None;
     }
-    let sla_upkeep = compute_sla_upkeep(w, p);
     let ships = fleet_ships_json(w, p);
     let cash = w.ledger.balance(&AccountId::Polity(p.id.clone()));
     let lua_out = crate::v2::policy_host::eval_world_lua_policy(
@@ -386,4 +578,14 @@ pub(super) fn payroll_plan(
         tax_bp,
         monthly_offer: b.monthly_offer,
     })
+}
+
+#[allow(dead_code)]
+pub(super) fn payroll_plan(
+    w: &WorldV2,
+    p: &PolityState,
+    floor: Milli,
+    next_order: Milli,
+) -> Option<SeatCommand> {
+    payroll_plan_with_sla(w, p, floor, next_order, compute_sla_upkeep(w, p))
 }

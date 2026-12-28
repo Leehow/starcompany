@@ -20,7 +20,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -3914,71 +3913,98 @@ fn approve_and_fund_prototype(
 
 // ============================= Daily Prototype Build, Sea-Trial Reveal & Modernization Refit Tick =============================
 
+#[derive(Clone, Copy)]
+struct PitchDailyCfg {
+    progress_release_pct: u32,
+    min_daily_refit_rate: u32,
+    fallback_daily_refit_rate: u32,
+    undock_fleet_retreat_bp: u32,
+    hull_rel_min_bp: u32,
+    hull_rel_max_bp: u32,
+    lead_wiring_mass_pct: i64,
+}
+
+impl PitchDailyCfg {
+    fn from_bundle(
+        d: &sc_v2_data::types::CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let hull_rel_min_bp = pitch_rule_i64(
+            d,
+            luts,
+            "/pitch_daily/hull_rel_min_bp",
+            "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_min_bp",
+            6_500,
+        )
+        .max(0) as u32;
+        Self {
+            progress_release_pct: pitch_rule_i64(
+                d,
+                luts,
+                "/pitch_daily/proto_progress_release_pct",
+                "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/proto_progress_release_pct",
+                50,
+            )
+            .max(1) as u32,
+            min_daily_refit_rate: pitch_rule_i64(
+                d,
+                luts,
+                "/pitch_daily/min_daily_refit_rate",
+                "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_daily_refit_rate",
+                16,
+            )
+            .max(1) as u32,
+            fallback_daily_refit_rate: pitch_rule_i64(
+                d,
+                luts,
+                "/pitch_daily/fallback_daily_refit_rate",
+                "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/fallback_daily_refit_rate",
+                20,
+            )
+            .max(1) as u32,
+            undock_fleet_retreat_bp: pitch_rule_i64(
+                d,
+                luts,
+                "/pitch_daily/undock_fleet_retreat_bp",
+                "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/undock_fleet_retreat_bp",
+                3_500,
+            )
+            .clamp(0, 10_000) as u32,
+            hull_rel_min_bp,
+            hull_rel_max_bp: pitch_rule_i64(
+                d,
+                luts,
+                "/pitch_daily/hull_rel_max_bp",
+                "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_max_bp",
+                9_920,
+            )
+            .max(hull_rel_min_bp as i64) as u32,
+            lead_wiring_mass_pct: pitch_rule_i64(
+                d,
+                luts,
+                "/pitch_daily/lead_ship_test_wiring_mass_pct",
+                "/shipbuilding/shipbuilding_formulas/bare_hull_outfitting/lead_ship_test_wiring_mass_pct",
+                104,
+            )
+            .max(1),
+        }
+    }
+
+    #[inline]
+    fn from_world(w: &WorldV2) -> Self {
+        use crate::v2::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<PitchDailyCfg>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        *LAST.with(|cached| DerivedRules::load(cached, w, Self::from_bundle))
+    }
+}
+
 /// Advance prototype milestone escrow releases, intercept completed prototype builds for
 /// deterministic Sea-Trial Calibration (`【海试揭晓】`), and advance fleet modernization refits.
 /// Runs immediately BEFORE `corp_industry::step_corp_industry_day` inside `step_day_v2`.
 pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
-    let rules_data = world.data_arc();
-    let rules_luts = world.runtime_luts.clone();
-    let mut notes = Vec::new();
-    let progress_release_pct = pitch_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/pitch_daily/proto_progress_release_pct",
-        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/proto_progress_release_pct",
-        50,
-    )
-    .max(1) as u32;
-    let min_daily_refit_rate = pitch_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/pitch_daily/min_daily_refit_rate",
-        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_daily_refit_rate",
-        16,
-    )
-    .max(1) as u32;
-    let fallback_daily_refit_rate = pitch_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/pitch_daily/fallback_daily_refit_rate",
-        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/fallback_daily_refit_rate",
-        20,
-    )
-    .max(1) as u32;
-    let undock_fleet_retreat_bp = pitch_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/pitch_daily/undock_fleet_retreat_bp",
-        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/undock_fleet_retreat_bp",
-        3_500,
-    )
-    .clamp(0, 10_000) as u32;
-    let hull_rel_min_bp = pitch_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/pitch_daily/hull_rel_min_bp",
-        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_min_bp",
-        6_500,
-    )
-    .max(0) as u32;
-    let hull_rel_max_bp = pitch_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/pitch_daily/hull_rel_max_bp",
-        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_max_bp",
-        9_920,
-    )
-    .max(hull_rel_min_bp as i64) as u32;
-    let lead_wiring_mass_pct = pitch_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/pitch_daily/lead_ship_test_wiring_mass_pct",
-        "/shipbuilding/shipbuilding_formulas/bare_hull_outfitting/lead_ship_test_wiring_mass_pct",
-        104,
-    )
-    .max(1);
-
-    // 1. Check active PrototypeApproved builds for Progress release & 100% Sea-Trial launch!
     let active_pitch_ids: Vec<String> = world
         .contracts
         .pitch_book
@@ -3988,65 +4014,150 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             matches!(p.stage, PitchStage::PrototypeApproved { .. }).then(|| pid.clone())
         })
         .collect();
+    let has_refits = !world.contracts.pitch_book.refit_jobs.is_empty();
+    let has_bare_hull_outfits = !world
+        .contracts
+        .pitch_book
+        .bare_hull_outfitting_jobs
+        .is_empty();
+    if active_pitch_ids.is_empty() && !has_refits && !has_bare_hull_outfits {
+        return Ok(Vec::new());
+    }
 
+    let rules_data = world.data_arc();
+    let rules_luts = world.runtime_luts.clone();
+    let cfg = PitchDailyCfg::from_world(world);
+    let progress_release_pct = cfg.progress_release_pct;
+    let min_daily_refit_rate = cfg.min_daily_refit_rate;
+    let fallback_daily_refit_rate = cfg.fallback_daily_refit_rate;
+    let undock_fleet_retreat_bp = cfg.undock_fleet_retreat_bp;
+    let hull_rel_min_bp = cfg.hull_rel_min_bp;
+    let hull_rel_max_bp = cfg.hull_rel_max_bp;
+    let lead_wiring_mass_pct = cfg.lead_wiring_mass_pct;
+    let mut notes = Vec::new();
+
+    // 1. Check active PrototypeApproved builds for Progress release & 100% Sea-Trial launch!
+    // Read proposal and shipyard job strictly by reference on normal build days (ZERO `ShipyardJobV2::clone`
+    // or `ShipPitchProposal::clone`), cloning `job` ONLY on the exact day completion triggers sea-trial launch.
     for pid in active_pitch_ids {
-        let Some(proposal) = world.contracts.pitch_book.proposals.get(&pid).cloned() else {
-            continue;
-        };
-        let PitchStage::PrototypeApproved {
-            ref contract_id,
-            ref prototype_job_id,
-        } = proposal.stage
-        else {
-            continue;
-        };
-
-        let job_snapshot = world.corps.get(&proposal.corp_id).and_then(|corp| {
-            let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, corp);
-            let job = corp
-                .shipyard_jobs
-                .iter()
-                .find(|j| &j.id == prototype_job_id)?;
-            let scale = job
-                .yard_scale
-                .unwrap_or_else(|| proposal.hull_class.yard_scale());
-            let daily_rate = crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(&rules_data, rules_luts.as_deref(), corp, scale, wf);
-            let has_pending_mat = !job.materials_due.is_empty();
-            let has_pending_ws = corp
-                .workshop_tasks
-                .iter()
-                .any(|t| &t.ship_job_id == prototype_job_id);
-            Some((
-                job.clone(),
-                daily_rate,
-                has_pending_mat,
-                has_pending_ws,
-            ))
-        });
-
-        let Some((job, daily_rate, has_pending_mat, has_pending_ws)) = job_snapshot else {
-            continue;
-        };
-
-        let pct = ((job.completed_labor as u128 * 100) / (job.total_labor.max(1) as u128)) as u32;
-        if pct >= progress_release_pct && !proposal.progress_tranche_released {
-            release_prototype_progress_escrow(world, &pid, contract_id, &proposal.corp_id)?;
-            notes.push(format!(
-                "原型舰「{}」船台合拢过半，托管账户释放中期进度款 (35%)",
-                proposal.blueprint_name
-            ));
+        enum PitchDayAction {
+            None,
+            ProgressOnly {
+                contract_id: String,
+                corp_id: String,
+                blueprint_name: String,
+            },
+            Complete {
+                need_progress_release: bool,
+                contract_id: String,
+                corp_id: String,
+                blueprint_name: String,
+                job: ShipyardJobV2,
+            },
         }
 
-        // Intercept completion on the exact day final assembly labor finishes!
-        if !has_pending_mat
-            && !has_pending_ws
-            && job.completed_labor.saturating_add(daily_rate) >= job.total_labor
-        {
-            if !world.contracts.pitch_book.proposals[&pid].progress_tranche_released {
-                release_prototype_progress_escrow(world, &pid, contract_id, &proposal.corp_id)?;
+        let action = {
+            let Some(proposal) = world.contracts.pitch_book.proposals.get(&pid) else {
+                continue;
+            };
+            let PitchStage::PrototypeApproved {
+                ref contract_id,
+                ref prototype_job_id,
+            } = proposal.stage
+            else {
+                continue;
+            };
+            let Some(corp) = world.corps.get(&proposal.corp_id) else {
+                continue;
+            };
+            let Some(job) = corp
+                .shipyard_jobs
+                .iter()
+                .find(|j| &j.id == prototype_job_id)
+            else {
+                continue;
+            };
+
+            let pct =
+                ((job.completed_labor as u128 * 100) / (job.total_labor.max(1) as u128)) as u32;
+            let need_progress_release =
+                pct >= progress_release_pct && !proposal.progress_tranche_released;
+
+            let can_finish_today = if job.materials_due.is_empty()
+                && !corp
+                    .workshop_tasks
+                    .iter()
+                    .any(|t| &t.ship_job_id == prototype_job_id)
+            {
+                let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, corp);
+                let scale = job
+                    .yard_scale
+                    .unwrap_or_else(|| proposal.hull_class.yard_scale());
+                let daily_rate =
+                    crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(
+                        &rules_data,
+                        rules_luts.as_deref(),
+                        corp,
+                        scale,
+                        wf,
+                    );
+                job.completed_labor.saturating_add(daily_rate) >= job.total_labor
+            } else {
+                false
+            };
+
+            if can_finish_today {
+                PitchDayAction::Complete {
+                    need_progress_release,
+                    contract_id: contract_id.clone(),
+                    corp_id: proposal.corp_id.clone(),
+                    blueprint_name: proposal.blueprint_name.clone(),
+                    job: job.clone(),
+                }
+            } else if need_progress_release {
+                PitchDayAction::ProgressOnly {
+                    contract_id: contract_id.clone(),
+                    corp_id: proposal.corp_id.clone(),
+                    blueprint_name: proposal.blueprint_name.clone(),
+                }
+            } else {
+                PitchDayAction::None
             }
-            let sea_note = complete_prototype_build_and_run_sea_trial(world, &pid, &job)?;
-            notes.push(sea_note);
+        };
+
+        match action {
+            PitchDayAction::None => {}
+            PitchDayAction::ProgressOnly {
+                contract_id,
+                corp_id,
+                blueprint_name,
+            } => {
+                release_prototype_progress_escrow(world, &pid, &contract_id, &corp_id)?;
+                notes.push(format!(
+                    "原型舰「{}」船台合拢过半，托管账户释放中期进度款 (35%)",
+                    blueprint_name
+                ));
+            }
+            PitchDayAction::Complete {
+                need_progress_release,
+                contract_id,
+                corp_id,
+                blueprint_name,
+                job,
+            } => {
+                if need_progress_release {
+                    release_prototype_progress_escrow(world, &pid, &contract_id, &corp_id)?;
+                    notes.push(format!(
+                        "原型舰「{}」船台合拢过半，托管账户释放中期进度款 (35%)",
+                        blueprint_name
+                    ));
+                }
+                if !world.contracts.pitch_book.proposals[&pid].progress_tranche_released {
+                    release_prototype_progress_escrow(world, &pid, &contract_id, &corp_id)?;
+                }
+                let sea_note = complete_prototype_build_and_run_sea_trial(world, &pid, &job)?;
+                notes.push(sea_note);
+            }
         }
     }
 
@@ -4056,35 +4167,68 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     let refit_ids: Vec<String> = world.contracts.pitch_book.refit_jobs.keys().cloned().collect();
     let mut completed_refits: Vec<ModernizationRefitJob> = Vec::new();
     for rid in refit_ids {
-        let Some(rjob) = world.contracts.pitch_book.refit_jobs.get(&rid).cloned() else {
-            continue;
-        };
-        if rjob.recall_transit_days_remaining > 0 {
-            let next_days = rjob.recall_transit_days_remaining.saturating_sub(1);
-            if let Some(rm) = world.contracts.pitch_book.refit_jobs.get_mut(&rid) {
-                rm.recall_transit_days_remaining = next_days;
+        enum RefitStep {
+            RecallTransit {
+                next_days: u32,
+                arrived_ship_and_sys: Option<(String, String)>,
+            },
+            DrydockWork {
+                daily_rate: u32,
+            },
+        }
+        let step = {
+            let Some(rjob) = world.contracts.pitch_book.refit_jobs.get(&rid) else {
+                continue;
+            };
+            if rjob.recall_transit_days_remaining > 0 {
+                let next_days = rjob.recall_transit_days_remaining.saturating_sub(1);
+                let arrived_ship_and_sys = (next_days == 0 && !rjob.shipyard_system_id.is_empty())
+                    .then(|| (rjob.ship_id.clone(), rjob.shipyard_system_id.clone()));
+                RefitStep::RecallTransit {
+                    next_days,
+                    arrived_ship_and_sys,
+                }
+            } else {
+                let daily_rate = world
+                    .corps
+                    .get(&rjob.corp_id)
+                    .map(|c| {
+                        let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
+                        crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(
+                            &rules_data,
+                            rules_luts.as_deref(),
+                            c,
+                            rjob.yard_scale,
+                            wf,
+                        )
+                        .max(min_daily_refit_rate)
+                    })
+                    .unwrap_or(fallback_daily_refit_rate);
+                RefitStep::DrydockWork { daily_rate }
             }
-            if next_days == 0 && !rjob.shipyard_system_id.is_empty() {
-                if let Some(sh) = world.assets.ships.get_mut(&rjob.ship_id) {
-                    sh.location = LocationId::System(rjob.shipyard_system_id.clone());
+        };
+
+        match step {
+            RefitStep::RecallTransit {
+                next_days,
+                arrived_ship_and_sys,
+            } => {
+                if let Some(rm) = world.contracts.pitch_book.refit_jobs.get_mut(&rid) {
+                    rm.recall_transit_days_remaining = next_days;
+                }
+                if let Some((ship_id, shipyard_sys)) = arrived_ship_and_sys {
+                    if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
+                        sh.location = LocationId::System(shipyard_sys);
+                    }
                 }
             }
-            continue;
-        }
-        let daily_rate = world
-            .corps
-            .get(&rjob.corp_id)
-            .map(|c| {
-                let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
-                crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(&rules_data, rules_luts.as_deref(), c, rjob.yard_scale, wf)
-                    .max(min_daily_refit_rate)
-            })
-            .unwrap_or(fallback_daily_refit_rate);
-
-        if let Some(rm) = world.contracts.pitch_book.refit_jobs.get_mut(&rid) {
-            rm.completed_labor = (rm.completed_labor + daily_rate).min(rm.total_labor);
-            if rm.completed_labor >= rm.total_labor {
-                completed_refits.push(rm.clone());
+            RefitStep::DrydockWork { daily_rate } => {
+                if let Some(rm) = world.contracts.pitch_book.refit_jobs.get_mut(&rid) {
+                    rm.completed_labor = (rm.completed_labor + daily_rate).min(rm.total_labor);
+                    if rm.completed_labor >= rm.total_labor {
+                        completed_refits.push(rm.clone());
+                    }
+                }
             }
         }
     }
@@ -9187,11 +9331,11 @@ pub fn plan_corp_pitch_monthly_commands(
     let unique_specs_vec: Vec<(SpecsCapKey, FrozenShipSpecs)> =
         unique_specs_map.into_iter().collect();
     let score_lookup: BTreeMap<SpecsCapKey, i128> = if unique_specs_vec.len() >= 2 {
-        unique_specs_vec
-            .par_iter()
-            .with_max_len(1)
-            .map(|(k, sp)| (*k, ship_capability_score_with_data(&data_arc, sp)))
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&unique_specs_vec, |(k, sp)| {
+            (*k, ship_capability_score_with_data(&data_arc, sp))
+        })
+        .into_iter()
+        .collect()
     } else {
         unique_specs_vec
             .into_iter()
@@ -9250,19 +9394,17 @@ pub fn plan_corp_pitch_monthly_commands(
 
     let sustain_keys_vec: Vec<(usize, YardScale, bool)> = needed_sustain_keys.into_iter().collect();
     let sustain_lookup: BTreeMap<(usize, YardScale, bool), bool> = if sustain_keys_vec.len() >= 2 {
-        sustain_keys_vec
-            .par_iter()
-            .with_max_len(1)
-            .map(|&(pol_idx, sc, is_t)| {
-                let s = evaluate_emergent_naval_sustainability(
-                    world,
-                    target_polities[pol_idx],
-                    sc,
-                    is_t,
-                );
-                ((pol_idx, sc, is_t), s.can_sustain_additional_hull)
-            })
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&sustain_keys_vec, |&(pol_idx, sc, is_t)| {
+            let s = evaluate_emergent_naval_sustainability(
+                world,
+                target_polities[pol_idx],
+                sc,
+                is_t,
+            );
+            ((pol_idx, sc, is_t), s.can_sustain_additional_hull)
+        })
+        .into_iter()
+        .collect()
     } else {
         sustain_keys_vec
             .into_iter()
@@ -9343,7 +9485,7 @@ pub fn plan_corp_pitch_monthly_commands(
     };
 
     let cand_outs: Vec<Option<(usize, usize, PitchKind, i64, Milli)>> = if cand_pairs.len() >= 2 {
-        cand_pairs.par_iter().with_max_len(1).map(eval_cand).collect()
+        crate::v2::daily_pool::daily_par_map(&cand_pairs, eval_cand)
     } else {
         cand_pairs.iter().map(eval_cand).collect()
     };
@@ -9567,11 +9709,9 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
 
     let pre_evals: Vec<Option<PreEvaluatedModernization>> = if eligible_pitches.len() >= 2 {
         let world_ref: &WorldV2 = &*world;
-        eligible_pitches
-            .par_iter()
-            .with_max_len(1)
-            .map(|(prop, cert_bp)| pre_evaluate_modernization_for_pitch(world_ref, prop, cert_bp).ok())
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&eligible_pitches, |(prop, cert_bp)| {
+            pre_evaluate_modernization_for_pitch(world_ref, prop, cert_bp).ok()
+        })
     } else {
         (0..eligible_pitches.len()).map(|_| None).collect()
     };

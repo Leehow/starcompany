@@ -1,6 +1,7 @@
 //! Finished hulls stay in the yard until a funded buyer takes title.
 use super::{contracts, corporate_market::system_hop_distance, military, types::*};
 use crate::{hooks::CoreError, milli::Milli};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 fn fmt_milli_2dp(m: Milli) -> String {
     let raw = m.raw();
@@ -277,17 +278,327 @@ fn settle_title(w: &mut WorldV2, id: &str, cid: &str, owner: OwnerId, system: &s
     corp.total_deliveries += 1;
 }
 
+/// Per-`clear()` cache eliminating repeated galaxy BFS (`system_hop_distance`),
+/// repeated `O(ships)` scans (`has`, `guards`), and repeated JSON lookups.
+struct BuyerClearCache {
+    hop_dv_cost: i64,
+    guild_mining: (String, AccountId, String),
+    guild_energy: (String, AccountId, String),
+    guild_alloy: (String, AccountId, String),
+    joint_escort_min_earning_months: u32,
+    joint_escort_min_spec_months: u32,
+    joint_escort_cost_reserve_mult: i64,
+    joint_escort_min_firms: usize,
+    op_planet_ids: Vec<PlanetId>,
+    /// Active (`hp_milli > 0`, `LocationId::System`) NpcEco ships for Mining/Corvette:
+    /// `hull -> system_id -> company keys`.
+    npc_eco_ships: BTreeMap<HullClass, BTreeMap<SystemId, BTreeSet<String>>>,
+    /// Active (`hp_milli > 0`, `LocationId::System`) Market Corvette counts:
+    /// `system_id -> polity_id -> count`.
+    market_corvette_counts: BTreeMap<SystemId, BTreeMap<PolityId, i64>>,
+    /// Lazily populated hostile fleet systems per polity (matching `system_hop_distance`).
+    hostile_by_polity: BTreeMap<PolityId, BTreeSet<SystemId>>,
+    /// Lazily populated forward shortest-hop BFS distance map per `(home_polity, from_sys)`.
+    /// `None` means `from_sys` itself is not passable for `home_polity`.
+    hop_maps: BTreeMap<PolityId, BTreeMap<SystemId, Option<BTreeMap<SystemId, u32>>>>,
+}
+
+impl BuyerClearCache {
+    fn new(w: &WorldV2) -> Self {
+        let hop_dv_cost = w
+            .try_luts()
+            .and_then(|l| l.rule_at("/contracts_daily/hop_delta_v_cost_milli"))
+            .and_then(serde_json::Value::as_i64)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| {
+                w.data().i64_at(
+                    "/combat/naval_and_regional/movement_and_logistics/hop_delta_v_cost_milli",
+                    military::HOP_DELTA_V_COST_MILLI,
+                )
+            });
+        let data = w.data();
+        let make_guild = |key_ptr: &str, key_fb: &str, label_ptr: &str, label_fb: &str| {
+            let key = data.str_at(key_ptr, key_fb).to_string();
+            let acc = AccountId::NpcEco(key.clone());
+            let label = data.str_at(label_ptr, label_fb).to_string();
+            (key, acc, label)
+        };
+        let guild_mining = make_guild(
+            "/economy/finance_contracts_supply/buyers/capital_guilds/mining/account_key",
+            "npc_mining_guild",
+            "/economy/finance_contracts_supply/buyers/capital_guilds/mining/label_zh",
+            "采矿行会",
+        );
+        let guild_energy = make_guild(
+            "/economy/finance_contracts_supply/buyers/capital_guilds/energy_grid/account_key",
+            "npc_energy_grid",
+            "/economy/finance_contracts_supply/buyers/capital_guilds/energy_grid/label_zh",
+            "能源集团",
+        );
+        let guild_alloy = make_guild(
+            "/economy/finance_contracts_supply/buyers/capital_guilds/heavy_alloy/account_key",
+            "npc_shipyard_iron",
+            "/economy/finance_contracts_supply/buyers/capital_guilds/heavy_alloy/label_zh",
+            "钢铁船厂",
+        );
+        let joint_escort_min_earning_months = data.u32_at(
+            "/economy/finance_contracts_supply/buyers/joint_escort_min_earning_months",
+            2,
+        );
+        let joint_escort_min_spec_months = data.u32_at(
+            "/economy/finance_contracts_supply/buyers/joint_escort_min_spec_months",
+            2,
+        );
+        let joint_escort_cost_reserve_mult = data
+            .i64_at(
+                "/economy/finance_contracts_supply/buyers/joint_escort_cost_reserve_mult",
+                2,
+            )
+            .max(1);
+        let joint_escort_min_firms = data.u32_at(
+            "/economy/finance_contracts_supply/buyers/joint_escort_min_firms",
+            2,
+        ) as usize;
+
+        let op_planet_ids: Vec<PlanetId> = w
+            .galaxy
+            .planets
+            .values()
+            .filter(|p| {
+                p.stage == ColonizationStage::Operational
+                    && p.population > 0
+                    && p.owner_polity.is_some()
+            })
+            .map(|p| p.id.clone())
+            .collect();
+
+        let mut npc_eco_ships: BTreeMap<HullClass, BTreeMap<SystemId, BTreeSet<String>>> =
+            BTreeMap::new();
+        let mut market_corvette_counts: BTreeMap<SystemId, BTreeMap<PolityId, i64>> =
+            BTreeMap::new();
+        for s in w.assets.ships.values() {
+            if s.hp_milli <= 0 {
+                continue;
+            }
+            let LocationId::System(ref sys) = s.location else {
+                continue;
+            };
+            match &s.owner {
+                OwnerId::NpcEco(key) => {
+                    if matches!(s.specs.hull_class, HullClass::Mining | HullClass::Corvette) {
+                        npc_eco_ships
+                            .entry(s.specs.hull_class)
+                            .or_default()
+                            .entry(sys.clone())
+                            .or_default()
+                            .insert(key.clone());
+                    }
+                }
+                OwnerId::Market(pol) => {
+                    if s.specs.hull_class == HullClass::Corvette {
+                        *market_corvette_counts
+                            .entry(sys.clone())
+                            .or_default()
+                            .entry(pol.clone())
+                            .or_default() += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            hop_dv_cost,
+            guild_mining,
+            guild_energy,
+            guild_alloy,
+            joint_escort_min_earning_months,
+            joint_escort_min_spec_months,
+            joint_escort_cost_reserve_mult,
+            joint_escort_min_firms,
+            op_planet_ids,
+            npc_eco_ships,
+            market_corvette_counts,
+            hostile_by_polity: BTreeMap::new(),
+            hop_maps: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    fn npc_eco_has_ship(&self, hull: HullClass, sys: &str, key: &str) -> bool {
+        self.npc_eco_ships
+            .get(&hull)
+            .and_then(|by_sys| by_sys.get(sys))
+            .is_some_and(|keys| keys.contains(key))
+    }
+
+    #[inline]
+    fn market_corvette_count(&self, pol: &str, sys: &str) -> i64 {
+        self.market_corvette_counts
+            .get(sys)
+            .and_then(|by_pol| by_pol.get(pol))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_ship_delivery(&mut self, owner: &OwnerId, sys: &str, hull: HullClass) {
+        match owner {
+            OwnerId::NpcEco(key) => {
+                if matches!(hull, HullClass::Mining | HullClass::Corvette) {
+                    self.npc_eco_ships
+                        .entry(hull)
+                        .or_default()
+                        .entry(sys.to_string())
+                        .or_default()
+                        .insert(key.clone());
+                }
+            }
+            OwnerId::Market(pol) => {
+                if hull == HullClass::Corvette {
+                    *self
+                        .market_corvette_counts
+                        .entry(sys.to_string())
+                        .or_default()
+                        .entry(pol.clone())
+                        .or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Bit-exact cached counterpart of `corporate_market::system_hop_distance(w, home, from, dest)`.
+    fn hop_distance(&mut self, w: &WorldV2, home: &str, from: &str, dest: &str) -> Option<u32> {
+        if from == dest {
+            return Some(0);
+        }
+        let need_build = self
+            .hop_maps
+            .get(home)
+            .and_then(|m| m.get(from))
+            .is_none();
+        if need_build {
+            if !self.hostile_by_polity.contains_key(home) {
+                let has_any_war_or_revolt = w.polities.get(home).is_some_and(|p| {
+                    p.diplomacy
+                        .values()
+                        .any(|d| matches!(d, DiplomaticState::War { .. }))
+                }) || w
+                    .governance
+                    .houses
+                    .values()
+                    .any(|h| h.polity_id == home && h.stance == HouseStance::Revolting);
+                let enemies = if has_any_war_or_revolt {
+                    military::hostile_fleet_systems_for(w, home)
+                } else {
+                    BTreeSet::new()
+                };
+                self.hostile_by_polity.insert(home.to_string(), enemies);
+            }
+            let map = {
+                let enemies = &self.hostile_by_polity[home];
+                let passable = |id: &str| {
+                    w.galaxy.systems.get(id).is_some_and(|s| {
+                        s.blockaded_days == 0
+                            && s.occupied_by.is_none()
+                            && !enemies.contains(id)
+                            && s.owner_polity.as_deref().is_none_or(|owner| {
+                                owner == home
+                                    || (!military::polities_at_war(w, home, owner)
+                                        && w.polities.get(home).is_some_and(|p| {
+                                            matches!(
+                                                p.diplomacy.get(owner),
+                                                Some(DiplomaticState::TradePact)
+                                            )
+                                        }))
+                            })
+                    })
+                };
+                if !passable(from) {
+                    None
+                } else {
+                    let mut dist: BTreeMap<SystemId, u32> = BTreeMap::new();
+                    let mut q: VecDeque<(&str, u32)> = VecDeque::new();
+                    dist.insert(from.to_string(), 0);
+                    q.push_back((from, 0));
+                    while let Some((cur, d)) = q.pop_front() {
+                        let Some(sn) = w.galaxy.systems.get(cur) else {
+                            continue;
+                        };
+                        for nb in &sn.neighbors {
+                            if dist.contains_key(nb.as_str()) {
+                                continue;
+                            }
+                            if passable(nb) {
+                                dist.insert(nb.clone(), d + 1);
+                                q.push_back((nb.as_str(), d + 1));
+                            }
+                        }
+                    }
+                    Some(dist)
+                }
+            };
+            self.hop_maps
+                .entry(home.to_string())
+                .or_default()
+                .insert(from.to_string(), map);
+        }
+        self.hop_maps
+            .get(home)
+            .and_then(|m| m.get(from))
+            .and_then(|opt| opt.as_ref())
+            .and_then(|dist| dist.get(dest).copied())
+    }
+
+    fn reachable(
+        &mut self,
+        w: &WorldV2,
+        cid: &str,
+        ship: &ShipInstance,
+        buyer: &str,
+        dest: &str,
+    ) -> bool {
+        let home = &w.corps[cid].host_polity_id;
+        let LocationId::System(from) = &ship.location else {
+            return false;
+        };
+        if w.polities.get(buyer).is_none_or(|p| p.defeated) || w.polities[home].defeated {
+            return false;
+        }
+        if home != buyer
+            && ((military::is_warship(ship.specs.hull_class) && !w.charter.arms_export)
+                || !matches!(
+                    w.polities[home].diplomacy.get(buyer),
+                    Some(DiplomaticState::TradePact)
+                )
+                || !matches!(
+                    w.polities[buyer].diplomacy.get(home),
+                    Some(DiplomaticState::TradePact)
+                ))
+        {
+            return false;
+        }
+        if [from.as_str(), dest].into_iter().any(|sys| {
+            w.galaxy
+                .systems
+                .get(sys)
+                .is_none_or(|s| s.blockaded_days > 0 || s.occupied_by.is_some())
+        }) {
+            return false;
+        }
+        let hop_dv_cost = self.hop_dv_cost;
+        self.hop_distance(w, home, from, dest)
+            .is_some_and(|h| ship.remaining_dv_milli >= i64::from(h) * hop_dv_cost)
+    }
+}
+
 /// A firm needs a working vessel per operating site, not another hull each
 /// time a seller retries. Idle ships continue to satisfy the local need.
-fn has(w: &WorldV2, owner: &OwnerId, system: &str, hull: HullClass) -> bool {
-    w.assets.ships.values().any(|s| {
-        &s.owner == owner
-            && s.hp_milli > 0
-            && s.specs.hull_class == hull
-            && matches!(&s.location,LocationId::System(sys) if sys==system)
-    })
-}
-fn client(w: &WorldV2, id: &str) -> Option<(AccountId, OwnerId, String, String)> {
+fn client_cached(
+    w: &WorldV2,
+    id: &str,
+    cache: &mut BuyerClearCache,
+) -> Option<(AccountId, OwnerId, String, String)> {
     let (cid, ship) = listed(w, id)?;
     let home = &w.corps[cid].host_polity_id;
     let price = w.ledger.offers[id];
@@ -296,21 +607,19 @@ fn client(w: &WorldV2, id: &str) -> Option<(AccountId, OwnerId, String, String)>
     if !matches!(hull, HullClass::Mining | HullClass::Corvette) {
         return None;
     }
-    for pl in w
-        .galaxy
-        .planets
-        .values()
-        .filter(|p| p.stage == ColonizationStage::Operational && p.population > 0)
-    {
+    for idx in 0..cache.op_planet_ids.len() {
+        let pl = &w.galaxy.planets[&cache.op_planet_ids[idx]];
         let Some(pol) = pl.owner_polity.as_ref() else {
             continue;
         };
         let sys = &pl.system_id;
-        if !reachable(w, cid, ship, pol, sys)
-            || (hull == HullClass::Corvette && has(w, &OwnerId::Market(pol.clone()), sys, hull))
+        if !cache.reachable(w, cid, ship, pol, sys)
+            || (hull == HullClass::Corvette && cache.market_corvette_count(pol, sys) > 0)
         {
             continue;
         }
+        let ship_duty = duty(w, cid, pol, price, hull);
+        let is_home_capital = pol == home && sys == &w.polities[home].capital_system_id;
         for firm in pl.dev.firms.values() {
             if firm.suspended || firm.last_actual_output <= Milli::ZERO || firm.labor_employed <= 0
             {
@@ -322,55 +631,37 @@ fn client(w: &WorldV2, id: &str) -> Option<(AccountId, OwnerId, String, String)>
             if hull == HullClass::Corvette && firm.last_sales_volume <= Milli::ZERO {
                 continue;
             }
-            let mut candidates = vec![(
-                AccountId::DomesticFirm(firm.id.clone()),
-                firm.id.clone(),
-                firm.name.clone(),
-            )];
-            if pol == home && sys == &w.polities[home].capital_system_id {
-                let data = w.data();
-                let guild = match firm.sector {
-                    FirmSector::Mining => Some((
-                        data.str_at(
-                            "/economy/finance_contracts_supply/buyers/capital_guilds/mining/account_key",
-                            "npc_mining_guild",
-                        ),
-                        data.str_at(
-                            "/economy/finance_contracts_supply/buyers/capital_guilds/mining/label_zh",
-                            "采矿行会",
-                        ),
-                    )),
-                    FirmSector::EnergyGrid => Some((
-                        data.str_at(
-                            "/economy/finance_contracts_supply/buyers/capital_guilds/energy_grid/account_key",
-                            "npc_energy_grid",
-                        ),
-                        data.str_at(
-                            "/economy/finance_contracts_supply/buyers/capital_guilds/energy_grid/label_zh",
-                            "能源集团",
-                        ),
-                    )),
-                    FirmSector::HeavyAlloy => Some((
-                        data.str_at(
-                            "/economy/finance_contracts_supply/buyers/capital_guilds/heavy_alloy/account_key",
-                            "npc_shipyard_iron",
-                        ),
-                        data.str_at(
-                            "/economy/finance_contracts_supply/buyers/capital_guilds/heavy_alloy/label_zh",
-                            "钢铁船厂",
-                        ),
-                    )),
-                    _ => None,
-                };
-                if let Some((key, label)) = guild {
-                    candidates.push((AccountId::NpcEco(key.into()), key.into(), label.into()));
+            let reserve = firm.last_wage_cost + firm.last_input_cost + firm.last_tax_paid;
+            let needed = price + ship_duty + reserve;
+            if !cache.npc_eco_has_ship(hull, sys, &firm.id) {
+                let account = AccountId::DomesticFirm(firm.id.clone());
+                if w.ledger.balance(&account) >= needed {
+                    return Some((
+                        account,
+                        OwnerId::NpcEco(firm.id.clone()),
+                        sys.clone(),
+                        firm.name.clone(),
+                    ));
                 }
             }
-            for (account, key, label) in candidates {
-                let owner = OwnerId::NpcEco(key);
-                let reserve = firm.last_wage_cost + firm.last_input_cost + firm.last_tax_paid;
-                if w.ledger.balance(&account) >= price + duty(w,cid,pol,price,hull) + reserve && !has(w, &owner, sys, hull) {
-                    return Some((account, owner, sys.clone(), label));
+            if is_home_capital {
+                let guild = match firm.sector {
+                    FirmSector::Mining => Some(&cache.guild_mining),
+                    FirmSector::EnergyGrid => Some(&cache.guild_energy),
+                    FirmSector::HeavyAlloy => Some(&cache.guild_alloy),
+                    _ => None,
+                };
+                if let Some((key, account, label)) = guild {
+                    if !cache.npc_eco_has_ship(hull, sys, key)
+                        && w.ledger.balance(account) >= needed
+                    {
+                        return Some((
+                            account.clone(),
+                            OwnerId::NpcEco(key.clone()),
+                            sys.clone(),
+                            label.clone(),
+                        ));
+                    }
                 }
             }
         }
@@ -380,7 +671,16 @@ fn client(w: &WorldV2, id: &str) -> Option<(AccountId, OwnerId, String, String)>
 
 /// Commercial convoys can share an escort. Count busy cargo space only
 /// after consecutive months of paid traffic, net of existing guards.
+#[allow(dead_code)]
 fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
+    joint_escort_with_cache(w, id, None)
+}
+
+fn joint_escort_with_cache(
+    w: &mut WorldV2,
+    id: &str,
+    mut cache: Option<&mut BuyerClearCache>,
+) -> Result<bool, CoreError> {
     let Some((cid, ship)) = listed(w, id) else {
         return Ok(false);
     };
@@ -388,16 +688,37 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     let pol = &yard.host_polity_id;
     let sys = &w.polities[pol].capital_system_id;
     let price = w.ledger.offers[id];
-    let data = w.data();
-    let min_earning_months =
-        data.u32_at("/economy/finance_contracts_supply/buyers/joint_escort_min_earning_months", 2);
-    let min_spec_months =
-        data.u32_at("/economy/finance_contracts_supply/buyers/joint_escort_min_spec_months", 2);
-    let cost_reserve_mult =
-        data.i64_at("/economy/finance_contracts_supply/buyers/joint_escort_cost_reserve_mult", 2)
-            .max(1);
-    let min_firms =
-        data.u32_at("/economy/finance_contracts_supply/buyers/joint_escort_min_firms", 2) as usize;
+    let (min_earning_months, min_spec_months, cost_reserve_mult, min_firms) = match cache.as_deref()
+    {
+        Some(c) => (
+            c.joint_escort_min_earning_months,
+            c.joint_escort_min_spec_months,
+            c.joint_escort_cost_reserve_mult,
+            c.joint_escort_min_firms,
+        ),
+        None => {
+            let data = w.data();
+            (
+                data.u32_at(
+                    "/economy/finance_contracts_supply/buyers/joint_escort_min_earning_months",
+                    2,
+                ),
+                data.u32_at(
+                    "/economy/finance_contracts_supply/buyers/joint_escort_min_spec_months",
+                    2,
+                ),
+                data.i64_at(
+                    "/economy/finance_contracts_supply/buyers/joint_escort_cost_reserve_mult",
+                    2,
+                )
+                .max(1),
+                data.u32_at(
+                    "/economy/finance_contracts_supply/buyers/joint_escort_min_firms",
+                    2,
+                ) as usize,
+            )
+        }
+    };
     if ship.specs.hull_class != HullClass::Corvette
         || price <= Milli::ZERO
         || !w
@@ -405,8 +726,14 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
             .mobilization
             .get(pol)
             .is_some_and(|b| b.carrier.earning_months >= min_earning_months)
-        || !reachable(w, cid, ship, pol, sys)
     {
+        return Ok(false);
+    }
+    let is_reachable = match cache.as_deref_mut() {
+        Some(c) => c.reachable(w, cid, ship, pol, sys),
+        None => reachable(w, cid, ship, pol, sys),
+    };
+    if !is_reachable {
         return Ok(false);
     }
     let busy = super::mobilization::capacity(w, pol) - super::mobilization::free(w, pol);
@@ -419,17 +746,20 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     else {
         return Ok(false);
     };
-    let guards = w
-        .assets
-        .ships
-        .values()
-        .filter(|s| {
-            s.hp_milli > 0
-                && s.specs.hull_class == HullClass::Corvette
-                && matches!(&s.location, LocationId::System(at) if at == sys)
-                && matches!(&s.owner, OwnerId::Market(p) if p == pol)
-        })
-        .count() as i64;
+    let guards = match cache.as_deref() {
+        Some(c) => c.market_corvette_count(pol, sys),
+        None => w
+            .assets
+            .ships
+            .values()
+            .filter(|s| {
+                s.hp_milli > 0
+                    && s.specs.hull_class == HullClass::Corvette
+                    && matches!(&s.location, LocationId::System(at) if at == sys)
+                    && matches!(&s.owner, OwnerId::Market(p) if p == pol)
+            })
+            .count() as i64,
+    };
     if busy.raw() <= guards.saturating_mul(cap) {
         return Ok(false);
     }
@@ -450,7 +780,8 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
             }
             let account = AccountId::DomesticFirm(f.id.clone());
             let costs = f.last_input_cost + f.last_wage_cost + f.last_tax_paid;
-            let surplus = w.ledger.balance(&account) - Milli(costs.raw().saturating_mul(cost_reserve_mult));
+            let surplus =
+                w.ledger.balance(&account) - Milli(costs.raw().saturating_mul(cost_reserve_mult));
             if surplus > Milli::ZERO {
                 total += i128::from(surplus.raw());
                 shares.push((account, total));
@@ -490,20 +821,29 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     {
         f.cash = w.ledger.balance(&AccountId::DomesticFirm(f.id.clone()));
     }
+    if let Some(c) = cache.as_deref_mut() {
+        c.record_ship_delivery(&owner, &sys, HullClass::Corvette);
+    }
     settle_title(w, id, &cid, owner, &sys, price);
     Ok(true)
 }
 
 pub(super) fn clear(w: &mut WorldV2, notes: &mut Vec<String>) -> Result<(), CoreError> {
+    if w.ledger.offers.is_empty() {
+        return Ok(());
+    }
     let ids: Vec<_> = w.ledger.offers.keys().cloned().collect();
+    let mut cache = BuyerClearCache::new(w);
     for id in ids {
         if listed(w, &id).is_none() {
             w.ledger.offers.remove(&id);
             continue;
         }
-        if let Some((account, owner, sys, name)) = client(w, &id) {
+        if let Some((account, owner, sys, name)) = client_cached(w, &id, &mut cache) {
             let price = w.ledger.offers[&id];
-            deliver(w, &id, account.clone(), owner, &sys, price)?;
+            let hull = w.assets.ships[&id].specs.hull_class;
+            deliver(w, &id, account.clone(), owner.clone(), &sys, price)?;
+            cache.record_ship_delivery(&owner, &sys, hull);
             if let AccountId::DomesticFirm(fid) = account {
                 let cash = w.ledger.balance(&AccountId::DomesticFirm(fid.clone()));
                 if let Some(f) = w
@@ -522,7 +862,7 @@ pub(super) fn clear(w: &mut WorldV2, notes: &mut Vec<String>) -> Result<(), Core
                 w.assets.ships[&id].name,
                 fmt_milli_2dp(price)
             ));
-        } else if joint_escort(w, &id)? {
+        } else if joint_escort_with_cache(w, &id, Some(&mut cache))? {
             notes.push(format!(
                 "商团联合购入护航舰「{}」",
                 w.assets.ships[&id].name

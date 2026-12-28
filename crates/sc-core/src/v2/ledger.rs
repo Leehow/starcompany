@@ -8,7 +8,7 @@
 //! - I3 (Non-negative internal balances & location-aware assets): all non-External balances >= 0.
 //! - I4 (Zero balance before account closure): `close_account()` fails unless balance == 0.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,23 @@ pub struct ExternalFlowReport {
     pub zero_sum_residual: i64,
 }
 
+/// Transient non-serialized index of active / waiting-job `MaterialPurchaseOrder` IDs on `Ledger`.
+/// Automatically rebuilds whenever `ids.is_none()` (first tick / after deserialization) or
+/// `synced_len != material_orders.len()` (if external code mutated `material_orders` directly).
+#[derive(Debug, Clone, Default)]
+pub struct ActivePoIndexCache {
+    pub ids: Option<BTreeSet<String>>,
+    pub synced_len: usize,
+}
+
+impl PartialEq for ActivePoIndexCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ActivePoIndexCache {}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
     /// Older saves held purchase funds in escrow until construction milestones.
@@ -48,6 +65,8 @@ pub struct Ledger {
     pub yard_batches: BTreeMap<String,(u64,Milli)>,
     #[serde(default)]
     pub material_orders: BTreeMap<String, crate::v2::types::MaterialPurchaseOrder>,
+    #[serde(skip)]
+    pub active_po_cache: ActivePoIndexCache,
     #[serde(default)]
     pub material_gaps: BTreeMap<String, crate::v2::types::MaterialGapNotice>,
     #[serde(default)]
@@ -107,6 +126,30 @@ pub(super) fn fmt_amount(value: Milli, digits: u32) -> String {
 impl Ledger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Insert a `MaterialPurchaseOrder` while keeping the transient `active_po_cache` synchronized.
+    pub fn insert_material_order(
+        &mut self,
+        id: String,
+        po: crate::v2::types::MaterialPurchaseOrder,
+    ) -> Option<crate::v2::types::MaterialPurchaseOrder> {
+        let prev = self.material_orders.insert(id.clone(), po);
+        if let Some(ref mut set) = self.active_po_cache.ids {
+            let expected_prev_len = self
+                .material_orders
+                .len()
+                .saturating_sub(usize::from(prev.is_none()));
+            if self.active_po_cache.synced_len == expected_prev_len {
+                set.insert(id);
+                self.active_po_cache.synced_len = self.material_orders.len();
+            } else {
+                // Cache was already out of sync from an external direct mutation; force full rebuild.
+                self.active_po_cache.ids = None;
+                self.active_po_cache.synced_len = 0;
+            }
+        }
+        prev
     }
 
     pub(super) fn seal(&mut self) {
@@ -211,6 +254,93 @@ impl Ledger {
             reason: reason.into(),
             external_kind,
         });
+        Ok(())
+    }
+
+    /// Bulk-commit a pre-validated internal (non-External) balance overlay and posting log,
+    /// 100% bit-exact equivalent to replaying `self.transfer(from, to, amt, reason, None)` for
+    /// every entry in `postings`, without repeating `BTreeMap` lookups or allocating `String`
+    /// reasons for postings dropped past the 200-entry `recent_postings` ring buffer.
+    pub(in crate::v2) fn apply_prevalidated_overlay_and_postings(
+        &mut self,
+        bal_overlay: BTreeMap<AccountId, Milli>,
+        postings: Vec<(AccountId, AccountId, Milli, &'static str)>,
+    ) -> Result<(), CoreError> {
+        const RECENT_POSTINGS_CAP: usize = 200;
+
+        for (acc, bal) in &bal_overlay {
+            if matches!(acc, AccountId::External) {
+                return Err(CoreError::InvalidAction(
+                    "预校验内部批量过账不得涉及 External 账户".into(),
+                ));
+            }
+            if bal.raw() < 0 {
+                return Err(CoreError::InvalidAction(format!(
+                    "预校验内部批量过账余额不能为负: {:?} -> {}",
+                    acc,
+                    fmt_amount(*bal, 2)
+                )));
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let mut old_sum: i128 = 0;
+            let mut new_sum: i128 = 0;
+            for (acc, bal) in &bal_overlay {
+                old_sum += self.balance(acc).raw() as i128;
+                new_sum += bal.raw() as i128;
+            }
+            debug_assert_eq!(
+                old_sum, new_sum,
+                "apply_prevalidated_overlay_and_postings must preserve total balance across touched accounts"
+            );
+            for (from, to, amt, _) in &postings {
+                debug_assert!(
+                    amt.raw() > 0
+                        && from != to
+                        && !matches!(from, AccountId::External)
+                        && !matches!(to, AccountId::External),
+                    "prevalidated postings must be positive internal transfers between distinct accounts"
+                );
+            }
+        }
+
+        for (acc, bal) in bal_overlay {
+            self.balances.insert(acc, bal);
+        }
+
+        let n = postings.len();
+        if n == 0 {
+            return Ok(());
+        }
+        self.tx_count = self.tx_count.saturating_add(n as u64);
+
+        if n >= RECENT_POSTINGS_CAP {
+            self.recent_postings.clear();
+            for (from, to, amount, reason) in postings.into_iter().skip(n - RECENT_POSTINGS_CAP) {
+                self.recent_postings.push_back(Posting {
+                    from,
+                    to,
+                    amount,
+                    reason: String::from(reason),
+                    external_kind: None,
+                });
+            }
+        } else {
+            while self.recent_postings.len() + n > RECENT_POSTINGS_CAP {
+                self.recent_postings.pop_front();
+            }
+            for (from, to, amount, reason) in postings {
+                self.recent_postings.push_back(Posting {
+                    from,
+                    to,
+                    amount,
+                    reason: String::from(reason),
+                    external_kind: None,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -763,5 +893,73 @@ mod tests {
         }
         ledger.close_account(&accounts[5]).unwrap();
         ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn apply_prevalidated_overlay_and_postings_matches_sequential_transfer() {
+        let buyer = AccountId::Polity("empire_0".into());
+        let seller = AccountId::DomesticFirm("firm_0".into());
+        let hauler = AccountId::NpcEco("carrier:empire_0".into());
+
+        for (initial_posts, batch_posts) in [(0usize, 50usize), (180, 50), (150, 200), (195, 600)] {
+            let mut seq = Ledger::new();
+            seq.transfer(
+                AccountId::External,
+                buyer.clone(),
+                Milli::from_int(1_000_000),
+                "genesis",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+            for _ in 0..initial_posts {
+                seq.transfer(buyer.clone(), seller.clone(), Milli(10), "seed", None)
+                    .unwrap();
+            }
+            let mut bulk = seq.clone();
+
+            let mut overlay: BTreeMap<AccountId, Milli> = BTreeMap::new();
+            let mut postings: Vec<(AccountId, AccountId, Milli, &'static str)> =
+                Vec::with_capacity(batch_posts);
+            for i in 0..batch_posts {
+                let to = if i % 3 == 0 {
+                    hauler.clone()
+                } else {
+                    seller.clone()
+                };
+                let amt = Milli(100 + (i as i64 % 17));
+                let reason = if i % 3 == 0 {
+                    "dom_freight_fast"
+                } else {
+                    "dom_fill_local"
+                };
+                let f_cur = overlay
+                    .get(&buyer)
+                    .copied()
+                    .unwrap_or_else(|| bulk.balance(&buyer));
+                let t_cur = overlay
+                    .get(&to)
+                    .copied()
+                    .unwrap_or_else(|| bulk.balance(&to));
+                overlay.insert(buyer.clone(), Milli(f_cur.raw() - amt.raw()));
+                overlay.insert(to.clone(), Milli(t_cur.raw() + amt.raw()));
+                postings.push((buyer.clone(), to.clone(), amt, reason));
+                seq.transfer(buyer.clone(), to, amt, reason, None).unwrap();
+            }
+
+            bulk.apply_prevalidated_overlay_and_postings(overlay, postings)
+                .unwrap();
+
+            assert_eq!(bulk.balances, seq.balances);
+            assert_eq!(bulk.tx_count, seq.tx_count);
+            assert_eq!(bulk.recent_postings.len(), seq.recent_postings.len());
+            for (bp, sp) in bulk.recent_postings.iter().zip(seq.recent_postings.iter()) {
+                assert_eq!(bp.from, sp.from);
+                assert_eq!(bp.to, sp.to);
+                assert_eq!(bp.amount, sp.amount);
+                assert_eq!(bp.reason, sp.reason);
+                assert_eq!(bp.external_kind.is_some(), sp.external_kind.is_some());
+            }
+            bulk.verify_invariants().unwrap();
+        }
     }
 }

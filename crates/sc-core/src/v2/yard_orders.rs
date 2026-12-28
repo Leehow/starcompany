@@ -9,79 +9,100 @@ const DOMESTIC: JitProcurementChannel = JitProcurementChannel::DomesticOnly;
 
 #[inline]
 pub(super) fn material_order_is_active(po: &MaterialPurchaseOrder) -> bool {
-    po.receivable_balance > Milli::ZERO
-        || (!po.cancellation_processed && po.pending_qty > Milli::ZERO)
-        || po.in_transit_batches.iter().any(|b| {
-            matches!(
-                b.status,
-                TransitBatchStatus::InTransit | TransitBatchStatus::DelayedBlockade
-            )
-        })
+    locked_supply::material_order_is_active(po)
 }
 
-fn compute_protected_cash(w: &WorldV2, c: &CorpState, opex_months_ptr: &str, data_ptr: &str, default_months: i64) -> Milli {
-    let opex_months = w
-        .try_luts()
-        .map(|l| l.rule_i64(opex_months_ptr, w.data().i64_at(data_ptr, default_months)))
-        .unwrap_or_else(|| w.data().i64_at(data_ptr, default_months))
-        .max(0);
-    let inc_wages = w
-        .try_luts()
-        .map(|l| {
-            l.rule_i64(
-                "/industry_daily/include_wages_payable",
-                w.data().i64_at("/shipbuilding/workshops_and_yards/cash_reserves/include_wages_payable", 1),
-            )
-        })
-        .unwrap_or_else(|| {
-            w.data().i64_at("/shipbuilding/workshops_and_yards/cash_reserves/include_wages_payable", 1)
-        })
-        > 0;
-    let inc_sci = w
-        .try_luts()
-        .map(|l| {
-            l.rule_i64(
-                "/industry_daily/include_science_budgets",
-                w.data().i64_at("/shipbuilding/workshops_and_yards/cash_reserves/include_science_budgets", 1),
-            )
-        })
-        .unwrap_or_else(|| {
-            w.data().i64_at("/shipbuilding/workshops_and_yards/cash_reserves/include_science_budgets", 1)
-        })
-        > 0;
+#[derive(Clone, Copy)]
+struct YardCashReserveCfg {
+    free_opex_months: i64,
+    committed_opex_months: i64,
+    include_wages_payable: bool,
+    include_science_budgets: bool,
+}
 
+impl YardCashReserveCfg {
+    fn from_bundle(
+        d: &sc_v2_data::types::CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let get = |lut_ptr: &str, data_ptr: &str, fb: i64| -> i64 {
+            if let Some(v) = luts
+                .and_then(|l| l.rule_at(lut_ptr))
+                .and_then(serde_json::Value::as_i64)
+            {
+                return v;
+            }
+            d.i64_at(data_ptr, fb)
+        };
+        Self {
+            free_opex_months: get(
+                "/industry_daily/free_cash_fixed_opex_months",
+                "/shipbuilding/workshops_and_yards/cash_reserves/free_cash_fixed_opex_months",
+                2,
+            )
+            .max(0),
+            committed_opex_months: get(
+                "/industry_daily/committed_cash_fixed_opex_months",
+                "/shipbuilding/workshops_and_yards/cash_reserves/committed_cash_fixed_opex_months",
+                1,
+            )
+            .max(0),
+            include_wages_payable: get(
+                "/industry_daily/include_wages_payable",
+                "/shipbuilding/workshops_and_yards/cash_reserves/include_wages_payable",
+                1,
+            ) > 0,
+            include_science_budgets: get(
+                "/industry_daily/include_science_budgets",
+                "/shipbuilding/workshops_and_yards/cash_reserves/include_science_budgets",
+                1,
+            ) > 0,
+        }
+    }
+
+    #[inline]
+    fn from_world(w: &WorldV2) -> Self {
+        use crate::v2::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<YardCashReserveCfg>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        *LAST.with(|cached| DerivedRules::load(cached, w, Self::from_bundle))
+    }
+}
+
+#[inline]
+fn yard_scale_idx(sc: YardScale) -> usize {
+    match sc {
+        YardScale::Small => 0,
+        YardScale::Medium => 1,
+        YardScale::Capital => 2,
+    }
+}
+
+fn compute_protected_cash_with_cfg(w: &WorldV2, c: &CorpState, opex_months: i64, cfg: YardCashReserveCfg) -> Milli {
     let fixed = crate::v2::vic3_economy::fixed_operating_costs_with_data(w.data(), c, false).2;
     let mut protected = Milli(fixed.raw().saturating_mul(opex_months));
-    if inc_wages {
+    if cfg.include_wages_payable {
         protected += c.wages_payable;
     }
-    if inc_sci {
+    if cfg.include_science_budgets {
         protected += c.science.basic_monthly_budget + c.science.materials_monthly_budget;
     }
     (w.ledger.balance(&AccountId::Corp(c.id.clone())) - protected).max(Milli::ZERO)
 }
 
 fn free_cash(w: &WorldV2, c: &CorpState) -> Milli {
-    compute_protected_cash(
-        w,
-        c,
-        "/industry_daily/free_cash_fixed_opex_months",
-        "/shipbuilding/workshops_and_yards/cash_reserves/free_cash_fixed_opex_months",
-        2,
-    )
+    let cfg = YardCashReserveCfg::from_world(w);
+    compute_protected_cash_with_cfg(w, c, cfg.free_opex_months, cfg)
 }
 
 /// Working cash available for already-prepaid military contracts: keeps configured months of
 /// active fixed operating costs + science budgets (which settle before payroll on Day 30)
 /// + any accrued wages payable so payroll is never endangered, without double-counting opex.
 fn committed_cash(w: &WorldV2, c: &CorpState) -> Milli {
-    compute_protected_cash(
-        w,
-        c,
-        "/industry_daily/committed_cash_fixed_opex_months",
-        "/shipbuilding/workshops_and_yards/cash_reserves/committed_cash_fixed_opex_months",
-        1,
-    )
+    let cfg = YardCashReserveCfg::from_world(w);
+    compute_protected_cash_with_cfg(w, c, cfg.committed_opex_months, cfg)
 }
 
 fn replacement_cash_budget(w: &WorldV2, c: &CorpState, job: &ShipyardJobV2) -> Milli {
@@ -107,29 +128,42 @@ struct Order {
 fn backlog(
     w: &WorldV2,
     c: &CorpState,
-    free_berths_filter: Option<&BTreeMap<YardScale, u32>>,
+    free_berths_filter: Option<&[u32; 3]>,
+    active_corp_procurements: Option<&[String]>,
 ) -> Vec<Order> {
     if c.receivership_active {
         return vec![];
     }
-    let mut contracts: Vec<_> = w
-        .contracts
-        .procurements
-        .values()
-        .filter(|p| {
-            p.seller_is_player_corp
-                && p.seller_id == c.id
-                && p.status == ProcurementStatus::Active
-                && p.deadline_day >= w.clock.day
-        })
-        .collect();
+    let mut contracts: Vec<&ProcurementContract> = match active_corp_procurements {
+        Some(ids) => ids
+            .iter()
+            .filter_map(|id| w.contracts.procurements.get(id))
+            .filter(|p| {
+                p.seller_is_player_corp
+                    && p.seller_id == c.id
+                    && p.status == ProcurementStatus::Active
+                    && p.deadline_day >= w.clock.day
+            })
+            .collect(),
+        None => w
+            .contracts
+            .procurements
+            .values()
+            .filter(|p| {
+                p.seller_is_player_corp
+                    && p.seller_id == c.id
+                    && p.status == ProcurementStatus::Active
+                    && p.deadline_day >= w.clock.day
+            })
+            .collect(),
+    };
     contracts.sort_by_key(|p| p.deadline_day);
     contracts
         .into_iter()
         .filter_map(|p| {
             let scale = p.hull_class.yard_scale();
-            if let Some(fb_map) = free_berths_filter {
-                if fb_map.get(&scale).copied().unwrap_or(0) == 0 {
+            if let Some(fb_arr) = free_berths_filter {
+                if fb_arr[yard_scale_idx(scale)] == 0 {
                     return None;
                 }
             }
@@ -178,6 +212,26 @@ pub(in crate::v2) fn contract_demand(
     let mut pool = w
         .ledger
         .balance(&AccountId::DomesticCorpPool(polity.into()));
+    let mut polity_waiting_jobs: BTreeSet<&str> = BTreeSet::new();
+    for c in w.corps.values().filter(|c| c.host_polity_id == polity) {
+        for job in &c.shipyard_jobs {
+            if !job.materials_due.is_empty() {
+                polity_waiting_jobs.insert(job.id.as_str());
+            }
+        }
+    }
+    let mut in_transit_by_job_res: BTreeMap<(&str, &str), Milli> = BTreeMap::new();
+    if !polity_waiting_jobs.is_empty() {
+        for po in w.ledger.material_orders.values() {
+            if po.in_transit_qty != Milli::ZERO
+                && polity_waiting_jobs.contains(po.job_id.as_str())
+            {
+                *in_transit_by_job_res
+                    .entry((po.job_id.as_str(), po.resource_id.as_str()))
+                    .or_default() += po.in_transit_qty;
+            }
+        }
+    }
     for c in w.corps.values().filter(|c| c.host_polity_id == polity) {
         let mut cash = committed_cash(w, c);
         // Waiting jobs have already paid for their outstanding physical
@@ -189,7 +243,10 @@ pub(in crate::v2) fn contract_demand(
                 let mut repl_cash = replacement_cash_budget(w, c, job);
                 for (res, &qty) in &job.materials_due {
                     let locked_unused = job.locked_unused_stock.get(res).copied().unwrap_or_default();
-                    let (in_transit, _) = locked_supply::po_coverage(w, &job.id, res);
+                    let in_transit = in_transit_by_job_res
+                        .get(&(job.id.as_str(), res.as_str()))
+                        .copied()
+                        .unwrap_or(Milli::ZERO);
                     let eff_qty = (qty - locked_unused - in_transit).max(Milli::ZERO);
                     if eff_qty <= Milli::ZERO {
                         continue;
@@ -211,7 +268,10 @@ pub(in crate::v2) fn contract_demand(
             let mut funded = w.ledger.balance(&bill);
             for (res, &qty) in &job.materials_due {
                 let locked_unused = job.locked_unused_stock.get(res).copied().unwrap_or_default();
-                let (in_transit, _) = locked_supply::po_coverage(w, &job.id, res);
+                let in_transit = in_transit_by_job_res
+                    .get(&(job.id.as_str(), res.as_str()))
+                    .copied()
+                    .unwrap_or(Milli::ZERO);
                 let eff_qty = (qty - locked_unused - in_transit).max(Milli::ZERO);
                 if eff_qty <= Milli::ZERO {
                     continue;
@@ -231,7 +291,7 @@ pub(in crate::v2) fn contract_demand(
         let mut available = BTreeMap::new();
         let owner = OwnerId::Corp(c.id.clone());
         let hq = LocationId::System(c.hq_system_id.clone());
-        for order in backlog(w, c, None) {
+        for order in backlog(w, c, None, None) {
             cash = (cash - order.quote.components_oem_surcharge).max(Milli::ZERO);
             for line in order.quote.material_lines {
                 let res = line.resource_id;
@@ -268,6 +328,7 @@ pub(in crate::v2) fn stage_prepaid_phase3(
     polity_id: &str,
     mut record: impl FnMut(&str, Milli, &crate::v2::corporate_market::FillSummary),
 ) -> Result<(), CoreError> {
+    let mut supply_cache = locked_supply::DailySupplyCache::build_for_day(w);
     let corp_ids: Vec<String> = w
         .corps
         .values()
@@ -282,17 +343,31 @@ pub(in crate::v2) fn stage_prepaid_phase3(
             .map(|j| j.id.clone())
             .collect();
         for job_id in waiting_jobs {
-            locked_supply::ensure_purchase_orders_for_job(w, cid, &job_id);
+            locked_supply::ensure_purchase_orders_for_job_with_cache(
+                w,
+                cid,
+                &job_id,
+                Some(&mut supply_cache),
+            );
         }
     }
     let mut notes = Vec::new();
-    locked_supply::deliver_priority_queue(w, polity_id, None, true, &mut record, &mut notes)?;
+    locked_supply::deliver_priority_queue_with_cache(
+        w,
+        polity_id,
+        None,
+        true,
+        Some(&mut supply_cache),
+        &mut record,
+        &mut notes,
+    )?;
     for cid in &corp_ids {
-        locked_supply::auto_replace_missing_materials(
+        locked_supply::auto_replace_missing_materials_with_cache(
             w,
             cid,
             replacement_cash_budget,
             true,
+            Some(&mut supply_cache),
             &mut record,
             &mut notes,
         )?;
@@ -302,7 +377,12 @@ pub(in crate::v2) fn stage_prepaid_phase3(
             .map(|j| j.id.clone())
             .collect();
         for job_id in job_ids {
-            locked_supply::maybe_close_job_bill(w, cid, &job_id)?;
+            locked_supply::maybe_close_job_bill_with_cache(
+                w,
+                cid,
+                &job_id,
+                Some(&supply_cache),
+            )?;
         }
     }
     Ok(())
@@ -310,17 +390,45 @@ pub(in crate::v2) fn stage_prepaid_phase3(
 
 #[allow(dead_code)]
 pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Result<(), CoreError> {
-    stage_with_active_pos(w, cid, None, notes)
+    stage_with_active_pos(w, cid, None, None, notes)
 }
 
+#[allow(dead_code)]
 pub(super) fn stage_with_active_pos(
     w: &mut WorldV2,
     cid: &str,
     active_po_corps: Option<&BTreeSet<String>>,
+    active_corp_procurements: Option<&[String]>,
     notes: &mut Vec<String>,
 ) -> Result<(), CoreError> {
-    let host_polity = w.corps[cid].host_polity_id.clone();
+    stage_inner(w, cid, active_po_corps, None, active_corp_procurements, notes)
+}
 
+pub(super) fn stage_with_supply_cache(
+    w: &mut WorldV2,
+    cid: &str,
+    supply_cache: &mut locked_supply::DailySupplyCache,
+    active_corp_procurements: Option<&[String]>,
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    stage_inner(
+        w,
+        cid,
+        None,
+        Some(supply_cache),
+        active_corp_procurements,
+        notes,
+    )
+}
+
+fn stage_inner(
+    w: &mut WorldV2,
+    cid: &str,
+    active_po_corps: Option<&BTreeSet<String>>,
+    mut supply_cache: Option<&mut locked_supply::DailySupplyCache>,
+    active_corp_procurements: Option<&[String]>,
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
     // 1. Ensure every waiting job (including legacy saves) has separated MaterialPurchaseOrders.
     let waiting_jobs: Vec<String> = w.corps[cid]
         .shipyard_jobs
@@ -329,46 +437,68 @@ pub(super) fn stage_with_active_pos(
         .map(|j| j.id.clone())
         .collect();
     let has_active_po_work = !waiting_jobs.is_empty()
-        || match active_po_corps {
-            Some(set) => set.contains(cid),
-            None => w
-                .ledger
-                .material_orders
-                .values()
-                .any(|po| po.corp_id == cid && material_order_is_active(po)),
+        || if let Some(cache) = supply_cache.as_deref() {
+            cache.has_active_pos_for_corp(cid)
+        } else {
+            match active_po_corps {
+                Some(set) => set.contains(cid),
+                None => w
+                    .ledger
+                    .material_orders
+                    .values()
+                    .any(|po| po.corp_id == cid && material_order_is_active(po)),
+            }
         };
 
     if has_active_po_work {
+        let host_polity = w.corps[cid].host_polity_id.clone();
         for job_id in &waiting_jobs {
-            locked_supply::ensure_purchase_orders_for_job(w, cid, job_id);
+            locked_supply::ensure_purchase_orders_for_job_with_cache(
+                w,
+                cid,
+                job_id,
+                supply_cache.as_deref_mut(),
+            );
         }
 
         // 2. Step independent in-transit batches (handles arrivals and temporary blockade delays).
-        locked_supply::step_in_transit_batches(w, Some(cid), notes)?;
+        locked_supply::step_in_transit_batches_with_cache(
+            w,
+            Some(cid),
+            supply_cache.as_deref_mut(),
+            notes,
+        )?;
 
         // 3. Settle any unpaid refund receivables when real prepaid accounts hold surplus cash.
-        locked_supply::settle_receivables(w, cid, notes)?;
+        locked_supply::settle_receivables_with_cache(w, cid, supply_cache.as_deref(), notes)?;
 
         // 4. Overdue-first deterministic priority queue delivery per (supplier, resource).
         let mut noop_record = |_: &str, _: Milli, _: &crate::v2::corporate_market::FillSummary| {};
-        locked_supply::deliver_priority_queue(
+        locked_supply::deliver_priority_queue_with_cache(
             w,
             &host_polity,
             Some(cid),
             false,
+            supply_cache.as_deref_mut(),
             &mut noop_record,
             notes,
         )?;
 
         // 5. Partial cancellation & original-unit-price refund (or receivable) for halted/severed/expired POs.
-        locked_supply::evaluate_po_cancellations(w, cid, notes)?;
+        locked_supply::evaluate_po_cancellations_with_cache(
+            w,
+            cid,
+            supply_cache.as_deref_mut(),
+            notes,
+        )?;
 
         // 6. Idempotent domestic + cross-border auto-replacement strictly for uncovered gaps.
-        locked_supply::auto_replace_missing_materials(
+        locked_supply::auto_replace_missing_materials_with_cache(
             w,
             cid,
             replacement_cash_budget,
             false,
+            supply_cache.as_deref_mut(),
             &mut noop_record,
             notes,
         )?;
@@ -376,7 +506,12 @@ pub(super) fn stage_with_active_pos(
         // 7. Close prepaid bill accounts cleanly once no active original POs or receivables remain,
         // and emit completion notices for newly stocked jobs.
         for job_id in &waiting_jobs {
-            locked_supply::maybe_close_job_bill(w, cid, job_id)?;
+            locked_supply::maybe_close_job_bill_with_cache(
+                w,
+                cid,
+                job_id,
+                supply_cache.as_deref(),
+            )?;
             if w.corps[cid]
                 .shipyard_jobs
                 .iter()
@@ -387,93 +522,137 @@ pub(super) fn stage_with_active_pos(
         }
     }
 
+    if let Some([]) = active_corp_procurements {
+        return Ok(());
+    }
+
     // Deliver any already-completed, compliant ready-stock hulls owned by `cid` directly
     // into queued lots of active Corp procurement contracts before laying fresh keels!
-    let active_contracts: Vec<(String, String, HullClass, Vec<String>)> = w
-        .contracts
-        .procurements
-        .values()
-        .filter(|p| {
-            p.seller_is_player_corp
-                && p.seller_id == cid
-                && p.status == ProcurementStatus::Active
-        })
-        .map(|p| {
-            let queued_lots = p
-                .lots
+    let extract_active_contract = |p: &ProcurementContract| {
+        if !(p.seller_is_player_corp
+            && p.seller_id == cid
+            && p.status == ProcurementStatus::Active)
+        {
+            return None;
+        }
+        let queued_lots: Vec<String> = p
+            .lots
+            .iter()
+            .filter(|l| {
+                l.status == DeliveryLotStatus::Queued
+                    && l.build_job_id.is_none()
+                    && l.delivered_ship_id.is_none()
+                    && l.advance_released
+            })
+            .map(|l| l.lot_id.clone())
+            .collect();
+        if queued_lots.is_empty() {
+            None
+        } else {
+            Some((p.id.clone(), p.buyer_polity.clone(), p.hull_class, queued_lots))
+        }
+    };
+    let active_contracts: Vec<(String, String, HullClass, Vec<String>)> =
+        match active_corp_procurements {
+            Some(ids) => ids
                 .iter()
-                .filter(|l| {
-                    l.status == DeliveryLotStatus::Queued
-                        && l.build_job_id.is_none()
-                        && l.delivered_ship_id.is_none()
-                        && l.advance_released
-                })
-                .map(|l| l.lot_id.clone())
-                .collect();
-            (p.id.clone(), p.buyer_polity.clone(), p.hull_class, queued_lots)
-        })
-        .filter(|(_, _, _, lots): &(_, _, _, Vec<String>)| !lots.is_empty())
-        .collect();
+                .filter_map(|id| w.contracts.procurements.get(id))
+                .filter_map(extract_active_contract)
+                .collect(),
+            None => w
+                .contracts
+                .procurements
+                .values()
+                .filter_map(extract_active_contract)
+                .collect(),
+        };
     if active_contracts.is_empty() {
         return Ok(());
     }
-    for (ctr_id, buyer_polity, hull_class, queued_lots) in &active_contracts {
-        let tender_spec = w.contracts.tenders.get(ctr_id).map(|t| t.spec.clone());
-        for lot_id in queued_lots {
-            let ready_ship_id = if let Some(ref spec) = tender_spec {
-                crate::v2::buyers::corp_ready_stock_for_rfq(w, cid, buyer_polity, spec)
-                    .into_iter()
-                    .next()
-            } else {
-                let cap_sys = w
-                    .polities
-                    .get(buyer_polity)
-                    .map(|p| p.capital_system_id.clone())
-                    .unwrap_or_default();
-                w.ledger
-                    .offers
-                    .keys()
-                    .find(|sid| {
-                        w.assets.ships.get(*sid).is_some_and(|sh| {
-                            sh.owner == OwnerId::Corp(cid.to_string())
-                                && sh.hp_milli > 0
-                                && sh.fleet_id.is_none()
-                                && sh.specs.hull_class == *hull_class
-                                && crate::v2::buyers::reachable(w, cid, sh, buyer_polity, &cap_sys)
-                        })
-                    })
-                    .cloned()
-            };
-            let Some(ship_id) = ready_ship_id else {
-                break;
-            };
-            crate::v2::contracts::complete_lot_delivery(w, ctr_id, lot_id, ship_id.clone())?;
-            w.ledger.offers.remove(&ship_id);
-            let ship_name = w
-                .assets
-                .ships
-                .get(&ship_id)
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| ship_id.clone());
-            if let Some(pol) = w.polities.get_mut(buyer_polity) {
-                if let Some(s) = w.assets.ships.get_mut(&ship_id) {
-                    s.location = LocationId::System(pol.capital_system_id.clone());
-                }
-                if let Some(flt) = pol.fleets.values_mut().find(|f| f.owner_house.is_none()) {
-                    flt.ship_ids.push(ship_id.clone());
-                    if let Some(s) = w.assets.ships.get_mut(&ship_id) {
-                        s.fleet_id = Some(flt.id.clone());
-                    }
+    let mut offer_hulls: BTreeSet<HullClass> = BTreeSet::new();
+    if !w.ledger.offers.is_empty() {
+        let corp_owner = OwnerId::Corp(cid.to_string());
+        for sid in w.ledger.offers.keys() {
+            if let Some(sh) = w.assets.ships.get(sid) {
+                if sh.owner == corp_owner && sh.hp_milli > 0 && sh.fleet_id.is_none() {
+                    offer_hulls.insert(sh.specs.hull_class);
                 }
             }
-            notes.push(format!(
-                "现舰「{ship_name}」直接验收交付军购合同 {ctr_id}（批次 {lot_id}），订单已付清"
-            ));
+        }
+    }
+    if !offer_hulls.is_empty() {
+        for (ctr_id, buyer_polity, hull_class, queued_lots) in &active_contracts {
+            if !offer_hulls.contains(hull_class) {
+                continue;
+            }
+            let tender_spec = w.contracts.tenders.get(ctr_id).map(|t| t.spec.clone());
+            for lot_id in queued_lots {
+                let ready_ship_id = if let Some(ref spec) = tender_spec {
+                    crate::v2::buyers::corp_ready_stock_for_rfq(w, cid, buyer_polity, spec)
+                        .into_iter()
+                        .next()
+                } else {
+                    let cap_sys = w
+                        .polities
+                        .get(buyer_polity)
+                        .map(|p| p.capital_system_id.clone())
+                        .unwrap_or_default();
+                    let corp_owner = OwnerId::Corp(cid.to_string());
+                    w.ledger
+                        .offers
+                        .keys()
+                        .find(|sid| {
+                            w.assets.ships.get(*sid).is_some_and(|sh| {
+                                sh.owner == corp_owner
+                                    && sh.hp_milli > 0
+                                    && sh.fleet_id.is_none()
+                                    && sh.specs.hull_class == *hull_class
+                                    && crate::v2::buyers::reachable(w, cid, sh, buyer_polity, &cap_sys)
+                            })
+                        })
+                        .cloned()
+                };
+                let Some(ship_id) = ready_ship_id else {
+                    break;
+                };
+                crate::v2::contracts::complete_lot_delivery(w, ctr_id, lot_id, ship_id.clone())?;
+                w.ledger.offers.remove(&ship_id);
+                if let Some(cache) = supply_cache.as_deref_mut() {
+                    cache.invalidate_freight_capacity();
+                }
+                let ship_name = w
+                    .assets
+                    .ships
+                    .get(&ship_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| ship_id.clone());
+                if let Some(pol) = w.polities.get_mut(buyer_polity) {
+                    if let Some(s) = w.assets.ships.get_mut(&ship_id) {
+                        s.location = LocationId::System(pol.capital_system_id.clone());
+                    }
+                    if let Some(flt) = pol.fleets.values_mut().find(|f| f.owner_house.is_none()) {
+                        let was_empty = flt.ship_ids.is_empty();
+                        flt.ship_ids.push(ship_id.clone());
+                        if let Some(s) = w.assets.ships.get_mut(&ship_id) {
+                            s.fleet_id = Some(flt.id.clone());
+                        }
+                        if was_empty {
+                            if let Some(cache) = supply_cache.as_deref_mut() {
+                                cache.invalidate_routes();
+                            }
+                        }
+                    }
+                }
+                notes.push(format!(
+                    "现舰「{ship_name}」直接验收交付军购合同 {ctr_id}（批次 {lot_id}），订单已付清"
+                ));
+            }
         }
     }
 
     // Fast pre-check: only run multi-planet JIT quotes for queued contract orders whose YardScale has >=1 free berth!
-    let mut free_berths_by_scale: BTreeMap<YardScale, u32> = BTreeMap::new();
+    let mut free_berths_by_scale = [0u32; 3];
+    let mut any_free_berth = false;
     {
         let c = &w.corps[cid];
         if c.receivership_active {
@@ -486,40 +665,60 @@ pub(super) fn stage_with_active_pos(
                 .iter()
                 .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(sc) == sc)
                 .count() as u32;
-            free_berths_by_scale.insert(sc, berths.saturating_sub(busy));
+            let fb = berths.saturating_sub(busy);
+            if fb > 0 {
+                any_free_berth = true;
+            }
+            free_berths_by_scale[yard_scale_idx(sc)] = fb;
         }
     }
-    let any_open_contract_scale = w.contracts.procurements.values().any(|p| {
+    if !any_free_berth {
+        return Ok(());
+    }
+    let is_open_contract_scale = |p: &ProcurementContract| {
         p.seller_is_player_corp
             && p.seller_id == cid
             && p.status == ProcurementStatus::Active
             && p.deadline_day >= w.clock.day
-            && free_berths_by_scale
-                .get(&p.hull_class.yard_scale())
-                .copied()
-                .unwrap_or(0)
-                > 0
+            && free_berths_by_scale[yard_scale_idx(p.hull_class.yard_scale())] > 0
             && p.lots.iter().any(|l| {
                 l.status == DeliveryLotStatus::Queued
                     && l.build_job_id.is_none()
                     && l.delivered_ship_id.is_none()
                     && l.advance_released
             })
-    });
+    };
+    let any_open_contract_scale = match active_corp_procurements {
+        Some(ids) => ids
+            .iter()
+            .filter_map(|id| w.contracts.procurements.get(id))
+            .any(is_open_contract_scale),
+        None => w
+            .contracts
+            .procurements
+            .values()
+            .any(is_open_contract_scale),
+    };
     if !any_open_contract_scale {
         return Ok(());
     }
 
     let buyer = AccountId::Corp(cid.into());
     let mut any_keel_laid = false;
-    for order in backlog(w, &w.corps[cid], Some(&free_berths_by_scale)) {
+    for order in backlog(
+        w,
+        &w.corps[cid],
+        Some(&free_berths_by_scale),
+        active_corp_procurements,
+    ) {
         let scale = order.quote.yard_scale;
-        if free_berths_by_scale.get(&scale).copied().unwrap_or(0) == 0 {
+        let sc_idx = yard_scale_idx(scale);
+        if free_berths_by_scale[sc_idx] == 0 {
             continue;
         }
         let mut first_quote = (!any_keel_laid).then_some(order.quote);
         for lot in &order.lots {
-            if free_berths_by_scale.get(&scale).copied().unwrap_or(0) == 0 {
+            if free_berths_by_scale[sc_idx] == 0 {
                 break;
             }
             // Reuse `order.quote` only before any keel has been laid in this `stage` pass;
@@ -549,9 +748,7 @@ pub(super) fn stage_with_active_pos(
                 Some(&quote.quote_hash),
             )?;
             any_keel_laid = true;
-            if let Some(fb) = free_berths_by_scale.get_mut(&scale) {
-                *fb = fb.saturating_sub(1);
-            }
+            free_berths_by_scale[sc_idx] = free_berths_by_scale[sc_idx].saturating_sub(1);
             first_quote = None;
             let paid = before - w.ledger.balance(&buyer);
             if paid > Milli::ZERO {

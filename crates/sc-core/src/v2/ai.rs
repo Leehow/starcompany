@@ -10,14 +10,13 @@
 //!   monthly operations, RFQ bid margins, naval `mission_value` & `select_best_procurement`,
 //!   sovereign monthly operations, sea-trial settlement (`evaluate_sea_trial_settlement_choice`),
 //!   and macro strategy modulation to `scripts/v2/ai/sovereign_and_corp_ai.lua`.
-//! - **Deterministic Multi-Core Rust**: Parallelized via `rayon::prelude::*` (`par_iter()` / `rayon::join`)
+//! - **Deterministic Multi-Core Rust**: Parallelized via `crate::v2::daily_pool`
 //!   over read-only `&WorldV2` (each worker thread uses a thread-local `V2LuaRuntime` keyed by
 //!   `bundle_hash`), followed by deterministic sorted merge and `arbitrate_month_ai_buckets`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -26,11 +25,18 @@ use crate::v2::military::{is_warship};
 use crate::v2::types::{
     AccountId, BlueprintV2, ColonizationStage, ControllerKind, CorpState, DeliveryLotStatus,
     DiplomaticState, HouseStance, HullClass, InstalledPartCondition, LocationId, OwnerId,
-    PlanetGovernance, PolityState, ProcurementStatus, RfqSpec, RfqStatus, Seat, SeatCommand,
-    WorldV2,
+    PlanetGovernance, PolityId, PolityState, ProcurementStatus, RfqSpec, RfqStatus, Seat,
+    SeatCommand, WorldV2,
 };
 
 const SOV_CORP_AI_SCRIPT: &str = "ai/sovereign_and_corp_ai.lua";
+
+#[inline]
+fn baked_cfg_i64(obj: Option<&serde_json::Value>, key: &str, fallback: i64) -> i64 {
+    obj.and_then(|m| m.get(key))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(fallback)
+}
 
 /// Precomputed all-pairs shortest-path table over `world.galaxy.systems`.
 struct StaticGalaxyRoutes(Arc<super::ai_sovereign_game::SovereignRouteTable>);
@@ -209,12 +215,18 @@ pub(crate) fn compute_daily_rfq_bid_multipliers_bp(
     at_war: bool,
     low_cash: bool,
 ) -> (u32, u32) {
+    const COMBO_KEYS: [&str; 8] = [
+        "m0_w0_c0", "m0_w0_c1", "m0_w1_c0", "m0_w1_c1", "m1_w0_c0", "m1_w0_c1", "m1_w1_c0",
+        "m1_w1_c1",
+    ];
     let luts = world.luts();
+    let dc_cfg = luts.rule_at("/daily_corp");
     let data = world.data();
     let cfg = &data.prm_and_pricing.rfq_pricing;
 
-    let baseline_weight_markup_bp = luts.rule_i64(
-        "/daily_corp/baseline_weight_markup_bp",
+    let baseline_weight_markup_bp = baked_cfg_i64(
+        dc_cfg,
+        "baseline_weight_markup_bp",
         data.i64_at(
             "/ai/weights/baseline_corp_rfq_markup_bp",
             i64::from(data.ai_weights.corp_rfq_markup_bp),
@@ -233,24 +245,21 @@ pub(crate) fn compute_daily_rfq_bid_multipliers_bp(
         fallback_combo = fallback_combo.saturating_add(cfg.low_cash_discount_bp);
     }
 
-    let combo_ptr = format!(
-        "/daily_corp/rfq_combo_raw_margins_bp/m{}_w{}_c{}",
-        u8::from(is_monopoly_hull),
-        u8::from(at_war),
-        u8::from(low_cash)
-    );
-    let raw_combo_margin = luts.rule_i64(&combo_ptr, fallback_combo);
+    let combo_idx = (usize::from(is_monopoly_hull) << 2)
+        | (usize::from(at_war) << 1)
+        | usize::from(low_cash);
+    let raw_combo_margin = dc_cfg
+        .and_then(|m| m.get("rfq_combo_raw_margins_bp"))
+        .and_then(|m| m.get(COMBO_KEYS[combo_idx]))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(fallback_combo);
     let margin_bp = raw_combo_margin.saturating_add(weight_delta_bp);
 
-    let min_m = luts
-        .rule_i64("/daily_corp/min_margin_bp", cfg.min_margin_bp)
-        .max(0);
-    let max_m = luts
-        .rule_i64("/daily_corp/max_margin_bp", cfg.max_margin_bp)
-        .max(min_m);
+    let min_m = baked_cfg_i64(dc_cfg, "min_margin_bp", cfg.min_margin_bp).max(0);
+    let max_m = baked_cfg_i64(dc_cfg, "max_margin_bp", cfg.max_margin_bp).max(min_m);
     let clamped_margin = margin_bp.clamp(min_m, max_m);
     let desired_mult_bp = (10_000i64.saturating_add(clamped_margin)).clamp(10_000, 50_000) as u32;
-    let baked_no_loss = luts.rule_i64("/daily_corp/min_no_loss_mult_bp", 10_000 + min_m);
+    let baked_no_loss = baked_cfg_i64(dc_cfg, "min_no_loss_mult_bp", 10_000 + min_m);
     let min_no_loss_mult_bp = baked_no_loss.clamp(10_000, i64::from(desired_mult_bp)) as u32;
     (desired_mult_bp, min_no_loss_mult_bp)
 }
@@ -263,10 +272,11 @@ fn select_feasible_rfq_blueprint<'a>(
     daily_baked: bool,
 ) -> Option<(&'a BlueprintV2, Milli)> {
     let luts = world.luts();
-    let per_lot_overhead = luts.rule_i64("/daily_corp/per_lot_overhead_days", 16).max(0) as u64;
-    let min_per_lot = luts.rule_i64("/daily_corp/min_per_lot_days", 24).max(1) as u64;
-    let fallback_lot = luts.rule_i64("/daily_corp/fallback_lot_days", 30).max(1) as u64;
-    let shared_cap = luts.rule_i64("/daily_corp/shared_bp_cap", 4).max(1) as usize;
+    let dc_cfg = luts.rule_at("/daily_corp");
+    let per_lot_overhead = baked_cfg_i64(dc_cfg, "per_lot_overhead_days", 16).max(0) as u64;
+    let min_per_lot = baked_cfg_i64(dc_cfg, "min_per_lot_days", 24).max(1) as u64;
+    let fallback_lot = baked_cfg_i64(dc_cfg, "fallback_lot_days", 30).max(1) as u64;
+    let shared_cap = baked_cfg_i64(dc_cfg, "shared_bp_cap", 4).max(1) as usize;
 
     let scale = tender.spec.hull_class.yard_scale();
     let berths = corp
@@ -448,11 +458,25 @@ fn select_feasible_rfq_blueprint<'a>(
         })
 }
 
+/// Pre-filtered read-only daily shared index built ONCE in `react_daily_plan` so all polities and
+/// corps avoid 14× redundant scans over historical tenders, historical pitches, ships, and battles.
+struct DailyAiSharedContext<'a> {
+    corp_quotable_tenders: Vec<&'a crate::v2::types::RfqTender>,
+    polity_awardable_tenders: BTreeMap<&'a str, Vec<&'a crate::v2::types::RfqTender>>,
+    corp_active_pitches: BTreeMap<&'a str, Vec<&'a crate::v2::ship_pitch::BlueprintPitchProposal>>,
+    polity_active_pitches: BTreeMap<&'a str, Vec<&'a crate::v2::ship_pitch::BlueprintPitchProposal>>,
+    sorted_gov_cands: Vec<&'a crate::v2::types::GovCandidate>,
+    in_battle_sys: BTreeSet<&'a str>,
+    swarm_fleet_systems: BTreeSet<&'a str>,
+    tactical_ships: Option<super::ai_sovereign_game::DailyTacticalShipIndex<'a>>,
+}
+
 /// Evaluate daily tactical commands for a single AI corporation (`DailyLuaCalls == 0`).
-fn react_corp_daily(
-    world: &WorldV2,
+fn react_corp_daily<'a>(
+    world: &'a WorldV2,
     corp: &CorpState,
     weights: &V2AiWeights,
+    shared: Option<&DailyAiSharedContext<'a>>,
 ) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
     let seat = Seat::Corp {
@@ -460,17 +484,19 @@ fn react_corp_daily(
     };
     let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
     let luts = world.luts();
+    let dc_cfg = luts.rule_at("/daily_corp");
 
     // 1. Auto-quote on open 72h RFQs using pre-baked `baked_ai.lua` rules (`DailyLuaCalls == 0`).
     let mut prm_daily_cache: Option<super::ai_corp_game::PrmPlusRegretState> = None;
     let mut saved_bp_for_hull: BTreeSet<HullClass> = BTreeSet::new();
-    let min_rd_reserve = luts.rule_i64(
-        "/daily_corp/min_rd_reserve_milli",
+    let min_rd_reserve = baked_cfg_i64(
+        dc_cfg,
+        "min_rd_reserve_milli",
         world.data().prm_and_pricing.corp_safety_floor.min_rd_reserve_milli,
     );
-    let undercut_bp = luts.rule_i64("/daily_corp/npc_anchor_undercut_bp", 9_800);
+    let undercut_bp = baked_cfg_i64(dc_cfg, "npc_anchor_undercut_bp", 9_800);
 
-    for tender in world.contracts.tenders.values() {
+    let mut handle_tender = |tender: &crate::v2::types::RfqTender| {
         if tender.status != RfqStatus::Open
             || (tender.buyer_polity != corp.host_polity_id
                 && !world.ledger.demos.values().any(|d| {
@@ -480,7 +506,7 @@ fn react_corp_daily(
                 }))
             || world.clock.day > tender.matching_deadline_day
         {
-            continue;
+            return;
         }
         let prm_daily = prm_daily_cache.get_or_insert_with(|| {
             super::ai_corp_game::evaluate_corp_prm_plus_from_world_daily(world, corp).1
@@ -592,6 +618,15 @@ fn react_corp_daily(
                 ));
             }
         }
+    };
+    if let Some(ctx) = shared {
+        for tender in &ctx.corp_quotable_tenders {
+            handle_tender(tender);
+        }
+    } else {
+        for tender in world.contracts.tenders.values() {
+            handle_tender(tender);
+        }
     }
 
     // 2. Accept Survey Agency ship build offer if we have a free Small assembly berth.
@@ -609,7 +644,11 @@ fn react_corp_daily(
             .count() as u32;
         free_by_scale.insert(scale, berths.saturating_sub(busy));
     }
-    let survey_min_cash = Milli(luts.rule_i64("/daily_corp/survey_offer_min_cash_milli", 300_000));
+    let survey_min_cash = Milli(baked_cfg_i64(
+        dc_cfg,
+        "survey_offer_min_cash_milli",
+        300_000,
+    ));
     if let Some(offer) = world
         .survey_agencies
         .get(&corp.host_polity_id)
@@ -652,7 +691,17 @@ fn react_corp_daily(
     }
 
     cmds.extend(super::ship_pitch::plan_corp_pitch_daily_commands(world, corp));
-    cmds.extend(super::ai_corp_game::react_corp_game_daily(world, corp));
+    let corp_pitches = shared.map(|ctx| {
+        ctx.corp_active_pitches
+            .get(corp.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    });
+    cmds.extend(super::ai_corp_game::react_corp_game_daily_with_pitches(
+        world,
+        corp,
+        corp_pitches,
+    ));
 
     cmds
 }
@@ -663,7 +712,7 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
     let routes = StaticGalaxyRoutes::build(world);
     let geo_eval =
         super::ai_sovereign_game::evaluate_geopolitical_system_with_routes_baked(world, &routes.0);
-    react_polity_daily_with_routes(world, polity, &routes, &routes.0, &geo_eval)
+    react_polity_daily_with_routes(world, polity, &routes, &routes.0, &geo_eval, None, None)
 }
 
 fn mission_window_daily(
@@ -705,14 +754,10 @@ fn mission_value_daily(
     if s.delta_v_milli < 2 * hops as i64 * HOP_DELTA_V_COST_MILLI || price.raw() <= 0 || !s.valid {
         return 0;
     }
-    let luts = w.luts();
+    let dp_cfg = w.luts().rule_at("/daily_polity");
     let base_window = mission_window_daily(w, p, hops, routes);
-    let med_min = luts
-        .rule_i64("/daily_polity/mission_medium_min_window_days", 3_600)
-        .max(1) as u32;
-    let cap_min = luts
-        .rule_i64("/daily_polity/mission_capital_min_window_days", 10_800)
-        .max(1) as u32;
+    let med_min = baked_cfg_i64(dp_cfg, "mission_medium_min_window_days", 3_600).max(1) as u32;
+    let cap_min = baked_cfg_i64(dp_cfg, "mission_capital_min_window_days", 10_800).max(1) as u32;
     let window = match s.hull_class.yard_scale() {
         super::types::YardScale::Small => base_window,
         super::types::YardScale::Medium => base_window.max(med_min),
@@ -724,17 +769,13 @@ fn mission_value_daily(
     if active == 0 {
         return 0;
     }
-    let e_div = luts
-        .rule_i64("/daily_polity/mission_energy_supply_div", 2)
-        .max(1);
-    let e_min = luts.rule_i64("/daily_polity/mission_energy_min_milli", 100);
-    let f_per_1k = luts.rule_i64("/daily_polity/mission_food_per_1k_crew_milli", 12);
-    let a_denom = luts
-        .rule_i64("/daily_polity/mission_alloy_rel_denom", 40_000)
-        .max(1);
-    let armor_mult = luts.rule_i64("/daily_polity/mission_armor_hp_mult", 2);
-    let min_pen = luts.rule_i64("/daily_polity/mission_min_pen_milli", 10_000);
-    let pwr_div = luts.rule_i64("/daily_polity/mission_power_div", 250).max(1) as i128;
+    let e_div = baked_cfg_i64(dp_cfg, "mission_energy_supply_div", 2).max(1);
+    let e_min = baked_cfg_i64(dp_cfg, "mission_energy_min_milli", 100);
+    let f_per_1k = baked_cfg_i64(dp_cfg, "mission_food_per_1k_crew_milli", 12);
+    let a_denom = baked_cfg_i64(dp_cfg, "mission_alloy_rel_denom", 40_000).max(1);
+    let armor_mult = baked_cfg_i64(dp_cfg, "mission_armor_hp_mult", 2);
+    let min_pen = baked_cfg_i64(dp_cfg, "mission_min_pen_milli", 10_000);
+    let pwr_div = baked_cfg_i64(dp_cfg, "mission_power_div", 250).max(1) as i128;
 
     let supply = s.supply_per_day_milli.max(0);
     let upkeep =
@@ -746,8 +787,8 @@ fn mission_value_daily(
             supply * (10_000 - s.reliability_bp.min(10_000)) as i64 / a_denom,
         );
     let total = price.raw() as i128 + per_day * (active + travel * 2) as i128;
-    let effective_hp = (s.max_hp_milli.max(0) + s.armor_milli.max(0) * armor_mult).max(0) as u128;
-    let pen_factor = (s.penetration_milli.max(min_pen).max(0) as u128).isqrt() as i128;
+    let effective_hp = (s.max_hp_milli.max(0) + s.armor_milli.max(0) * armor_mult).max(0) as u64;
+    let pen_factor = (s.penetration_milli.max(min_pen).max(0) as u64).isqrt() as i128;
     let power = s.firepower_milli.max(0) as i128
         * effective_hp.isqrt() as i128
         * pen_factor
@@ -756,12 +797,14 @@ fn mission_value_daily(
     power * active as i128 / total.max(1)
 }
 
-fn react_polity_daily_with_routes(
-    world: &WorldV2,
+fn react_polity_daily_with_routes<'a>(
+    world: &'a WorldV2,
     polity: &PolityState,
     routes: &StaticGalaxyRoutes,
     sov_routes: &super::ai_sovereign_game::SovereignRouteTable,
     geo_eval: &super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+    precomputed_sla: Option<Milli>,
+    shared: Option<&DailyAiSharedContext<'a>>,
 ) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
     if polity.defeated || super::ai_sovereign_game::is_crisis_polity(world, &polity.id) {
@@ -797,22 +840,21 @@ fn react_polity_daily_with_routes(
             Milli::ZERO
         };
 
-    let treasury_floor_milli = luts.rule_i64(
-        "/daily_polity/lord_treasury_floor_milli",
+    let dp_cfg = luts.rule_at("/daily_polity");
+    let treasury_floor_milli = baked_cfg_i64(
+        dp_cfg,
+        "lord_treasury_floor_milli",
         world.data().ai_weights.lord_treasury_floor_milli,
     );
-    let zombie_grace_days = luts
-        .rule_i64("/daily_polity/zombie_tender_grace_days", 14)
-        .max(1) as u64;
-    let strategic_tax_div = luts.rule_i64("/daily_polity/strategic_tax_div", 1).max(1) as i128;
-    let non_strategic_tax_div = luts
-        .rule_i64("/daily_polity/non_strategic_tax_div", 2)
-        .max(1) as i128;
+    let zombie_grace_days = baked_cfg_i64(dp_cfg, "zombie_tender_grace_days", 14).max(1) as u64;
+    let strategic_tax_div = baked_cfg_i64(dp_cfg, "strategic_tax_div", 1).max(1) as i128;
+    let non_strategic_tax_div = baked_cfg_i64(dp_cfg, "non_strategic_tax_div", 2).max(1) as i128;
 
-    let mut budget = (treasury_bal
-        - super::public_finance::reserve(world, polity)
-        - Milli(treasury_floor_milli))
-    .raw() as i128;
+    let pub_reserve = match precomputed_sla {
+        Some(sla) => super::public_finance::reserve_with_sla(world, polity, sla),
+        None => super::public_finance::reserve(world, polity),
+    };
+    let mut budget = (treasury_bal - pub_reserve - Milli(treasury_floor_milli)).raw() as i128;
     let mut defense_budget = if homeland_urgent && defense_credit_avail > Milli::ZERO {
         (treasury_bal + defense_credit_avail).raw() as i128
     } else {
@@ -820,17 +862,17 @@ fn react_polity_daily_with_routes(
     };
     let mut claimed_ready_ships: BTreeSet<String> = BTreeSet::new();
 
-    for t in world.contracts.tenders.values() {
+    let mut handle_polity_tender = |t: &crate::v2::types::RfqTender| {
         if t.buyer_polity != polity.id || t.spec.deadline_day <= world.clock.day {
-            continue;
+            return;
         }
         if !(t.status == RfqStatus::CorpQuoted
             || (t.status == RfqStatus::Open && world.clock.day > t.matching_deadline_day))
         {
-            continue;
+            return;
         }
         if world.clock.day > t.matching_deadline_day.saturating_add(zombie_grace_days) {
-            continue;
+            return;
         }
         let qty = t.spec.quantity as i128;
         let use_defense_budget = homeland_urgent
@@ -1163,7 +1205,7 @@ fn react_polity_daily_with_routes(
                 (price, true)
             }
             _ if eff_alternative > 0 => (npc.unit_price, false),
-            _ => continue,
+            _ => return,
         };
         if to_corp {
             for sid in ready_hulls {
@@ -1179,14 +1221,33 @@ fn react_polity_daily_with_routes(
                 to_corp,
             },
         ));
+    };
+    if let Some(ctx) = shared {
+        if let Some(tenders) = ctx.polity_awardable_tenders.get(polity.id.as_str()) {
+            for t in tenders {
+                handle_polity_tender(t);
+            }
+        }
+    } else {
+        for t in world.contracts.tenders.values() {
+            handle_polity_tender(t);
+        }
     }
 
     // 2. Appoint governors to vacant operational planets.
-    let gov_cov_months = luts.rule_i64("/daily_polity/gov_coverage_months", 12).max(1) as i128;
+    let gov_cov_months = baked_cfg_i64(dp_cfg, "gov_coverage_months", 12).max(1) as i128;
     if !world.governance.candidates.is_empty() {
-        let mut sorted_cands: Vec<&crate::v2::types::GovCandidate> =
-            world.governance.candidates.iter().collect();
-        sorted_cands.sort_by(|a, b| b.ability_bp.cmp(&a.ability_bp).then_with(|| a.id.cmp(&b.id)));
+        let fallback_cands: Vec<&crate::v2::types::GovCandidate>;
+        let sorted_cands: &[&crate::v2::types::GovCandidate] = match shared {
+            Some(ctx) => ctx.sorted_gov_cands.as_slice(),
+            None => {
+                let mut v: Vec<&crate::v2::types::GovCandidate> =
+                    world.governance.candidates.iter().collect();
+                v.sort_by(|a, b| b.ability_bp.cmp(&a.ability_bp).then_with(|| a.id.cmp(&b.id)));
+                fallback_cands = v;
+                fallback_cands.as_slice()
+            }
+        };
         let mut cand_idx = 0usize;
         for (pid, rec) in &world.governance.planets {
             if cand_idx >= sorted_cands.len() {
@@ -1219,110 +1280,128 @@ fn react_polity_daily_with_routes(
     }
 
     // 3. Assign naval reserve crew to undercrewed ships strictly from local system + capital reserves.
-    let mut avail_by_planet: BTreeMap<String, i64> = polity
-        .pop_pools
-        .iter()
-        .filter(|(_, p)| p.naval_reserve_persons > 0)
-        .map(|(pid, p)| (pid.clone(), p.naval_reserve_persons))
-        .collect();
-    if !avail_by_planet.is_empty() {
-        let owner = OwnerId::Polity(polity.id.clone());
-        let mut undercrewed: Vec<(u8, &crate::v2::types::ShipInstance)> = world
-            .assets
-            .ships
-            .values()
-            .filter(|s| s.owner == owner && s.crew_assigned < s.specs.crew_nominal)
-            .map(|s| {
-                let prio = if is_warship(s.specs.hull_class) && s.crew_assigned < s.specs.crew_min {
-                    0u8
-                } else if is_warship(s.specs.hull_class) {
-                    1u8
-                } else {
-                    2u8
-                };
-                (prio, s)
-            })
+    let pre_undercrewed = shared
+        .and_then(|ctx| ctx.tactical_ships.as_ref())
+        .map(|tidx| {
+            tidx.undercrewed_by_polity
+                .get(polity.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        });
+    let skip_crewing = pre_undercrewed.is_some_and(|s| s.is_empty());
+    if !skip_crewing {
+        let mut avail_by_planet: BTreeMap<&str, i64> = polity
+            .pop_pools
+            .iter()
+            .filter(|(_, p)| p.naval_reserve_persons > 0)
+            .map(|(pid, p)| (pid.as_str(), p.naval_reserve_persons))
             .collect();
-        undercrewed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-
-        for (_, ship) in undercrewed {
-            if avail_by_planet.is_empty() {
-                break;
-            }
-            let ship_sys: Option<&str> = match &ship.location {
-                LocationId::System(sid) | LocationId::Depot(sid) => Some(sid.as_str()),
-                LocationId::InTransit { from, .. } => Some(from.as_str()),
-                LocationId::TradeGate => None,
+        if !avail_by_planet.is_empty() {
+            let fallback_undercrewed: Vec<(u8, &crate::v2::types::ShipInstance)>;
+            let undercrewed: &[(u8, &crate::v2::types::ShipInstance)] = match pre_undercrewed {
+                Some(slice) => slice,
+                None => {
+                    let owner = OwnerId::Polity(polity.id.clone());
+                    let mut v: Vec<(u8, &crate::v2::types::ShipInstance)> = world
+                        .assets
+                        .ships
+                        .values()
+                        .filter(|s| s.owner == owner && s.crew_assigned < s.specs.crew_nominal)
+                        .map(|s| {
+                            let prio = if is_warship(s.specs.hull_class)
+                                && s.crew_assigned < s.specs.crew_min
+                            {
+                                0u8
+                            } else if is_warship(s.specs.hull_class) {
+                                1u8
+                            } else {
+                                2u8
+                            };
+                            (prio, s)
+                        })
+                        .collect();
+                    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+                    fallback_undercrewed = v;
+                    fallback_undercrewed.as_slice()
+                }
             };
-            let local_pid: Option<&String> = ship_sys.and_then(|sid| {
-                world.galaxy.systems.get(sid).and_then(|sys| {
-                    sys.planet_ids.iter().find(|pid| {
-                        world.galaxy.planets.get(*pid).is_some_and(|p| {
-                            p.owner_polity.as_deref() == Some(polity.id.as_str())
-                                && p.stage == ColonizationStage::Operational
+
+            for &(_, ship) in undercrewed {
+                if avail_by_planet.is_empty() {
+                    break;
+                }
+                let ship_sys: Option<&str> = match &ship.location {
+                    LocationId::System(sid) | LocationId::Depot(sid) => Some(sid.as_str()),
+                    LocationId::InTransit { from, .. } => Some(from.as_str()),
+                    LocationId::TradeGate => None,
+                };
+                let local_pid: Option<&str> = ship_sys.and_then(|sid| {
+                    world.galaxy.systems.get(sid).and_then(|sys| {
+                        sys.planet_ids.iter().find_map(|pid| {
+                            world.galaxy.planets.get(pid).and_then(|p| {
+                                (p.owner_polity.as_deref() == Some(polity.id.as_str())
+                                    && p.stage == ColonizationStage::Operational)
+                                    .then_some(pid.as_str())
+                            })
                         })
                     })
-                })
-            });
+                });
 
-            let mut candidate_pids: Vec<String> = Vec::with_capacity(2);
-            if let Some(lp) = local_pid {
-                if avail_by_planet.contains_key(lp) {
-                    candidate_pids.push(lp.clone());
-                }
-            }
-            if !candidate_pids.contains(&polity.capital_planet_id)
-                && avail_by_planet.contains_key(&polity.capital_planet_id)
-            {
-                candidate_pids.push(polity.capital_planet_id.clone());
-            }
-            let reachable_avail: i64 = candidate_pids
-                .iter()
-                .filter_map(|pid| avail_by_planet.get(pid).copied())
-                .sum();
-            if reachable_avail <= 0 {
-                continue;
-            }
-            let need = (ship.specs.crew_nominal - ship.crew_assigned) as i64;
-            let add = need.min(reachable_avail);
-            if add > 0 {
-                let mut rem = add;
-                for pid in candidate_pids {
-                    if rem == 0 {
-                        break;
+                let mut candidate_pids: Vec<&str> = Vec::with_capacity(2);
+                if let Some(lp) = local_pid {
+                    if avail_by_planet.contains_key(lp) {
+                        candidate_pids.push(lp);
                     }
-                    if let Some(pool_avail) = avail_by_planet.get_mut(&pid) {
-                        let take = (*pool_avail).min(rem);
-                        *pool_avail -= take;
-                        rem -= take;
-                        if *pool_avail <= 0 {
-                            avail_by_planet.remove(&pid);
+                }
+                let cap_pid = polity.capital_planet_id.as_str();
+                if !candidate_pids.contains(&cap_pid) && avail_by_planet.contains_key(cap_pid) {
+                    candidate_pids.push(cap_pid);
+                }
+                let reachable_avail: i64 = candidate_pids
+                    .iter()
+                    .filter_map(|&pid| avail_by_planet.get(pid).copied())
+                    .sum();
+                if reachable_avail <= 0 {
+                    continue;
+                }
+                let need = (ship.specs.crew_nominal - ship.crew_assigned) as i64;
+                let add = need.min(reachable_avail);
+                if add > 0 {
+                    let mut rem = add;
+                    for pid in candidate_pids {
+                        if rem == 0 {
+                            break;
+                        }
+                        if let Some(pool_avail) = avail_by_planet.get_mut(pid) {
+                            let take = (*pool_avail).min(rem);
+                            *pool_avail -= take;
+                            rem -= take;
+                            if *pool_avail <= 0 {
+                                avail_by_planet.remove(pid);
+                            }
                         }
                     }
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::AssignShipCrew {
+                            ship_id: ship.id.clone(),
+                            crew_count: ship.crew_assigned + (add as u32),
+                        },
+                    ));
                 }
-                cmds.push((
-                    seat.clone(),
-                    SeatCommand::AssignShipCrew {
-                        ship_id: ship.id.clone(),
-                        crew_count: ship.crew_assigned + (add as u32),
-                    },
-                ));
             }
         }
     }
 
     // 4. Dispatch idle fleets during war or rebellion using `/tactical_fleet/*` rules from `baked_ai.lua`.
-    let near_guard_max_hops = luts.rule_i64("/tactical_fleet/near_guard_max_hops", 3).max(1) as usize;
-    let prov_guard_griev_bp = luts.rule_i64("/tactical_fleet/provincial_guard_grievance_bp", 4_000);
-    let crit_hp_pct = luts.rule_i64("/tactical_fleet/critical_hp_pct", 35);
-    let low_hp_pct = luts.rule_i64("/tactical_fleet/low_hp_pct", 45);
-    let low_fuel_bp = luts.rule_i64("/tactical_fleet/low_fuel_bp", 3_000).max(0) as u32;
-    let swarm_launch_fuel_bp = luts
-        .rule_i64("/tactical_fleet/swarm_launch_fuel_bp", 5_500)
-        .max(0) as u32;
-    let normal_launch_fuel_bp = luts
-        .rule_i64("/tactical_fleet/normal_launch_fuel_bp", 7_000)
-        .max(0) as u32;
+    let tf_cfg = luts.rule_at("/tactical_fleet");
+    let near_guard_max_hops = baked_cfg_i64(tf_cfg, "near_guard_max_hops", 3).max(1) as usize;
+    let prov_guard_griev_bp = baked_cfg_i64(tf_cfg, "provincial_guard_grievance_bp", 4_000);
+    let crit_hp_pct = baked_cfg_i64(tf_cfg, "critical_hp_pct", 35);
+    let low_hp_pct = baked_cfg_i64(tf_cfg, "low_hp_pct", 45);
+    let low_fuel_bp = baked_cfg_i64(tf_cfg, "low_fuel_bp", 3_000).max(0) as u32;
+    let swarm_launch_fuel_bp = baked_cfg_i64(tf_cfg, "swarm_launch_fuel_bp", 5_500).max(0) as u32;
+    let normal_launch_fuel_bp = baked_cfg_i64(tf_cfg, "normal_launch_fuel_bp", 7_000).max(0) as u32;
 
     let active_war_enemies: BTreeSet<String> = polity
         .diplomacy
@@ -1345,8 +1424,14 @@ fn react_polity_daily_with_routes(
         }
     }
 
-    let in_battle_sys: BTreeSet<String> =
-        world.battles.iter().map(|b| b.system_id.clone()).collect();
+    let fallback_in_battle: BTreeSet<&str>;
+    let in_battle_sys: &BTreeSet<&str> = match shared {
+        Some(ctx) => &ctx.in_battle_sys,
+        None => {
+            fallback_in_battle = world.battles.iter().map(|b| b.system_id.as_str()).collect();
+            &fallback_in_battle
+        }
+    };
 
     let system_has_operational_planet = |sid: &str| -> bool {
         world.galaxy.systems.get(sid).is_some_and(|s| {
@@ -1359,12 +1444,12 @@ fn react_polity_daily_with_routes(
             })
         })
     };
-    let enemy_fleet_systems: BTreeSet<String> = active_war_enemies
+    let enemy_fleet_systems: BTreeSet<&str> = active_war_enemies
         .iter()
         .filter_map(|eid| world.polities.get(eid))
         .flat_map(|ep| ep.fleets.values())
         .filter(|f| f.owner_house.is_none() && !f.ship_ids.is_empty())
-        .map(|f| f.system_id.clone())
+        .map(|f| f.system_id.as_str())
         .collect();
 
     let mut urgent_defend_targets: Vec<(u8, String)> = Vec::new();
@@ -1380,8 +1465,8 @@ fn react_polity_daily_with_routes(
         }
         let populated =
             sys.id == polity.capital_system_id || system_has_operational_planet(&sys.id);
-        let enemy_present =
-            enemy_fleet_systems.contains(&sys.id) || in_battle_sys.contains(&sys.id);
+        let enemy_present = enemy_fleet_systems.contains(sys.id.as_str())
+            || in_battle_sys.contains(sys.id.as_str());
         let occupied = sys.occupied_by.is_some();
         if populated && (occupied || enemy_present || sys.blockaded_days > 0) {
             urgent_defend_targets.push((0, sys.id.clone()));
@@ -1394,25 +1479,32 @@ fn react_polity_daily_with_routes(
 
     let swarm_invasion_active = world.governance.void_swarm.enabled
         && world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
-    let swarm_fleet_systems: BTreeSet<String> = if swarm_invasion_active {
-        world
-            .polities
-            .get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
-            .map(|sw| {
-                sw.fleets
-                    .values()
-                    .filter(|f| {
-                        !f.ship_ids.is_empty()
-                            && f.ship_ids.iter().any(|sid| {
-                                world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0)
+    let fallback_swarm_fleets: BTreeSet<&str>;
+    let swarm_fleet_systems: &BTreeSet<&str> = match shared {
+        Some(ctx) => &ctx.swarm_fleet_systems,
+        None => {
+            fallback_swarm_fleets = if swarm_invasion_active {
+                world
+                    .polities
+                    .get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+                    .map(|sw| {
+                        sw.fleets
+                            .values()
+                            .filter(|f| {
+                                !f.ship_ids.is_empty()
+                                    && f.ship_ids.iter().any(|sid| {
+                                        world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0)
+                                    })
                             })
+                            .map(|f| f.system_id.as_str())
+                            .collect()
                     })
-                    .map(|f| f.system_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        BTreeSet::new()
+                    .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
+            &fallback_swarm_fleets
+        }
     };
 
     let mut offense_targets: Vec<(u8, String)> = Vec::new();
@@ -1444,7 +1536,7 @@ fn react_polity_daily_with_routes(
                 let is_active_hive = world.governance.void_swarm.hive_system_ids.contains(&sys.id);
                 let is_swarm_held_or_fleet = sys.owner_polity.as_deref()
                     == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
-                    || swarm_fleet_systems.contains(&sys.id);
+                    || swarm_fleet_systems.contains(sys.id.as_str());
                 if is_swarm_occupied_other || is_active_hive || is_swarm_held_or_fleet {
                     let human_cap = sys.owner_polity.as_deref().is_some_and(|op| {
                         !crate::v2::wild_factions::is_non_civilized_polity(op)
@@ -1516,7 +1608,7 @@ fn react_polity_daily_with_routes(
             .filter_map(|s| {
                 let min_ehops = enemy_fleet_systems
                     .iter()
-                    .filter_map(|es| routes.hops(&s.id, es))
+                    .filter_map(|&es| routes.hops(&s.id, es))
                     .min()?;
                 if min_ehops <= near_guard_max_hops {
                     let pop_prio = if s.id == polity.capital_system_id
@@ -1560,7 +1652,7 @@ fn react_polity_daily_with_routes(
     for fleet in polity.fleets.values() {
         if fleet.owner_house.is_some()
             || fleet.ship_ids.is_empty()
-            || in_battle_sys.contains(&fleet.system_id)
+            || in_battle_sys.contains(fleet.system_id.as_str())
             || crate::v2::ground_warfare::fleet_is_locked_to_invasion_task(
                 world,
                 &polity.id,
@@ -1841,17 +1933,28 @@ fn react_polity_daily_with_routes(
         );
     }
     cmds.extend(
-        super::ai_sovereign_game::plan_tactical_fleet_aim_and_boarding_commands(
+        super::ai_sovereign_game::plan_tactical_fleet_aim_and_boarding_commands_indexed(
             world,
             polity,
             geo_eval,
             sov_routes,
             false,
+            shared.and_then(|ctx| ctx.tactical_ships.as_ref()),
         ),
     );
+    let polity_pitches = shared.map(|ctx| {
+        ctx.polity_active_pitches
+            .get(polity.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    });
     cmds.extend(
-        super::ai_sovereign_game::plan_admiralty_counter_threat_pitches_daily(
-            world, polity, geo_eval,
+        super::ai_sovereign_game::plan_admiralty_counter_threat_pitches_daily_with_context(
+            world,
+            polity,
+            geo_eval,
+            precomputed_sla,
+            polity_pitches,
         ),
     );
 
@@ -1863,10 +1966,31 @@ const PAR_DAILY_AI_THRESHOLD: usize = 2;
 
 /// Pure-Rust daily tactical reactor (`DailyLuaCalls == 0`!).
 pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
+    react_daily_plan(world, false).0
+}
+
+/// Fused daily tactical AI + daily ground invasion AI (`DailyLuaCalls == 0`!).
+/// Executes polities, corps, boarding relief, and read-only ground invasion planning concurrently
+/// inside ONE single zero-`swtch_pri` `daily_pool::daily_par_map` wave, then commits ground-invasion
+/// task/stance updates deterministically on the main thread in exact canonical order.
+pub fn react_daily_with_ground(world: &mut WorldV2) -> Vec<(Seat, SeatCommand)> {
+    let (mut out, ground_plan) = react_daily_plan(world, true);
+    if let Some(plan) = ground_plan {
+        out.extend(super::ground_warfare::commit_ai_daily_ground_invasion_plan(
+            world, plan,
+        ));
+    }
+    out
+}
+
+fn react_daily_plan(
+    world: &WorldV2,
+    include_ground: bool,
+) -> (
+    Vec<(Seat, SeatCommand)>,
+    Option<super::ground_warfare::DailyGroundInvasionPlan>,
+) {
     let weights = V2AiWeights::from_data(&world.data().ai_weights);
-    let routes = StaticGalaxyRoutes::build(world);
-    let geo_eval =
-        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes_baked(world, &routes.0);
     let ai_corps: Vec<&CorpState> = world
         .corps
         .values()
@@ -1883,78 +2007,294 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
         })
         .collect();
 
-    enum DailyAiTask<'a> {
-        Polity(&'a PolityState),
-        Corp(&'a CorpState),
-        BoardingRelief,
-    }
-    enum DailyAiOut {
-        Polity(String, Vec<(Seat, SeatCommand)>),
-        Corp(String, Vec<(Seat, SeatCommand)>),
-        BoardingRelief(Vec<(Seat, SeatCommand)>),
-    }
-
-    // Unified flat work-stealing queue across all P-cores: sort polities and corps heaviest-first
-    // so large late-game empires start immediately rather than straggling at the tail.
-    let mut polities_by_weight = ai_polities.clone();
+    // Sort polities and corps heaviest-first (LPT) so dynamic 1-item `daily_pool::daily_par_map`
+    // grabs the heaviest empires immediately with zero static chunk clumping or tail stragglers.
+    let mut polities_by_weight = ai_polities;
     polities_by_weight.sort_by(|a, b| {
         let wa = a.fleets.len() + a.pop_pools.len();
         let wb = b.fleets.len() + b.pop_pools.len();
         wb.cmp(&wa).then_with(|| a.id.cmp(&b.id))
     });
-    let mut corps_by_weight = ai_corps.clone();
+    let mut corps_by_weight = ai_corps;
     corps_by_weight.sort_by(|a, b| {
         let wa = a.shipyard_jobs.len() + a.blueprints.len();
         let wb = b.shipyard_jobs.len() + b.blueprints.len();
         wb.cmp(&wa).then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut tasks: Vec<DailyAiTask<'_>> =
-        Vec::with_capacity(polities_by_weight.len() + corps_by_weight.len() + 1);
-    for p in &polities_by_weight {
-        tasks.push(DailyAiTask::Polity(p));
+    let has_ground_candidates =
+        include_ground && super::ground_warfare::has_any_daily_ground_invasion_candidates(world);
+    let has_active_boardings = !world.assets.active_boardings.is_empty();
+    let total_work_units = polities_by_weight.len()
+        + corps_by_weight.len()
+        + usize::from(has_ground_candidates)
+        + usize::from(has_active_boardings);
+    if total_work_units == 0 {
+        return (Vec::new(), None);
     }
-    for c in &corps_by_weight {
-        tasks.push(DailyAiTask::Corp(c));
-    }
-    tasks.push(DailyAiTask::BoardingRelief);
 
-    let eval_task = |task: &DailyAiTask<'_>| -> DailyAiOut {
-        match *task {
-            DailyAiTask::Polity(p) => DailyAiOut::Polity(
-                p.id.clone(),
-                react_polity_daily_with_routes(world, p, &routes, &routes.0, &geo_eval),
-            ),
-            DailyAiTask::Corp(c) => {
-                DailyAiOut::Corp(c.id.clone(), react_corp_daily(world, c, &weights))
+    enum DailyAiUnit<'a> {
+        Polity(&'a PolityState),
+        Corp(&'a CorpState),
+        BoardingRelief,
+        GroundInvasions,
+    }
+    enum DailyAiOut {
+        Polity(String, Vec<(Seat, SeatCommand)>),
+        Corp(String, Vec<(Seat, SeatCommand)>),
+        BoardingRelief(Vec<(Seat, SeatCommand)>),
+        GroundInvasions(super::ground_warfare::DailyGroundInvasionPlan),
+    }
+
+    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+
+    // Stage 1: Build shared daily read-only indexes ONCE (tenders, active pitches, routes,
+    // fused single-pass geopolitical + tactical ship index, SLA upkeeps, battle & swarm sets).
+    let zombie_grace_days = baked_cfg_i64(
+        world.luts().rule_at("/daily_polity"),
+        "zombie_tender_grace_days",
+        14,
+    )
+    .max(1) as u64;
+    let mut corp_quotable_tenders: Vec<&crate::v2::types::RfqTender> = Vec::new();
+    let mut polity_awardable_tenders: BTreeMap<&str, Vec<&crate::v2::types::RfqTender>> =
+        BTreeMap::new();
+    let need_corps = !corps_by_weight.is_empty();
+    let need_polities = !polities_by_weight.is_empty();
+    if need_corps || need_polities {
+        let today = world.clock.day;
+        let max_award_grace = zombie_grace_days;
+        for t in world.contracts.tenders.values() {
+            match t.status {
+                RfqStatus::Open => {
+                    if need_corps && today <= t.matching_deadline_day {
+                        corp_quotable_tenders.push(t);
+                    }
+                    if need_polities
+                        && t.spec.deadline_day > today
+                        && today > t.matching_deadline_day
+                        && today <= t.matching_deadline_day.saturating_add(max_award_grace)
+                    {
+                        polity_awardable_tenders
+                            .entry(t.buyer_polity.as_str())
+                            .or_default()
+                            .push(t);
+                    }
+                }
+                RfqStatus::CorpQuoted => {
+                    if need_polities
+                        && t.spec.deadline_day > today
+                        && today <= t.matching_deadline_day.saturating_add(max_award_grace)
+                    {
+                        polity_awardable_tenders
+                            .entry(t.buyer_polity.as_str())
+                            .or_default()
+                            .push(t);
+                    }
+                }
+                _ => {}
             }
-            DailyAiTask::BoardingRelief => DailyAiOut::BoardingRelief(
+        }
+    }
+
+    let mut corp_active_pitches: BTreeMap<&str, Vec<&crate::v2::ship_pitch::BlueprintPitchProposal>> =
+        BTreeMap::new();
+    let mut polity_active_pitches: BTreeMap<&str, Vec<&crate::v2::ship_pitch::BlueprintPitchProposal>> =
+        BTreeMap::new();
+    if (need_corps || need_polities) && !world.contracts.pitch_book.proposals.is_empty() {
+        for prop in world.contracts.pitch_book.proposals.values() {
+            match &prop.stage {
+                crate::v2::ship_pitch::PitchStage::RectificationOffered { .. } => {
+                    if need_corps {
+                        corp_active_pitches
+                            .entry(prop.corp_id.as_str())
+                            .or_default()
+                            .push(prop);
+                    }
+                    if need_polities {
+                        polity_active_pitches
+                            .entry(prop.target_polity_id.as_str())
+                            .or_default()
+                            .push(prop);
+                    }
+                }
+                crate::v2::ship_pitch::PitchStage::SeaTrialCompleted { .. } => {
+                    if need_corps {
+                        corp_active_pitches
+                            .entry(prop.corp_id.as_str())
+                            .or_default()
+                            .push(prop);
+                    }
+                    if need_polities {
+                        polity_active_pitches
+                            .entry(prop.target_polity_id.as_str())
+                            .or_default()
+                            .push(prop);
+                    }
+                }
+                crate::v2::ship_pitch::PitchStage::RedlineFailed { .. } => {
+                    if need_corps && !prop.merchant_converted {
+                        corp_active_pitches
+                            .entry(prop.corp_id.as_str())
+                            .or_default()
+                            .push(prop);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (routes_geo_opt, sla_map, tactical_ships): (
+        Option<(
+            StaticGalaxyRoutes,
+            super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+        )>,
+        BTreeMap<PolityId, Milli>,
+        Option<super::ai_sovereign_game::DailyTacticalShipIndex<'_>>,
+    ) = if !need_polities {
+        (None, BTreeMap::new(), None)
+    } else {
+        let r = StaticGalaxyRoutes::build(world);
+        let need_warship_sys = polities_by_weight.iter().any(|p| {
+            p.diplomacy
+                .values()
+                .any(|d| matches!(d, DiplomaticState::War { .. }))
+        }) || (world.governance.void_swarm.enabled
+            && !matches!(
+                world.governance.void_swarm.stage,
+                crate::v2::void_swarm::VoidSwarmStage::Dormant
+                    | crate::v2::void_swarm::VoidSwarmStage::Purged
+            ))
+            || world.polities.iter().any(|(pid, p)| {
+                !p.defeated && super::ai_sovereign_game::is_crisis_polity(world, pid)
+            });
+        let (g, tidx) = super::ai_sovereign_game::evaluate_geopolitical_and_tactical_daily_baked(
+            world,
+            &r.0,
+            need_warship_sys,
+        );
+        let sla_map = super::public_finance::compute_all_polity_sla_upkeeps(world);
+        (Some((r, g)), sla_map, Some(tidx))
+    };
+
+    let sorted_gov_cands: Vec<&crate::v2::types::GovCandidate> =
+        if need_polities && !world.governance.candidates.is_empty() {
+            let mut v: Vec<&crate::v2::types::GovCandidate> =
+                world.governance.candidates.iter().collect();
+            v.sort_by(|a, b| b.ability_bp.cmp(&a.ability_bp).then_with(|| a.id.cmp(&b.id)));
+            v
+        } else {
+            Vec::new()
+        };
+    let in_battle_sys: BTreeSet<&str> = if need_polities {
+        world.battles.iter().map(|b| b.system_id.as_str()).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let swarm_fleet_systems: BTreeSet<&str> = if need_polities
+        && world.governance.void_swarm.enabled
+        && world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
+    {
+        world
+            .polities
+            .get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+            .map(|sw| {
+                sw.fleets
+                    .values()
+                    .filter(|f| {
+                        !f.ship_ids.is_empty()
+                            && f.ship_ids.iter().any(|sid| {
+                                world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0)
+                            })
+                    })
+                    .map(|f| f.system_id.as_str())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+
+    let shared = DailyAiSharedContext {
+        corp_quotable_tenders,
+        polity_awardable_tenders,
+        corp_active_pitches,
+        polity_active_pitches,
+        sorted_gov_cands,
+        in_battle_sys,
+        swarm_fleet_systems,
+        tactical_ships,
+    };
+
+    // Stage 2: Single flat LPT work list dispatched via zero-`swtch_pri` `daily_pool::daily_par_map`
+    // (1-item atomic `fetch_add(1)` stealing: heaviest polities first, then ground/boarding, then corps).
+    let mut units: Vec<DailyAiUnit<'_>> = Vec::with_capacity(total_work_units);
+    for &p in &polities_by_weight {
+        units.push(DailyAiUnit::Polity(p));
+    }
+    if has_ground_candidates {
+        units.push(DailyAiUnit::GroundInvasions);
+    }
+    if has_active_boardings {
+        units.push(DailyAiUnit::BoardingRelief);
+    }
+    for &c in &corps_by_weight {
+        units.push(DailyAiUnit::Corp(c));
+    }
+
+    let eval_unit = |unit: &DailyAiUnit<'_>| -> DailyAiOut {
+        match *unit {
+            DailyAiUnit::Polity(p) => {
+                let (routes, geo_eval) = routes_geo_opt
+                    .as_ref()
+                    .expect("routes/geo built when polities_by_weight is non-empty");
+                let sla = sla_map.get(&p.id).copied().unwrap_or(Milli::ZERO);
+                DailyAiOut::Polity(
+                    p.id.clone(),
+                    react_polity_daily_with_routes(
+                        world,
+                        p,
+                        routes,
+                        &routes.0,
+                        geo_eval,
+                        Some(sla),
+                        Some(&shared),
+                    ),
+                )
+            }
+            DailyAiUnit::Corp(c) => {
+                DailyAiOut::Corp(c.id.clone(), react_corp_daily(world, c, &weights, Some(&shared)))
+            }
+            DailyAiUnit::BoardingRelief => DailyAiOut::BoardingRelief(
                 super::boarding_combat::plan_daily_boarding_relief_fleet_moves(world),
+            ),
+            DailyAiUnit::GroundInvasions => DailyAiOut::GroundInvasions(
+                super::ground_warfare::plan_ai_daily_ground_invasions(world),
             ),
         }
     };
 
-    let task_outputs: Vec<DailyAiOut> = if tasks.len() >= PAR_DAILY_AI_THRESHOLD {
-        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-        tasks
-            .par_iter()
-            .with_max_len(1)
-            .map(|t| daily_tok.run(|| eval_task(t)))
-            .collect()
+    let outs: Vec<DailyAiOut> = if units.len() >= PAR_DAILY_AI_THRESHOLD {
+        daily_tok.suspend_during(|| {
+            crate::v2::daily_pool::daily_par_map(&units, |u| daily_tok.run(|| eval_unit(u)))
+        })
     } else {
-        tasks.iter().map(eval_task).collect()
+        units.iter().map(eval_unit).collect()
     };
 
-    let mut corp_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
-        Vec::with_capacity(ai_corps.len());
     let mut polity_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
-        Vec::with_capacity(ai_polities.len());
+        Vec::with_capacity(polities_by_weight.len());
+    let mut corp_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
+        Vec::with_capacity(corps_by_weight.len());
     let mut boarding_relief_cmds: Vec<(Seat, SeatCommand)> = Vec::new();
-    for out_item in task_outputs {
-        match out_item {
-            DailyAiOut::Corp(id, cmds) => corp_buckets.push((id, cmds)),
+    let mut ground_plan: Option<super::ground_warfare::DailyGroundInvasionPlan> = None;
+    for item in outs {
+        match item {
             DailyAiOut::Polity(id, cmds) => polity_buckets.push((id, cmds)),
+            DailyAiOut::Corp(id, cmds) => corp_buckets.push((id, cmds)),
             DailyAiOut::BoardingRelief(cmds) => boarding_relief_cmds = cmds,
+            DailyAiOut::GroundInvasions(plan) => ground_plan = Some(plan),
         }
     }
 
@@ -1980,16 +2320,21 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
         }
     }
     out.extend(boarding_relief_cmds);
-    out
+    (out, ground_plan)
 }
 
-/// Evaluate monthly strategic decisions for one AI corporation via Layer-2 Lua
-/// (`sovereign_and_corp_ai.lua::plan_corp_monthly_operations` & `evaluate_rfq_bid_margin`).
-fn plan_corp_month(
+/// Split corporate monthly planner into `(cmds_head, cmds_tail)` around `plan_corp_prm_plus_ship_design_and_sales_month`
+/// so `plan_month_ai_buckets` can execute `CorpOpsAndRfq`, `CorpPrmDesign`, and `CorpPitch` concurrently across
+/// Rayon P-cores and reassemble the 100% bit-exact original command order.
+fn plan_corp_ops_and_rfq_split(
     world: &WorldV2,
     corp: &CorpState,
     weights: &V2AiWeights,
-) -> Vec<(Seat, SeatCommand)> {
+    precomputed_prm: Option<&(
+        super::ai_corp_game::ObservedThreatVector,
+        super::ai_corp_game::PrmPlusRegretState,
+    )>,
+) -> (Vec<(Seat, SeatCommand)>, Vec<(Seat, SeatCommand)>) {
     let mut cmds = Vec::new();
     let seat = Seat::Corp {
         corp_id: corp.id.clone(),
@@ -2028,7 +2373,7 @@ fn plan_corp_month(
         ));
     }
 
-    // 2. Phase 5C monthly planners (Capex/Production Lines, Comparative-Advantage R&D, PRM+ Ship Architect).
+    // 2. Phase 5C monthly planners (Capex/Production Lines, Comparative-Advantage R&D).
     let mut pre_reserved_cash = Milli::ZERO;
     let prod_cmds = super::ai_corp_game::plan_corp_production_and_capacity_month(
         world,
@@ -2042,19 +2387,15 @@ fn plan_corp_month(
         .i64_at("/ai/weights/sci_unified_rd_start_month", 3)
         .max(0) as u32;
     let rd_cmds = if cur_month >= unified_rd_start_month {
-        super::ai_corp_game::plan_corp_rd_patents_and_vendors_month(
+        super::ai_corp_game::plan_corp_rd_patents_and_vendors_month_with_prm(
             world,
             corp,
             &mut pre_reserved_cash,
+            precomputed_prm,
         )
     } else {
         Vec::new()
     };
-    let game_ship_cmds =
-        super::ai_corp_game::plan_corp_prm_plus_ship_design_and_sales_month(world, corp);
-    let already_pitched = game_ship_cmds
-        .iter()
-        .any(|(_, c)| matches!(c, SeatCommand::PitchBlueprintToPolity { .. }));
 
     // 3. Extract observable facts for `sovereign_and_corp_ai.lua::plan_corp_monthly_operations`.
     let custom_components: Vec<&crate::v2::types::ComponentDesignV2> = corp
@@ -2524,10 +2865,11 @@ fn plan_corp_month(
         }
     }
 
-    // Append Phase 5C monthly commands in canonical order
+    // Append Phase 5C monthly commands in canonical order, then split into `(cmds_head, cmds_tail)`
     cmds.extend(prod_cmds);
     cmds.extend(rd_cmds);
-    cmds.extend(game_ship_cmds);
+    let cmds_head = cmds;
+    let mut cmds = Vec::new();
 
     // 3c. Autonomous Drydock Naval Overhaul (`ServiceNavalOverhaul`) using Lua budget/count gates
     {
@@ -2726,11 +3068,17 @@ fn plan_corp_month(
         {
             continue;
         }
-        let prm_m = prm_monthly_cache.get_or_insert_with(|| {
-            super::ai_corp_game::evaluate_corp_prm_plus_from_world(world, corp).1
-        });
+        let chosen_doctrine = if let Some((_, pre_prm)) = precomputed_prm {
+            pre_prm.chosen_doctrine
+        } else {
+            prm_monthly_cache
+                .get_or_insert_with(|| {
+                    super::ai_corp_game::evaluate_corp_prm_plus_from_world(world, corp).1
+                })
+                .chosen_doctrine
+        };
         if let Some((bp, live_due)) =
-            select_feasible_rfq_blueprint(world, corp, tender, prm_m.chosen_doctrine, false)
+            select_feasible_rfq_blueprint(world, corp, tender, chosen_doctrine, false)
         {
             let is_monopoly_hull = !tender.spec.hull_class.is_small_screen();
             let buyer_at_war = world.polities.get(&tender.buyer_polity).is_some_and(|p| {
@@ -2789,11 +3137,37 @@ fn plan_corp_month(
         }
     }
 
-    if !already_pitched {
-        cmds.extend(super::ship_pitch::plan_corp_pitch_monthly_commands(world, corp));
-    }
+    (cmds_head, cmds)
+}
 
-    cmds
+/// Evaluate monthly strategic decisions for one AI corporation via Layer-2 Lua
+/// (`sovereign_and_corp_ai.lua::plan_corp_monthly_operations` & `evaluate_rfq_bid_margin`).
+#[cfg(test)]
+#[allow(dead_code)]
+fn plan_corp_month(
+    world: &WorldV2,
+    corp: &CorpState,
+    weights: &V2AiWeights,
+) -> Vec<(Seat, SeatCommand)> {
+    let precomputed_prm = super::ai_corp_game::evaluate_corp_prm_plus_from_world(world, corp);
+    let (mut head, tail) =
+        plan_corp_ops_and_rfq_split(world, corp, weights, Some(&precomputed_prm));
+    let game_ship_cmds = super::ai_corp_game::plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
+        world,
+        corp,
+        Some(&precomputed_prm),
+    );
+    let already_pitched = game_ship_cmds
+        .iter()
+        .any(|(_, c)| matches!(c, SeatCommand::PitchBlueprintToPolity { .. }));
+    head.extend(game_ship_cmds);
+    head.extend(tail);
+    if !already_pitched {
+        head.extend(super::ship_pitch::plan_corp_pitch_monthly_commands(
+            world, corp,
+        ));
+    }
+    head
 }
 
 fn reinforcement_hops(w: &WorldV2, p: &PolityState, routes: &StaticGalaxyRoutes) -> Option<u32> {
@@ -3319,6 +3693,7 @@ fn plan_polity_month(
     plan_polity_month_with_routes(world, polity, weights, &routes, &routes.0, &geo_eval)
 }
 
+#[cfg(test)]
 fn plan_polity_month_with_routes(
     world: &WorldV2,
     polity: &PolityState,
@@ -3327,15 +3702,96 @@ fn plan_polity_month_with_routes(
     sov_routes: &super::ai_sovereign_game::SovereignRouteTable,
     geo_eval: &super::ai_sovereign_game::GeopoliticalSystemEvaluation,
 ) -> Vec<(Seat, SeatCommand)> {
+    let (mut cmds_1_to_6, cmds_8a) = plan_polity_fiscal_and_gov_split(
+        world, polity, weights, routes, sov_routes, geo_eval, None,
+    );
+    cmds_1_to_6.extend(super::ai_sovereign_game::plan_sea_trial_settlements_monthly_lua(
+        world, polity, geo_eval,
+    ));
+    cmds_1_to_6.extend(cmds_8a);
+    cmds_1_to_6.extend(plan_polity_geo_and_warfare_month(
+        world, polity, weights, sov_routes, geo_eval,
+    ));
+    cmds_1_to_6
+}
+
+fn plan_polity_geo_and_warfare_month(
+    world: &WorldV2,
+    polity: &PolityState,
+    weights: &V2AiWeights,
+    sov_routes: &super::ai_sovereign_game::SovereignRouteTable,
+    geo_eval: &super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
     if polity.defeated || super::ai_sovereign_game::is_crisis_polity(world, &polity.id) {
         return cmds;
+    }
+    let is_rival = !polity.is_player_lord;
+    let aggr_bp = if is_rival {
+        weights.rival_aggression_bp
+    } else {
+        weights.lord_aggression_bp
+    }
+    .max(1_000);
+    cmds.extend(
+        super::ai_sovereign_game::plan_geopolitical_diplomacy_and_charter(
+            world,
+            polity,
+            geo_eval,
+            sov_routes,
+            aggr_bp,
+            weights.war_strength_ratio_bp,
+        ),
+    );
+    if geo_eval.swarm_active {
+        cmds.extend(
+            super::ai_sovereign_game::plan_crisis_expeditionary_fleet_routing(
+                world, polity, geo_eval, sov_routes,
+            ),
+        );
+    }
+    if let Some(pt_cmd) = super::peacetime_ops::plan_ai_lord_peacetime_ops_command(world, &polity.id)
+    {
+        cmds.push(pt_cmd);
+    }
+    cmds.extend(super::ground_warfare::plan_ai_lord_ground_warfare_commands(
+        world, &polity.id,
+    ));
+    cmds.extend(super::wild_factions::plan_ai_wild_faction_commands(
+        world, &polity.id,
+    ));
+    cmds.extend(
+        super::ai_sovereign_game::plan_tactical_fleet_aim_and_boarding_commands(
+            world,
+            polity,
+            geo_eval,
+            sov_routes,
+            false,
+        ),
+    );
+    cmds
+}
+
+fn plan_polity_fiscal_and_gov_split(
+    world: &WorldV2,
+    polity: &PolityState,
+    weights: &V2AiWeights,
+    routes: &StaticGalaxyRoutes,
+    sov_routes: &super::ai_sovereign_game::SovereignRouteTable,
+    geo_eval: &super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+    precomputed_sla: Option<Milli>,
+) -> (Vec<(Seat, SeatCommand)>, Vec<(Seat, SeatCommand)>) {
+    let mut cmds = Vec::new();
+    if polity.defeated || super::ai_sovereign_game::is_crisis_polity(world, &polity.id) {
+        return (cmds, Vec::new());
     }
     let seat = Seat::Lord {
         polity_id: polity.id.clone(),
     };
     let treasury = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
-    let pub_res = super::public_finance::reserve(world, polity);
+    let sla_upkeep =
+        precomputed_sla.unwrap_or_else(|| super::public_finance::compute_sla_upkeep(world, polity));
+    let pub_res = super::public_finance::reserve_with_sla(world, polity, sla_upkeep);
     let floor = Milli(weights.lord_treasury_floor_milli) + pub_res;
     let mut spendable = (treasury - floor).max(Milli::ZERO);
     let is_rival = !polity.is_player_lord;
@@ -3639,7 +4095,7 @@ fn plan_polity_month_with_routes(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let savings = super::public_finance::monthly_savings(world, polity);
+    let savings = super::public_finance::monthly_savings_with_sla(world, polity, sla_upkeep);
     let months = world
         .rules_cfg
         .procurement_horizon_days
@@ -3664,7 +4120,9 @@ fn plan_polity_month_with_routes(
     let target_order = preferred
         .as_ref()
         .map_or(Milli::ZERO, |s| Milli(s.price_cap_per_ship.raw() * s.quantity as i64));
-    if let Some(plan) = super::public_finance::payroll_plan(world, polity, floor, target_order) {
+    if let Some(plan) =
+        super::public_finance::payroll_plan_with_sla(world, polity, floor, target_order, sla_upkeep)
+    {
         cmds.push((seat.clone(), plan));
     }
     if gap > 0 && pending_tender_ships == 0 {
@@ -3918,7 +4376,7 @@ fn plan_polity_month_with_routes(
             .and_then(|v| v.as_i64())
             .unwrap_or(600_000),
     );
-    let net_monthly_flow = super::public_finance::monthly_savings(world, polity);
+    let net_monthly_flow = savings;
     let available_governor = world.governance.candidates.iter().any(|c| {
         polity.last_monthly_tax_revenue > c.expected_salary && net_monthly_flow > c.expected_salary
     });
@@ -4098,13 +4556,10 @@ fn plan_polity_month_with_routes(
         }
     }
 
-    // 7. Monthly Sea-Trial settlement via `sovereign_and_corp_ai.lua::evaluate_sea_trial_settlement_choice`
-    cmds.extend(super::ai_sovereign_game::plan_sea_trial_settlements_monthly_lua(
-        world, polity, geo_eval,
-    ));
-
-    // 8. Phase 5B Sovereign Game-Theoretic Solvers (`geopolitical_game_ai.lua`)
-    cmds.extend(
+    // Step 8a (depends on `spendable` / `target_order` / `floor`); Step 7 (`plan_sea_trial_settlements_monthly_lua`)
+    // and Step 8b (`plan_polity_geo_and_warfare_month`) execute concurrently as independent Rayon tasks.
+    let mut cmds_8a = Vec::new();
+    cmds_8a.extend(
         super::ai_sovereign_game::plan_stackelberg_internal_governance(
             world,
             polity,
@@ -4112,12 +4567,12 @@ fn plan_polity_month_with_routes(
             &mut spendable,
         ),
     );
-    cmds.extend(super::ai_sovereign_game::plan_parliament_prime_minister_whip(
+    cmds_8a.extend(super::ai_sovereign_game::plan_parliament_prime_minister_whip(
         world,
         polity,
         &mut spendable,
     ));
-    cmds.extend(
+    cmds_8a.extend(
         super::ai_sovereign_game::plan_stationary_bandit_extraction_commands(
             world,
             polity,
@@ -4127,50 +4582,8 @@ fn plan_polity_month_with_routes(
             weights.tariff_protect_ratio_bp,
         ),
     );
-    let aggr_bp = if is_rival {
-        weights.rival_aggression_bp
-    } else {
-        weights.lord_aggression_bp
-    }
-    .max(1_000);
-    cmds.extend(
-        super::ai_sovereign_game::plan_geopolitical_diplomacy_and_charter(
-            world,
-            polity,
-            geo_eval,
-            sov_routes,
-            aggr_bp,
-            weights.war_strength_ratio_bp,
-        ),
-    );
-    if geo_eval.swarm_active {
-        cmds.extend(
-            super::ai_sovereign_game::plan_crisis_expeditionary_fleet_routing(
-                world, polity, geo_eval, sov_routes,
-            ),
-        );
-    }
-    if let Some(pt_cmd) = super::peacetime_ops::plan_ai_lord_peacetime_ops_command(world, &polity.id)
-    {
-        cmds.push(pt_cmd);
-    }
-    cmds.extend(super::ground_warfare::plan_ai_lord_ground_warfare_commands(
-        world, &polity.id,
-    ));
-    cmds.extend(super::wild_factions::plan_ai_wild_faction_commands(
-        world, &polity.id,
-    ));
-    cmds.extend(
-        super::ai_sovereign_game::plan_tactical_fleet_aim_and_boarding_commands(
-            world,
-            polity,
-            geo_eval,
-            sov_routes,
-            false,
-        ),
-    );
 
-    cmds
+    (cmds, cmds_8a)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4226,18 +4639,19 @@ fn evaluate_sovereign_strategy_with_host(
         .map(|p| p.power_share_bp)
         .unwrap_or(0);
 
-    let pol_report = super::policy::report(world, &polity.id);
     let mut fatigue_sum: i64 = 0;
     let mut fatigue_cnt: i64 = 0;
-    for (pl_id, pr) in &pol_report.state.planets {
-        if world
-            .galaxy
-            .planets
-            .get(pl_id)
-            .is_some_and(|p| p.owner_polity.as_deref() == Some(polity.id.as_str()))
-        {
-            fatigue_sum = fatigue_sum.saturating_add(pr.fatigue_bp);
-            fatigue_cnt += 1;
+    if let Some(pol_state) = super::policy::state_ref(world, &polity.id) {
+        for (pl_id, pr) in &pol_state.planets {
+            if world
+                .galaxy
+                .planets
+                .get(pl_id)
+                .is_some_and(|p| p.owner_polity.as_deref() == Some(polity.id.as_str()))
+            {
+                fatigue_sum = fatigue_sum.saturating_add(pr.fatigue_bp);
+                fatigue_cnt += 1;
+            }
         }
     }
     let avg_war_fatigue_bp = if fatigue_cnt > 0 {
@@ -4350,7 +4764,20 @@ fn evaluate_corp_strategy_with_host(
         .and_then(|p| p.frontiers.values().map(|f| i64::from(f.own_gen)).max())
         .unwrap_or(1);
     let month = i64::from(world.clock.month_index());
-    let active_backlog_jobs = corp.shipyard_jobs.len() as i64;
+    let active_backlog_jobs = corp
+        .shipyard_jobs
+        .iter()
+        .filter(|j| !j.is_in_layup_mooring())
+        .count() as i64;
+    let total_berths: i64 = if corp.assembly_yards.is_empty() {
+        i64::from(corp.shipyard_bays.max(1))
+    } else {
+        corp.assembly_yards
+            .values()
+            .map(|y| i64::from(y.berths))
+            .sum::<i64>()
+            .max(1)
+    };
 
     let ctx = serde_json::json!({
         "cash_milli": cash_milli,
@@ -4359,6 +4786,7 @@ fn evaluate_corp_strategy_with_host(
         "top_own_gen": top_own_gen,
         "month": month,
         "active_backlog_jobs": active_backlog_jobs,
+        "total_berths": total_berths,
     });
     let val = host
         .eval_json_policy(SOV_CORP_AI_SCRIPT, "evaluate_corp_strategy", &ctx)
@@ -4394,6 +4822,7 @@ fn apply_sovereign_lua_strategy(
     weights: &V2AiWeights,
     geo_eval: &super::ai_sovereign_game::GeopoliticalSystemEvaluation,
     strat: &SovereignLuaStrategy,
+    precomputed_sla: Option<Milli>,
     cmds: &mut Vec<(Seat, SeatCommand)>,
 ) {
     use crate::v2::types::{FirmSector, PollTaxTier};
@@ -4580,9 +5009,12 @@ fn apply_sovereign_lua_strategy(
         }
         "expand_frontier" => {
             let treasury = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
-            let min_expand_treasury = Milli(weights.lord_treasury_floor_milli)
-                + super::public_finance::reserve(world, polity)
-                + Milli(strat.expand_buffer_milli);
+            let pub_res = match precomputed_sla {
+                Some(sla) => super::public_finance::reserve_with_sla(world, polity, sla),
+                None => super::public_finance::reserve(world, polity),
+            };
+            let min_expand_treasury =
+                Milli(weights.lord_treasury_floor_milli) + pub_res + Milli(strat.expand_buffer_milli);
             let in_progress_colonies = world.galaxy.planets.values().any(|pl| {
                 pl.owner_polity.as_deref() == Some(polity.id.as_str())
                     && matches!(pl.stage, ColonizationStage::Colony { .. })
@@ -4639,8 +5071,11 @@ fn apply_sovereign_lua_strategy(
     if strat.prefer_modernize {
         let mut active_refit_classes: BTreeSet<HullClass> = BTreeSet::new();
         let treasury = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
-        let safe_reserve = Milli(weights.lord_treasury_floor_milli)
-            + super::public_finance::reserve(world, polity);
+        let pub_res = match precomputed_sla {
+            Some(sla) => super::public_finance::reserve_with_sla(world, polity, sla),
+            None => super::public_finance::reserve(world, polity),
+        };
+        let safe_reserve = Milli(weights.lord_treasury_floor_milli) + pub_res;
         let mut rem_spendable = (treasury - safe_reserve).max(Milli::ZERO);
 
         for prop in world.contracts.pitch_book.proposals.values() {
@@ -4741,6 +5176,10 @@ fn apply_corp_lua_strategy(
     corp: &CorpState,
     weights: &V2AiWeights,
     strat: &CorpLuaStrategy,
+    precomputed_prm: Option<&(
+        super::ai_corp_game::ObservedThreatVector,
+        super::ai_corp_game::PrmPlusRegretState,
+    )>,
     cmds: &mut Vec<(Seat, SeatCommand)>,
 ) {
     let target_cnt = strat.target_focus_count.clamp(1, 4);
@@ -4763,8 +5202,11 @@ fn apply_corp_lua_strategy(
                 if frontiers.len() > target_cnt {
                     frontiers.truncate(target_cnt);
                 } else {
-                    let ranked =
-                        super::ai_corp_game::score_corp_comparative_advantage_frontiers(world, corp);
+                    let ranked = super::ai_corp_game::score_corp_comparative_advantage_frontiers_with_prm(
+                        world,
+                        corp,
+                        precomputed_prm,
+                    );
                     for (f, sc) in ranked {
                         if frontiers.len() >= target_cnt {
                             break;
@@ -4796,8 +5238,14 @@ fn apply_corp_lua_strategy(
             .into_iter()
             .filter(|&scale| {
                 let cur_berths = corp.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
+                let busy_in_scale = corp
+                    .shipyard_jobs
+                    .iter()
+                    .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
+                    .count();
                 let expand_cost = Milli::from_int(scale.expand_capex_trade_with_data(world.data()));
                 cur_berths < scale.max_berths_with_data(world.data())
+                    && (busy_in_scale as u32) >= cur_berths.max(1)
                     && corp_cash.raw() >= weights.corp_expand_cash_milli
                     && corp_cash >= expand_cost + exp_buf
             })
@@ -4915,6 +5363,14 @@ fn apply_corp_lua_strategy(
 
 type MonthlyAiBuckets = (
     super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+    BTreeMap<
+        String,
+        (
+            super::ai_corp_game::ObservedThreatVector,
+            super::ai_corp_game::PrmPlusRegretState,
+        ),
+    >,
+    BTreeMap<PolityId, Milli>,
     Vec<(String, Vec<(Seat, SeatCommand)>)>,
     Vec<(String, Vec<(Seat, SeatCommand)>)>,
 );
@@ -4924,9 +5380,6 @@ fn plan_month_ai_buckets(
     weights: &V2AiWeights,
     inline_lua_strategy: bool,
 ) -> MonthlyAiBuckets {
-    let routes = StaticGalaxyRoutes::build(world);
-    let geo_eval =
-        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &routes.0);
     let ai_corps: Vec<&CorpState> = world
         .corps
         .values()
@@ -4943,21 +5396,6 @@ fn plan_month_ai_buckets(
         })
         .collect();
 
-    enum MonthlyAiTask<'a> {
-        PolityCore(&'a PolityState),
-        CorpCore(&'a CorpState),
-        PolityLuaStrat(&'a PolityState),
-        CorpLuaStrat(&'a CorpState),
-        PolityPeacetime(&'a PolityState),
-    }
-    enum MonthlyAiOut {
-        PolityCore(String, Vec<(Seat, SeatCommand)>),
-        CorpCore(String, Vec<(Seat, SeatCommand)>),
-        PolityLuaStrat(String, Option<SovereignLuaStrategy>),
-        CorpLuaStrat(String, Option<CorpLuaStrategy>),
-        PolityPeacetime(String, Option<super::peacetime_ops::PeacetimeDoctrinePreset>),
-    }
-
     let mut polities_by_weight = ai_polities.clone();
     polities_by_weight.sort_by(|a, b| {
         let wa = a.fleets.len() + a.pop_pools.len();
@@ -4971,17 +5409,136 @@ fn plan_month_ai_buckets(
         wb.cmp(&wa).then_with(|| a.id.cmp(&b.id))
     });
 
-    let cap = if inline_lua_strategy {
-        ai_polities.len() * 3 + ai_corps.len() * 2
+    // Stage 0: Precompute `(routes, geo_eval)`, each AI corp's `(ObservedThreatVector, PrmPlusRegretState)`
+    // ONCE, and the single all-polity SLA upkeep map concurrently across Rayon P-cores so corp sub-planners
+    // (`CorpPrmDesign`, `CorpOpsAndRfq`, `apply_corp_lua_strategy`) never re-scan ships or re-run Lua PRM+.
+    enum MonthlyPrecompTask<'a> {
+        RoutesAndGeo,
+        CorpPrm(&'a CorpState),
+        PolitySla,
+    }
+    enum MonthlyPrecompOut {
+        RoutesAndGeo(
+            StaticGalaxyRoutes,
+            super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+        ),
+        CorpPrm(
+            String,
+            super::ai_corp_game::ObservedThreatVector,
+            super::ai_corp_game::PrmPlusRegretState,
+        ),
+        PolitySla(BTreeMap<PolityId, Milli>),
+    }
+
+    let mut precomp_tasks: Vec<MonthlyPrecompTask<'_>> =
+        Vec::with_capacity(1 + corps_by_weight.len() + usize::from(!ai_polities.is_empty()));
+    precomp_tasks.push(MonthlyPrecompTask::RoutesAndGeo);
+    for c in &corps_by_weight {
+        precomp_tasks.push(MonthlyPrecompTask::CorpPrm(c));
+    }
+    if !ai_polities.is_empty() {
+        precomp_tasks.push(MonthlyPrecompTask::PolitySla);
+    }
+
+    let eval_precomp = |task: &MonthlyPrecompTask<'_>| -> MonthlyPrecompOut {
+        match *task {
+            MonthlyPrecompTask::RoutesAndGeo => {
+                let r = StaticGalaxyRoutes::build(world);
+                let g = super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(
+                    world, &r.0,
+                );
+                MonthlyPrecompOut::RoutesAndGeo(r, g)
+            }
+            MonthlyPrecompTask::CorpPrm(c) => {
+                let (threat, prm) =
+                    super::ai_corp_game::evaluate_corp_prm_plus_from_world(world, c);
+                MonthlyPrecompOut::CorpPrm(c.id.clone(), threat, prm)
+            }
+            MonthlyPrecompTask::PolitySla => {
+                MonthlyPrecompOut::PolitySla(super::public_finance::compute_all_polity_sla_upkeeps(
+                    world,
+                ))
+            }
+        }
+    };
+
+    let precomp_outs: Vec<MonthlyPrecompOut> = if precomp_tasks.len() >= PAR_MONTHLY_AI_THRESHOLD {
+        crate::v2::daily_pool::daily_par_map(&precomp_tasks, eval_precomp)
     } else {
-        ai_polities.len() + ai_corps.len()
+        precomp_tasks.iter().map(eval_precomp).collect()
+    };
+
+    let mut routes_geo_opt = None;
+    let mut corp_prm_precomp: BTreeMap<
+        String,
+        (
+            super::ai_corp_game::ObservedThreatVector,
+            super::ai_corp_game::PrmPlusRegretState,
+        ),
+    > = BTreeMap::new();
+    let mut polity_sla_map: BTreeMap<PolityId, Milli> = BTreeMap::new();
+    for out_item in precomp_outs {
+        match out_item {
+            MonthlyPrecompOut::RoutesAndGeo(r, g) => {
+                routes_geo_opt = Some((r, g));
+            }
+            MonthlyPrecompOut::CorpPrm(cid, threat, prm) => {
+                corp_prm_precomp.insert(cid, (threat, prm));
+            }
+            MonthlyPrecompOut::PolitySla(map) => {
+                polity_sla_map = map;
+            }
+        }
+    }
+    let (routes, geo_eval) = routes_geo_opt.expect("RoutesAndGeo task always scheduled");
+
+    enum MonthlyAiTask<'a> {
+        CorpPrmDesign(&'a CorpState),
+        PolityFiscalAndGov(&'a PolityState),
+        CorpOpsAndRfq(&'a CorpState),
+        PolityGeoAndWarfare(&'a PolityState),
+        CorpPitch(&'a CorpState),
+        PolitySeaTrial(&'a PolityState),
+        PolityLuaStrat(&'a PolityState),
+        CorpLuaStrat(&'a CorpState),
+        PolityPeacetime(&'a PolityState),
+    }
+    enum MonthlyAiOut {
+        CorpPrmDesign(String, Vec<(Seat, SeatCommand)>),
+        CorpOpsAndRfq(String, Vec<(Seat, SeatCommand)>, Vec<(Seat, SeatCommand)>),
+        CorpPitch(String, Vec<(Seat, SeatCommand)>),
+        PolityFiscalAndGov(String, Vec<(Seat, SeatCommand)>, Vec<(Seat, SeatCommand)>),
+        PolitySeaTrial(String, Vec<(Seat, SeatCommand)>),
+        PolityGeoAndWarfare(String, Vec<(Seat, SeatCommand)>),
+        PolityLuaStrat(String, Option<SovereignLuaStrategy>),
+        CorpLuaStrat(String, Option<CorpLuaStrategy>),
+        PolityPeacetime(String, Option<super::peacetime_ops::PeacetimeDoctrinePreset>),
+    }
+
+    let cap = if inline_lua_strategy {
+        ai_polities.len() * 5 + ai_corps.len() * 4
+    } else {
+        ai_polities.len() * 3 + ai_corps.len() * 3
     };
     let mut tasks: Vec<MonthlyAiTask<'_>> = Vec::with_capacity(cap);
+    // Schedule heaviest tasks first (longest-processing-time-first heuristic) so 6 P-cores stay balanced to the end!
+    for c in &corps_by_weight {
+        tasks.push(MonthlyAiTask::CorpPrmDesign(c));
+    }
     for p in &polities_by_weight {
-        tasks.push(MonthlyAiTask::PolityCore(p));
+        tasks.push(MonthlyAiTask::PolityFiscalAndGov(p));
     }
     for c in &corps_by_weight {
-        tasks.push(MonthlyAiTask::CorpCore(c));
+        tasks.push(MonthlyAiTask::CorpOpsAndRfq(c));
+    }
+    for p in &polities_by_weight {
+        tasks.push(MonthlyAiTask::PolityGeoAndWarfare(p));
+    }
+    for c in &corps_by_weight {
+        tasks.push(MonthlyAiTask::CorpPitch(c));
+    }
+    for p in &polities_by_weight {
+        tasks.push(MonthlyAiTask::PolitySeaTrial(p));
     }
     if inline_lua_strategy {
         for p in &polities_by_weight {
@@ -4997,13 +5554,46 @@ fn plan_month_ai_buckets(
 
     let eval_task = |task: &MonthlyAiTask<'_>| -> MonthlyAiOut {
         match *task {
-            MonthlyAiTask::PolityCore(p) => MonthlyAiOut::PolityCore(
-                p.id.clone(),
-                plan_polity_month_with_routes(world, p, weights, &routes, &routes.0, &geo_eval),
+            MonthlyAiTask::CorpPrmDesign(c) => MonthlyAiOut::CorpPrmDesign(
+                c.id.clone(),
+                super::ai_corp_game::plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
+                    world,
+                    c,
+                    corp_prm_precomp.get(&c.id),
+                ),
             ),
-            MonthlyAiTask::CorpCore(c) => {
-                MonthlyAiOut::CorpCore(c.id.clone(), plan_corp_month(world, c, weights))
+            MonthlyAiTask::CorpOpsAndRfq(c) => {
+                let (head, tail) =
+                    plan_corp_ops_and_rfq_split(world, c, weights, corp_prm_precomp.get(&c.id));
+                MonthlyAiOut::CorpOpsAndRfq(c.id.clone(), head, tail)
             }
+            MonthlyAiTask::CorpPitch(c) => MonthlyAiOut::CorpPitch(
+                c.id.clone(),
+                super::ship_pitch::plan_corp_pitch_monthly_commands(world, c),
+            ),
+            MonthlyAiTask::PolityFiscalAndGov(p) => {
+                let sla = polity_sla_map.get(&p.id).copied().unwrap_or(Milli::ZERO);
+                let (steps_1_6, step_8a) = plan_polity_fiscal_and_gov_split(
+                    world,
+                    p,
+                    weights,
+                    &routes,
+                    &routes.0,
+                    &geo_eval,
+                    Some(sla),
+                );
+                MonthlyAiOut::PolityFiscalAndGov(p.id.clone(), steps_1_6, step_8a)
+            }
+            MonthlyAiTask::PolitySeaTrial(p) => MonthlyAiOut::PolitySeaTrial(
+                p.id.clone(),
+                super::ai_sovereign_game::plan_sea_trial_settlements_monthly_lua(
+                    world, p, &geo_eval,
+                ),
+            ),
+            MonthlyAiTask::PolityGeoAndWarfare(p) => MonthlyAiOut::PolityGeoAndWarfare(
+                p.id.clone(),
+                plan_polity_geo_and_warfare_month(world, p, weights, &routes.0, &geo_eval),
+            ),
             MonthlyAiTask::PolityLuaStrat(p) => {
                 let mut local_host = WorldDataLuaHost::from_world(world);
                 MonthlyAiOut::PolityLuaStrat(
@@ -5034,18 +5624,21 @@ fn plan_month_ai_buckets(
     };
 
     let task_outputs: Vec<MonthlyAiOut> = if tasks.len() >= PAR_MONTHLY_AI_THRESHOLD {
-        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-        tasks
-            .par_iter()
-            .with_max_len(1)
-            .map(|t| daily_tok.run(|| eval_task(t)))
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&tasks, eval_task)
     } else {
         tasks.iter().map(eval_task).collect()
     };
 
-    let mut polity_cmds_map: BTreeMap<String, Vec<(Seat, SeatCommand)>> = BTreeMap::new();
-    let mut corp_cmds_map: BTreeMap<String, Vec<(Seat, SeatCommand)>> = BTreeMap::new();
+    let mut corp_ops_map: BTreeMap<String, (Vec<(Seat, SeatCommand)>, Vec<(Seat, SeatCommand)>)> =
+        BTreeMap::new();
+    let mut corp_prm_map: BTreeMap<String, Vec<(Seat, SeatCommand)>> = BTreeMap::new();
+    let mut corp_pitch_map: BTreeMap<String, Vec<(Seat, SeatCommand)>> = BTreeMap::new();
+    let mut polity_fiscal_map: BTreeMap<
+        String,
+        (Vec<(Seat, SeatCommand)>, Vec<(Seat, SeatCommand)>),
+    > = BTreeMap::new();
+    let mut polity_seatrial_map: BTreeMap<String, Vec<(Seat, SeatCommand)>> = BTreeMap::new();
+    let mut polity_geowar_map: BTreeMap<String, Vec<(Seat, SeatCommand)>> = BTreeMap::new();
     let mut polity_strat_map: BTreeMap<String, SovereignLuaStrategy> = BTreeMap::new();
     let mut corp_strat_map: BTreeMap<String, CorpLuaStrategy> = BTreeMap::new();
     let mut polity_peacetime_map: BTreeMap<String, super::peacetime_ops::PeacetimeDoctrinePreset> =
@@ -5053,11 +5646,23 @@ fn plan_month_ai_buckets(
 
     for out_item in task_outputs {
         match out_item {
-            MonthlyAiOut::PolityCore(id, cmds) => {
-                polity_cmds_map.insert(id, cmds);
+            MonthlyAiOut::CorpOpsAndRfq(id, head, tail) => {
+                corp_ops_map.insert(id, (head, tail));
             }
-            MonthlyAiOut::CorpCore(id, cmds) => {
-                corp_cmds_map.insert(id, cmds);
+            MonthlyAiOut::CorpPrmDesign(id, cmds) => {
+                corp_prm_map.insert(id, cmds);
+            }
+            MonthlyAiOut::CorpPitch(id, cmds) => {
+                corp_pitch_map.insert(id, cmds);
+            }
+            MonthlyAiOut::PolityFiscalAndGov(id, s1_6, s8a) => {
+                polity_fiscal_map.insert(id, (s1_6, s8a));
+            }
+            MonthlyAiOut::PolitySeaTrial(id, cmds) => {
+                polity_seatrial_map.insert(id, cmds);
+            }
+            MonthlyAiOut::PolityGeoAndWarfare(id, cmds) => {
+                polity_geowar_map.insert(id, cmds);
             }
             MonthlyAiOut::PolityLuaStrat(id, Some(strat)) => {
                 polity_strat_map.insert(id, strat);
@@ -5077,10 +5682,28 @@ fn plan_month_ai_buckets(
     let mut corp_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
         Vec::with_capacity(ai_corps.len());
     for c in &ai_corps {
-        let mut cmds = corp_cmds_map.remove(&c.id).unwrap_or_default();
+        let (mut cmds, tail) = corp_ops_map.remove(&c.id).unwrap_or_default();
+        let game_ship_cmds = corp_prm_map.remove(&c.id).unwrap_or_default();
+        let already_pitched = game_ship_cmds
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, SeatCommand::PitchBlueprintToPolity { .. }));
+        cmds.extend(game_ship_cmds);
+        cmds.extend(tail);
+        if !already_pitched {
+            if let Some(pitch_cmds) = corp_pitch_map.remove(&c.id) {
+                cmds.extend(pitch_cmds);
+            }
+        }
         if inline_lua_strategy {
             if let Some(strat) = corp_strat_map.get(&c.id) {
-                apply_corp_lua_strategy(world, c, weights, strat, &mut cmds);
+                apply_corp_lua_strategy(
+                    world,
+                    c,
+                    weights,
+                    strat,
+                    corp_prm_precomp.get(&c.id),
+                    &mut cmds,
+                );
             }
         }
         corp_buckets.push((c.id.clone(), cmds));
@@ -5089,10 +5712,26 @@ fn plan_month_ai_buckets(
     let mut polity_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
         Vec::with_capacity(ai_polities.len());
     for p in &ai_polities {
-        let mut cmds = polity_cmds_map.remove(&p.id).unwrap_or_default();
+        let (mut cmds, s8a) = polity_fiscal_map.remove(&p.id).unwrap_or_default();
+        if let Some(st) = polity_seatrial_map.remove(&p.id) {
+            cmds.extend(st);
+        }
+        cmds.extend(s8a);
+        if let Some(gw) = polity_geowar_map.remove(&p.id) {
+            cmds.extend(gw);
+        }
         if inline_lua_strategy {
             if let Some(strat) = polity_strat_map.get(&p.id) {
-                apply_sovereign_lua_strategy(world, p, weights, &geo_eval, strat, &mut cmds);
+                let sla = polity_sla_map.get(&p.id).copied().unwrap_or(Milli::ZERO);
+                apply_sovereign_lua_strategy(
+                    world,
+                    p,
+                    weights,
+                    &geo_eval,
+                    strat,
+                    Some(sla),
+                    &mut cmds,
+                );
             }
             if let Some(&lua_preset) = polity_peacetime_map.get(&p.id) {
                 cmds.retain(|(_, c)| {
@@ -5112,7 +5751,13 @@ fn plan_month_ai_buckets(
 
     corp_buckets.sort_by(|a, b| a.0.cmp(&b.0));
     polity_buckets.sort_by(|a, b| a.0.cmp(&b.0));
-    (geo_eval, corp_buckets, polity_buckets)
+    (
+        geo_eval,
+        corp_prm_precomp,
+        polity_sla_map,
+        corp_buckets,
+        polity_buckets,
+    )
 }
 
 fn arbitrate_month_ai_buckets(
@@ -5156,7 +5801,8 @@ fn arbitrate_month_ai_buckets(
 /// Executes per-seat planning AND `sovereign_and_corp_ai.lua` / `peacetime_ops` Lua evaluation
 /// concurrently across Rayon workers via each worker thread's resident `WorldDataLuaHost`.
 pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatCommand)> {
-    let (_geo_eval, corp_buckets, polity_buckets) = plan_month_ai_buckets(world, weights, true);
+    let (_geo_eval, _corp_prm, _polity_sla, corp_buckets, polity_buckets) =
+        plan_month_ai_buckets(world, weights, true);
     arbitrate_month_ai_buckets(corp_buckets, polity_buckets)
 }
 
@@ -5168,7 +5814,7 @@ pub fn plan_month_ai_with_host(
 ) -> Vec<(Seat, SeatCommand)> {
     let inline_lua =
         host.supports_parallel_data_lua() && host.data().bundle_hash == world.data_arc().bundle_hash;
-    let (geo_eval, mut corp_buckets, mut polity_buckets) =
+    let (geo_eval, corp_prm_precomp, polity_sla_map, mut corp_buckets, mut polity_buckets) =
         plan_month_ai_buckets(world, weights, inline_lua);
     if inline_lua {
         return arbitrate_month_ai_buckets(corp_buckets, polity_buckets);
@@ -5177,7 +5823,14 @@ pub fn plan_month_ai_with_host(
     for (cid, cmds) in &mut corp_buckets {
         if let Some(corp) = world.corps.get(cid) {
             if let Some(strat) = evaluate_corp_strategy_with_host(world, corp, host) {
-                apply_corp_lua_strategy(world, corp, weights, &strat, cmds);
+                apply_corp_lua_strategy(
+                    world,
+                    corp,
+                    weights,
+                    &strat,
+                    corp_prm_precomp.get(cid),
+                    cmds,
+                );
             }
         }
     }
@@ -5187,7 +5840,16 @@ pub fn plan_month_ai_with_host(
             if let Some(strat) =
                 evaluate_sovereign_strategy_with_host(world, polity, &geo_eval, host)
             {
-                apply_sovereign_lua_strategy(world, polity, weights, &geo_eval, &strat, cmds);
+                let sla = polity_sla_map.get(pid).copied().unwrap_or(Milli::ZERO);
+                apply_sovereign_lua_strategy(
+                    world,
+                    polity,
+                    weights,
+                    &geo_eval,
+                    &strat,
+                    Some(sla),
+                    cmds,
+                );
             }
             if let Some((lua_preset, _)) =
                 super::peacetime_ops::recommend_peacetime_preset_with_host(world, pid, host)

@@ -14,7 +14,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use rayon::prelude::*;
 use sc_v2_data::types::CompiledV2Data;
 
 use crate::hooks::CoreError;
@@ -1346,13 +1345,13 @@ pub fn generate_galaxy_with_data(
     }
     let cfg = GalaxyCatalogCfg::from_data(data);
 
-    let batch_size = rayon::current_num_threads().clamp(4, 16) as u32;
+    let batch_size = crate::v2::daily_pool::current_num_threads().clamp(4, 16) as u32;
     let mut base = 0u32;
     while base < 64 {
         let end = (base + batch_size).min(64);
-        let results: Vec<(u32, Option<(GalaxyState, Vec<usize>, IdAllocator)>)> = (base..end)
-            .into_par_iter()
-            .map(|attempt| {
+        let attempts: Vec<u32> = (base..end).collect();
+        let results: Vec<(u32, Option<(GalaxyState, Vec<usize>, IdAllocator)>)> =
+            crate::v2::daily_pool::daily_par_map(&attempts, |&attempt| {
                 let mut try_ids = ids.clone();
                 let res = try_generate_once(
                     data,
@@ -1367,8 +1366,7 @@ pub fn generate_galaxy_with_data(
                 )
                 .map(|(g, caps)| (g, caps, try_ids));
                 (attempt, res)
-            })
-            .collect();
+            });
         if let Some((_, Some((galaxy, cap_indices, win_ids)))) =
             results.into_iter().find(|(_, r)| r.is_some())
         {
@@ -1382,9 +1380,9 @@ pub fn generate_galaxy_with_data(
         base = end;
     }
 
-    let fallback_results: Vec<(u32, Option<(GalaxyState, Vec<usize>, IdAllocator)>)> = (0..32u32)
-        .into_par_iter()
-        .map(|attempt| {
+    let fallback_attempts: Vec<u32> = (0..32u32).collect();
+    let fallback_results: Vec<(u32, Option<(GalaxyState, Vec<usize>, IdAllocator)>)> =
+        crate::v2::daily_pool::daily_par_map(&fallback_attempts, |&attempt| {
             let mut try_ids = ids.clone();
             let res = try_generate_once(
                 data,
@@ -1399,8 +1397,7 @@ pub fn generate_galaxy_with_data(
             )
             .map(|(g, caps)| (g, caps, try_ids));
             (attempt, res)
-        })
-        .collect();
+        });
     if let Some((_, Some((galaxy, cap_indices, win_ids)))) =
         fallback_results.into_iter().find(|(_, r)| r.is_some())
     {

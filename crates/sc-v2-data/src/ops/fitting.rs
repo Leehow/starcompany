@@ -13,16 +13,91 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ops::lut::BakedLutBank;
-use crate::ops::math::{
-    div_round_i128, isqrt_i64, isqrt_u128, log2_q24, lorentzian_1d_bp, lorentzian_2d_bp, mul_bp,
-    Q24_ONE,
-};
+use crate::ops::math::{isqrt_i64, log2_q24, mul_bp, Q24_ONE};
 use crate::types::CompiledV2Data;
 use std::sync::OnceLock;
 
 pub const Q30_SHIFT: u32 = 30;
 pub const Q30_ONE: i128 = 1i128 << Q30_SHIFT;
 pub const BP_ONE: i64 = 10_000;
+
+/// Bit-exact 64-bit hardware fast path for `math::div_round_i128`, eliminating software `__divti3`
+/// across fitting hot loops while delegating out-of-range inputs to `crate::ops::math::div_round_i128`.
+#[inline]
+fn div_round_i128(num: i128, den: i128) -> i128 {
+    if den > 0
+        && den <= (i64::MAX as i128) / 2
+        && num.unsigned_abs() <= (i64::MAX as u128) / 2
+    {
+        let n = num as i64;
+        let d = den as i64;
+        let half = d >> 1;
+        return (if n >= 0 { (n + half) / d } else { (n - half) / d }) as i128;
+    }
+    crate::ops::math::div_round_i128(num, den)
+}
+
+/// Bit-exact half-away-from-zero division by constant `Q30_ONE = 1 << 30` via pure bit shift.
+#[inline]
+fn div_round_q30(n: i128) -> i128 {
+    let q = ((n.unsigned_abs() + (1u128 << (Q30_SHIFT - 1))) >> Q30_SHIFT) as i128;
+    if n < 0 { -q } else { q }
+}
+
+/// Bit-exact rounded division by `bp1_i64` with compile-time constant `BP_ONE = 10_000` fast path
+/// (magic multiply + shift, zero `sdiv` and zero `__divti3` for standard `bp_one == 10_000`).
+#[inline]
+fn div_round_bp1(num: i128, bp1_i64: i64) -> i128 {
+    if bp1_i64 == BP_ONE && num >= 0 && num <= (i64::MAX - BP_ONE) as i128 {
+        return (((num as i64) + (BP_ONE / 2)) / BP_ONE) as i128;
+    }
+    div_round_i128(num, bp1_i64 as i128)
+}
+
+/// Bit-exact 32/64-bit hardware fast path for `math::isqrt_u128`, eliminating software `u128_div_rem`.
+#[inline]
+fn isqrt_u128(n: u128) -> u128 {
+    if n <= u32::MAX as u128 {
+        (n as u32).isqrt() as u128
+    } else if n <= u64::MAX as u128 {
+        (n as u64).isqrt() as u128
+    } else {
+        crate::ops::math::isqrt_u128(n)
+    }
+}
+
+/// Bit-exact 64-bit hardware fast path for `math::lorentzian_1d_bp`, eliminating software `__divti3`.
+#[inline]
+fn lorentzian_1d_bp(x: i64, center: i64, half_width: i64) -> i64 {
+    let w_i64 = half_width.max(1);
+    let d_u64 = x.abs_diff(center);
+    if w_i64 <= 20_000_000 && d_u64 <= 2_000_000_000 {
+        let w = w_i64 as u64;
+        let w2 = w * w;
+        let den = w2 + d_u64 * d_u64;
+        let num = 10_000u64 * w2;
+        let half = den >> 1;
+        if num < den - half {
+            return 0;
+        }
+        return ((num + half) / den).min(10_000) as i64;
+    }
+    crate::ops::math::lorentzian_1d_bp(x, center, half_width)
+}
+
+/// Bit-exact 64-bit fast-path mirror of `math::lorentzian_2d_bp` routed through local `div_round_i128`.
+#[inline]
+fn lorentzian_2d_bp(x1: i64, c1: i64, w1: i64, x2: i64, c2: i64, w2: i64) -> i64 {
+    let hw1 = w1.max(1) as i128;
+    let hw2 = w2.max(1) as i128;
+    let d1 = (x1 as i128) - (c1 as i128);
+    let d2 = (x2 as i128) - (c2 as i128);
+    const S: i128 = 1_048_576;
+    let r1 = div_round_i128(d1.abs() * 1_024, hw1).min(1_000_000);
+    let r2 = div_round_i128(d2.abs() * 1_024, hw2).min(1_000_000);
+    let den = S + r1 * r1 + r2 * r2;
+    div_round_i128(10_000i128 * S, den).clamp(0, 10_000) as i64
+}
 pub const FEATURE_CENTER_BP: i64 = 5_000;
 pub const W_NORM_BP: i64 = 10_000;
 pub const MIN_RIDGE_LAMBDA_BP: i64 = 500;
@@ -131,7 +206,7 @@ static OFFICIAL_BASE_FITTING_CFG: OnceLock<FittingConfig> = OnceLock::new();
 
 impl FittingConfig {
     pub fn from_json_value(v: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(v.clone()).ok()
+        Self::deserialize(v).ok()
     }
 
     pub fn from_data(data: &CompiledV2Data) -> Self {
@@ -268,6 +343,15 @@ impl ObservationPool {
         out
     }
 
+    /// Zero-allocation iterator over all stored raw immutable observations (`<= 112`, zero duplicates).
+    #[inline]
+    pub fn iter_observations(&self) -> impl Iterator<Item = &Observation> {
+        self.stratified
+            .iter()
+            .chain(self.calibration_ring.iter())
+            .chain(self.landmarks.iter())
+    }
+
     /// CLT-free raw Median Absolute Deviation (`MAD_raw`) over unmerged `calibration_ring` observations.
     /// Falls back to `all_observations()` ONLY if `calibration_ring` is empty.
     pub fn mad_raw_bp<F>(&self, pred_fn: F) -> i64
@@ -291,8 +375,7 @@ impl ObservationPool {
         }
         if residuals.is_empty() {
             residuals = self
-                .all_observations()
-                .into_iter()
+                .iter_observations()
                 .filter(|o| o.failure_code == FAILURE_OK && o.weight_bp > 0)
                 .map(|o| o.y_bp - pred_fn(o))
                 .collect();
@@ -309,8 +392,7 @@ impl ObservationPool {
 
     /// Count of independent weighted raw observations retained in the pool.
     pub fn independent_count(&self) -> usize {
-        self.all_observations()
-            .into_iter()
+        self.iter_observations()
             .filter(|o| o.weight_bp > 0)
             .count()
     }
@@ -318,7 +400,7 @@ impl ObservationPool {
     /// Count of distinct chassis scale values represented among retained observations.
     pub fn distinct_scale_count(&self) -> usize {
         let mut scales = BTreeSet::new();
-        for o in self.all_observations() {
+        for o in self.iter_observations() {
             if o.weight_bp > 0 {
                 scales.insert(o.scale_bp);
             }
@@ -330,8 +412,7 @@ impl ObservationPool {
     pub fn has_neighborhood_coverage(&self, x1_bp: i64, x2_bp: i64, radius_bp: i64) -> bool {
         let r = radius_bp.max(0) as i128;
         let r2 = r * r;
-        self.all_observations()
-            .into_iter()
+        self.iter_observations()
             .any(|o| o.weight_bp > 0 && dist_sq_2d(o.x1_bp, o.x2_bp, x1_bp, x2_bp) <= r2)
     }
 
@@ -339,7 +420,7 @@ impl ObservationPool {
     pub fn has_ok_neighborhood_coverage(&self, x1_bp: i64, x2_bp: i64, radius_bp: i64) -> bool {
         let r = radius_bp.max(0) as i128;
         let r2 = r * r;
-        self.all_observations().into_iter().any(|o| {
+        self.iter_observations().any(|o| {
             o.failure_code == FAILURE_OK
                 && o.weight_bp > 0
                 && dist_sq_2d(o.x1_bp, o.x2_bp, x1_bp, x2_bp) <= r2
@@ -496,22 +577,21 @@ pub struct LdltFactor {
 #[inline]
 pub fn mul_q30_checked(a: i128, b: i128) -> Result<i128, FitError> {
     if let Some(prod) = a.checked_mul(b) {
-        return Ok(div_round_i128(prod, Q30_ONE));
+        return Ok(div_round_q30(prod));
     }
     // Split `a = a_hi * 2^30 + a_lo` so large magnitudes never overflow `i128`.
     let a_hi = a / Q30_ONE;
     let a_lo = a % Q30_ONE;
     let hi_term = a_hi.checked_mul(b).ok_or(FitError::IllConditioned)?;
     let lo_term = if let Some(p) = a_lo.checked_mul(b) {
-        div_round_i128(p, Q30_ONE)
+        div_round_q30(p)
     } else {
         let b_hi = b / Q30_ONE;
         let b_lo = b % Q30_ONE;
         a_lo.checked_mul(b_hi)
             .ok_or(FitError::IllConditioned)?
-            .checked_add(div_round_i128(
+            .checked_add(div_round_q30(
                 a_lo.checked_mul(b_lo).ok_or(FitError::IllConditioned)?,
-                Q30_ONE,
             ))
             .ok_or(FitError::IllConditioned)?
     };
@@ -634,38 +714,27 @@ pub fn ldlt_solve_q30(factor: &LdltFactor, b_q30: &[i128]) -> Vec<i128> {
     x
 }
 
-/// Compute leverage `phiᵀ A⁻¹ phi` strictly via forward substitution `L z = phi` followed by
-/// non-negative sum of squares `sum_j (z_j² / D_j) >= 0` in `Q30`.
-///
-/// NEVER inverts `A` and NEVER clamps negative variance to 0!
-pub fn ldlt_leverage_q30(factor: &LdltFactor, phi_q30: &[i128]) -> i128 {
-    let n = factor.dim;
-    if n == 0 || phi_q30.len() != n {
-        return 0;
-    }
+/// Maximum basis dimension stored inline on the stack (all `M0..M4` models have `dim <= 10`).
+const MAX_STACK_DIM: usize = 12;
 
-    // Forward substitution: L z = phi
-    let mut z = vec![0i128; n];
-    for i in 0..n {
-        let mut acc = phi_q30[i];
-        for k in 0..i {
-            let term = mul_q30_checked(factor.l_q30[i][k], z[k]).unwrap_or(0);
-            acc = acc.saturating_sub(term);
-        }
-        z[i] = acc;
-    }
-
+#[inline]
+fn ldlt_leverage_sum_q30(n: usize, z: &[i128], d_at: impl Fn(usize) -> i128) -> i128 {
     // Non-negative sum: sum_j (z_j^2 / D_j) in Q30 (both z_j and D_j are in Q30 -> z_j^2 / D_j is in Q30!).
     let mut sum_u128: u128 = 0;
     for j in 0..n {
-        let d_j = factor.d_q30[j];
+        let d_j = d_at(j);
         if d_j <= 0 {
             continue;
         }
         let za = z[j].unsigned_abs();
         let da = d_j as u128;
         let term = if let Some(z2) = za.checked_mul(za) {
-            (z2.saturating_add(da / 2)) / da
+            let num = z2.saturating_add(da / 2);
+            if num <= u64::MAX as u128 && da <= u64::MAX as u128 {
+                ((num as u64) / (da as u64)) as u128
+            } else {
+                num / da
+            }
         } else {
             let q = za / da;
             let r = za % da;
@@ -684,6 +753,66 @@ pub fn ldlt_leverage_q30(factor: &LdltFactor, phi_q30: &[i128]) -> i128 {
         sum_u128 = sum_u128.saturating_add(term);
     }
     sum_u128.min(i128::MAX as u128) as i128
+}
+
+#[inline]
+fn ldlt_leverage_q30_generic(
+    n: usize,
+    phi_q30: &[i128],
+    l_at: impl Fn(usize, usize) -> i128,
+    d_at: impl Fn(usize) -> i128,
+) -> i128 {
+    if n == 0 || phi_q30.len() != n {
+        return 0;
+    }
+
+    // Forward substitution: L z = phi (zero heap allocation for all dims <= MAX_STACK_DIM)
+    if n <= MAX_STACK_DIM {
+        let mut z = [0i128; MAX_STACK_DIM];
+        for i in 0..n {
+            let mut acc = phi_q30[i];
+            for k in 0..i {
+                let term = mul_q30_checked(l_at(i, k), z[k]).unwrap_or(0);
+                acc = acc.saturating_sub(term);
+            }
+            z[i] = acc;
+        }
+        ldlt_leverage_sum_q30(n, &z[..n], d_at)
+    } else {
+        let mut z = vec![0i128; n];
+        for i in 0..n {
+            let mut acc = phi_q30[i];
+            for k in 0..i {
+                let term = mul_q30_checked(l_at(i, k), z[k]).unwrap_or(0);
+                acc = acc.saturating_sub(term);
+            }
+            z[i] = acc;
+        }
+        ldlt_leverage_sum_q30(n, &z, d_at)
+    }
+}
+
+/// Compute leverage `phiᵀ A⁻¹ phi` strictly via forward substitution `L z = phi` followed by
+/// non-negative sum of squares `sum_j (z_j² / D_j) >= 0` in `Q30`.
+///
+/// NEVER inverts `A` and NEVER clamps negative variance to 0!
+pub fn ldlt_leverage_q30(factor: &LdltFactor, phi_q30: &[i128]) -> i128 {
+    ldlt_leverage_q30_generic(
+        factor.dim,
+        phi_q30,
+        |i, k| factor.l_q30[i][k],
+        |j| factor.d_q30[j],
+    )
+}
+
+#[inline]
+fn ldlt_leverage_q30_stored(factor: &StoredLdltFactor, phi_q30: &[i128]) -> i128 {
+    ldlt_leverage_q30_generic(
+        factor.dim,
+        phi_q30,
+        |i, k| factor.l_q30[i][k] as i128,
+        |j| factor.d_q30[j] as i128,
+    )
 }
 
 // =============================================================================
@@ -720,18 +849,6 @@ impl StoredLdltFactor {
             l_q30,
             d_q30,
         })
-    }
-
-    fn to_factor(&self) -> LdltFactor {
-        LdltFactor {
-            dim: self.dim,
-            l_q30: self
-                .l_q30
-                .iter()
-                .map(|r| r.iter().map(|&v| v as i128).collect())
-                .collect(),
-            d_q30: self.d_q30.iter().map(|&v| v as i128).collect(),
-        }
     }
 }
 
@@ -990,7 +1107,8 @@ impl BasisSpec {
         }
     }
 
-    fn eval_phi_q30(
+    #[inline]
+    fn eval_phi_q30_stack(
         self,
         x1_bp: i64,
         x2_bp: i64,
@@ -998,9 +1116,11 @@ impl BasisSpec {
         u1_bp: i64,
         u2_bp: i64,
         cfg: &FittingConfig,
-    ) -> Vec<i128> {
+    ) -> ([i128; MAX_STACK_DIM], usize) {
+        let mut phi = [0i128; MAX_STACK_DIM];
         if matches!(self, Self::M0) {
-            return vec![Q30_ONE];
+            phi[0] = Q30_ONE;
+            return (phi, 1);
         }
         // Centered at feature_center_bp into [-1, +1] in Q30; Chebyshev T2(t) = 2*t^2 - 1 spans exact quadratic space
         // with balanced variance and dramatically lower Gram collinearity.
@@ -1014,13 +1134,13 @@ impl BasisSpec {
         let cheb2 = (t2_sq * 2) - Q30_ONE;
         let t12 = mul_q30_checked(t1, t2).unwrap_or(0);
 
-        let mut phi = Vec::with_capacity(10);
-        phi.push(Q30_ONE);
-        phi.push(t1);
-        phi.push(t2);
-        phi.push(cheb1);
-        phi.push(cheb2);
-        phi.push(t12);
+        phi[0] = Q30_ONE;
+        phi[1] = t1;
+        phi[2] = t2;
+        phi[3] = cheb1;
+        phi[4] = cheb2;
+        phi[5] = t12;
+        let mut len = 6usize;
 
         match self {
             Self::M0 | Self::M1 => {}
@@ -1028,8 +1148,8 @@ impl BasisSpec {
                 let hinge = (x1_bp - knot_x1_bp).max(0) as i128;
                 let active_span = (bp1 - knot_x1_bp).max(cfg.m2_min_active_span_bp.max(1)) as i128;
                 // Scale active hinge span to [0, 2] in Q30 so high-energy knots keep balanced variance under ridge.
-                let h_q30 = div_round_i128(hinge * Q30_ONE * 2, active_span);
-                phi.push(h_q30);
+                phi[len] = div_round_i128(hinge * Q30_ONE * 2, active_span);
+                len += 1;
             }
             Self::M3 {
                 center_x1_bp,
@@ -1045,8 +1165,8 @@ impl BasisSpec {
                     width_bp,
                 );
                 // Scale localized peak basis to [0, 2] in Q30 so narrow resonance peaks avoid excessive ridge shrinkage.
-                let lor_q30 = div_round_i128(lor_bp as i128 * Q30_ONE * 2, bp1 as i128);
-                phi.push(lor_q30);
+                phi[len] = div_round_i128(lor_bp as i128 * Q30_ONE * 2, bp1 as i128);
+                len += 1;
             }
             Self::M4 {
                 has_scale,
@@ -1056,19 +1176,32 @@ impl BasisSpec {
                 if has_scale {
                     let ds = norm_coord_q30(scale_bp, bp1, bp1);
                     let ds_t1 = mul_q30_checked(ds, t1).unwrap_or(0);
-                    phi.push(ds);
-                    phi.push(ds_t1);
+                    phi[len] = ds;
+                    phi[len + 1] = ds_t1;
+                    len += 2;
                 }
                 if has_u1 {
-                    phi.push(norm_coord_q30(u1_bp, fc, fc));
+                    phi[len] = norm_coord_q30(u1_bp, fc, fc);
+                    len += 1;
                 }
                 if has_u2 {
-                    phi.push(norm_coord_q30(u2_bp, fc, fc));
+                    phi[len] = norm_coord_q30(u2_bp, fc, fc);
+                    len += 1;
                 }
             }
         }
-        phi
+        (phi, len)
     }
+}
+
+#[inline]
+fn eval_y_from_phi(y_center_bp: i64, beta_q30: &[i64], phi: &[i128]) -> i64 {
+    let mut acc_q30: i128 = 0;
+    for (&b, &p) in beta_q30.iter().zip(phi.iter()) {
+        acc_q30 = acc_q30.saturating_add(mul_q30_checked(b as i128, p).unwrap_or(0));
+    }
+    let delta_bp = div_round_q30(acc_q30);
+    (y_center_bp as i128 + delta_bp).clamp(0, 60_000) as i64
 }
 
 fn eval_params_point(
@@ -1081,13 +1214,8 @@ fn eval_params_point(
     cfg: &FittingConfig,
 ) -> i64 {
     let spec = BasisSpec::from_params(params);
-    let phi = spec.eval_phi_q30(x1_bp, x2_bp, scale_bp, u1_bp, u2_bp, cfg);
-    let mut acc_q30: i128 = 0;
-    for (b, p) in params.beta_q30.iter().zip(phi.iter()) {
-        acc_q30 = acc_q30.saturating_add(mul_q30_checked(*b as i128, *p).unwrap_or(0));
-    }
-    let delta_bp = div_round_i128(acc_q30, Q30_ONE);
-    (params.y_center_bp as i128 + delta_bp).clamp(0, 60_000) as i64
+    let (phi, len) = spec.eval_phi_q30_stack(x1_bp, x2_bp, scale_bp, u1_bp, u2_bp, cfg);
+    eval_y_from_phi(params.y_center_bp, &params.beta_q30, &phi[..len])
 }
 
 fn eval_params_obs(params: &FittedModelParams, obs: &Observation, cfg: &FittingConfig) -> i64 {
@@ -1152,7 +1280,7 @@ fn fit_basis(
     if ok_obs.is_empty() {
         return Err(FitError::InsufficientData);
     }
-    let first_phi = spec.eval_phi_q30(
+    let (first_phi, dim) = spec.eval_phi_q30_stack(
         ok_obs[0].x1_bp,
         ok_obs[0].x2_bp,
         ok_obs[0].scale_bp,
@@ -1160,16 +1288,15 @@ fn fit_basis(
         ok_obs[0].u2_bp,
         cfg,
     );
-    let dim = first_phi.len();
     let mut a_q30 = vec![vec![0i128; dim]; dim];
     let mut b_q30 = vec![0i128; dim];
 
-    let mut phis: Vec<Vec<i128>> = Vec::with_capacity(ok_obs.len());
+    let mut phis: Vec<[i128; MAX_STACK_DIM]> = Vec::with_capacity(ok_obs.len());
     for (idx, o) in ok_obs.iter().enumerate() {
         let phi = if idx == 0 {
-            first_phi.clone()
+            first_phi
         } else {
-            spec.eval_phi_q30(o.x1_bp, o.x2_bp, o.scale_bp, o.u1_bp, o.u2_bp, cfg)
+            spec.eval_phi_q30_stack(o.x1_bp, o.x2_bp, o.scale_bp, o.u1_bp, o.u2_bp, cfg).0
         };
         let w = w_norm_q30[idx];
         let ry = (o.y_bp - y_center_bp) as i128;
@@ -1247,10 +1374,10 @@ fn fit_basis(
     let mut w_mse_q30: u128 = 0;
     for (idx, o) in ok_obs.iter().enumerate() {
         let mut pred_delta_q30: i128 = 0;
-        for (b, p) in params.beta_q30.iter().zip(phis[idx].iter()) {
+        for (b, p) in params.beta_q30.iter().zip(phis[idx][..dim].iter()) {
             pred_delta_q30 = pred_delta_q30.saturating_add(mul_q30_checked(*b as i128, *p).unwrap_or(0));
         }
-        let pred_y = y_center_bp + div_round_i128(pred_delta_q30, Q30_ONE) as i64;
+        let pred_y = y_center_bp + div_round_q30(pred_delta_q30) as i64;
         let err = (o.y_bp - pred_y).unsigned_abs() as u128;
         let w = w_norm_q30[idx].max(0) as u128;
         w_mse_q30 = w_mse_q30.saturating_add(w.saturating_mul(err.saturating_mul(err)));
@@ -1387,8 +1514,7 @@ fn detect_anomaly_clusters(
         });
         if !already {
             let support = pool
-                .all_observations()
-                .into_iter()
+                .iter_observations()
                 .filter(|o| {
                     o.failure_code == FAILURE_OK
                         && o.weight_bp > 0
@@ -1505,12 +1631,12 @@ pub fn predict_failure_bp_with_cfg(
     material_idx: u8,
     cfg: &FittingConfig,
 ) -> FailurePrediction {
-    let all = pool.all_observations();
     let mut n_loc_bp: i128 = 0;
     let mut f_loc_bp: i128 = 0;
-    let bp1 = cfg.bp_one.max(1) as i128;
+    let bp1_i64 = cfg.bp_one.max(1);
+    let bp1 = bp1_i64 as i128;
 
-    for o in all {
+    for o in pool.iter_observations() {
         if o.weight_bp == 0 {
             continue;
         }
@@ -1544,14 +1670,14 @@ pub fn predict_failure_bp_with_cfg(
             cfg.failure_obs_weight_min_bp as i128,
             cfg.failure_obs_weight_max_bp as i128,
         );
-        let eff_k = div_round_i128(k_bp * obs_w, bp1);
+        let eff_k = div_round_bp1(k_bp * obs_w, bp1_i64);
         n_loc_bp += eff_k;
         if o.failure_code != FAILURE_OK {
             f_loc_bp += eff_k;
         } else if o.instability_bp > cfg.failure_instab_precursor_floor_bp {
             let precursor_bp = (o.instability_bp - cfg.failure_instab_precursor_floor_bp)
                 .min(cfg.failure_instab_precursor_cap_bp) as i128;
-            f_loc_bp += div_round_i128(eff_k * precursor_bp, bp1);
+            f_loc_bp += div_round_bp1(eff_k * precursor_bp, bp1_i64);
         }
     }
 
@@ -1586,17 +1712,25 @@ pub fn refit_domain_model_with_cfg(
     prev: Option<&FittedDomainModel>,
     cfg: &FittingConfig,
 ) -> FittedDomainModel {
-    let all = pool.all_observations();
-    let ok_obs: Vec<&Observation> = all
-        .iter()
-        .copied()
-        .filter(|o| o.failure_code == FAILURE_OK && o.weight_bp > 0)
-        .collect();
-    let n_observations = all.iter().filter(|o| o.weight_bp > 0).count() as u32;
+    let mut ok_obs: Vec<&Observation> = Vec::with_capacity(
+        pool.stratified.len() + pool.calibration_ring.len() + pool.landmarks.len(),
+    );
+    let mut n_observations = 0u32;
+    let mut max_day = 0u64;
+    for o in pool.iter_observations() {
+        if o.day > max_day {
+            max_day = o.day;
+        }
+        if o.weight_bp > 0 {
+            n_observations += 1;
+            if o.failure_code == FAILURE_OK {
+                ok_obs.push(o);
+            }
+        }
+    }
     let n_ok = ok_obs.len();
     let mut fallback_count = prev.map_or(0, |p| p.fallback_count);
     let mut confirmed_upgrades = prev.map_or(0, |p| p.confirmed_upgrades);
-    let max_day = all.iter().map(|o| o.day).max().unwrap_or(0);
 
     if n_ok == 0 {
         return FittedDomainModel {
@@ -1920,6 +2054,368 @@ pub fn refit_domain_model_with_cfg(
     }
 }
 
+struct PreparedObs {
+    x1_bp: i64,
+    x2_bp: i64,
+    ds_mat_sq: i128,
+    mat_pen: i64,
+    obs_w: i128,
+    precursor_bp: i128,
+    failure_code: u8,
+    weight_bp: u32,
+    has_precursor: bool,
+}
+
+/// Hoisted per-slice prediction context avoiding repeated `BasisSpec`, `StoredLdltFactor`,
+/// observation-pool traversal, and fixed-slice scaling work across multi-point query grids.
+struct PreparedPredict<'a> {
+    model: &'a FittedDomainModel,
+    cfg: &'a FittingConfig,
+    obs: Vec<PreparedObs>,
+    spec: BasisSpec,
+    fc: i64,
+    bp1_i64: i64,
+    bp1: i128,
+    lorentz_w: i64,
+    prior_n_bp: i128,
+    prior_f_bp: i128,
+    cov_r2: i128,
+    near_fail_r2: i128,
+    sigma_bp: i64,
+    n_eff_clamped: i128,
+    m4_ds_q30: i128,
+    m4_u1_q30: i128,
+    m4_u2_q30: i128,
+    dim: usize,
+    use_stack_factor: bool,
+    l_q30: [[i128; MAX_STACK_DIM]; MAX_STACK_DIM],
+    d_q30: [i128; MAX_STACK_DIM],
+}
+
+impl<'a> PreparedPredict<'a> {
+    fn new(
+        model: &'a FittedDomainModel,
+        pool: &'a ObservationPool,
+        scale_bp: i64,
+        material_idx: u8,
+        u1_bp: i64,
+        u2_bp: i64,
+        cfg: &'a FittingConfig,
+    ) -> Self {
+        let fc = cfg.feature_center_bp.max(1);
+        let bp1_i64 = cfg.bp_one.max(1);
+        let bp1 = bp1_i64 as i128;
+        let scale_div = cfg.failure_scale_div.max(1);
+        let lorentz_w = cfg.failure_lorentz_width_bp.max(1);
+        let cov_r = cfg.neighborhood_cov_radius_bp.max(0) as i128;
+        let cov_r2 = cov_r * cov_r;
+        let near_fail_r = cfg.cliff_break_near_radius_bp as i128;
+        let near_fail_r2 = near_fail_r * near_fail_r;
+
+        let cap = pool.stratified.len() + pool.calibration_ring.len() + pool.landmarks.len();
+        let mut obs = Vec::with_capacity(cap);
+        for o in pool.iter_observations() {
+            let ds = (o.scale_bp - scale_bp).abs() / scale_div;
+            let mat_pen = if o.material_idx == material_idx {
+                0
+            } else {
+                cfg.failure_mat_mismatch_pen_bp
+            };
+            let ds_mat_sq =
+                (ds as i128) * (ds as i128) + (mat_pen as i128) * (mat_pen as i128);
+            let obs_w = (o.weight_bp as i128).clamp(
+                cfg.failure_obs_weight_min_bp as i128,
+                cfg.failure_obs_weight_max_bp as i128,
+            );
+            let has_precursor = o.failure_code == FAILURE_OK
+                && o.instability_bp > cfg.failure_instab_precursor_floor_bp;
+            let precursor_bp = if has_precursor {
+                (o.instability_bp - cfg.failure_instab_precursor_floor_bp)
+                    .min(cfg.failure_instab_precursor_cap_bp) as i128
+            } else {
+                0
+            };
+            obs.push(PreparedObs {
+                x1_bp: o.x1_bp,
+                x2_bp: o.x2_bp,
+                ds_mat_sq,
+                mat_pen,
+                obs_w,
+                precursor_bp,
+                failure_code: o.failure_code,
+                weight_bp: o.weight_bp,
+                has_precursor,
+            });
+        }
+
+        let spec = BasisSpec::from_params(&model.dominant);
+        let mad_sigma = (model.mad_raw_bp.max(cfg.mad_floor_bp) * cfg.mad_sigma_scale_bp) / bp1_i64;
+        let sigma_bp = mad_sigma.max(model.residual_rms_bp).max(cfg.mad_floor_bp);
+        let n_eff_clamped = model.n_eff_bp.max(bp1_i64) as i128;
+
+        let m4_ds_q30 = norm_coord_q30(scale_bp, bp1_i64, bp1_i64);
+        let m4_u1_q30 = norm_coord_q30(u1_bp, fc, fc);
+        let m4_u2_q30 = norm_coord_q30(u2_bp, fc, fc);
+
+        let factor = &model.dominant.factor;
+        let dim = factor.dim;
+        let mut l_q30 = [[0i128; MAX_STACK_DIM]; MAX_STACK_DIM];
+        let mut d_q30 = [0i128; MAX_STACK_DIM];
+        let use_stack_factor = dim <= MAX_STACK_DIM
+            && factor.l_q30.len() == dim
+            && factor.d_q30.len() == dim
+            && factor.l_q30.iter().all(|r| r.len() == dim);
+        if use_stack_factor {
+            for i in 0..dim {
+                d_q30[i] = factor.d_q30[i] as i128;
+                for k in 0..i {
+                    l_q30[i][k] = factor.l_q30[i][k] as i128;
+                }
+            }
+        }
+
+        Self {
+            model,
+            cfg,
+            obs,
+            spec,
+            fc,
+            bp1_i64,
+            bp1,
+            lorentz_w,
+            prior_n_bp: cfg.failure_prior_n_bp.max(1) as i128,
+            prior_f_bp: cfg.failure_prior_f_bp as i128,
+            cov_r2,
+            near_fail_r2,
+            sigma_bp,
+            n_eff_clamped,
+            m4_ds_q30,
+            m4_u1_q30,
+            m4_u2_q30,
+            dim,
+            use_stack_factor,
+            l_q30,
+            d_q30,
+        }
+    }
+
+    #[inline]
+    fn has_neighborhood_coverage_r2(&self, x1_bp: i64, x2_bp: i64, r2: i128) -> bool {
+        self.obs
+            .iter()
+            .any(|o| o.weight_bp > 0 && dist_sq_2d(o.x1_bp, o.x2_bp, x1_bp, x2_bp) <= r2)
+    }
+
+    #[inline]
+    fn eval_phi_q30_prepared(&self, x1_bp: i64, x2_bp: i64) -> ([i128; MAX_STACK_DIM], usize) {
+        let mut phi = [0i128; MAX_STACK_DIM];
+        if matches!(self.spec, BasisSpec::M0) {
+            phi[0] = Q30_ONE;
+            return (phi, 1);
+        }
+        let t1 = norm_coord_q30(x1_bp, self.fc, self.fc);
+        let t2 = norm_coord_q30(x2_bp, self.fc, self.fc);
+        let t1_sq = mul_q30_checked(t1, t1).unwrap_or(0);
+        let t2_sq = mul_q30_checked(t2, t2).unwrap_or(0);
+        let cheb1 = (t1_sq * 2) - Q30_ONE;
+        let cheb2 = (t2_sq * 2) - Q30_ONE;
+        let t12 = mul_q30_checked(t1, t2).unwrap_or(0);
+
+        phi[0] = Q30_ONE;
+        phi[1] = t1;
+        phi[2] = t2;
+        phi[3] = cheb1;
+        phi[4] = cheb2;
+        phi[5] = t12;
+        let mut len = 6usize;
+
+        match self.spec {
+            BasisSpec::M0 | BasisSpec::M1 => {}
+            BasisSpec::M2 { knot_x1_bp } => {
+                let hinge = (x1_bp - knot_x1_bp).max(0) as i128;
+                let active_span =
+                    (self.bp1_i64 - knot_x1_bp).max(self.cfg.m2_min_active_span_bp.max(1)) as i128;
+                phi[len] = div_round_i128(hinge * Q30_ONE * 2, active_span);
+                len += 1;
+            }
+            BasisSpec::M3 {
+                center_x1_bp,
+                center_x2_bp,
+                width_bp,
+            } => {
+                let lor_bp = lorentzian_2d_bp(
+                    x1_bp,
+                    center_x1_bp,
+                    width_bp,
+                    x2_bp,
+                    center_x2_bp,
+                    width_bp,
+                );
+                phi[len] = div_round_i128(lor_bp as i128 * Q30_ONE * 2, self.bp1);
+                len += 1;
+            }
+            BasisSpec::M4 {
+                has_scale,
+                has_u1,
+                has_u2,
+            } => {
+                if has_scale {
+                    let ds_t1 = mul_q30_checked(self.m4_ds_q30, t1).unwrap_or(0);
+                    phi[len] = self.m4_ds_q30;
+                    phi[len + 1] = ds_t1;
+                    len += 2;
+                }
+                if has_u1 {
+                    phi[len] = self.m4_u1_q30;
+                    len += 1;
+                }
+                if has_u2 {
+                    phi[len] = self.m4_u2_q30;
+                    len += 1;
+                }
+            }
+        }
+        (phi, len)
+    }
+
+    #[inline]
+    fn predict(&self, x1_bp: i64, x2_bp: i64) -> PredictionPoint {
+        let cfg = self.cfg;
+        let mut n_loc_bp: i128 = 0;
+        let mut f_loc_bp: i128 = 0;
+        let mut has_cov = false;
+        let mut has_near_fail = false;
+        let mut min_d2_xy: u128 = u128::MAX;
+
+        for o in &self.obs {
+            let dx1 = (o.x1_bp - x1_bp) as i128;
+            let dx2_abs = (o.x2_bp - x2_bp).abs();
+            let dx2 = dx2_abs as i128;
+            let d2_xy = dx1 * dx1 + dx2 * dx2;
+
+            if o.failure_code != FAILURE_OK && d2_xy <= self.near_fail_r2 {
+                has_near_fail = true;
+            }
+            if o.weight_bp == 0 {
+                continue;
+            }
+            if d2_xy <= self.cov_r2 {
+                has_cov = true;
+            }
+            if (d2_xy as u128) < min_d2_xy {
+                min_d2_xy = d2_xy as u128;
+            }
+
+            let d2 = d2_xy + o.ds_mat_sq;
+            let dist = isqrt_u128(d2 as u128).min(i64::MAX as u128) as i64;
+            let mut k_bp = lorentzian_1d_bp(dist, 0, self.lorentz_w) as i128;
+
+            if o.failure_code != FAILURE_OK
+                && x1_bp >= o.x1_bp
+                && dx2_abs <= cfg.failure_cliff_dx2_bp
+            {
+                let cliff_k = lorentzian_1d_bp(dx2_abs + o.mat_pen, 0, self.lorentz_w) as i128 / 2;
+                if cliff_k > k_bp {
+                    k_bp = cliff_k;
+                }
+            }
+            if k_bp == 0 {
+                continue;
+            }
+            let eff_k = div_round_bp1(k_bp * o.obs_w, self.bp1_i64);
+            n_loc_bp += eff_k;
+            if o.failure_code != FAILURE_OK {
+                f_loc_bp += eff_k;
+            } else if o.has_precursor {
+                f_loc_bp += div_round_bp1(eff_k * o.precursor_bp, self.bp1_i64);
+            }
+        }
+
+        let n_tot_bp = (self.prior_n_bp + n_loc_bp).max(self.bp1);
+        let p_est =
+            div_round_i128((self.prior_f_bp + f_loc_bp) * self.bp1, n_tot_bp).clamp(0, self.bp1)
+                as i64;
+
+        let var_bp = div_round_i128(
+            (p_est as i128) * ((cfg.bp_one - p_est) as i128) * self.bp1,
+            n_tot_bp,
+        )
+        .max(0);
+        let sd_bp = isqrt_u128(var_bp as u128).min(self.bp1_i64 as u128) as i64;
+        let half_w = ((sd_bp * cfg.failure_sd_mult_pct) / 100).max(cfg.failure_min_half_width_bp);
+        let p_fail_lower_bp = (p_est - half_w).max(0);
+
+        let cliff_break = p_est >= cfg.cliff_break_high_fail_bp
+            || (p_est >= cfg.cliff_break_near_fail_bp && has_near_fail);
+
+        if self.model.n_ok_observations == 0 {
+            return PredictionPoint {
+                y_bp: cfg.bp_one,
+                uncertainty_bp: cfg.unobserved_uncertainty_bp,
+                p_fail_est_bp: p_est,
+                p_fail_lower_bp,
+                is_extrapolation: true,
+                cliff_break,
+            };
+        }
+
+        let (phi_buf, phi_len) = self.eval_phi_q30_prepared(x1_bp, x2_bp);
+        let phi_q30 = &phi_buf[..phi_len];
+        let y_bp = eval_y_from_phi(
+            self.model.dominant.y_center_bp,
+            &self.model.dominant.beta_q30,
+            phi_q30,
+        );
+        let lev_q30 = if self.use_stack_factor {
+            ldlt_leverage_q30_generic(
+                self.dim,
+                phi_q30,
+                |i, k| self.l_q30[i][k],
+                |j| self.d_q30[j],
+            )
+        } else {
+            ldlt_leverage_q30_stored(&self.model.dominant.factor, phi_q30)
+        };
+        let lev_bp = div_round_q30(lev_q30.saturating_mul(self.bp1)).max(0);
+
+        let var_mult_bp = self
+            .bp1
+            .saturating_add(div_round_i128(
+                lev_bp.saturating_mul(self.bp1),
+                self.n_eff_clamped,
+            ))
+            .min(cfg.max_var_mult_bp as i128) as i64;
+        let se_scale_bp = isqrt_i64(var_mult_bp.saturating_mul(self.bp1_i64));
+        let mut unc_bp = mul_bp(self.sigma_bp, se_scale_bp);
+        unc_bp = ((unc_bp as i128 * cfg.pred_band_mult_pct as i128) / 100) as i64;
+
+        let is_extrapolation = !has_cov;
+        if is_extrapolation {
+            let mut min_dist = cfg.extrap_max_dist_bp;
+            if min_d2_xy != u128::MAX {
+                let d = isqrt_u128(min_d2_xy).min(cfg.extrap_max_dist_bp.max(1) as u128) as i64;
+                if d < min_dist {
+                    min_dist = d;
+                }
+            }
+            let extrap_add = ((min_dist - cfg.neighborhood_cov_radius_bp).max(0)
+                * cfg.extrap_slope_pct)
+                / 100
+                + cfg.extrap_base_add_bp;
+            unc_bp = unc_bp.saturating_add(extrap_add);
+        }
+
+        PredictionPoint {
+            y_bp,
+            uncertainty_bp: unc_bp.clamp(cfg.mad_floor_bp, cfg.max_uncertainty_bp),
+            p_fail_est_bp: p_est,
+            p_fail_lower_bp,
+            is_extrapolation,
+            cliff_break,
+        }
+    }
+}
+
 impl FittedDomainModel {
     /// Predict yield, honest empirical uncertainty band, local failure risk, and extrapolation/cliff flags.
     pub fn predict_point(
@@ -1957,56 +2453,131 @@ impl FittedDomainModel {
         u2_bp: i64,
         cfg: &FittingConfig,
     ) -> PredictionPoint {
-        let fail = predict_failure_bp_with_cfg(pool, x1_bp, x2_bp, scale_bp, material_idx, cfg);
-        let has_cov = pool.has_neighborhood_coverage(x1_bp, x2_bp, cfg.neighborhood_cov_radius_bp);
+        let bp1_i64 = cfg.bp_one.max(1);
+        let bp1 = bp1_i64 as i128;
+        let scale_div = cfg.failure_scale_div.max(1);
+        let lorentz_w = cfg.failure_lorentz_width_bp.max(1);
+        let cov_r = cfg.neighborhood_cov_radius_bp.max(0) as i128;
+        let cov_r2 = cov_r * cov_r;
         let near_fail_r = cfg.cliff_break_near_radius_bp as i128;
-        let cliff_break = fail.p_fail_est_bp >= cfg.cliff_break_high_fail_bp
-            || (fail.p_fail_est_bp >= cfg.cliff_break_near_fail_bp
-                && pool.all_observations().into_iter().any(|o| {
-                    o.failure_code != FAILURE_OK
-                        && dist_sq_2d(o.x1_bp, o.x2_bp, x1_bp, x2_bp) <= near_fail_r * near_fail_r
-                }));
+        let near_fail_r2 = near_fail_r * near_fail_r;
+
+        let mut n_loc_bp: i128 = 0;
+        let mut f_loc_bp: i128 = 0;
+        let mut has_cov = false;
+        let mut has_near_fail = false;
+        let mut min_d2_xy: u128 = u128::MAX;
+
+        for o in pool.iter_observations() {
+            let dx1 = (o.x1_bp - x1_bp) as i128;
+            let dx2_abs = (o.x2_bp - x2_bp).abs();
+            let dx2 = dx2_abs as i128;
+            let d2_xy = dx1 * dx1 + dx2 * dx2;
+
+            if o.failure_code != FAILURE_OK && d2_xy <= near_fail_r2 {
+                has_near_fail = true;
+            }
+            if o.weight_bp == 0 {
+                continue;
+            }
+            if d2_xy <= cov_r2 {
+                has_cov = true;
+            }
+            if (d2_xy as u128) < min_d2_xy {
+                min_d2_xy = d2_xy as u128;
+            }
+
+            let ds = (o.scale_bp - scale_bp).abs() / scale_div;
+            let mat_pen = if o.material_idx == material_idx {
+                0
+            } else {
+                cfg.failure_mat_mismatch_pen_bp
+            };
+            let d2 = d2_xy + (ds as i128) * (ds as i128) + (mat_pen as i128) * (mat_pen as i128);
+            let dist = isqrt_u128(d2 as u128).min(i64::MAX as u128) as i64;
+            let mut k_bp = lorentzian_1d_bp(dist, 0, lorentz_w) as i128;
+
+            if o.failure_code != FAILURE_OK
+                && x1_bp >= o.x1_bp
+                && dx2_abs <= cfg.failure_cliff_dx2_bp
+            {
+                let cliff_k = lorentzian_1d_bp(dx2_abs + mat_pen, 0, lorentz_w) as i128 / 2;
+                if cliff_k > k_bp {
+                    k_bp = cliff_k;
+                }
+            }
+            if k_bp == 0 {
+                continue;
+            }
+            let obs_w = (o.weight_bp as i128).clamp(
+                cfg.failure_obs_weight_min_bp as i128,
+                cfg.failure_obs_weight_max_bp as i128,
+            );
+            let eff_k = div_round_bp1(k_bp * obs_w, bp1_i64);
+            n_loc_bp += eff_k;
+            if o.failure_code != FAILURE_OK {
+                f_loc_bp += eff_k;
+            } else if o.instability_bp > cfg.failure_instab_precursor_floor_bp {
+                let precursor_bp = (o.instability_bp - cfg.failure_instab_precursor_floor_bp)
+                    .min(cfg.failure_instab_precursor_cap_bp) as i128;
+                f_loc_bp += div_round_bp1(eff_k * precursor_bp, bp1_i64);
+            }
+        }
+
+        let prior_n_bp: i128 = cfg.failure_prior_n_bp.max(1) as i128;
+        let prior_f_bp: i128 = cfg.failure_prior_f_bp as i128;
+        let n_tot_bp = (prior_n_bp + n_loc_bp).max(bp1);
+        let p_est = div_round_i128((prior_f_bp + f_loc_bp) * bp1, n_tot_bp).clamp(0, bp1) as i64;
+
+        let var_bp = div_round_i128(
+            (p_est as i128) * ((cfg.bp_one - p_est) as i128) * bp1,
+            n_tot_bp,
+        )
+        .max(0);
+        let sd_bp = isqrt_u128(var_bp as u128).min(bp1_i64 as u128) as i64;
+        let half_w = ((sd_bp * cfg.failure_sd_mult_pct) / 100).max(cfg.failure_min_half_width_bp);
+        let p_fail_lower_bp = (p_est - half_w).max(0);
+
+        let cliff_break = p_est >= cfg.cliff_break_high_fail_bp
+            || (p_est >= cfg.cliff_break_near_fail_bp && has_near_fail);
 
         if self.n_ok_observations == 0 {
             return PredictionPoint {
                 y_bp: cfg.bp_one,
                 uncertainty_bp: cfg.unobserved_uncertainty_bp,
-                p_fail_est_bp: fail.p_fail_est_bp,
-                p_fail_lower_bp: fail.p_fail_lower_bp,
+                p_fail_est_bp: p_est,
+                p_fail_lower_bp,
                 is_extrapolation: true,
                 cliff_break,
             };
         }
 
-        let y_bp = eval_params_point(&self.dominant, x1_bp, x2_bp, scale_bp, u1_bp, u2_bp, cfg);
         let spec = BasisSpec::from_params(&self.dominant);
-        let phi_q30 = spec.eval_phi_q30(x1_bp, x2_bp, scale_bp, u1_bp, u2_bp, cfg);
-        let factor = self.dominant.factor.to_factor();
-        let lev_q30 = ldlt_leverage_q30(&factor, &phi_q30);
-        let bp1 = cfg.bp_one.max(1);
-        let lev_bp = div_round_i128(lev_q30.saturating_mul(bp1 as i128), Q30_ONE).max(0);
+        let (phi_buf, phi_len) =
+            spec.eval_phi_q30_stack(x1_bp, x2_bp, scale_bp, u1_bp, u2_bp, cfg);
+        let phi_q30 = &phi_buf[..phi_len];
+        let y_bp = eval_y_from_phi(self.dominant.y_center_bp, &self.dominant.beta_q30, phi_q30);
+        let lev_q30 = ldlt_leverage_q30_stored(&self.dominant.factor, phi_q30);
+        let lev_bp = div_round_q30(lev_q30.saturating_mul(bp1)).max(0);
 
-        let mad_sigma = (self.mad_raw_bp.max(cfg.mad_floor_bp) * cfg.mad_sigma_scale_bp) / bp1;
+        let mad_sigma = (self.mad_raw_bp.max(cfg.mad_floor_bp) * cfg.mad_sigma_scale_bp) / bp1_i64;
         let sigma_bp = mad_sigma.max(self.residual_rms_bp).max(cfg.mad_floor_bp);
 
-        let n_eff_clamped = self.n_eff_bp.max(bp1) as i128;
-        let var_mult_bp = (bp1 as i128)
-            .saturating_add(div_round_i128(lev_bp.saturating_mul(bp1 as i128), n_eff_clamped))
+        let n_eff_clamped = self.n_eff_bp.max(bp1_i64) as i128;
+        let var_mult_bp = bp1
+            .saturating_add(div_round_i128(lev_bp.saturating_mul(bp1), n_eff_clamped))
             .min(cfg.max_var_mult_bp as i128) as i64;
-        let se_scale_bp = isqrt_i64(var_mult_bp.saturating_mul(bp1));
+        let se_scale_bp = isqrt_i64(var_mult_bp.saturating_mul(bp1_i64));
         let mut unc_bp = mul_bp(sigma_bp, se_scale_bp);
         unc_bp = ((unc_bp as i128 * cfg.pred_band_mult_pct as i128) / 100) as i64;
 
         let is_extrapolation = !has_cov;
         if is_extrapolation {
             let mut min_dist = cfg.extrap_max_dist_bp;
-            for o in pool.all_observations() {
-                if o.weight_bp > 0 {
-                    let d = isqrt_u128(dist_sq_2d(o.x1_bp, o.x2_bp, x1_bp, x2_bp) as u128)
-                        .min(cfg.extrap_max_dist_bp.max(1) as u128) as i64;
-                    if d < min_dist {
-                        min_dist = d;
-                    }
+            if min_d2_xy != u128::MAX {
+                let d = isqrt_u128(min_d2_xy).min(cfg.extrap_max_dist_bp.max(1) as u128) as i64;
+                if d < min_dist {
+                    min_dist = d;
                 }
             }
             let extrap_add = ((min_dist - cfg.neighborhood_cov_radius_bp).max(0)
@@ -2019,8 +2590,8 @@ impl FittedDomainModel {
         PredictionPoint {
             y_bp,
             uncertainty_bp: unc_bp.clamp(cfg.mad_floor_bp, cfg.max_uncertainty_bp),
-            p_fail_est_bp: fail.p_fail_est_bp,
-            p_fail_lower_bp: fail.p_fail_lower_bp,
+            p_fail_est_bp: p_est,
+            p_fail_lower_bp,
             is_extrapolation,
             cliff_break,
         }
@@ -2043,20 +2614,21 @@ impl FittedDomainModel {
         slice: SliceContext,
         cfg: &FittingConfig,
     ) -> SliceCurveProjection {
+        let prep = PreparedPredict::new(
+            self,
+            pool,
+            slice.scale_bp,
+            slice.material_idx,
+            slice.u1_bp,
+            slice.u2_bp,
+            cfg,
+        );
+
         let mut points = Vec::with_capacity(17);
         let mut x1 = cfg.slice_x1_start_bp;
         let slice_step = cfg.slice_x1_step_bp.max(100);
         while x1 <= cfg.slice_x1_end_bp {
-            let p = self.predict_point_with_cfg(
-                pool,
-                x1,
-                slice.x2_bp,
-                slice.scale_bp,
-                slice.material_idx,
-                slice.u1_bp,
-                slice.u2_bp,
-                cfg,
-            );
+            let p = prep.predict(x1, slice.x2_bp);
             let point_kind = if p.cliff_break {
                 "cliff_break"
             } else if p.is_extrapolation {
@@ -2077,51 +2649,38 @@ impl FittedDomainModel {
             x1 += slice_step;
         }
 
-        let mut candidates: Vec<(i64, i64)> = Vec::new();
+        let mut cand_preds: Vec<(i64, i64, PredictionPoint)> = Vec::new();
         let mut gx1 = cfg.probe_grid_x1_start_bp;
         let step1 = cfg.probe_grid_x1_step_bp.max(100);
         let step2 = cfg.probe_grid_x2_step_bp.max(100);
         while gx1 <= cfg.probe_grid_x1_end_bp {
             let mut gx2 = cfg.probe_grid_x2_start_bp;
             while gx2 <= cfg.probe_grid_x2_end_bp {
-                candidates.push((gx1, gx2));
+                cand_preds.push((gx1, gx2, prep.predict(gx1, gx2)));
                 gx2 += step2;
             }
             gx1 += step1;
         }
         if let Some(ref pend) = self.pending_candidate {
-            candidates.push(pend.confirmation_target);
+            let (tx1, tx2) = pend.confirmation_target;
+            cand_preds.push((tx1, tx2, prep.predict(tx1, tx2)));
         }
         for cl in &self.anomaly_clusters {
-            candidates.push((
-                cl.center_x1_bp
-                    .clamp(cfg.probe_grid_x1_start_bp, cfg.probe_grid_x1_end_bp),
-                cl.center_x2_bp.clamp(1_000, 9_000),
-            ));
+            let cx1 = cl
+                .center_x1_bp
+                .clamp(cfg.probe_grid_x1_start_bp, cfg.probe_grid_x1_end_bp);
+            let cx2 = cl.center_x2_bp.clamp(1_000, 9_000);
+            cand_preds.push((cx1, cx2, prep.predict(cx1, cx2)));
         }
-
-        let eval_cand = |cx1: i64, cx2: i64| -> PredictionPoint {
-            self.predict_point_with_cfg(
-                pool,
-                cx1,
-                cx2,
-                slice.scale_bp,
-                slice.material_idx,
-                slice.u1_bp,
-                slice.u2_bp,
-                cfg,
-            )
-        };
 
         let bp1 = cfg.bp_one;
         let mut best_cons = (
             cfg.conservative_default_x1_bp,
             slice.x2_bp,
-            eval_cand(cfg.conservative_default_x1_bp, slice.x2_bp),
+            prep.predict(cfg.conservative_default_x1_bp, slice.x2_bp),
             i64::MIN,
         );
-        for &(cx1, cx2) in &candidates {
-            let p = eval_cand(cx1, cx2);
+        for &(cx1, cx2, p) in &cand_preds {
             if p.p_fail_est_bp > cfg.conservative_max_fail_bp {
                 continue;
             }
@@ -2137,18 +2696,17 @@ impl FittedDomainModel {
 
         let best_bal = if let Some(ref pend) = self.pending_candidate {
             let (tx1, tx2) = pend.confirmation_target;
-            let p = eval_cand(tx1, tx2);
+            let p = prep.predict(tx1, tx2);
             if p.p_fail_lower_bp < cfg.balanced_confirm_max_fail_lower_bp {
                 (tx1, tx2, p, "确认待验证高阶反常假说靶点".to_string())
             } else {
                 let mut b = (
                     cfg.balanced_default_x1_bp,
                     slice.x2_bp,
-                    eval_cand(cfg.balanced_default_x1_bp, slice.x2_bp),
+                    prep.predict(cfg.balanced_default_x1_bp, slice.x2_bp),
                     i64::MIN,
                 );
-                for &(cx1, cx2) in &candidates {
-                    let cp = eval_cand(cx1, cx2);
+                for &(cx1, cx2, cp) in &cand_preds {
                     let surv = (bp1 - cp.p_fail_est_bp).max(0);
                     let gate =
                         (bp1 - (cfg.gate_fail_num * cp.p_fail_lower_bp) / cfg.gate_fail_den.max(1))
@@ -2165,11 +2723,10 @@ impl FittedDomainModel {
             let mut b = (
                 cfg.balanced_default_x1_bp,
                 slice.x2_bp,
-                eval_cand(cfg.balanced_default_x1_bp, slice.x2_bp),
+                prep.predict(cfg.balanced_default_x1_bp, slice.x2_bp),
                 i64::MIN,
             );
-            for &(cx1, cx2) in &candidates {
-                let cp = eval_cand(cx1, cx2);
+            for &(cx1, cx2, cp) in &cand_preds {
                 let surv = (bp1 - cp.p_fail_est_bp).max(0);
                 let gate =
                     (bp1 - (cfg.gate_fail_num * cp.p_fail_lower_bp) / cfg.gate_fail_den.max(1))
@@ -2183,25 +2740,22 @@ impl FittedDomainModel {
             (b.0, b.1, b.2, "存活折算期望收益与探索平衡点".to_string())
         };
 
+        let novel_r = cfg.frontier_novel_radius_bp.max(0) as i128;
+        let novel_r2 = novel_r * novel_r;
         let mut best_front = (
             cfg.frontier_default_x1_bp,
             slice.x2_bp,
-            eval_cand(cfg.frontier_default_x1_bp, slice.x2_bp),
+            prep.predict(cfg.frontier_default_x1_bp, slice.x2_bp),
             i64::MIN,
         );
-        for &(cx1, cx2) in &candidates {
+        for &(cx1, cx2, cp) in &cand_preds {
             if (cx1, cx2) == (best_cons.0, best_cons.1) || (cx1, cx2) == (best_bal.0, best_bal.1) {
                 continue;
             }
-            let cp = eval_cand(cx1, cx2);
             let surv = (bp1 - cp.p_fail_est_bp).max(0);
             let gate =
                 (bp1 - (cfg.gate_fail_num * cp.p_fail_lower_bp) / cfg.gate_fail_den.max(1)).max(0);
-            let novel_bonus = if pool.has_neighborhood_coverage(
-                cx1,
-                cx2,
-                cfg.frontier_novel_radius_bp,
-            ) {
+            let novel_bonus = if prep.has_neighborhood_coverage_r2(cx1, cx2, novel_r2) {
                 0
             } else {
                 mul_bp(cfg.frontier_novel_bonus_bp, gate)
@@ -2286,37 +2840,131 @@ impl FittedDomainModel {
             return (cfg.best_op_default_x1_bp, cfg.feature_center_bp, cfg.bp_one);
         }
 
-        let mut candidates: Vec<(i64, i64)> = Vec::new();
-        let mut x1 = cfg.probe_grid_x1_start_bp;
-        while x1 <= cfg.probe_grid_x1_end_bp {
-            let mut x2 = 1_000i64;
-            while x2 <= 9_000 {
-                candidates.push((x1, x2));
-                x2 += 500;
-            }
-            x1 += 250;
+        // Exact-verified bounded thread-local cache (zero hash-collision risk, 100% bit-exact):
+        // AI frontier scoring queries this every month across corporations even when a fitted
+        // domain model and its observation pool have not changed.
+        struct BestOpCacheEntry {
+            model: FittedDomainModel,
+            pool: ObservationPool,
+            scale_bp: i64,
+            material_idx: u8,
+            u1_bp: i64,
+            u2_bp: i64,
+            cfg: FittingConfig,
+            result: (i64, i64, i64),
         }
-        for o in pool.all_observations() {
-            if o.failure_code == FAILURE_OK && o.weight_bp > 0 {
-                candidates.push((o.x1_bp.clamp(1_800, 10_000), o.x2_bp.clamp(0, 10_000)));
-            }
+        #[inline]
+        fn fnv_mix_u64(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        let mut key: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_mix_u64(&mut key, self.n_ok_observations as u64);
+        fnv_mix_u64(&mut key, self.n_observations as u64);
+        fnv_mix_u64(&mut key, self.mad_raw_bp as u64);
+        fnv_mix_u64(&mut key, self.residual_rms_bp as u64);
+        fnv_mix_u64(&mut key, self.n_eff_bp as u64);
+        fnv_mix_u64(&mut key, self.dominant.y_center_bp as u64);
+        fnv_mix_u64(&mut key, self.dominant.beta_q30.len() as u64);
+        for &b in &self.dominant.beta_q30 {
+            fnv_mix_u64(&mut key, b as u64);
+        }
+        fnv_mix_u64(&mut key, self.anomaly_clusters.len() as u64);
         for cl in &self.anomaly_clusters {
-            if cl.confirmed {
-                candidates.push((
-                    cl.center_x1_bp.clamp(1_800, 10_000),
-                    cl.center_x2_bp.clamp(0, 10_000),
-                ));
-            }
+            fnv_mix_u64(&mut key, cl.center_x1_bp as u64);
+            fnv_mix_u64(&mut key, cl.center_x2_bp as u64);
+            fnv_mix_u64(&mut key, u64::from(cl.confirmed));
+        }
+        fnv_mix_u64(&mut key, pool.total_inserted);
+        fnv_mix_u64(&mut key, pool.stratified.len() as u64);
+        fnv_mix_u64(&mut key, pool.calibration_ring.len() as u64);
+        fnv_mix_u64(&mut key, pool.landmarks.len() as u64);
+        fnv_mix_u64(&mut key, scale_bp as u64);
+        fnv_mix_u64(&mut key, material_idx as u64);
+        fnv_mix_u64(&mut key, u1_bp as u64);
+        fnv_mix_u64(&mut key, u2_bp as u64);
+        fnv_mix_u64(&mut key, cfg.probe_grid_x1_start_bp as u64);
+        fnv_mix_u64(&mut key, cfg.probe_grid_x1_end_bp as u64);
+        fnv_mix_u64(&mut key, cfg.best_op_unc_div as u64);
+        fnv_mix_u64(&mut key, cfg.best_op_extrap_pen_bp as u64);
+
+        thread_local! {
+            static BEST_OP_CACHE: std::cell::RefCell<BTreeMap<u64, BestOpCacheEntry>> =
+                const { std::cell::RefCell::new(BTreeMap::new()) };
+        }
+        if let Some(hit) = BEST_OP_CACHE.with(|c| {
+            let map = c.borrow();
+            map.get(&key).and_then(|e| {
+                if e.scale_bp == scale_bp
+                    && e.material_idx == material_idx
+                    && e.u1_bp == u1_bp
+                    && e.u2_bp == u2_bp
+                    && e.model == *self
+                    && e.pool == *pool
+                    && e.cfg == *cfg
+                {
+                    Some(e.result)
+                } else {
+                    None
+                }
+            })
+        }) {
+            return hit;
         }
 
+        let best = self.estimated_best_operating_point_with_cfg_uncached(
+            pool,
+            scale_bp,
+            material_idx,
+            u1_bp,
+            u2_bp,
+            cfg,
+        );
+
+        BEST_OP_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() >= 128 {
+                map.clear();
+            }
+            map.insert(
+                key,
+                BestOpCacheEntry {
+                    model: self.clone(),
+                    pool: pool.clone(),
+                    scale_bp,
+                    material_idx,
+                    u1_bp,
+                    u2_bp,
+                    cfg: cfg.clone(),
+                    result: best,
+                },
+            );
+        });
+        best
+    }
+
+    fn estimated_best_operating_point_with_cfg_uncached(
+        &self,
+        pool: &ObservationPool,
+        scale_bp: i64,
+        material_idx: u8,
+        u1_bp: i64,
+        u2_bp: i64,
+        cfg: &FittingConfig,
+    ) -> (i64, i64, i64) {
+        if self.n_ok_observations == 0 {
+            return (cfg.best_op_default_x1_bp, cfg.feature_center_bp, cfg.bp_one);
+        }
+
+        let prep = PreparedPredict::new(self, pool, scale_bp, material_idx, u1_bp, u2_bp, cfg);
+        let unc_div = cfg.best_op_unc_div.max(1);
         let mut best = (cfg.best_op_default_x1_bp, cfg.feature_center_bp, cfg.bp_one);
         let mut best_score = i64::MIN;
-        for (cx1, cx2) in candidates {
-            let p =
-                self.predict_point_with_cfg(pool, cx1, cx2, scale_bp, material_idx, u1_bp, u2_bp, cfg);
+
+        let mut eval_candidate = |cx1: i64, cx2: i64| {
+            let p = prep.predict(cx1, cx2);
             if p.cliff_break {
-                continue;
+                return;
             }
             let surv = (cfg.bp_one - p.p_fail_est_bp).max(0);
             let extrap_pen = if p.is_extrapolation {
@@ -2324,11 +2972,49 @@ impl FittedDomainModel {
             } else {
                 0
             };
-            let score =
-                mul_bp(p.y_bp - p.uncertainty_bp / cfg.best_op_unc_div.max(1), surv) - extrap_pen;
+            let score = mul_bp(p.y_bp - p.uncertainty_bp / unc_div, surv) - extrap_pen;
             if score > best_score {
                 best_score = score;
                 best = (cx1, cx2, p.y_bp);
+            }
+        };
+
+        let on_grid = |cx1: i64, cx2: i64| -> bool {
+            cx1 >= cfg.probe_grid_x1_start_bp
+                && cx1 <= cfg.probe_grid_x1_end_bp
+                && cx1
+                    .checked_sub(cfg.probe_grid_x1_start_bp)
+                    .is_some_and(|d| d % 250 == 0)
+                && cx2 >= 1_000
+                && cx2 <= 9_000
+                && (cx2 - 1_000) % 500 == 0
+        };
+
+        let mut x1 = cfg.probe_grid_x1_start_bp;
+        while x1 <= cfg.probe_grid_x1_end_bp {
+            let mut x2 = 1_000i64;
+            while x2 <= 9_000 {
+                eval_candidate(x1, x2);
+                x2 += 500;
+            }
+            x1 += 250;
+        }
+        for o in pool.iter_observations() {
+            if o.failure_code == FAILURE_OK && o.weight_bp > 0 {
+                let cx1 = o.x1_bp.clamp(1_800, 10_000);
+                let cx2 = o.x2_bp.clamp(0, 10_000);
+                if !on_grid(cx1, cx2) {
+                    eval_candidate(cx1, cx2);
+                }
+            }
+        }
+        for cl in &self.anomaly_clusters {
+            if cl.confirmed {
+                let cx1 = cl.center_x1_bp.clamp(1_800, 10_000);
+                let cx2 = cl.center_x2_bp.clamp(0, 10_000);
+                if !on_grid(cx1, cx2) {
+                    eval_candidate(cx1, cx2);
+                }
             }
         }
         best
@@ -2657,5 +3343,161 @@ mod tests {
         let (bx1, _bx2, by) = model.estimated_best_operating_point(&pool, 10_000, 0, 0, 0);
         assert!(bx1 < 8_000, "best operating point must avoid cliff zone: got {}", bx1);
         assert!(by >= 9_000);
+    }
+
+    #[test]
+    fn hardware_fast_math_matches_i128_reference_bit_exact() {
+        let half_i64 = (i64::MAX as i128) / 2;
+        for &den in &[0i128, 1, 2, 3, -3, 10_000, half_i64, half_i64 + 1] {
+            for &num in &[
+                0i128,
+                1,
+                -1,
+                5,
+                -5,
+                14_999,
+                15_000,
+                15_001,
+                -14_999,
+                -15_000,
+                -15_001,
+                half_i64,
+                -half_i64,
+                half_i64 + 1,
+                -(half_i64 + 1),
+                1i128 << 80,
+                -(1i128 << 80),
+            ] {
+                assert_eq!(
+                    div_round_i128(num, den),
+                    crate::ops::math::div_round_i128(num, den),
+                    "div_round_i128 mismatch for ({num}, {den})"
+                );
+            }
+        }
+        let half_q30 = Q30_ONE / 2;
+        for &n in &[
+            0i128,
+            1,
+            -1,
+            half_q30 - 1,
+            half_q30,
+            half_q30 + 1,
+            -(half_q30 - 1),
+            -half_q30,
+            -(half_q30 + 1),
+            3 * half_q30,
+            -3 * half_q30,
+            5_000i128 * Q30_ONE * Q30_ONE,
+            -5_000i128 * Q30_ONE * Q30_ONE,
+        ] {
+            assert_eq!(
+                div_round_q30(n),
+                crate::ops::math::div_round_i128(n, Q30_ONE),
+                "div_round_q30 mismatch for {n}"
+            );
+        }
+        for &bp1 in &[10_000i64, 5_000, 1] {
+            for &num in &[0i128, 4_999, 5_000, 5_001, 100_000_000, -5_000, 1i128 << 80] {
+                assert_eq!(
+                    div_round_bp1(num, bp1),
+                    crate::ops::math::div_round_i128(num, bp1 as i128),
+                    "div_round_bp1 mismatch for ({num}, {bp1})"
+                );
+            }
+        }
+        for &n in &[
+            0u128,
+            1,
+            2,
+            3,
+            4,
+            999_999,
+            (u32::MAX as u128) - 1,
+            u32::MAX as u128,
+            (u32::MAX as u128) + 1,
+            (u64::MAX as u128) - 1,
+            u64::MAX as u128,
+            (u64::MAX as u128) + 1,
+            1u128 << 100,
+        ] {
+            assert_eq!(isqrt_u128(n), crate::ops::math::isqrt_u128(n), "isqrt_u128 mismatch for {n}");
+        }
+        for &(x, c, w) in &[
+            (0i64, 0i64, 0i64),
+            (0, 0, 1),
+            (5_000, 5_000, 1_000),
+            (6_000, 5_000, 1_000),
+            (141_420, 0, 1_000),
+            (141_421, 0, 1_000),
+            (141_422, 0, 1_000),
+            (200_000, 0, 1_000),
+            (2_000_000_000, 0, 20_000_000),
+            (2_000_000_001, 0, 20_000_000),
+            (i64::MAX, i64::MIN, 1_000),
+        ] {
+            assert_eq!(
+                lorentzian_1d_bp(x, c, w),
+                crate::ops::math::lorentzian_1d_bp(x, c, w),
+                "lorentzian_1d_bp mismatch for ({x}, {c}, {w})"
+            );
+        }
+        for &(x1, c1, w1, x2, c2, w2) in &[
+            (5_000i64, 5_000, 1_000, 5_000, 5_000, 1_000),
+            (6_000, 5_000, 1_000, 6_000, 5_000, 1_000),
+            (8_200, 5_000, 550, 7_000, 5_000, 1_100),
+        ] {
+            assert_eq!(
+                lorentzian_2d_bp(x1, c1, w1, x2, c2, w2),
+                crate::ops::math::lorentzian_2d_bp(x1, c1, w1, x2, c2, w2),
+                "lorentzian_2d_bp mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn best_operating_point_cache_is_exact_and_invalidates_on_pool_or_cfg_change() {
+        let mut pool = ObservationPool::new();
+        for (i, &(x1, x2, y)) in [
+            (3_000, 4_000, 10_200),
+            (4_500, 5_000, 11_100),
+            (6_000, 5_500, 11_600),
+            (7_500, 5_000, 11_400),
+            (5_500, 4_500, 11_550),
+            (6_500, 6_000, 11_450),
+        ]
+        .iter()
+        .enumerate()
+        {
+            pool.insert(mk_obs(x1, x2, y, (i as u64 + 1) * 10), false);
+        }
+        let cfg = FittingConfig::official_base().clone();
+        let mut model = refit_domain_model_with_cfg(&pool, None, &cfg);
+
+        let expected =
+            model.estimated_best_operating_point_with_cfg_uncached(&pool, 10_000, 0, 0, 0, &cfg);
+        let first = model.estimated_best_operating_point_with_cfg(&pool, 10_000, 0, 0, 0, &cfg);
+        let second = model.estimated_best_operating_point_with_cfg(&pool, 10_000, 0, 0, 0, &cfg);
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+
+        // Mutating cfg must bypass stale cache entry and match uncached bit-identically.
+        let mut cfg2 = cfg.clone();
+        cfg2.best_op_unc_div = 1;
+        cfg2.probe_grid_x1_end_bp = 7_500;
+        let expected_cfg2 =
+            model.estimated_best_operating_point_with_cfg_uncached(&pool, 10_000, 0, 0, 0, &cfg2);
+        let cached_cfg2 =
+            model.estimated_best_operating_point_with_cfg(&pool, 10_000, 0, 0, 0, &cfg2);
+        assert_eq!(cached_cfg2, expected_cfg2);
+
+        // Adding a new observation must also bypass stale cache entry.
+        pool.insert(mk_obs(8_250, 5_000, 13_800, 150), true);
+        model = refit_domain_model_with_cfg(&pool, Some(&model), &cfg);
+        let expected_after =
+            model.estimated_best_operating_point_with_cfg_uncached(&pool, 10_000, 0, 0, 0, &cfg);
+        let cached_after =
+            model.estimated_best_operating_point_with_cfg(&pool, 10_000, 0, 0, 0, &cfg);
+        assert_eq!(cached_after, expected_after);
     }
 }

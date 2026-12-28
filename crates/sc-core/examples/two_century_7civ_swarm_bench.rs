@@ -15,7 +15,9 @@ use sc_core::v2::ai_corp_game::{
     classify_layout_doctrine, evaluate_corp_prm_plus_from_world, AiShipDoctrine,
 };
 use sc_core::v2::ai_sovereign_game::evaluate_geopolitical_system;
-use sc_core::v2::engine::{new_world_v2, step_day_v2, step_day_v2_profiled, StepDayPhaseTimings};
+use sc_core::v2::engine::{
+    new_world_v2, run_in_sim_pool, step_day_v2, step_day_v2_profiled, StepDayPhaseTimings,
+};
 use sc_core::v2::rebellion_regime::RegimeKind;
 use sc_core::v2::ship_cohorts::verify_all_ship_cohorts_conserved;
 use sc_core::v2::types::{
@@ -63,6 +65,10 @@ fn count_human_wars_and_pacts(world: &WorldV2) -> (u32, u32) {
 }
 
 fn main() {
+    run_in_sim_pool(run_benchmark);
+}
+
+fn run_benchmark() {
     let years: u32 = std::env::args()
         .nth(1)
         .and_then(|s| s.parse::<u32>().ok())

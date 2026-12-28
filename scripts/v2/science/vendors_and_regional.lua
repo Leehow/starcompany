@@ -1075,6 +1075,308 @@ function M.evaluate_regional_rfq_and_competition(ctx)
     }
   end
 
+  if mode == "best_domestic_rfq_batch" then
+    local yards = ctx.yards
+    if not yards or #yards == 0 then
+      return { found = false }
+    end
+    local rfq = ctx.rfq or {}
+    local price_cap = rfq.price_cap_milli or 0
+    local now_day = ctx.now_day or 0
+    local deadline_day = rfq.deadline_day or 0
+    local qty = math.max(1, rfq.quantity or 1)
+    if price_cap <= 0 or now_day + 4 * qty > deadline_day then
+      return { found = false }
+    end
+
+    local sbon = rsy.specialization_bonuses
+    local smg = rsy.scale_margins_and_gains
+    local both_mat_bp = rsy.local_mat_both_buildings_bp
+    local one_mat_bp = rsy.local_mat_one_building_bp
+    local labor_prof_num = rsy.regional_labor_prof_num
+    local labor_wage_milli = rsy.regional_labor_wage_milli
+    local stat_roy_bp = rsy.statutory_tech_royalty_bp
+    local min_bid_price_milli = rsy.regional_min_bid_price_cr * 1000
+    local time_scale_bp = CTX.clamp(ctx.ship_build_time_scale_bp or 10000, 500, 30000)
+
+    local rfq_hull = rfq.hull_class
+    local min_armor = rfq.min_armor_milli or 0
+    local min_fp = rfq.min_firepower_milli or 0
+    local min_dv = rfq.min_delta_v_milli or 0
+    local max_crew = rfq.max_crew_nominal or 0
+    local bref = rsy.bid_reference_by_hull[rfq_hull or "corvette"] or rsy.bid_reference_by_hull.corvette
+    local ref_price = bref.ref_price_milli
+    local norm_denom = math.max(100000, ref_price)
+    local ref_days = bref.ref_days
+    local min_sched_days = math.max(3, ref_days // 2)
+
+    local specs_pool = ctx.specs_pool
+    local ctx_req_scale = ctx.req_scale
+    local shared_rel_base = rsy.shared_rel_base_bp
+    local shared_rel_div = math.max(1, rsy.shared_rel_prof_div)
+    local shared_rel_min = rsy.shared_rel_min_bp
+    local shared_rel_max = rsy.shared_rel_max_bp
+    local rd_max_gen = rsy.rd_max_local_tech_gen
+    local off_spec_fit = sbon.off_spec_fit_bp
+
+    -- Lazily compute T3 ceiling reference & caps ONCE on the first yard surviving price/deadline/hull/crew.
+    local t3_ready = false
+    local t3_eff = nil
+    local max_armor = 0
+    local max_fp = 0
+    local max_pen = 0
+    local max_hp = 0
+    local max_dv = 0
+
+    local best_idx = nil
+    local best_yard_id = nil
+    local best_eff_lh = 0
+    local best_est_cost = 0
+    local best_unit_price = 0
+    local best_eff_days = 0
+    local best_raw_score = 0
+    local best_syn_override = nil
+
+    for i = 1, #yards do
+      local y = yards[i]
+      local sp0 = nil
+      if specs_pool and y.specs_idx then
+        sp0 = specs_pool[y.specs_idx]
+      end
+      if not sp0 then
+        sp0 = y.specs or {}
+      end
+
+      local mat_mult_bp = 10000
+      if y.has_foundry and y.has_hitech then
+        mat_mult_bp = both_mat_bp
+      elseif y.has_foundry or y.has_hitech then
+        mat_mult_bp = one_mat_bp
+      end
+      local bom_cost = CTX.mul_bp(y.raw_bom_cost_milli or 0, mat_mult_bp)
+
+      local req_scale = y.req_scale or ctx_req_scale or "small"
+      local spec_key = y.specialization or "escort_screen"
+      local spec_entry = sbon[spec_key]
+      local favored = spec_entry ~= nil and spec_entry.favored_scale == req_scale
+      local spec_cost_mult_bp = 10000
+      if favored then
+        spec_cost_mult_bp = spec_entry.cost_mult_bp
+      end
+
+      local raw_prof = y.proficiency_bp or 6200
+      local bid_prof_bp = math.max(4000, raw_prof)
+      local base_lh = y.base_labor_hours or 120
+      local raw_eff_lh = math.max(
+        40,
+        (((base_lh * labor_prof_num) // bid_prof_bp) * spec_cost_mult_bp) // 10000
+      )
+      local eff_lh = math.max(40, (raw_eff_lh * time_scale_bp) // 10000)
+
+      local est_cost = bom_cost + raw_eff_lh * labor_wage_milli
+      local scale_cfg = smg[req_scale] or smg.small
+      local margin_bp = scale_cfg.rfq_margin_bp
+      local roy_bp = 0
+      if y.uses_shared_tech then
+        roy_bp = stat_roy_bp
+      end
+      local unit_price = math.max(min_bid_price_milli, CTX.mul_bp(est_cost, margin_bp + roy_bp))
+
+      if unit_price > 0
+        and unit_price <= price_cap
+        and sp0.hull_class == rfq_hull
+        and (max_crew <= 0 or (sp0.crew_nominal or 0) <= max_crew)
+      then
+        local single_bay_cap = math.max(1, y.daily_labor_per_bay or 12)
+        local total_daily_cap = math.max(1, single_bay_cap * math.max(1, y.slipway_bays or 1))
+        local queue_wait = (y.backlog_labor or 0) // total_daily_cap
+        local build_days = math.max(4, (eff_lh + single_bay_cap - 1) // single_bay_cap)
+        local eff_days = build_days + (queue_wait // qty)
+
+        if now_day + eff_days * qty <= deadline_day then
+          if not t3_ready then
+            t3_ready = true
+            t3_eff = resolve_t3_ref_with_civ_floors(ctx.t3_ref, ctx.hull_class, ctx.is_warship)
+            local max_boost_bp = CTX.clamp(ctx.max_boost_bp or 18500, rsy.t3_min_boost_bp, rsy.t3_max_boost_bp)
+            local max_kin_bp = 10000 + ((max_boost_bp - 10000) * rsy.t3_kinematics_pct) // 100
+            max_armor = mul_bp_floor(math.max(0, t3_eff.armor_milli or 0), max_boost_bp)
+            max_fp = mul_bp_floor(math.max(0, t3_eff.firepower_milli or 0), max_boost_bp)
+            max_pen = mul_bp_floor(math.max(0, t3_eff.penetration_milli or 0), max_boost_bp)
+            max_hp = mul_bp_floor(math.max(0, t3_eff.max_hp_milli or 0), max_boost_bp)
+            max_dv = mul_bp_floor(math.max(0, t3_eff.delta_v_milli or 0), max_kin_bp)
+          end
+
+          local smode = y.synth_mode or "clamp_t3"
+          local armor = 0
+          local fp = 0
+          local pen = 0
+          local hp = 0
+          local dv = 0
+          local eff_rel = sp0.reliability_bp or 8800
+          local syn_override = nil
+
+          if smode == "adapt_shared" then
+            armor = math.min(sp0.armor_milli or 0, max_armor)
+            fp = math.min(sp0.firepower_milli or 0, max_fp)
+            dv = math.min(sp0.delta_v_milli or 0, max_dv)
+            pen = math.min(sp0.penetration_milli or 0, max_pen)
+            hp = math.min(sp0.max_hp_milli or 0, max_hp)
+            local rel_mult = shared_rel_base + (raw_prof // shared_rel_div)
+            local rel_bp = CTX.clamp(mul_bp_floor(sp0.reliability_bp or 8800, rel_mult), shared_rel_min, shared_rel_max)
+            if rel_bp >= 0 then
+              eff_rel = rel_bp
+            end
+          elseif smode == "static_baseline" then
+            local spec_fit_bp = off_spec_fit
+            if favored then
+              spec_fit_bp = spec_entry.spec_fit_bp
+            end
+            local local_gen = math.min(rd_max_gen, math.max(1, y.local_tech_gen or 1))
+            local own_gen_bp = (local_gen - 1) * 450
+            local prof_bonus_bp = trunc_div(CTX.clamp(raw_prof - 6500, -800, 2400), 3)
+            local total_boost_bp = CTX.clamp(
+              10000 + spec_fit_bp + own_gen_bp + prof_bonus_bp + (y.best_subsystem_bonus_bp or 0),
+              9000,
+              18500
+            )
+            armor = math.min(mul_bp_floor(sp0.armor_milli or 0, total_boost_bp), max_armor)
+            fp = math.min(mul_bp_floor(sp0.firepower_milli or 0, total_boost_bp), max_fp)
+            dv = math.min(sp0.delta_v_milli or 0, max_dv)
+            pen = math.min(mul_bp_floor(sp0.penetration_milli or 0, total_boost_bp), max_pen)
+            hp = math.min(mul_bp_floor(sp0.max_hp_milli or 0, total_boost_bp), max_hp)
+            local rel_bp = CTX.clamp(8600 + (raw_prof // 12), 8000, 9850)
+            if rel_bp >= 0 then
+              eff_rel = rel_bp
+            end
+          else
+            syn_override = M.clamp_and_synthesize_regional_specs({
+              mode = smode,
+              hull_class = ctx.hull_class,
+              is_warship = ctx.is_warship,
+              t3_ref = ctx.t3_ref,
+              max_boost_bp = ctx.max_boost_bp,
+              specs = sp0,
+              specialization = y.specialization,
+              req_scale = req_scale,
+              local_tech_gen = y.local_tech_gen,
+              proficiency_bp = y.proficiency_bp,
+              best_subsystem_bonus_bp = y.best_subsystem_bonus_bp,
+            })
+            armor = syn_override.armor_milli or 0
+            fp = syn_override.firepower_milli or 0
+            pen = syn_override.penetration_milli or 0
+            hp = syn_override.max_hp_milli or 0
+            dv = syn_override.delta_v_milli or 0
+            if syn_override.reliability_bp ~= nil and syn_override.reliability_bp >= 0 then
+              eff_rel = syn_override.reliability_bp
+            end
+          end
+
+          if armor >= min_armor and fp >= min_fp and dv >= min_dv then
+            local cap_util = armor * 2
+              + fp * 3
+              + pen
+              + trunc_div(hp, 3)
+              + dv * 14
+              + (sp0.cargo_cap_milli or 0) * 2
+              + eff_rel * 8
+            local price_eff_bp = CTX.clamp(mul_div_trunc(ref_price, 10000, unit_price), 2000, 22000)
+            local sched_days = math.max(min_sched_days, eff_days)
+            local sched_eff_bp = CTX.clamp(mul_div_trunc(ref_days, 10000, sched_days), 3500, 15000)
+            local score_prof_bp = CTX.clamp(raw_prof, 3500, 14500)
+            local norm_cap = mul_div_trunc(cap_util, 10000, norm_denom)
+            local s1 = mul_div_trunc(norm_cap, price_eff_bp, 10000)
+            local s2 = mul_div_trunc(s1, sched_eff_bp, 10000)
+            local raw_score = mul_div_trunc(s2, score_prof_bp, 10000)
+
+            if raw_score > 0 then
+              local yid = y.yard_id or ""
+              if best_idx == nil
+                or raw_score > best_raw_score
+                or (raw_score == best_raw_score and yid < best_yard_id)
+              then
+                best_idx = i
+                best_yard_id = yid
+                best_eff_lh = eff_lh
+                best_est_cost = est_cost
+                best_unit_price = unit_price
+                best_eff_days = eff_days
+                best_raw_score = raw_score
+                best_syn_override = syn_override
+              end
+            end
+          end
+        end
+      end
+    end
+
+    if best_idx == nil then
+      return { found = false }
+    end
+
+    local best_syn = best_syn_override
+    if best_syn == nil then
+      local wy = yards[best_idx]
+      local wsp0 = nil
+      if specs_pool and wy.specs_idx then
+        wsp0 = specs_pool[wy.specs_idx]
+      end
+      if not wsp0 then
+        wsp0 = wy.specs or {}
+      end
+      local wmode = wy.synth_mode or "clamp_t3"
+      local wreq_scale = wy.req_scale or ctx_req_scale or "small"
+      local wprof = wy.proficiency_bp or 6200
+      if wmode == "adapt_shared" then
+        local rel_mult = shared_rel_base + (wprof // shared_rel_div)
+        best_syn = clamp_specs_t3_core(wsp0, t3_eff, ctx.max_boost_bp)
+        best_syn.reliability_bp = CTX.clamp(mul_bp_floor(wsp0.reliability_bp or 8800, rel_mult), shared_rel_min, shared_rel_max)
+      else
+        local wspec_entry = sbon[wy.specialization or "escort_screen"]
+        local wspec_fit_bp = off_spec_fit
+        if wspec_entry ~= nil and wspec_entry.favored_scale == wreq_scale then
+          wspec_fit_bp = wspec_entry.spec_fit_bp
+        end
+        local wlocal_gen = math.min(rd_max_gen, math.max(1, wy.local_tech_gen or 1))
+        local wown_gen_bp = (wlocal_gen - 1) * 450
+        local wprof_bonus_bp = trunc_div(CTX.clamp(wprof - 6500, -800, 2400), 3)
+        local wtotal_boost_bp = CTX.clamp(
+          10000 + wspec_fit_bp + wown_gen_bp + wprof_bonus_bp + (wy.best_subsystem_bonus_bp or 0),
+          9000,
+          18500
+        )
+        local wboosted_fp = mul_bp_floor(wsp0.firepower_milli or 0, wtotal_boost_bp)
+        local wraw_boosted = {
+          armor_milli = mul_bp_floor(wsp0.armor_milli or 0, wtotal_boost_bp),
+          firepower_milli = wboosted_fp,
+          kinetic_firepower_milli = wboosted_fp,
+          thermal_firepower_milli = wsp0.thermal_firepower_milli or 0,
+          missile_firepower_milli = wsp0.missile_firepower_milli or 0,
+          penetration_milli = mul_bp_floor(wsp0.penetration_milli or 0, wtotal_boost_bp),
+          max_hp_milli = mul_bp_floor(wsp0.max_hp_milli or 0, wtotal_boost_bp),
+          pd_intercept_milli = wsp0.pd_intercept_milli or 0,
+          delta_v_milli = wsp0.delta_v_milli or 0,
+          accel_milli = wsp0.accel_milli or 0,
+        }
+        best_syn = clamp_specs_t3_core(wraw_boosted, t3_eff, ctx.max_boost_bp)
+        best_syn.reliability_bp = CTX.clamp(8600 + (wprof // 12), 8000, 9850)
+        best_syn.tech_quality_bp = math.max(0, wtotal_boost_bp - 10000)
+      end
+    end
+
+    return {
+      found = true,
+      winner_idx = best_idx,
+      synth = best_syn,
+      eff_labor_hours = best_eff_lh,
+      estimated_cost_milli = best_est_cost,
+      unit_price_milli = best_unit_price,
+      delivery_days_per_ship = best_eff_days,
+      raw_score_bp = best_raw_score,
+      award_score_bp = best_raw_score,
+    }
+  end
+
   -- `"yard_bid"` 模式
   local sbon = rsy.specialization_bonuses
   local smg = rsy.scale_margins_and_gains

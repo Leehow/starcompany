@@ -358,11 +358,73 @@ pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     Ok(default)
 }
 
+/// Zero-allocation exact equivalent of `super::ship_blocks::resolve_ship_capabilities(w, s).can_haul`
+/// for ships with `s.specs.cargo_cap_milli > 0` (avoids cloning `ShipCapabilities` / `Vec<String>` `role_tags_zh`).
+#[inline]
+fn ship_can_haul_positive_cargo(
+    w: &WorldV2,
+    s: &ShipInstance,
+    has_ship_block_evals: bool,
+    any_corp_block_layout: &mut Option<bool>,
+) -> bool {
+    if has_ship_block_evals {
+        if let Some(ev) = w.assets.ship_block_evals.get(&s.id) {
+            if w.assets.ship_block_layouts.contains_key(&s.id) {
+                return if !ev.capabilities.role_tags_zh.is_empty()
+                    || ev.capabilities.skeleton_immutable
+                {
+                    ev.capabilities.can_haul
+                } else {
+                    true
+                };
+            }
+        }
+    }
+    let corp_has_layouts = *any_corp_block_layout.get_or_insert_with(|| {
+        w.corps
+            .values()
+            .any(|c| c.blueprints.values().any(|bp| bp.block_layout.is_some()))
+    });
+    if !corp_has_layouts {
+        return true;
+    }
+    let Some(bp) = w
+        .corps
+        .values()
+        .find_map(|c| c.blueprints.get(&s.blueprint_id))
+    else {
+        return true;
+    };
+    if bp.block_layout.is_none() {
+        return true;
+    }
+    let no_fitout = w
+        .assets
+        .ship_fitouts
+        .get(&s.id)
+        .is_none_or(|m| m.is_empty());
+    if no_fitout {
+        if let Some(ev) = bp.block_eval.as_ref() {
+            return if !ev.capabilities.role_tags_zh.is_empty()
+                || ev.capabilities.skeleton_immutable
+            {
+                ev.capabilities.can_haul
+            } else {
+                true
+            };
+        }
+    }
+    super::ship_blocks::resolve_ship_capabilities(w, s).can_haul
+}
+
 // Divisible freight slots. Quantity is committed until the round trip ends.
 // Private company vessels remain dedicated to explicit warehouse convoys.
 pub fn capacity(w: &WorldV2, id: &str) -> Milli {
     // Module-driven freight capacity: any unattached cargo-capable vessel (`can_haul` + `cargo_cap_milli > 0`)
     // — including a big-belly warship refitted with `BulkCargoRacks` — adds real freight capacity!
+    let has_ship_block_evals =
+        !w.assets.ship_block_evals.is_empty() && !w.assets.ship_block_layouts.is_empty();
+    let mut any_corp_block_layout: Option<bool> = None;
     let mut extra_cap: i64 = 0;
     for s in w.assets.ships.values() {
         if s.fleet_id.is_some() || s.hp_milli <= 0 || s.specs.cargo_cap_milli <= 0 {
@@ -383,7 +445,7 @@ pub fn capacity(w: &WorldV2, id: &str) -> Milli {
                 .systems
                 .get(sys)
                 .is_some_and(|x| x.blockaded_days == 0 && x.occupied_by.is_none())
-                && super::ship_blocks::resolve_ship_capabilities(w, s).can_haul
+                && ship_can_haul_positive_cargo(w, s, has_ship_block_evals, &mut any_corp_block_layout)
             {
                 extra_cap += s.specs.cargo_cap_milli;
             }
@@ -396,7 +458,10 @@ pub fn capacity(w: &WorldV2, id: &str) -> Milli {
 /// (100% bit-exact identical to calling `capacity(w, pid)` per polity, eliminating O(fills * ships)!).
 pub fn all_polity_capacities(w: &WorldV2) -> BTreeMap<String, Milli> {
     let base = Milli::from_int(w.rules_cfg.merchant_capacity);
-    let mut extra_by_pol: BTreeMap<String, i64> = BTreeMap::new();
+    let has_ship_block_evals =
+        !w.assets.ship_block_evals.is_empty() && !w.assets.ship_block_layouts.is_empty();
+    let mut any_corp_block_layout: Option<bool> = None;
+    let mut extra_by_pol: BTreeMap<&str, i64> = BTreeMap::new();
     for s in w.assets.ships.values() {
         if s.fleet_id.is_some() || s.hp_milli <= 0 || s.specs.cargo_cap_milli <= 0 {
             continue;
@@ -414,72 +479,86 @@ pub fn all_polity_capacities(w: &WorldV2) -> BTreeMap<String, Milli> {
                 .systems
                 .get(sys)
                 .is_some_and(|x| x.blockaded_days == 0 && x.occupied_by.is_none())
-                && super::ship_blocks::resolve_ship_capabilities(w, s).can_haul
+                && ship_can_haul_positive_cargo(w, s, has_ship_block_evals, &mut any_corp_block_layout)
             {
-                let e = extra_by_pol.entry(pid.to_string()).or_insert(0);
+                let e = extra_by_pol.entry(pid).or_insert(0);
                 *e = e.saturating_add(s.specs.cargo_cap_milli);
             }
         }
     }
-    for (sid, rec) in &w.assets.peacetime_ship_ops {
-        if rec.mode != super::peacetime_ops::PeacetimeShipMode::ArmedMerchantCharter
-            || rec.conversion_days_left > 0
-        {
-            continue;
-        }
-        let Some(sh) = w.assets.ships.get(sid) else {
-            continue;
-        };
-        if sh.hp_milli <= 0 {
-            continue;
-        }
-        let OwnerId::Polity(ref pid) = sh.owner else {
-            continue;
-        };
-        let is_titan = super::ship_pitch::is_ship_titan_chassis(w, sid, &sh.blueprint_id);
-        let hull_cargo = if sh.specs.cargo_cap_milli > 0 {
-            sh.specs.cargo_cap_milli
-        } else if is_titan {
-            mob_rule_i64(
-                w,
-                "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/titan",
-                "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/titan",
-                4_800_000,
-            )
-        } else {
-            match sh.specs.hull_class.yard_scale() {
-                super::types::YardScale::Capital => mob_rule_i64(
-                    w,
-                    "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/capital",
-                    "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/capital",
-                    1_200_000,
-                ),
-                super::types::YardScale::Medium => mob_rule_i64(
-                    w,
-                    "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/medium",
-                    "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/medium",
-                    420_000,
-                ),
-                super::types::YardScale::Small => mob_rule_i64(
-                    w,
-                    "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/small",
-                    "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/small",
-                    0,
-                ),
+    if !w.assets.peacetime_ship_ops.is_empty() {
+        let mut charter_fallbacks: Option<[i64; 4]> = None;
+        for (sid, rec) in &w.assets.peacetime_ship_ops {
+            if rec.mode != super::peacetime_ops::PeacetimeShipMode::ArmedMerchantCharter
+                || rec.conversion_days_left > 0
+            {
+                continue;
             }
-        };
-        if hull_cargo > 0 {
-            let e = extra_by_pol.entry(pid.clone()).or_insert(0);
-            *e = e.saturating_add(hull_cargo);
+            let Some(sh) = w.assets.ships.get(sid) else {
+                continue;
+            };
+            if sh.hp_milli <= 0 {
+                continue;
+            }
+            let OwnerId::Polity(ref pid) = sh.owner else {
+                continue;
+            };
+            let hull_cargo = if sh.specs.cargo_cap_milli > 0 {
+                sh.specs.cargo_cap_milli
+            } else {
+                let fb = *charter_fallbacks.get_or_insert_with(|| {
+                    [
+                        mob_rule_i64(
+                            w,
+                            "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/titan",
+                            "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/titan",
+                            4_800_000,
+                        ),
+                        mob_rule_i64(
+                            w,
+                            "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/capital",
+                            "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/capital",
+                            1_200_000,
+                        ),
+                        mob_rule_i64(
+                            w,
+                            "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/medium",
+                            "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/medium",
+                            420_000,
+                        ),
+                        mob_rule_i64(
+                            w,
+                            "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/small",
+                            "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/small",
+                            0,
+                        ),
+                    ]
+                });
+                if super::ship_pitch::is_ship_titan_chassis(w, sid, &sh.blueprint_id) {
+                    fb[0]
+                } else {
+                    match sh.specs.hull_class.yard_scale() {
+                        super::types::YardScale::Capital => fb[1],
+                        super::types::YardScale::Medium => fb[2],
+                        super::types::YardScale::Small => fb[3],
+                    }
+                }
+            };
+            if hull_cargo > 0 {
+                let e = extra_by_pol.entry(pid.as_str()).or_insert(0);
+                *e = e.saturating_add(hull_cargo);
+            }
         }
     }
     let mut out: BTreeMap<String, Milli> = BTreeMap::new();
     for pid in w.polities.keys() {
-        let extra = extra_by_pol.get(pid).copied().unwrap_or(0);
+        let extra = extra_by_pol.get(pid.as_str()).copied().unwrap_or(0);
         out.insert(pid.clone(), base + Milli(extra));
     }
     for (pid, extra) in extra_by_pol {
-        out.entry(pid).or_insert_with(|| base + Milli(extra));
+        if !out.contains_key(pid) {
+            out.insert(pid.to_string(), base + Milli(extra));
+        }
     }
     out
 }

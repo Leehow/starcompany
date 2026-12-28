@@ -2,7 +2,10 @@
 //! The governance pass selects the landlord. This module pays rent, never taxes.
 use super::{banking, ledger::Posting, planetary::district_spec_with_data, types::*};
 use crate::{hooks::CoreError, milli::Milli};
+use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rent {
@@ -14,17 +17,98 @@ pub struct Rent {
     pub month: Option<u32>,
 }
 
-/// Call after production and before reading the planet's tentative tax dues.
-pub fn collect(
-    world: &mut WorldV2,
-    planet_id: &str,
-    pid: &str,
-    house_id: &str,
-) -> Result<Milli, CoreError> {
-    collect_to(world, planet_id, pid, AccountId::NobleHouse(house_id.to_owned()))
+/// Pre-evaluated Lua land rent outputs paired with the exact `hh_surplus_milli` input they
+/// were computed from so sequential commit can verify 100% bit-exactness before applying.
+#[derive(Debug, Clone)]
+pub(super) struct PreEvalLandRent {
+    pub hh_surplus_milli: i64,
+    pub urban: Milli,
+    pub farm: Milli,
+    pub total: Milli,
+    pub value: Milli,
 }
 
-pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner: AccountId) -> Result<Milli, CoreError> {
+#[inline]
+fn household_reserve_params(world: &WorldV2) -> (i64, i64, i64) {
+    let data = world.data();
+    let luts = world.try_luts();
+    let get = |lut_ptr: &str, data_ptr: &str, fb: i64| -> i64 {
+        if let Some(v) = luts
+            .and_then(|l| l.rule_at(lut_ptr))
+            .and_then(serde_json::Value::as_i64)
+        {
+            return v;
+        }
+        data.i64_at(data_ptr, fb)
+    };
+    let num = get(
+        "/banking_daily/household_spend_reserve_num",
+        "/economy/finance_contracts_supply/banking/household_spend_reserve_num",
+        25,
+    );
+    let den = get(
+        "/banking_daily/household_spend_reserve_den",
+        "/economy/finance_contracts_supply/banking/household_spend_reserve_den",
+        10,
+    )
+    .max(1);
+    let min_res = get(
+        "/banking_daily/household_min_reserve_milli",
+        "/economy/finance_contracts_supply/banking/household_min_reserve_milli",
+        2_500_000,
+    );
+    (num, den, min_res)
+}
+
+/// Compute household liquidity reserve for a single polity matching `banking::surplus`.
+pub(super) fn household_reserve_milli(world: &WorldV2, pid: &str) -> Milli {
+    let (num, den, min_res) = household_reserve_params(world);
+    let spend: i64 = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|p| {
+            p.owner_polity.as_deref() == Some(pid) && p.stage == ColonizationStage::Operational
+        })
+        .map(|p| p.dev.economy.city_consumption_spend.raw())
+        .sum();
+    Milli(((spend * num) / den).max(min_res))
+}
+
+/// Single-pass computation of household liquidity reserves for all polities before the
+/// governance planet loop (`city_consumption_spend` is immutable during tax/rent settlement).
+pub(super) fn household_reserves_by_polity(world: &WorldV2) -> BTreeMap<String, Milli> {
+    let (num, den, min_res) = household_reserve_params(world);
+    let mut spend_by_polity: BTreeMap<String, i64> = BTreeMap::new();
+    for p in world.galaxy.planets.values() {
+        if p.stage == ColonizationStage::Operational {
+            if let Some(ref pid) = p.owner_polity {
+                *spend_by_polity.entry(pid.clone()).or_insert(0) +=
+                    p.dev.economy.city_consumption_spend.raw();
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for pid in world.polities.keys() {
+        let spend = spend_by_polity.get(pid).copied().unwrap_or(0);
+        out.insert(pid.clone(), Milli(((spend * num) / den).max(min_res)));
+    }
+    for (pid, spend) in spend_by_polity {
+        out.entry(pid)
+            .or_insert_with(|| Milli(((spend * num) / den).max(min_res)));
+    }
+    out
+}
+
+/// Pure read-only Lua evaluation of `governance/court_and_policy.lua::evaluate_land_rent`
+/// safe to execute across Rayon worker threads with an explicit `hh_surplus`.
+pub(super) fn pre_eval_collect_lua_with_hh_surplus(
+    world: &WorldV2,
+    data: &Arc<CompiledV2Data>,
+    planet_id: &str,
+    pid: &str,
+    hh_surplus: Milli,
+) -> Result<Option<PreEvalLandRent>, CoreError> {
     let month = world.clock.month_index();
     let old = world
         .ledger
@@ -33,10 +117,10 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
         .cloned()
         .unwrap_or_default();
     if old.month == Some(month) || world.clock.day == 0 {
-        return Ok(Milli::ZERO);
+        return Ok(None);
     }
     let Some(pl) = world.galaxy.planets.get(planet_id) else {
-        return Ok(Milli::ZERO);
+        return Ok(None);
     };
     if pl.owner_polity.as_deref() != Some(pid)
         || pl.stage != ColonizationStage::Operational
@@ -46,22 +130,20 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
             .get(&pl.system_id)
             .is_none_or(|s| s.occupied_by.is_some())
     {
-        return Ok(Milli::ZERO);
+        return Ok(None);
     }
     let districts = |kind| i64::from(pl.dev.districts.get(&kind).copied().unwrap_or(0));
     let e = &pl.dev.economy;
     let residents = pl.population.max(0).saturating_mul(PERSONS_PER_POP);
     let city_capacity = districts(PlanetDistrictKind::City)
-        * district_spec_with_data(PlanetDistrictKind::City, world.data()).housing_persons;
+        * district_spec_with_data(PlanetDistrictKind::City, data).housing_persons;
     let occupied = residents.min(city_capacity).min(e.housing_cap.max(0));
     let occupied_units = occupied / crate::v2::types::LABOR_PERSONS_PER_UNIT;
     let agri = districts(PlanetDistrictKind::Agri);
-    let hh_surplus = banking::surplus(world, pid);
     let city_tax = e.city_consumption_tax;
     let hh_wage = e.household_wage_income;
 
     let (
-        agri_firm_id,
         agri_suspended,
         agri_net_profit,
         agri_actual_output,
@@ -72,7 +154,6 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
         let from = AccountId::DomesticFirm(f.id.clone());
         let after_tax = world.ledger.balance(&from) - f.last_tax_paid;
         (
-            Some(f.id.clone()),
             f.suspended,
             f.last_net_profit.raw(),
             f.last_actual_output.raw(),
@@ -81,7 +162,7 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
             after_tax.raw(),
         )
     } else {
-        (None, true, 0, 0, 0, 0, 0)
+        (true, 0, 0, 0, 0, 0)
     };
 
     let gap = old
@@ -104,8 +185,8 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
         "prior_value_milli": old.value.raw(),
         "gap_months": gap,
     });
-    let rent_eval = crate::v2::policy_host::eval_world_lua_policy(
-        world,
+    let rent_eval = crate::v2::policy_host::eval_data_lua_policy(
+        data,
         "governance/court_and_policy.lua",
         "evaluate_land_rent",
         &lua_ctx,
@@ -138,7 +219,98 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
             .unwrap_or(0)
             .max(0),
     );
+    Ok(Some(PreEvalLandRent {
+        hh_surplus_milli: hh_surplus.raw(),
+        urban,
+        farm,
+        total,
+        value,
+    }))
+}
+
+/// Call after production and before reading the planet's tentative tax dues.
+pub fn collect(
+    world: &mut WorldV2,
+    planet_id: &str,
+    pid: &str,
+    house_id: &str,
+) -> Result<Milli, CoreError> {
+    collect_to(world, planet_id, pid, AccountId::NobleHouse(house_id.to_owned()))
+}
+
+pub(super) fn collect_with_pre_eval(
+    world: &mut WorldV2,
+    planet_id: &str,
+    pid: &str,
+    house_id: &str,
+    pre_eval: Option<&PreEvalLandRent>,
+) -> Result<Milli, CoreError> {
+    collect_to_with_pre_eval(
+        world,
+        planet_id,
+        pid,
+        AccountId::NobleHouse(house_id.to_owned()),
+        pre_eval,
+    )
+}
+
+pub(super) fn collect_to(
+    world: &mut WorldV2,
+    planet_id: &str,
+    pid: &str,
+    owner: AccountId,
+) -> Result<Milli, CoreError> {
+    collect_to_with_pre_eval(world, planet_id, pid, owner, None)
+}
+
+pub(super) fn collect_to_with_pre_eval(
+    world: &mut WorldV2,
+    planet_id: &str,
+    pid: &str,
+    owner: AccountId,
+    pre_eval: Option<&PreEvalLandRent>,
+) -> Result<Milli, CoreError> {
+    let month = world.clock.month_index();
+    let old = world
+        .ledger
+        .land
+        .get(planet_id)
+        .cloned()
+        .unwrap_or_default();
+    if old.month == Some(month) || world.clock.day == 0 {
+        return Ok(Milli::ZERO);
+    }
+    let Some(pl) = world.galaxy.planets.get(planet_id) else {
+        return Ok(Milli::ZERO);
+    };
+    if pl.owner_polity.as_deref() != Some(pid)
+        || pl.stage != ColonizationStage::Operational
+        || world
+            .galaxy
+            .systems
+            .get(&pl.system_id)
+            .is_none_or(|s| s.occupied_by.is_some())
+    {
+        return Ok(Milli::ZERO);
+    }
+    let agri_firm_id = pl.dev.firms.get(&FirmSector::AgriFood).map(|f| f.id.clone());
     let pl_name = pl.name.clone();
+    let hh_surplus = banking::surplus(world, pid);
+
+    let (urban, farm, total, value) = match pre_eval {
+        Some(pre) if pre.hh_surplus_milli == hh_surplus.raw() => {
+            (pre.urban, pre.farm, pre.total, pre.value)
+        }
+        _ => {
+            let data = world.data_arc();
+            let Some(eval) =
+                pre_eval_collect_lua_with_hh_surplus(world, &data, planet_id, pid, hh_surplus)?
+            else {
+                return Ok(Milli::ZERO);
+            };
+            (eval.urban, eval.farm, eval.total, eval.value)
+        }
+    };
 
     let mut tx = vec![];
     if urban.raw() > 0 {

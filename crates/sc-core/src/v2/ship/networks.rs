@@ -8,7 +8,8 @@
 //!   blueprint preview) and `scripts/v2/formulas/baked_ship_damage.lua` (`ship_damage.networks_3d`,
 //!   read at end-of-round daily combat so `DailyLuaCalls == 0`).
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sc_v2_data::ops::lut::BakedLutBank;
@@ -17,13 +18,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::v2::ship::geometry::{
-    build_3d_structural_edges_with_data, fusion_scale_bp_with_data, is_extra_express_edge,
+    cached_chassis_geometry_with_data, chassis_topology_def, fusion_scale_bp_with_data,
     DeckGeometryCanvas,
 };
 use crate::v2::ship::layout::{
-    CellId, DeckLayout, FaceId, FixedCompartment, PowerHeatGear, SpaceBayShell, SurfaceMountKind,
+    CellId, DeckLayout, ExternalMountKind, FaceId, FixedCompartment, PowerHeatGear, SpaceBayShell,
+    SurfaceMountKind,
 };
-use crate::v2::ship_blocks::BlockChassisTier;
+use crate::v2::ship_blocks::{BlockChassisTier, FitOutKind};
 
 pub const MAX_SHIP_CELLS: usize = 64;
 
@@ -83,6 +85,435 @@ fn round_div_i128(n: i128, d: i128) -> i128 {
     }
 }
 
+#[inline]
+fn chassis_idx(chassis: BlockChassisTier) -> usize {
+    match chassis {
+        BlockChassisTier::Small => 0,
+        BlockChassisTier::Medium => 1,
+        BlockChassisTier::Capital => 2,
+        BlockChassisTier::Titan => 3,
+    }
+}
+
+#[inline]
+fn surface_mount_idx(skin: SurfaceMountKind) -> usize {
+    match skin {
+        SurfaceMountKind::BareReinforcedHull => 0,
+        SurfaceMountKind::CompositeKineticArmor => 1,
+        SurfaceMountKind::AblativeThermalArmor => 2,
+        SurfaceMountKind::DeflectorShieldEmitter => 3,
+        SurfaceMountKind::StealthEcmSkin => 4,
+        SurfaceMountKind::ReactiveSpallLiner => 5,
+    }
+}
+
+#[inline]
+fn external_mount_idx(mount: ExternalMountKind) -> usize {
+    match mount {
+        ExternalMountKind::HeavyRailTurret => 0,
+        ExternalMountKind::SpinalEmitter => 1,
+        ExternalMountKind::ThermalLanceBattery => 2,
+        ExternalMountKind::MissileSalvoPod => 3,
+        ExternalMountKind::PointDefenseCluster => 4,
+        ExternalMountKind::ExternalCraftDockRack => 5,
+        ExternalMountKind::DeployableRadiatorFin => 6,
+        ExternalMountKind::LightReconPdPod => 7,
+    }
+}
+
+#[inline]
+fn fitout_idx(fo: FitOutKind) -> usize {
+    match fo {
+        FitOutKind::BulkCargoRacks => 0,
+        FitOutKind::ShipboardArmsFactory => 1,
+        FitOutKind::ShipboardComponentWorkshop => 2,
+        FitOutKind::StarCommercialPromenade => 3,
+        FitOutKind::AssaultShuttleHangar => 4,
+        FitOutKind::HeavyOreSolarRefinery => 5,
+        FitOutKind::CivilianHabitatCity => 6,
+        FitOutKind::HeavyMarineBarracks => 7,
+        FitOutKind::FireControlSupercomputer => 8,
+        FitOutKind::FieldHospitalBioLab => 9,
+        FitOutKind::FusionReactorCore => 10,
+        FitOutKind::ArmoredCommandBridge => 11,
+        FitOutKind::HeavyTurretOrSpinalMount => 12,
+        FitOutKind::PointDefenseArray => 13,
+        FitOutKind::ThermalRadiatorWing => 14,
+        FitOutKind::MagneticTorchEngine => 15,
+    }
+}
+
+const FIXED_CATALOG_KEYS: [&str; 8] = [
+    "engine_room",
+    "aux_engine_room",
+    "energy_pool",
+    "thermal_chamber",
+    "ordnance_magazine",
+    "citadel_bridge",
+    "service_trunk",
+    "sealed_legacy_void",
+];
+
+#[inline]
+fn fixed_comp_idx(comp: FixedCompartment) -> Option<usize> {
+    match comp {
+        FixedCompartment::EngineRoom {
+            is_auxiliary_backup: false,
+        } => Some(0),
+        FixedCompartment::EngineRoom {
+            is_auxiliary_backup: true,
+        } => Some(1),
+        FixedCompartment::EnergyPool => Some(2),
+        FixedCompartment::ThermalChamber => Some(3),
+        FixedCompartment::OrdnanceMagazine => Some(4),
+        FixedCompartment::CitadelBridge => Some(5),
+        FixedCompartment::ServiceTrunk => Some(6),
+        FixedCompartment::SealedLegacyVoid => Some(7),
+        FixedCompartment::SpaceBay { .. } => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FixedCompartmentNetworkSpec {
+    power_gen_milli: i128,
+    reactor_aux_milli: i64,
+    cooling_cap_milli: i128,
+    cool_pump_power_milli: i64,
+    life_bridge_power_milli: i64,
+    min_prop_power_milli: i64,
+    base_heat_milli: i128,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FitOutNetworkSpec {
+    power_draw_milli: i64,
+    heat_gen_milli: i64,
+    is_workshop_power_tier: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ExternalMountNetworkSpec {
+    has_firepower: bool,
+    consumes_ordnance: bool,
+    heat_delta_milli: i64,
+    power_draw_milli: i64,
+}
+
+/// Static per-`bundle_hash` power/heat/ordnance lookup catalog eliminating per-cell `format!` & JSON pointer traversal.
+struct CachedNetworkCatalog {
+    min_active_cell_hp_bp: u16,
+    min_active_mount_hp_bp: u16,
+    interdeck_trunk_eff_bp: i128,
+    interdeck_no_trunk_eff_bp: i128,
+    spin_ring_power_milli: i64,
+    fusion_scale_bp: [i128; 4],
+    extra_express_edges: [BTreeSet<(CellId, CellId)>; 4],
+    fixed_compartments: [FixedCompartmentNetworkSpec; 8],
+    space_bay_fitouts_3d: [FitOutNetworkSpec; 16],
+    surface_mounts_power_milli: [i64; 6],
+    external_mounts: [ExternalMountNetworkSpec; 8],
+}
+
+impl CachedNetworkCatalog {
+    fn build(data: &CompiledV2Data) -> Self {
+        let min_active_cell_hp_bp = data.u16_at(
+            "/shipbuilding/modules_3d_catalog/networks_3d/min_active_cell_hp_bp",
+            2_000,
+        );
+        let min_active_mount_hp_bp = data.u16_at(
+            "/shipbuilding/modules_3d_catalog/networks_3d/min_active_mount_hp_bp",
+            2_500,
+        );
+        let interdeck_trunk_eff_bp = i128::from(data.i64_at(
+            "/shipbuilding/modules_3d_catalog/networks_3d/interdeck_trunk_eff_bp",
+            10_000,
+        ));
+        let interdeck_no_trunk_eff_bp = i128::from(data.i64_at(
+            "/shipbuilding/modules_3d_catalog/networks_3d/interdeck_no_trunk_eff_bp",
+            9_400,
+        ));
+        let spin_ring_power_milli = data.i64_at(
+            "/shipbuilding/modules_3d_catalog/space_bay_extras/spin_ring_power_milli",
+            5_000,
+        );
+        let fusion_scale_bp = std::array::from_fn(|i| {
+            fusion_scale_bp_with_data(data, BlockChassisTier::ALL[i])
+        });
+        let extra_express_edges = std::array::from_fn(|i| {
+            let topo = chassis_topology_def(data, BlockChassisTier::ALL[i]);
+            let mut set = BTreeSet::new();
+            for &[a, b] in &topo.extra_edges {
+                let pair = if a < b { (a, b) } else { (b, a) };
+                set.insert(pair);
+            }
+            set
+        });
+        let fixed_compartments = std::array::from_fn(|i| {
+            let fk = FIXED_CATALOG_KEYS[i];
+            let p_base = format!("/shipbuilding/modules_3d_catalog/fixed_compartments/{fk}");
+            FixedCompartmentNetworkSpec {
+                power_gen_milli: i128::from(data.i64_at(&format!("{p_base}/power_gen_milli"), 0)),
+                reactor_aux_milli: data.i64_at(&format!("{p_base}/reactor_aux_milli"), 0),
+                cooling_cap_milli: i128::from(
+                    data.i64_at(&format!("{p_base}/cooling_cap_milli"), 0),
+                ),
+                cool_pump_power_milli: data.i64_at(&format!("{p_base}/cool_pump_power_milli"), 0),
+                life_bridge_power_milli: data
+                    .i64_at(&format!("{p_base}/life_bridge_power_milli"), 0),
+                min_prop_power_milli: data.i64_at(&format!("{p_base}/min_prop_power_milli"), 0),
+                base_heat_milli: i128::from(data.i64_at(&format!("{p_base}/base_heat_milli"), 0)),
+            }
+        });
+        let space_bay_fitouts_3d = std::array::from_fn(|i| {
+            let fo = FitOutKind::ALL[i];
+            let ws_tier_ptr = format!(
+                "/shipbuilding/modules_3d_catalog/space_bay_fitouts_3d/{}/is_workshop_power_tier",
+                fo.as_str()
+            );
+            FitOutNetworkSpec {
+                power_draw_milli: fo.base_power_draw_unit_milli_with_data(data),
+                heat_gen_milli: fo.base_heat_gen_unit_milli_with_data(data),
+                is_workshop_power_tier: data.bool_at(&ws_tier_ptr, false),
+            }
+        });
+        let surface_mounts_power_milli = std::array::from_fn(|i| {
+            SurfaceMountKind::ALL[i].base_power_draw_milli_with_data(data)
+        });
+        let external_mounts = std::array::from_fn(|i| {
+            let mount = ExternalMountKind::ALL[i];
+            let fp = mount.firepower_profile_with_data(data);
+            ExternalMountNetworkSpec {
+                has_firepower: fp.0 + fp.1 + fp.2 > 0,
+                consumes_ordnance: mount.consumes_ordnance_with_data(data),
+                heat_delta_milli: mount.base_heat_delta_milli_with_data(data),
+                power_draw_milli: mount.base_power_draw_milli_with_data(data),
+            }
+        });
+
+        Self {
+            min_active_cell_hp_bp,
+            min_active_mount_hp_bp,
+            interdeck_trunk_eff_bp,
+            interdeck_no_trunk_eff_bp,
+            spin_ring_power_milli,
+            fusion_scale_bp,
+            extra_express_edges,
+            fixed_compartments,
+            space_bay_fitouts_3d,
+            surface_mounts_power_milli,
+            external_mounts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedNetworkLutRules {
+    gear_duty_bp: [u16; 5],
+    step_down_full: i128,
+    step_down_high: i128,
+    step_down_half: i128,
+    step_down_low: i128,
+    step_up_full: i128,
+    step_up_high: i128,
+    step_up_half: i128,
+    step_up_low: i128,
+    shield_online_num: i64,
+    shield_online_den: i64,
+    ammo_direct_feed_max_bp: i128,
+}
+
+impl CachedNetworkLutRules {
+    fn build(luts: &BakedLutBank) -> Self {
+        Self {
+            gear_duty_bp: [
+                PowerHeatGear::Full100.bp_with_luts(luts),
+                PowerHeatGear::High75.bp_with_luts(luts),
+                PowerHeatGear::Half50.bp_with_luts(luts),
+                PowerHeatGear::Low25.bp_with_luts(luts),
+                PowerHeatGear::Offline0.bp_with_luts(luts),
+            ],
+            step_down_full: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/gear_step_down_bp/full_100",
+                9_500,
+            )),
+            step_down_high: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/gear_step_down_bp/high_75",
+                7_000,
+            )),
+            step_down_half: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/gear_step_down_bp/half_50",
+                4_500,
+            )),
+            step_down_low: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/gear_step_down_bp/low_25",
+                2_000,
+            )),
+            step_up_full: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/gear_step_up_bp/full_100",
+                10_000,
+            )),
+            step_up_high: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/gear_step_up_bp/high_75",
+                8_000,
+            )),
+            step_up_half: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/gear_step_up_bp/half_50",
+                5_500,
+            )),
+            step_up_low: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/gear_step_up_bp/low_25",
+                3_000,
+            )),
+            shield_online_num: luts.rule_i64("/ship_damage/networks_3d/shield_online_num", 7),
+            shield_online_den: luts.rule_i64("/ship_damage/networks_3d/shield_online_den", 10),
+            ammo_direct_feed_max_bp: i128::from(luts.rule_i64(
+                "/ship_damage/networks_3d/ammo_direct_feed_max_bp",
+                800,
+            )),
+        }
+    }
+
+    #[inline]
+    fn gear_duty_bp(&self, gear: PowerHeatGear) -> u16 {
+        let idx = match gear {
+            PowerHeatGear::Full100 => 0,
+            PowerHeatGear::High75 => 1,
+            PowerHeatGear::Half50 => 2,
+            PowerHeatGear::Low25 => 3,
+            PowerHeatGear::Offline0 => 4,
+        };
+        self.gear_duty_bp[idx]
+    }
+
+    #[inline]
+    fn gear_from_ratio_bp(&self, ratio_bp: i128, prev: PowerHeatGear) -> PowerHeatGear {
+        let target = if ratio_bp >= self.step_down_full {
+            PowerHeatGear::Full100
+        } else if ratio_bp >= self.step_down_high {
+            PowerHeatGear::High75
+        } else if ratio_bp >= self.step_down_half {
+            PowerHeatGear::Half50
+        } else if ratio_bp >= self.step_down_low {
+            PowerHeatGear::Low25
+        } else {
+            PowerHeatGear::Offline0
+        };
+
+        if target > prev {
+            target
+        } else if target < prev {
+            let needed = match target {
+                PowerHeatGear::Full100 => self.step_up_full,
+                PowerHeatGear::High75 => self.step_up_high,
+                PowerHeatGear::Half50 => self.step_up_half,
+                PowerHeatGear::Low25 => self.step_up_low,
+                PowerHeatGear::Offline0 => 0,
+            };
+            if ratio_bp >= needed {
+                target
+            } else {
+                prev
+            }
+        } else {
+            prev
+        }
+    }
+}
+
+struct NetworkLutCacheEntry {
+    luts_ptr: usize,
+    ship_damage_ptr: usize,
+    bake_us: u64,
+    rules: CachedNetworkLutRules,
+}
+
+thread_local! {
+    /// Deterministic per-thread network catalog cache keyed by `data.bundle_hash` (max 4 bundles).
+    static NETWORK_CATALOG_CACHE: RefCell<BTreeMap<String, Arc<CachedNetworkCatalog>>> =
+        const { RefCell::new(BTreeMap::new()) };
+
+    /// Deterministic per-thread baked network-shedding rule cache keyed by `data.bundle_hash` + `BakedLutBank` identity (max 4 bundles).
+    static NETWORK_LUT_RULES_CACHE: RefCell<BTreeMap<String, NetworkLutCacheEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+fn cached_network_catalog(data: &CompiledV2Data) -> Arc<CachedNetworkCatalog> {
+    if data.bundle_hash.is_empty() {
+        return Arc::new(CachedNetworkCatalog::build(data));
+    }
+    if let Some(hit) = NETWORK_CATALOG_CACHE.with(|cell| {
+        cell.borrow()
+            .get(data.bundle_hash.as_str())
+            .map(Arc::clone)
+    }) {
+        return hit;
+    }
+    let built = Arc::new(CachedNetworkCatalog::build(data));
+    NETWORK_CATALOG_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(data.bundle_hash.as_str()) {
+            if cache.len() >= 4 {
+                if let Some(oldest) = cache.keys().next().cloned() {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(data.bundle_hash.clone(), Arc::clone(&built));
+        }
+    });
+    built
+}
+
+fn cached_network_lut_rules(
+    data: &CompiledV2Data,
+    luts: &BakedLutBank,
+) -> CachedNetworkLutRules {
+    if data.bundle_hash.is_empty() {
+        return CachedNetworkLutRules::build(luts);
+    }
+    let luts_ptr = luts as *const BakedLutBank as usize;
+    let ship_damage_ptr = luts
+        .baked_rules
+        .get("ship_damage")
+        .map(|v| v as *const serde_json::Value as usize)
+        .unwrap_or(0);
+    let bake_us = luts.bake_us;
+
+    if let Some(hit) = NETWORK_LUT_RULES_CACHE.with(|cell| {
+        cell.borrow().get(data.bundle_hash.as_str()).and_then(|e| {
+            if e.luts_ptr == luts_ptr
+                && e.ship_damage_ptr == ship_damage_ptr
+                && e.bake_us == bake_us
+            {
+                Some(e.rules)
+            } else {
+                None
+            }
+        })
+    }) {
+        return hit;
+    }
+
+    let rules = CachedNetworkLutRules::build(luts);
+    NETWORK_LUT_RULES_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(data.bundle_hash.as_str()) && cache.len() >= 4 {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            data.bundle_hash.clone(),
+            NetworkLutCacheEntry {
+                luts_ptr,
+                ship_damage_ptr,
+                bake_us,
+                rules,
+            },
+        );
+    });
+    rules
+}
+
 /// Layer-3 stack-allocated 64-node Union-Find connected-component extractor.
 pub(crate) fn extract_network_graph_facts(
     data: &CompiledV2Data,
@@ -93,23 +524,18 @@ pub(crate) fn extract_network_graph_facts(
     mount_hp_bp: &BTreeMap<FaceId, u16>,
 ) -> RawNetworkGraphFacts {
     let n = (geo.cell_count as usize).min(MAX_SHIP_CELLS);
-    let edges = build_3d_structural_edges_with_data(data, layout.chassis, layout.legacy_topology_v1);
-    let min_cell_hp = data.u16_at(
-        "/shipbuilding/modules_3d_catalog/networks_3d/min_active_cell_hp_bp",
-        2_000,
-    );
-    let min_mount_hp = data.u16_at(
-        "/shipbuilding/modules_3d_catalog/networks_3d/min_active_mount_hp_bp",
-        2_500,
-    );
-    let trunk_ok_bp = i128::from(data.i64_at(
-        "/shipbuilding/modules_3d_catalog/networks_3d/interdeck_trunk_eff_bp",
-        10_000,
-    ));
-    let no_trunk_bp = i128::from(data.i64_at(
-        "/shipbuilding/modules_3d_catalog/networks_3d/interdeck_no_trunk_eff_bp",
-        9_400,
-    ));
+    let cached_geo = cached_chassis_geometry_with_data(data, layout.chassis);
+    let edges: &[(CellId, CellId, bool)] = if layout.legacy_topology_v1 {
+        &cached_geo.edges_v1
+    } else {
+        &cached_geo.edges_v2
+    };
+    let cat = cached_network_catalog(data);
+    let ch_idx = chassis_idx(layout.chassis);
+    let min_cell_hp = cat.min_active_cell_hp_bp;
+    let min_mount_hp = cat.min_active_mount_hp_bp;
+    let trunk_ok_bp = cat.interdeck_trunk_eff_bp;
+    let no_trunk_bp = cat.interdeck_no_trunk_eff_bp;
 
     let mut active = [false; MAX_SHIP_CELLS];
     let mut comp_kind = [FixedCompartment::SealedLegacyVoid; MAX_SHIP_CELLS];
@@ -137,7 +563,8 @@ pub(crate) fn extract_network_graph_facts(
     }
 
     let mut interdeck_trunk_bonus = [false; MAX_SHIP_CELLS];
-    for &(u, v, cross_deck) in &edges {
+    let express_edges = &cat.extra_express_edges[ch_idx];
+    for &(u, v, cross_deck) in edges {
         let ui = u as usize;
         let vi = v as usize;
         if ui < n && vi < n && active[ui] && active[vi] {
@@ -150,13 +577,15 @@ pub(crate) fn extract_network_graph_facts(
                     parent[ru as usize] = rv;
                 }
             }
-            if cross_deck
-                && (matches!(comp_kind[ui], FixedCompartment::ServiceTrunk)
+            if cross_deck {
+                let pair = if u < v { (u, v) } else { (v, u) };
+                if matches!(comp_kind[ui], FixedCompartment::ServiceTrunk)
                     || matches!(comp_kind[vi], FixedCompartment::ServiceTrunk)
-                    || is_extra_express_edge(data, layout.chassis, u, v))
-            {
-                interdeck_trunk_bonus[ui] = true;
-                interdeck_trunk_bonus[vi] = true;
+                    || express_edges.contains(&pair)
+                {
+                    interdeck_trunk_bonus[ui] = true;
+                    interdeck_trunk_bonus[vi] = true;
+                }
             }
         }
     }
@@ -188,11 +617,8 @@ pub(crate) fn extract_network_graph_facts(
     let mut c_heat_weapons = [0i64; MAX_SHIP_CELLS];
     let mut c_has_magazine = [false; MAX_SHIP_CELLS];
 
-    let fusion_scale_bp = fusion_scale_bp_with_data(data, layout.chassis);
-    let spin_pow = data.i64_at(
-        "/shipbuilding/modules_3d_catalog/space_bay_extras/spin_ring_power_milli",
-        5_000,
-    );
+    let fusion_scale_bp = cat.fusion_scale_bp[ch_idx];
+    let spin_pow = cat.spin_ring_power_milli;
 
     for i in 0..n {
         if !active[i] {
@@ -206,27 +632,27 @@ pub(crate) fn extract_network_graph_facts(
             no_trunk_bp
         };
 
-        if let Some(fk) = comp_kind[i].fixed_catalog_key() {
-            let p_base = format!("/shipbuilding/modules_3d_catalog/fixed_compartments/{fk}");
-            let base_gen = i128::from(data.i64_at(&format!("{p_base}/power_gen_milli"), 0));
-            if base_gen > 0 {
+        if let Some(fi) = fixed_comp_idx(comp_kind[i]) {
+            let spec = cat.fixed_compartments[fi];
+            if spec.power_gen_milli > 0 {
                 let hp_sq_bp = round_div_i128(hp * hp, 10_000);
-                c_power_gen[r] +=
-                    round_div_i128(base_gen * fusion_scale_bp * hp_sq_bp, 100_000_000) as i64;
+                c_power_gen[r] += round_div_i128(
+                    spec.power_gen_milli * fusion_scale_bp * hp_sq_bp,
+                    100_000_000,
+                ) as i64;
             }
-            c_reactor_aux[r] += data.i64_at(&format!("{p_base}/reactor_aux_milli"), 0);
-            let base_cool = i128::from(data.i64_at(&format!("{p_base}/cooling_cap_milli"), 0));
-            if base_cool > 0 {
-                c_cool_cap[r] += round_div_i128(base_cool * hp * trunk_eff_bp, 100_000_000) as i64;
+            c_reactor_aux[r] += spec.reactor_aux_milli;
+            if spec.cooling_cap_milli > 0 {
+                c_cool_cap[r] +=
+                    round_div_i128(spec.cooling_cap_milli * hp * trunk_eff_bp, 100_000_000) as i64;
             }
-            c_cool_pump_power[r] += data.i64_at(&format!("{p_base}/cool_pump_power_milli"), 0);
-            c_life_bridge_pow[r] += data.i64_at(&format!("{p_base}/life_bridge_power_milli"), 0);
-            c_min_prop_pow[r] += data.i64_at(&format!("{p_base}/min_prop_power_milli"), 0);
-            let base_h = i128::from(data.i64_at(&format!("{p_base}/base_heat_milli"), 0));
+            c_cool_pump_power[r] += spec.cool_pump_power_milli;
+            c_life_bridge_pow[r] += spec.life_bridge_power_milli;
+            c_min_prop_pow[r] += spec.min_prop_power_milli;
             if matches!(comp_kind[i], FixedCompartment::EnergyPool) {
-                c_heat_base[r] += round_div_i128(base_h * hp, 10_000) as i64;
+                c_heat_base[r] += round_div_i128(spec.base_heat_milli * hp, 10_000) as i64;
             } else {
-                c_heat_base[r] += base_h as i64;
+                c_heat_base[r] += spec.base_heat_milli as i64;
             }
             if matches!(comp_kind[i], FixedCompartment::OrdnanceMagazine) {
                 c_has_magazine[r] = true;
@@ -237,19 +663,14 @@ pub(crate) fn extract_network_graph_facts(
             ..
         } = comp_kind[i]
         {
-            let p = fo.base_power_draw_unit_milli_with_data(data)
-                + if spin_grav_ring { spin_pow } else { 0 };
-            let h = fo.base_heat_gen_unit_milli_with_data(data);
-            let ws_tier_ptr = format!(
-                "/shipbuilding/modules_3d_catalog/space_bay_fitouts_3d/{}/is_workshop_power_tier",
-                fo.as_str()
-            );
-            if data.bool_at(&ws_tier_ptr, false) {
+            let spec = cat.space_bay_fitouts_3d[fitout_idx(fo)];
+            let p = spec.power_draw_milli + if spin_grav_ring { spin_pow } else { 0 };
+            if spec.is_workshop_power_tier {
                 c_workshop_pow[r] += p;
             } else {
                 c_life_bridge_pow[r] += p;
             }
-            c_heat_base[r] += h;
+            c_heat_base[r] += spec.heat_gen_milli;
         }
     }
 
@@ -258,7 +679,7 @@ pub(crate) fn extract_network_graph_facts(
         let ci = face.cell as usize;
         if ci < n && active[ci] {
             let r = comp_root[ci] as usize;
-            let p = skin.base_power_draw_milli_with_data(data);
+            let p = cat.surface_mounts_power_milli[surface_mount_idx(skin)];
             if skin == SurfaceMountKind::DeflectorShieldEmitter {
                 c_shield_pow[r] += p;
             } else if p > 0 {
@@ -276,8 +697,8 @@ pub(crate) fn extract_network_graph_facts(
         if m_hp < min_mount_hp {
             continue;
         }
-        let fp = mount.firepower_profile_with_data(data);
-        let has_fp = fp.0 + fp.1 + fp.2 > 0;
+        let m_spec = cat.external_mounts[external_mount_idx(mount)];
+        let has_fp = m_spec.has_firepower;
         if ci >= n || !active[ci] {
             if has_fp {
                 disconnected_weapons.push(face);
@@ -288,7 +709,7 @@ pub(crate) fn extract_network_graph_facts(
         if c_power_gen[r] <= 0 && has_fp {
             disconnected_weapons.push(face);
         }
-        if mount.consumes_ordnance_with_data(data) {
+        if m_spec.consumes_ordnance {
             ammo_weapon_count += 1;
             if !c_has_magazine[r] && layout.chassis != BlockChassisTier::Small {
                 disconnected_weapons.push(face);
@@ -304,8 +725,8 @@ pub(crate) fn extract_network_graph_facts(
                 direct_fed_weapons += 1;
             }
         }
-        let hd = mount.base_heat_delta_milli_with_data(data);
-        let pd = mount.base_power_draw_milli_with_data(data);
+        let hd = m_spec.heat_delta_milli;
+        let pd = m_spec.power_draw_milli;
         if hd < 0 {
             let eff_cool = round_div_i128(i128::from(-hd) * i128::from(m_hp), 10_000) as i64;
             c_cool_cap[r] += eff_cool;
@@ -553,17 +974,15 @@ pub fn evaluate_ship_networks_baked(
         10_000
     };
     let joint_wp_ratio = wp_pow_ratio.min(wp_cool_ratio);
-    let weapon_gear = PowerHeatGear::from_ratio_bp_with_luts(luts, joint_wp_ratio, prev_weapon_gear);
+    let lut_rules = cached_network_lut_rules(data, luts);
+    let weapon_gear = lut_rules.gear_from_ratio_bp(joint_wp_ratio, prev_weapon_gear);
 
-    let sh_num = luts.rule_i64("/ship_damage/networks_3d/shield_online_num", 7);
-    let sh_den = luts.rule_i64("/ship_damage/networks_3d/shield_online_den", 10);
+    let sh_num = lut_rules.shield_online_num;
+    let sh_den = lut_rules.shield_online_den;
     let shield_online =
         shield_demand_total == 0 || shield_funded_total * sh_den >= shield_demand_total * sh_num;
 
-    let max_feed_bp = i128::from(luts.rule_i64(
-        "/ship_damage/networks_3d/ammo_direct_feed_max_bp",
-        800,
-    ));
+    let max_feed_bp = lut_rules.ammo_direct_feed_max_bp;
     let ammo_direct_feed_bonus_bp = if facts.ammo_weapon_count > 0 {
         round_div_i128(
             i128::from(facts.direct_fed_weapons) * max_feed_bp,
@@ -586,7 +1005,7 @@ pub fn evaluate_ship_networks_baked(
         cooling_available_bp,
         shield_online,
         weapon_gear,
-        weapon_duty_cycle_bp: weapon_gear.bp_with_luts(luts),
+        weapon_duty_cycle_bp: lut_rules.gear_duty_bp(weapon_gear),
         connected_component_count: facts.connected_component_count,
         disconnected_weapons: facts.disconnected_weapons,
         magazine_heat_warnings: facts.magazine_heat_warnings,

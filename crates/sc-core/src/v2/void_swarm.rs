@@ -1333,7 +1333,8 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
 
 fn build_swarm_prey_and_owned_system_sets<'a>(
     world: &'a WorldV2,
-) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    stationary_swarm_ships_by_sys: &BTreeMap<&'a str, usize>,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, BTreeSet<&'a str>) {
     let alive_civ_polities: BTreeSet<&'a str> = world
         .polities
         .values()
@@ -1341,6 +1342,7 @@ fn build_swarm_prey_and_owned_system_sets<'a>(
         .map(|p| p.id.as_str())
         .collect();
     let mut prey_planet_systems: BTreeSet<&'a str> = BTreeSet::new();
+    let mut unharvested_hive_systems: BTreeSet<&'a str> = BTreeSet::new();
     let mut fallback_owned_systems: BTreeSet<&'a str> = BTreeSet::new();
     for (sid, sys) in &world.galaxy.systems {
         let not_swarm_occupied = sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
@@ -1349,37 +1351,63 @@ fn build_swarm_prey_and_owned_system_sets<'a>(
             .owner_polity
             .as_deref()
             .is_some_and(|o| alive_civ_polities.contains(o));
+        let has_prey = sys.planet_ids.iter().any(|pl_id| {
+            world.galaxy.planets.get(pl_id).is_some_and(|pl| {
+                let Some(ref pl_own) = pl.owner_polity else {
+                    return false;
+                };
+                if !alive_civ_polities.contains(pl_own.as_str())
+                    || !matches!(
+                        pl.stage,
+                        ColonizationStage::Operational | ColonizationStage::Colony { .. }
+                    )
+                {
+                    return false;
+                }
+                let has_civ_persons = world
+                    .polities
+                    .get(pl_own)
+                    .and_then(|p| p.pop_pools.get(pl_id))
+                    .is_some_and(|pool| pool.civilian_persons >= PERSONS_PER_POP);
+                pl.population > 0 || has_civ_persons
+            })
+        });
         if not_swarm_occupied && owner_alive {
             fallback_owned_systems.insert(sid.as_str());
-            let has_prey = sys.planet_ids.iter().any(|pl_id| {
-                world.galaxy.planets.get(pl_id).is_some_and(|pl| {
-                    pl.owner_polity
-                        .as_deref()
-                        .is_some_and(|o| alive_civ_polities.contains(o))
-                        && matches!(
-                            pl.stage,
-                            ColonizationStage::Operational | ColonizationStage::Colony { .. }
-                        )
-                        && pl.population > 0
-                })
-            });
             if has_prey {
                 prey_planet_systems.insert(sid.as_str());
             }
+        } else if has_prey
+            && stationary_swarm_ships_by_sys
+                .get(sid.as_str())
+                .copied()
+                .unwrap_or(0)
+                == 0
+        {
+            // Prevent "paint-and-freeze": systems previously tagged occupied_by=void_swarm that still
+            // hold undevoured civilian populations and have 0 stationary feeder ships remain active prey!
+            unharvested_hive_systems.insert(sid.as_str());
         }
     }
-    (prey_planet_systems, fallback_owned_systems)
+    (
+        prey_planet_systems,
+        unharvested_hive_systems,
+        fallback_owned_systems,
+    )
 }
 
 /// Shortest BFS hyperlane path from `start_sys` to the nearest non-infested civilized target system,
-/// fanning brood waves across distinct targets (`assigned_per_target < 2`) before stacking.
+/// fanning brood waves across distinct targets before stacking, and sweeping undevoured occupied hives.
 fn find_nearest_swarm_target_system<'a>(
     world: &'a WorldV2,
     start_sys: &'a str,
     assigned_per_target: &BTreeMap<&'a str, usize>,
     civ_ship_systems: &BTreeSet<&'a str>,
     prey_planet_systems: &BTreeSet<&'a str>,
+    unharvested_hive_systems: &BTreeSet<&'a str>,
     fallback_owned_systems: &BTreeSet<&'a str>,
+    max_fleets_undefended: usize,
+    max_fleets_defended: usize,
 ) -> Option<&'a str> {
     if !world.galaxy.systems.contains_key(start_sys) {
         return None;
@@ -1387,13 +1415,16 @@ fn find_nearest_swarm_target_system<'a>(
 
     // Priority 1: Systems with operational/colonizing non-swarm planets NOT yet occupied by Void Swarm,
     //             or systems currently holding civilized warships.
+    // Priority 2: Already-infested systems that still have living civilian populations and 0 feeder ships.
     let mut visited: BTreeSet<&'a str> = BTreeSet::new();
     let mut queue: VecDeque<&'a str> = VecDeque::new();
     let mut nbrs_buf: Vec<&'a str> = Vec::with_capacity(8);
     visited.insert(start_sys);
     queue.push_back(start_sys);
 
+    let mut secondary_unharvested: Option<&'a str> = None;
     let mut saturated_prey_fallback: Option<&'a str> = None;
+    let mut saturated_secondary_fallback: Option<&'a str> = None;
     let mut fallback_owned: Option<&'a str> = None;
 
     while let Some(cur) = queue.pop_front() {
@@ -1403,12 +1434,25 @@ fn find_nearest_swarm_target_system<'a>(
         if cur != start_sys {
             let has_prey_planet = prey_planet_systems.contains(cur);
             let has_enemy_fleet = civ_ship_systems.contains(cur);
+            let assigned = assigned_per_target.get(cur).copied().unwrap_or(0);
             if has_prey_planet || has_enemy_fleet {
-                let assigned = assigned_per_target.get(cur).copied().unwrap_or(0);
-                if assigned < 2 {
+                let cap = if has_enemy_fleet {
+                    max_fleets_defended
+                } else {
+                    max_fleets_undefended
+                };
+                if assigned < cap {
                     return Some(cur);
                 } else if saturated_prey_fallback.is_none() {
                     saturated_prey_fallback = Some(cur);
+                }
+            } else if unharvested_hive_systems.contains(cur) {
+                if assigned < max_fleets_undefended {
+                    if secondary_unharvested.is_none() {
+                        secondary_unharvested = Some(cur);
+                    }
+                } else if saturated_secondary_fallback.is_none() {
+                    saturated_secondary_fallback = Some(cur);
                 }
             }
             if fallback_owned.is_none() && fallback_owned_systems.contains(cur) {
@@ -1425,7 +1469,10 @@ fn find_nearest_swarm_target_system<'a>(
         }
     }
 
-    saturated_prey_fallback.or(fallback_owned)
+    secondary_unharvested
+        .or(saturated_prey_fallback)
+        .or(saturated_secondary_fallback)
+        .or(fallback_owned)
 }
 
 fn can_swarm_fleet_launch(world: &WorldV2, fleet: &FleetV2, dest: &str) -> bool {
@@ -1490,6 +1537,8 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
             if !f.ship_ids.is_empty() {
                 if let Some(dest) = f.route.last() {
                     *assigned_per_target.entry(dest.as_str()).or_insert(0) += 1;
+                } else if active_battle_sys.contains(f.system_id.as_str()) {
+                    *assigned_per_target.entry(f.system_id.as_str()).or_insert(0) += 1;
                 }
             }
         }
@@ -1500,16 +1549,35 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
         for f in &idle_fleets {
             *stationary_per_sys.entry(f.system_id.as_str()).or_insert(0) += 1;
         }
+        let stationary_ships_by_sys = collect_stationary_swarm_ships_by_system(world);
 
         let (civ_ship_systems, civ_warship_systems) = collect_civilized_fleet_system_sets(world);
-        let mut prey_and_owned_cache: Option<(BTreeSet<&str>, BTreeSet<&str>)> = None;
+        let mut prey_and_owned_cache: Option<(
+            BTreeSet<&str>,
+            BTreeSet<&str>,
+            BTreeSet<&str>,
+        )> = None;
         let feeder_min_pops = swarm_rule_i64(
             world,
             "/swarm_daily/harvest/feeder_stay_min_pops",
             "/crises/void_swarm/harvest_and_metabolism/feeder_stay_min_pops",
-            150,
+            1,
         )
         .max(1);
+        let max_fleets_undefended = swarm_rule_i64(
+            world,
+            "/swarm_daily/brood_routing/max_fleets_per_undefended_prey",
+            "/crises/void_swarm/brood_routing/max_fleets_per_undefended_prey",
+            1,
+        )
+        .max(1) as usize;
+        let max_fleets_defended = swarm_rule_i64(
+            world,
+            "/swarm_daily/brood_routing/max_fleets_per_defended_target",
+            "/crises/void_swarm/brood_routing/max_fleets_per_defended_target",
+            2,
+        )
+        .max(max_fleets_undefended as i64) as usize;
 
         let mut moves: Vec<(String, String)> = Vec::new();
         for fleet in idle_fleets {
@@ -1531,6 +1599,7 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
                     || (sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
                         && civ_warship_systems.contains(cur_sys)));
             if needs_siege {
+                *assigned_per_target.entry(cur_sys).or_insert(0) += 1;
                 continue;
             }
 
@@ -1555,6 +1624,7 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
             });
             let count_here = stationary_per_sys.get(cur_sys).copied().unwrap_or(1);
             if rich_biomass_here && count_here <= 1 {
+                *assigned_per_target.entry(cur_sys).or_insert(0) += 1;
                 continue;
             }
             if rich_biomass_here {
@@ -1563,20 +1633,29 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
                 }
             }
 
-            let (prey_planet_systems, fallback_owned_systems) = prey_and_owned_cache
-                .get_or_insert_with(|| build_swarm_prey_and_owned_system_sets(world));
+            let (prey_planet_systems, unharvested_hive_systems, fallback_owned_systems) =
+                prey_and_owned_cache.get_or_insert_with(|| {
+                    build_swarm_prey_and_owned_system_sets(world, &stationary_ships_by_sys)
+                });
             if let Some(dest) = find_nearest_swarm_target_system(
                 world,
                 cur_sys,
                 &assigned_per_target,
                 &civ_ship_systems,
                 prey_planet_systems,
+                unharvested_hive_systems,
                 fallback_owned_systems,
+                max_fleets_undefended,
+                max_fleets_defended,
             ) {
                 if can_swarm_fleet_launch(world, fleet, dest) {
                     *assigned_per_target.entry(dest).or_insert(0) += 1;
                     moves.push((fleet.id.clone(), dest.to_string()));
+                } else {
+                    *assigned_per_target.entry(cur_sys).or_insert(0) += 1;
                 }
+            } else {
+                *assigned_per_target.entry(cur_sys).or_insert(0) += 1;
             }
         }
         moves
@@ -3604,6 +3683,114 @@ mod tests {
         let view = project_void_swarm_crisis(&w, &Seat::System);
         assert_eq!(view.tremor_start_month, 70);
         assert_eq!(view.next_wave_biomass_threshold, 4_100);
+    }
+
+    #[test]
+    fn swarm_sweeps_undevoured_occupied_hives_and_fans_out_via_baked_json_rules() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let mut w = make_7civ_world("swarm_undevoured_fanout_seed");
+        w.governance.void_swarm.stage = VoidSwarmStage::BroodInvasion;
+        w.governance.void_swarm.cycle_count = 2;
+        // Clear initial ships/fleets so all occupied human systems are undefended (`has_enemy_fleet == false`)
+        // and we test pure undevoured occupied-hive sweeping & `max_fleets_per_undefended_prey` fan-out!
+        w.assets.ships.clear();
+        w.assets.ship_cohorts.clear();
+        for p in w.polities.values_mut() {
+            p.fleets.clear();
+            for pool in p.pop_pools.values_mut() {
+                pool.civilian_persons += pool.assigned_ship_persons;
+                pool.assigned_ship_persons = 0;
+            }
+        }
+
+        // Paint EVERY civilized system as `occupied_by = Some("void_swarm")` (simulating late-wave sweep),
+        // while keeping living civilian populations on planets and parking 2 idle brood fleets at `start_sys`.
+        let civ_populated_systems: Vec<String> = w
+            .galaxy
+            .systems
+            .values()
+            .filter(|s| {
+                s.owner_polity
+                    .as_deref()
+                    .is_some_and(|o| !crate::v2::wild_factions::is_non_civilized_polity(o))
+                    && s.planet_ids.iter().any(|pid| {
+                        w.galaxy
+                            .planets
+                            .get(pid)
+                            .is_some_and(|pl| pl.population > 0)
+                    })
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(civ_populated_systems.len() >= 3);
+        let start_sys = civ_populated_systems[0].clone();
+
+        for sys in w.galaxy.systems.values_mut() {
+            if sys.owner_polity.is_some() {
+                sys.occupied_by = Some(VOID_SWARM_POLITY_ID.to_string());
+                sys.starbase_hp = 0;
+            }
+        }
+        // Strip civilian population ONLY at `start_sys` so both parked fleets must seek other undevoured occupied hives!
+        for pl_id in w.galaxy.systems[&start_sys].planet_ids.clone() {
+            if let Some(own) = w.galaxy.planets[&pl_id].owner_polity.clone() {
+                if let Some(pool) = w.polities.get_mut(&own).and_then(|p| p.pop_pools.get_mut(&pl_id)) {
+                    let moved = pool.civilian_persons;
+                    pool.civilian_persons = 0;
+                    pool.naval_reserve_persons += moved;
+                }
+                w.galaxy.planets.get_mut(&pl_id).unwrap().population = 0;
+            }
+        }
+
+        ensure_void_swarm_polity_and_war_state(&mut w, &start_sys);
+        let f1 = spawn_homogeneous_brood_fleet(&mut w, &start_sys, 1_800).unwrap();
+        let f2 = spawn_homogeneous_brood_fleet(&mut w, &start_sys, 1_800).unwrap();
+
+        dispatch_idle_brood_fleets_day(&mut w);
+        let d1 = w.polities[VOID_SWARM_POLITY_ID].fleets[&f1].route.last().cloned();
+        let d2 = w.polities[VOID_SWARM_POLITY_ID].fleets[&f2].route.last().cloned();
+        assert!(
+            d1.is_some() && d2.is_some(),
+            "Swarm fleets must target undevoured occupied planets instead of freezing at route_len=0"
+        );
+        assert_ne!(
+            d1, d2,
+            "Default max_fleets_per_undefended_prey=1 must fan 2 brood waves out onto distinct targets"
+        );
+
+        // Hot-reload `max_fleets_per_undefended_prey = 3` in JSON + re-bake LUTs -> both fleets now stack on the nearest target!
+        for fid in [&f1, &f2] {
+            let flt = w
+                .polities
+                .get_mut(VOID_SWARM_POLITY_ID)
+                .unwrap()
+                .fleets
+                .get_mut(fid)
+                .unwrap();
+            flt.route.clear();
+            flt.travel_days_left = 0;
+        }
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-swarm-stack3", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/crises/void_swarm/brood_routing/max_fleets_per_undefended_prey")
+            .unwrap() = serde_json::json!(3);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        dispatch_idle_brood_fleets_day(&mut w);
+        let d1_after = w.polities[VOID_SWARM_POLITY_ID].fleets[&f1].route.last().cloned();
+        let d2_after = w.polities[VOID_SWARM_POLITY_ID].fleets[&f2].route.last().cloned();
+        assert_eq!(
+            d1_after, d2_after,
+            "Hot-reloaded max_fleets_per_undefended_prey=3 must immediately allow brood fleet stacking!"
+        );
     }
 }
 

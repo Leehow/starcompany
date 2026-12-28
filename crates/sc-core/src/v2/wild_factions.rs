@@ -452,24 +452,44 @@ pub fn wild_boarding_wave_units(
 /// Count operational human planets currently surface-occupied by `wild_polity_id`.
 pub fn count_wild_occupied_planets(world: &WorldV2, wild_polity_id: &str) -> usize {
     world
-        .galaxy
-        .planets
-        .values()
-        .filter(|pl| {
+        .governance
+        .ground_warfare
+        .planet_forces
+        .iter()
+        .filter(|(pl_id, pf)| {
+            pf.surface_controller.as_deref() == Some(wild_polity_id)
+                && world.galaxy.planets.get(*pl_id).is_some_and(|pl| {
+                    matches!(pl.stage, ColonizationStage::Operational)
+                        && pl
+                            .owner_polity
+                            .as_deref()
+                            .is_some_and(|o| !is_non_civilized_polity(o))
+                })
+        })
+        .count()
+}
+
+/// Single-pass count of operational human planets surface-occupied by EVERY wild faction polity.
+pub(crate) fn count_all_wild_occupied_planets(world: &WorldV2) -> BTreeMap<PolityId, usize> {
+    let mut counts: BTreeMap<PolityId, usize> = BTreeMap::new();
+    for (pl_id, pf) in &world.governance.ground_warfare.planet_forces {
+        let Some(ctrl) = pf.surface_controller.as_deref() else {
+            continue;
+        };
+        if !is_wild_faction_polity(ctrl) {
+            continue;
+        }
+        if world.galaxy.planets.get(pl_id).is_some_and(|pl| {
             matches!(pl.stage, ColonizationStage::Operational)
                 && pl
                     .owner_polity
                     .as_deref()
                     .is_some_and(|o| !is_non_civilized_polity(o))
-                && world
-                    .governance
-                    .ground_warfare
-                    .planet_forces
-                    .get(&pl.id)
-                    .and_then(|pf| pf.surface_controller.as_deref())
-                    == Some(wild_polity_id)
-        })
-        .count()
+        }) {
+            *counts.entry(ctrl.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 #[inline]
@@ -502,12 +522,28 @@ fn starweave_ship_soul_cost_for_data(
 /// Reads `alien_runtime.starweave_soul_quota` as the SINGLE authoritative per-ship balance (closes Codex B1 / PA-B3!).
 /// Moves any ship/boarding/garrison losses cleanly from `starweave_souls_committed` -> `starweave_souls_lost` once.
 pub fn reconcile_starweave_souls(world: &mut WorldV2) {
+    match world.governance.wild_factions.factions.get_mut(WILD_STARWEAVE_ID) {
+        None => return,
+        Some(f) if f.purged => {
+            let rem = f.ecological_stock.saturating_add(f.starweave_souls_committed);
+            if rem > 0 {
+                f.starweave_souls_lost = f.starweave_souls_lost.saturating_add(rem);
+                f.ecological_stock = 0;
+                f.starweave_souls_committed = 0;
+            }
+            return;
+        }
+        Some(_) => {}
+    }
+
     let rules_data = world.data_arc();
     let live_ship_souls: i64 = world
         .assets
         .ships
         .values()
-        .filter(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(WILD_STARWEAVE_ID.to_string()))
+        .filter(|s| {
+            s.hp_milli > 0 && matches!(&s.owner, OwnerId::Polity(p) if p == WILD_STARWEAVE_ID)
+        })
         .map(|s| {
             world
                 .assets
@@ -526,15 +562,6 @@ pub fn reconcile_starweave_souls(world: &mut WorldV2) {
     else {
         return;
     };
-    if f.purged {
-        let rem = f.ecological_stock.saturating_add(f.starweave_souls_committed);
-        if rem > 0 {
-            f.starweave_souls_lost = f.starweave_souls_lost.saturating_add(rem);
-            f.ecological_stock = 0;
-            f.starweave_souls_committed = 0;
-        }
-        return;
-    }
     let live_garrison_souls: i64 = f.enclave_garrison.values().sum();
     let live_committed = live_ship_souls.saturating_add(live_garrison_souls);
     // Migrate legacy saves seamlessly where committed/lost were 0 and stock held 18_000.
@@ -2666,19 +2693,18 @@ pub fn step_wild_factions_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
         return Ok(Vec::new());
     }
     let mut notes = Vec::new();
-    let wake_month = world
-        .data()
-        .i64_at("/crises/wild_factions/wake_month", WILD_WAKE_MONTH as i64)
-        .max(0) as u32;
-    let min_wake_sys = world
-        .data()
-        .i64_at("/crises/wild_factions/min_wake_galaxy_systems", 36)
-        .max(1) as usize;
-    if !world.governance.wild_factions.awakened
-        && world.galaxy.systems.len() >= min_wake_sys
-        && world.clock.month_index() >= wake_month
-    {
-        notes.extend(spawn_wild_factions_now(world)?);
+    if !world.governance.wild_factions.awakened {
+        let wake_month = world
+            .data()
+            .i64_at("/crises/wild_factions/wake_month", WILD_WAKE_MONTH as i64)
+            .max(0) as u32;
+        let min_wake_sys = world
+            .data()
+            .i64_at("/crises/wild_factions/min_wake_galaxy_systems", 36)
+            .max(1) as usize;
+        if world.galaxy.systems.len() >= min_wake_sys && world.clock.month_index() >= wake_month {
+            notes.extend(spawn_wild_factions_now(world)?);
+        }
     }
     if !world.governance.wild_factions.awakened {
         return Ok(notes);
@@ -2766,24 +2792,38 @@ pub fn step_wild_factions_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
 
     // 3. Active Wild Fleet Daily Execution: Planetary Surface Landings!
     // (Wild ship-to-ship boarding is handled in unified O(contested_systems) `boarding_combat::plan_tactical_ai_boarding_launches`!)
+    // Precompute occupied planet counts for all wild factions in ONE single pass over `planet_forces`
+    // only when at least one non-Starweave wild faction is actively invading.
+    let any_active_landing_faction = WildFactionKind::ALL.iter().any(|&kind| {
+        kind != WildFactionKind::StarweaveCourt
+            && world
+                .governance
+                .wild_factions
+                .factions
+                .get(kind.polity_id())
+                .is_some_and(|f| !f.purged && f.is_active_invasion())
+    });
+    if !any_active_landing_faction {
+        return Ok(notes);
+    }
+    let wild_occupied_counts = count_all_wild_occupied_planets(world);
+
     for kind in WildFactionKind::ALL {
         if kind == WildFactionKind::StarweaveCourt {
             continue;
         }
-        let wild_pid = kind.polity_id().to_string();
-        let Some(f_snap) = world
+        let wild_pid = kind.polity_id();
+        let Some(eco_stock) = world
             .governance
             .wild_factions
             .factions
-            .get(&wild_pid)
-            .cloned()
+            .get(wild_pid)
+            .and_then(|f| (!f.purged && f.is_active_invasion()).then_some(f.ecological_stock))
         else {
             continue;
         };
-        if f_snap.purged || !f_snap.is_active_invasion() {
-            continue;
-        }
-        let held_planets = count_wild_occupied_planets(world, &wild_pid)
+        let base_occupied = wild_occupied_counts.get(wild_pid).copied().unwrap_or(0);
+        let held_planets = base_occupied
             + world
                 .governance
                 .ground_warfare
@@ -2796,12 +2836,12 @@ pub fn step_wild_factions_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
             continue;
         }
         let (army_cost, landing_units) = wild_planetary_landing_force(world, kind);
-        if f_snap.ecological_stock < army_cost || landing_units.is_empty() {
+        if eco_stock < army_cost || landing_units.is_empty() {
             continue;
         }
         let stationary_fleets: Vec<(String, SystemId)> = world
             .polities
-            .get(&wild_pid)
+            .get(wild_pid)
             .map(|wp| {
                 wp.fleets
                     .values()
@@ -2818,12 +2858,12 @@ pub fn step_wild_factions_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
 
         for (_flt_id, sys_id) in stationary_fleets {
             let orbit_open = world.galaxy.systems.get(&sys_id).is_some_and(|sys| {
-                sys.orbital_control_by.as_deref() == Some(wild_pid.as_str()) || sys.starbase_hp == 0
+                sys.orbital_control_by.as_deref() == Some(wild_pid) || sys.starbase_hp == 0
             });
             if !orbit_open {
                 continue;
             }
-            let cur_held = count_wild_occupied_planets(world, &wild_pid)
+            let cur_held = base_occupied
                 + world
                     .governance
                     .ground_warfare
@@ -2838,7 +2878,7 @@ pub fn step_wild_factions_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                 .governance
                 .wild_factions
                 .factions
-                .get(&wild_pid)
+                .get(wild_pid)
                 .map(|f| f.ecological_stock)
                 .unwrap_or(0);
             if cur_stock < army_cost {
@@ -2870,12 +2910,12 @@ pub fn step_wild_factions_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         return false;
                     };
                     if is_non_civilized_polity(owner_pid)
-                        || !military::polities_at_war(world, &wild_pid, owner_pid)
+                        || !military::polities_at_war(world, wild_pid, owner_pid)
                     {
                         return false;
                     }
                     if occupation::effective_planet_defender(world, pl_id).as_deref()
-                        == Some(wild_pid.as_str())
+                        == Some(wild_pid)
                     {
                         return false;
                     }
@@ -2884,12 +2924,12 @@ pub fn step_wild_factions_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
             if let Some(pl_id) = candidate_planet {
                 if let Ok(msg) = crate::v2::ground_warfare::launch_wild_planetary_invasion(
                     world,
-                    &wild_pid,
+                    wild_pid,
                     &pl_id,
                     landing_units.clone(),
                     false,
                 ) {
-                    if let Some(f) = world.governance.wild_factions.factions.get_mut(&wild_pid) {
+                    if let Some(f) = world.governance.wild_factions.factions.get_mut(wild_pid) {
                         f.ecological_stock = f.ecological_stock.saturating_sub(army_cost);
                     }
                     notes.push(msg);

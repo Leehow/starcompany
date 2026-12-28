@@ -9,6 +9,7 @@
 //! - Whitelisted integer-only `math`, strict integer `tonumber`, float-free `string.format`, pointer-free `tostring`.
 //! - Rust-sorted `spairs`, `CTX` `i128` pure-integer math, `EXPR` `FormulaExprDag` builder, native frozen `DATA`.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -726,7 +727,77 @@ pub fn json_to_lua_value(lua: &Lua, v: &JsonValue) -> Result<Value, LuaHostError
                 .map_err(|e| LuaHostError::Lua(e.to_string()))?;
             for (k, val) in map {
                 let lv = json_to_lua_value(lua, val)?;
-                tbl.set(k.as_str(), lv)
+                tbl.raw_set(k.as_str(), lv)
+                    .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            }
+            Ok(Value::Table(tbl))
+        }
+    }
+}
+
+const MAX_CACHED_LUA_KEY_LEN: usize = 48;
+const MAX_CACHED_LUA_KEYS: usize = 4096;
+
+/// Convert a pure-integer `serde_json::Value` into a Lua `Value`, strictly rejecting any floats,
+/// while caching short object field-name keys (`<= 48` bytes, up to `4096` entries) as interned
+/// `mlua::String` handles to eliminate repeated `luaS_newlstr` allocations on hot policy calls.
+pub fn json_to_lua_value_cached(
+    lua: &Lua,
+    key_cache: &mut BTreeMap<String, mlua::String>,
+    v: &JsonValue,
+) -> Result<Value, LuaHostError> {
+    match v {
+        JsonValue::Null => Ok(Value::Nil),
+        JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Value::Integer(i))
+            } else if let Some(u) = n.as_u64().and_then(|x| i64::try_from(x).ok()) {
+                Ok(Value::Integer(u))
+            } else {
+                Err(LuaHostError::Lua(format!(
+                    "non-i64 or float JSON number rejected in Lua boundary: {n}"
+                )))
+            }
+        }
+        JsonValue::String(s) => Ok(Value::String(
+            lua.create_string(s)
+                .map_err(|e| LuaHostError::Lua(e.to_string()))?,
+        )),
+        JsonValue::Array(arr) => {
+            let tbl = lua
+                .create_table_with_capacity(arr.len(), 0)
+                .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            for (i, item) in arr.iter().enumerate() {
+                let lv = json_to_lua_value_cached(lua, key_cache, item)?;
+                tbl.raw_set((i + 1) as i64, lv)
+                    .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            }
+            Ok(Value::Table(tbl))
+        }
+        JsonValue::Object(map) => {
+            let tbl = lua
+                .create_table_with_capacity(0, map.len())
+                .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            for (k, val) in map {
+                let lv = json_to_lua_value_cached(lua, key_cache, val)?;
+                if k.len() <= MAX_CACHED_LUA_KEY_LEN {
+                    if let Some(cached_str) = key_cache.get(k.as_str()) {
+                        tbl.raw_set(cached_str, lv)
+                            .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+                        continue;
+                    }
+                    if key_cache.len() < MAX_CACHED_LUA_KEYS {
+                        let lua_str = lua
+                            .create_string(k.as_str())
+                            .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+                        tbl.raw_set(&lua_str, lv)
+                            .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+                        key_cache.insert(k.clone(), lua_str);
+                        continue;
+                    }
+                }
+                tbl.raw_set(k.as_str(), lv)
                     .map_err(|e| LuaHostError::Lua(e.to_string()))?;
             }
             Ok(Value::Table(tbl))

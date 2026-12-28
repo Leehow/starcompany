@@ -310,6 +310,7 @@ function M.build_baked_rules()
       brood_counts = vs.brood_counts,
       replication_pacing = vs.replication_pacing,
       harvest = vs.harvest_and_metabolism,
+      brood_routing = vs.brood_routing,
       hull_caps = vs.caste_hull_caps,
     },
     wild_ships = wild_ships,

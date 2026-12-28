@@ -1046,22 +1046,77 @@ function M.plan_geopolitical_diplomacy_and_charter(ctx)
 end
 
 -- 7. 全银河抗虫统一战线远征目标分级评分 (`score_crisis_expeditionary_targets`)
+-- 优先收复零虫舰驻守的沦陷工业星系与孢子母巢（零战损恢复税基、切断虫群被动生物质），
+-- 并从有虫舰驻守的星系中确定唯一的全银河首要集火目标（优先围歼兵力最薄弱的分兵虫群以按兰彻斯特平方律各个击破并攒解剖弱点情报）。
 function M.score_crisis_expeditionary_targets(ctx)
   local sys_list = ctx.swarm_systems or {}
+  local has_power_telemetry = false
+  local primary_focus_id = ""
+  local best_focus_pwr = 0
+  local best_focus_human = false
+
+  for i = 1, #sys_list do
+    local s = sys_list[i]
+    if s.swarm_power ~= nil then
+      has_power_telemetry = true
+      local sp = s.swarm_power or 0
+      if sp > 0 then
+        local hum = (s.is_own == true) or (s.is_populated_human == true)
+        local better = false
+        if primary_focus_id == "" then
+          better = true
+        elseif sp ~= best_focus_pwr then
+          better = sp < best_focus_pwr
+        elseif hum ~= best_focus_human then
+          better = hum and (not best_focus_human)
+        else
+          better = (s.system_id or "") < primary_focus_id
+        end
+        if better then
+          primary_focus_id = s.system_id or ""
+          best_focus_pwr = sp
+          best_focus_human = hum
+        end
+      end
+    end
+  end
+
   local out = {}
   local n = 0
   for i = 1, #sys_list do
     local s = sys_list[i]
     local tier = 2
-    if s.is_own == true or s.is_populated_human == true then
-      tier = 0
-    elseif s.is_active_hive == true or s.is_allied_human == true or s.is_chokepoint == true then
-      tier = 1
+    if not has_power_telemetry then
+      if s.is_own == true or s.is_populated_human == true then
+        tier = 0
+      elseif s.is_active_hive == true or s.is_allied_human == true or s.is_chokepoint == true then
+        tier = 1
+      end
+    else
+      local sp = s.swarm_power or 0
+      if sp <= 0 then
+        if s.is_own == true or s.is_populated_human == true then
+          tier = 0
+        else
+          tier = 1
+        end
+      else
+        if (s.system_id or "") == primary_focus_id then
+          tier = 2
+        elseif s.is_own == true or s.is_populated_human == true then
+          tier = 3
+        else
+          tier = 4
+        end
+      end
     end
     n = n + 1
     out[n] = { system_id = s.system_id, tier = tier }
   end
-  return { targets = out }
+  return {
+    targets = out,
+    primary_focus_system_id = primary_focus_id,
+  }
 end
 
 -- 8. 四支柱闭环叛乱瓶颈分而治之求解器 (`compute_bottleneck_divide_and_rule`)
@@ -1481,12 +1536,14 @@ function M.optimize_stationary_bandit_fiscal(ctx)
   if pop_for_hh < sb.poll_pop_floor then
     pop_for_hh = sb.poll_pop_floor
   end
+  local bonds_issued = ctx.war_bonds_issued_milli or 0
+  local treasury_healthy = (treasury >= treasury_floor) and (bonds_issued <= treasury + treasury_floor)
   local preserve_private_liquidity = (not at_war)
     and (not existential)
     and (not subsidize_subsistence)
     and (
       treasury > treasury_floor * sb.vault_overflow_floor_mult + target_order
-      or hh_cash < pop_for_hh * sb.household_liquidity_per_pop_milli
+      or (treasury_healthy and hh_cash < pop_for_hh * sb.household_liquidity_per_pop_milli)
     )
 
   local gamma_bp = sb.gamma_peace_bp

@@ -162,6 +162,11 @@ function M.build_baked_rules()
       expedition_min_hp_pct = tac.expedition_min_hp_pct,
       expedition_min_fuel_bp = tac.expedition_min_fuel_bp,
       expedition_port_full_fuel_bp = tac.expedition_port_full_fuel_bp,
+      expedition_empty_hive_local_max_hops = tac.expedition_empty_hive_local_max_hops or 3,
+      expedition_focus_engage_ratio_bp = tac.expedition_focus_engage_ratio_bp or 7500,
+      expedition_galaxy_muster_share_bp = tac.expedition_galaxy_muster_share_bp or 6000,
+      expedition_desperate_min_ratio_bp = tac.expedition_desperate_min_ratio_bp or 3000,
+      expedition_rally_max_hops = tac.expedition_rally_max_hops or 2,
     },
     tactical_aim_boarding = {
       aim_near_hops = tac.aim_near_hops,

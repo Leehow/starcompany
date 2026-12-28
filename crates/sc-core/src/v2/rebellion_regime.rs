@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::v2::policy_host::{eval_data_lua_policy, eval_world_lua_policy};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -4951,20 +4950,18 @@ pub fn settle_rebellion_and_parliament_month(
         .filter_map(|pid| Some((pid.clone(), build_monthly_grievances_ctx(world, pid)?)))
         .collect();
     let wave1_grievances: BTreeMap<PolityId, (Value, Value)> = if grievance_tasks.len() >= 2 {
-        grievance_tasks
-            .par_iter()
-            .with_max_len(1)
-            .map(|(pid, ctx)| {
-                let out = eval_data_lua_policy(
-                    &data_arc,
-                    "world/parliament_rebellion.lua",
-                    "evaluate_monthly_grievances",
-                    ctx,
-                )
-                .expect("monthly grievances");
-                (pid.clone(), (ctx.clone(), out))
-            })
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&grievance_tasks, |(pid, ctx)| {
+            let out = eval_data_lua_policy(
+                &data_arc,
+                "world/parliament_rebellion.lua",
+                "evaluate_monthly_grievances",
+                ctx,
+            )
+            .expect("monthly grievances");
+            (pid.clone(), (ctx.clone(), out))
+        })
+        .into_iter()
+        .collect()
     } else {
         grievance_tasks
             .into_iter()
@@ -5159,10 +5156,8 @@ pub fn settle_rebellion_and_parliament_month(
         (pid.clone(), ev)
     };
     let pre_by_polity: BTreeMap<PolityId, PreRebellionPolityEval> = if cand_pids.len() >= 2 {
-        cand_pids
-            .par_iter()
-            .with_max_len(1)
-            .map(eval_wave2_one)
+        crate::v2::daily_pool::daily_par_map(&cand_pids, eval_wave2_one)
+            .into_iter()
             .collect()
     } else {
         cand_pids.iter().map(eval_wave2_one).collect()

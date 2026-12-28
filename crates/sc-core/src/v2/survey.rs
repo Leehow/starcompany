@@ -74,6 +74,100 @@ fn survey_daily_rule(luts: &BakedLutBank, key: &str, fallback: i64) -> i64 {
     luts.rule_i64(&format!("/survey_daily/{key}"), fallback)
 }
 
+#[derive(Clone, Copy)]
+struct SurveyDailyCfg {
+    base_daily_rate_bp: u128,
+    min_ship_cap_bp: u32,
+    min_skill_bp: u32,
+    min_daily_rate_bp: u32,
+    max_daily_rate_bp: u32,
+    initial_ship_cap_bp: u32,
+    skill_gain_per_survey_bp: u32,
+    max_crew_skill_bp: u32,
+    max_agency_ships: usize,
+    ai_commercial_max_ships: usize,
+    min_price_cr: i64,
+    max_offer_reward_cr: i64,
+    offer_expiry_days: u64,
+    min_capability_bp: u32,
+    commercial_ship_cap_bp: u32,
+}
+
+impl SurveyDailyCfg {
+    fn from_bundle(_d: &CompiledV2Data, luts: Option<&BakedLutBank>) -> Self {
+        let get = |key: &str, fb: i64| -> i64 {
+            luts.map(|l| survey_daily_rule(l, key, fb)).unwrap_or(fb)
+        };
+        let min_rate = get("min_daily_rate_bp", 250).max(1) as u32;
+        Self {
+            base_daily_rate_bp: get("base_daily_rate_bp", BASE_SURVEY_DAILY_RATE_BP as i64).max(1)
+                as u128,
+            min_ship_cap_bp: get("min_ship_cap_bp", 5_000).max(1) as u32,
+            min_skill_bp: get("min_skill_bp", 5_000).max(1) as u32,
+            min_daily_rate_bp: min_rate,
+            max_daily_rate_bp: get("max_daily_rate_bp", 5_000).max(min_rate as i64) as u32,
+            initial_ship_cap_bp: get("initial_ship_cap_bp", 10_000).max(1) as u32,
+            skill_gain_per_survey_bp: get("skill_gain_per_survey_bp", 250).max(0) as u32,
+            max_crew_skill_bp: get("max_crew_skill_bp", 22_000).max(5_000) as u32,
+            max_agency_ships: get("max_agency_ships", 4).max(1) as usize,
+            ai_commercial_max_ships: get("ai_commercial_max_ships", 3).max(1) as usize,
+            min_price_cr: get("min_price_cr", SURVEY_SHIP_MIN_PRICE_TRADE),
+            max_offer_reward_cr: get("max_offer_reward_cr", 480),
+            offer_expiry_days: get("offer_expiry_days", 90).max(1) as u64,
+            min_capability_bp: get("min_capability_bp", 11_000).max(1) as u32,
+            commercial_ship_cap_bp: get("commercial_ship_cap_bp", 11_500).max(1) as u32,
+        }
+    }
+
+    #[inline]
+    fn from_world(w: &WorldV2) -> Self {
+        use crate::v2::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<SurveyDailyCfg>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        *LAST.with(|cached| DerivedRules::load(cached, w, Self::from_bundle))
+    }
+}
+
+#[inline]
+fn compute_rate_bp_with_cfg(
+    cfg: &SurveyDailyCfg,
+    ship_cap: u32,
+    crew_skill_bp: u32,
+    funding_mult_bp: u32,
+) -> u32 {
+    let ship_bp = ship_cap.max(cfg.min_ship_cap_bp) as u128;
+    let skill_bp = crew_skill_bp.max(cfg.min_skill_bp) as u128;
+    let fund_bp = funding_mult_bp.max(10_000) as u128;
+    let rate =
+        (cfg.base_daily_rate_bp * ship_bp / 10_000 * skill_bp / 10_000 * fund_bp / 10_000) as u32;
+    rate.clamp(cfg.min_daily_rate_bp, cfg.max_daily_rate_bp)
+}
+
+#[inline]
+fn compute_order_daily_rate_bp_with_cfg(
+    cfg: &SurveyDailyCfg,
+    agency: &SurveyAgencyState,
+    order: &SurveyOrder,
+) -> u32 {
+    let ship_cap = order
+        .assigned_ship_id
+        .as_deref()
+        .and_then(|sid| agency.ships.iter().find(|s| s.id == sid))
+        .map(|s| s.capability_bp)
+        .unwrap_or_else(|| {
+            agency
+                .ships
+                .iter()
+                .map(|s| s.capability_bp)
+                .max()
+                .unwrap_or(cfg.initial_ship_cap_bp)
+                .max(cfg.min_ship_cap_bp)
+        });
+    compute_rate_bp_with_cfg(cfg, ship_cap, agency.crew_skill_bp, order.funding_mult_bp)
+}
+
 fn compute_rate_bp_with_luts(
     luts: &BakedLutBank,
     ship_cap: u32,
@@ -448,10 +542,28 @@ pub fn maybe_emit_survey_ship_offer(
     world: &mut WorldV2,
     polity_id: &str,
 ) -> Result<Option<String>, CoreError> {
+    let cfg = SurveyDailyCfg::from_world(world);
+    maybe_emit_survey_ship_offer_with_cfg(world, polity_id, &cfg)
+}
+
+fn maybe_emit_survey_ship_offer_with_cfg(
+    world: &mut WorldV2,
+    polity_id: &str,
+    cfg: &SurveyDailyCfg,
+) -> Result<Option<String>, CoreError> {
     if world.polities.get(polity_id).is_none_or(|p| p.defeated) {
         return Ok(None);
     }
-    let Some((ships_len, orders_len, completed, has_offer, pending, agency_name)) =
+    let has_host_corp = world
+        .corps
+        .get(&world.player_corp_id)
+        .is_some_and(|c| c.host_polity_id == polity_id);
+    let effective_max_ships = if has_host_corp {
+        cfg.max_agency_ships
+    } else {
+        cfg.max_agency_ships.min(cfg.ai_commercial_max_ships)
+    };
+    let Some((ships_len, orders_len, completed, has_offer, pending)) =
         world.survey_agencies.get(polity_id).map(|a| {
             (
                 a.ships.len(),
@@ -459,60 +571,38 @@ pub fn maybe_emit_survey_ship_offer(
                 a.completed_surveys,
                 a.active_ship_offer.is_some(),
                 a.pending_shipyard_orders,
-                a.name.clone(),
             )
         })
     else {
         return Ok(None);
     };
 
-    let (
-        max_agency_ships,
-        ai_max_ships,
-        min_price_cr,
-        max_reward_cr,
-        expiry_days,
-        min_cap_bp,
-        comm_cap_bp,
-    ) = {
-        let luts = world.luts();
-        (
-            survey_daily_rule(luts, "max_agency_ships", 4).max(1) as usize,
-            survey_daily_rule(luts, "ai_commercial_max_ships", 3).max(1) as usize,
-            survey_daily_rule(luts, "min_price_cr", SURVEY_SHIP_MIN_PRICE_TRADE),
-            survey_daily_rule(luts, "max_offer_reward_cr", 480),
-            survey_daily_rule(luts, "offer_expiry_days", 90).max(1) as u64,
-            survey_daily_rule(luts, "min_capability_bp", 11_000).max(1) as u32,
-            survey_daily_rule(luts, "commercial_ship_cap_bp", 11_500).max(1) as u32,
-        )
-    };
-
-    let min_price = Milli::from_int(min_price_cr);
-    let bal = world
-        .ledger
-        .balance(&AccountId::SurveyAgency(polity_id.to_string()));
     let workload_ready = orders_len >= ships_len || (completed as usize) >= ships_len;
-
-    if ships_len >= max_agency_ships || has_offer || pending > 0 || !workload_ready || bal < min_price
-    {
+    if ships_len >= effective_max_ships || has_offer || pending > 0 || !workload_ready {
         return Ok(None);
     }
 
-    let has_host_corp = world
-        .corps
-        .get(&world.player_corp_id)
-        .is_some_and(|c| c.host_polity_id == polity_id);
+    let min_price = Milli::from_int(cfg.min_price_cr);
+    let bal = world
+        .ledger
+        .balance(&AccountId::SurveyAgency(polity_id.to_string()));
+    if bal < min_price {
+        return Ok(None);
+    }
 
+    let agency_name = world.survey_agencies[polity_id].name.clone();
     if has_host_corp {
-        let reward_trade = bal.min(Milli::from_int(max_reward_cr)).max(min_price);
+        let reward_trade = bal
+            .min(Milli::from_int(cfg.max_offer_reward_cr))
+            .max(min_price);
         let offer_id = world.ids.alloc("svord");
-        let expires_day = world.clock.day + expiry_days;
+        let expires_day = world.clock.day + cfg.offer_expiry_days;
         let offer = SurveyShipOrderOffer {
             id: offer_id,
             polity_id: polity_id.to_string(),
             agency_name: agency_name.clone(),
             hull_class: HullClass::Survey,
-            min_capability_bp: min_cap_bp,
+            min_capability_bp: cfg.min_capability_bp,
             reward_trade,
             expires_day,
         };
@@ -520,10 +610,11 @@ pub fn maybe_emit_survey_ship_offer(
             agency.active_ship_offer = Some(offer);
         }
         return Ok(Some(format!(
-            "🛸 「{agency_name}」资金充裕，向星港特许公司发出新探测船采购意向（预算 {} 信用币，{expiry_days} 日内有效）",
-            fmt_milli(reward_trade)
+            "🛸 「{agency_name}」资金充裕，向星港特许公司发出新探测船采购意向（预算 {} 信用币，{} 日内有效）",
+            fmt_milli(reward_trade),
+            cfg.offer_expiry_days
         )));
-    } else if ships_len < ai_max_ships {
+    } else if ships_len < cfg.ai_commercial_max_ships {
         world.ledger.transfer(
             AccountId::SurveyAgency(polity_id.to_string()),
             AccountId::DomesticCorpPool(polity_id.to_string()),
@@ -537,7 +628,7 @@ pub fn maybe_emit_survey_ship_offer(
             agency.ships.push(SurveyShip {
                 id: sv_id,
                 name: format!("远望-{num}号商用测绘艇"),
-                capability_bp: comm_cap_bp,
+                capability_bp: cfg.commercial_ship_cap_bp,
                 origin: "commercial".into(),
                 assigned_system_id: None,
             });
@@ -742,29 +833,62 @@ pub fn order_survey_expedition(
 pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     let now_day = world.clock.day;
+    let cfg = SurveyDailyCfg::from_world(world);
+    let skill_gain_bp = cfg.skill_gain_per_survey_bp;
+    let max_skill_bp = cfg.max_crew_skill_bp;
     let player_pid = world.player_polity_id.clone();
-    let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
-    let luts = world
-        .runtime_luts
-        .clone()
-        .expect("WorldV2.runtime_luts must be bound");
-    let skill_gain_bp = survey_daily_rule(&luts, "skill_gain_per_survey_bp", 250).max(0) as u32;
-    let max_skill_bp = survey_daily_rule(&luts, "max_crew_skill_bp", 22_000).max(5_000) as u32;
+
+    let polity_ids: Vec<String> = world
+        .polities
+        .iter()
+        .filter_map(|(pid, pol)| {
+            if pol.defeated || crate::v2::wild_factions::is_non_civilized_polity(pid) {
+                return None;
+            }
+            if pid == &player_pid || world.survey_agencies.contains_key(pid) {
+                Some(pid.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
 
     for pid in polity_ids {
-        if crate::v2::wild_factions::is_non_civilized_polity(&pid)
-            || world.polities.get(&pid).is_none_or(|p| p.defeated)
-        {
-            continue;
-        }
         let is_player = pid == player_pid;
-        if is_player {
+        if world
+            .survey_agencies
+            .get(&pid)
+            .is_none_or(|a| a.ships.is_empty())
+        {
             ensure_survey_agency(world, &pid);
         }
-        if !world.survey_agencies.contains_key(&pid) {
+
+        // Fast path when this agency has zero active survey orders:
+        // avoid allocating BTreeSets / Vecs, only clean stray ship assignments, expire offers, and check ship offer.
+        if world
+            .survey_agencies
+            .get(&pid)
+            .is_some_and(|ag| ag.orders.is_empty())
+        {
+            if let Some(agency) = world.survey_agencies.get_mut(&pid) {
+                for ship in &mut agency.ships {
+                    if ship.assigned_system_id.is_some() {
+                        ship.assigned_system_id = None;
+                    }
+                }
+                if let Some(ref offer) = agency.active_ship_offer {
+                    if now_day > offer.expires_day {
+                        agency.active_ship_offer = None;
+                    }
+                }
+            }
+            if let Some(offer_note) = maybe_emit_survey_ship_offer_with_cfg(world, &pid, &cfg)? {
+                if is_player {
+                    notes.push(offer_note);
+                }
+            }
             continue;
         }
-        ensure_survey_agency(world, &pid);
 
         // 1. Prune orders whose target system became surveyed/owned externally (e.g., fleet/claim).
         let already_known: BTreeSet<String> = world
@@ -821,7 +945,7 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                 .iter()
                 .map(|o| {
                     if o.assigned_ship_id.is_some() {
-                        compute_order_daily_rate_bp_with_luts(&luts, agency, o)
+                        compute_order_daily_rate_bp_with_cfg(&cfg, agency, o)
                     } else {
                         0
                     }
@@ -885,7 +1009,7 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
         }
 
         // 4. Trigger new survey ship offer / commercial purchase if agency has cash & workload.
-        if let Some(offer_note) = maybe_emit_survey_ship_offer(world, &pid)? {
+        if let Some(offer_note) = maybe_emit_survey_ship_offer_with_cfg(world, &pid, &cfg)? {
             if is_player {
                 notes.push(offer_note);
             }

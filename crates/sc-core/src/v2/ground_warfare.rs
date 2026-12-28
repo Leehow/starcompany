@@ -54,25 +54,142 @@ fn fmt_milli_tenths(m: Milli) -> String {
 }
 
 #[inline]
+fn walk_rel_json<'a>(
+    mut cur: &'a serde_json::Value,
+    rel_ptr: &str,
+) -> Option<&'a serde_json::Value> {
+    let rest = rel_ptr.strip_prefix('/').unwrap_or(rel_ptr);
+    if rest.is_empty() {
+        return Some(cur);
+    }
+    for seg in rest.split('/') {
+        cur = match cur {
+            serde_json::Value::Object(map) => map.get(seg)?,
+            serde_json::Value::Array(arr) => {
+                if seg.len() > 1 && seg.starts_with('0') {
+                    return None;
+                }
+                arr.get(seg.parse::<usize>().ok()?)?
+            }
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+#[inline]
 fn gw_data_i64(data: &sc_v2_data::types::CompiledV2Data, rel_ptr: &str, default_val: i64) -> i64 {
     data.merged_json_root
-        .pointer(&format!("/combat/boarding_and_ground/ground_warfare/{rel_ptr}"))
+        .get("combat")
+        .and_then(|v| v.get("boarding_and_ground"))
+        .and_then(|v| v.get("ground_warfare"))
+        .and_then(|v| walk_rel_json(v, rel_ptr))
         .and_then(|v| v.as_i64())
         .unwrap_or(default_val)
 }
 
 #[inline]
-fn gw_world_i64(world: &WorldV2, rel_ptr: &str, default_val: i64) -> i64 {
-    if let Some(luts) = world.try_luts() {
+fn gw_data_i64_segments(
+    data: &sc_v2_data::types::CompiledV2Data,
+    segments: &[&str],
+    default_val: i64,
+) -> i64 {
+    let Some(mut cur) = data
+        .merged_json_root
+        .get("combat")
+        .and_then(|v| v.get("boarding_and_ground"))
+        .and_then(|v| v.get("ground_warfare"))
+    else {
+        return default_val;
+    };
+    for &seg in segments {
+        let Some(next) = cur.get(seg) else {
+            return default_val;
+        };
+        cur = next;
+    }
+    cur.as_i64().unwrap_or(default_val)
+}
+
+#[inline]
+fn gw_bundle_i64(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    rel_ptr: &str,
+    default_val: i64,
+) -> i64 {
+    if let Some(luts) = luts {
         if let Some(v) = luts
             .baked_rules
-            .pointer(&format!("/ground/rules/{rel_ptr}"))
+            .get("ground")
+            .and_then(|v| v.get("rules"))
+            .and_then(|v| walk_rel_json(v, rel_ptr))
             .and_then(|v| v.as_i64())
         {
             return v;
         }
     }
-    gw_data_i64(world.data(), rel_ptr, default_val)
+    gw_data_i64(data, rel_ptr, default_val)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GroundWarfareDailyCfg {
+    bombard_max_counted_ships: u32,
+    selective_bombard_base: u32,
+    selective_bombard_per_ship: u32,
+    heavy_siege_bombard_base: u32,
+    heavy_siege_bombard_per_ship: u32,
+    cavern_bombard_mult_bp: u64,
+    blockade_starvation_days: u32,
+    blockade_starved_def_mult_bp: i128,
+    uncontested_progress_power_div: i128,
+    uncontested_progress_min_bp: i128,
+    uncontested_progress_max_bp: i128,
+    contested_progress_scale_bp: i128,
+    contested_progress_min_bp: i128,
+    contested_progress_max_bp: i128,
+    campaign_timeout_days: u32,
+    ai_invasion_lock_days: u64,
+}
+
+impl GroundWarfareDailyCfg {
+    fn from_bundle(
+        data: &sc_v2_data::types::CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let g = |rel: &str, def: i64| gw_bundle_i64(data, luts, rel, def);
+        let unc_min = g("uncontested_progress_min_bp", 450);
+        let con_min = g("contested_progress_min_bp", 80);
+        Self {
+            bombard_max_counted_ships: g("bombard_max_counted_ships", 20).max(1) as u32,
+            selective_bombard_base: g("selective_bombard_base", 180).max(0) as u32,
+            selective_bombard_per_ship: g("selective_bombard_per_ship", 18).max(0) as u32,
+            heavy_siege_bombard_base: g("heavy_siege_bombard_base", 340).max(0) as u32,
+            heavy_siege_bombard_per_ship: g("heavy_siege_bombard_per_ship", 32).max(0) as u32,
+            cavern_bombard_mult_bp: g("cavern_bombard_mult_bp", 2_500).max(1) as u64,
+            blockade_starvation_days: g("blockade_starvation_days", 180).max(1) as u32,
+            blockade_starved_def_mult_bp: g("blockade_starved_def_mult_bp", 6_500) as i128,
+            uncontested_progress_power_div: g("uncontested_progress_power_div", 25).max(1) as i128,
+            uncontested_progress_min_bp: unc_min as i128,
+            uncontested_progress_max_bp: g("uncontested_progress_max_bp", 3_500).max(unc_min)
+                as i128,
+            contested_progress_scale_bp: g("contested_progress_scale_bp", 1_800) as i128,
+            contested_progress_min_bp: con_min as i128,
+            contested_progress_max_bp: g("contested_progress_max_bp", 950).max(con_min) as i128,
+            campaign_timeout_days: g("campaign_timeout_days", 180).max(1) as u32,
+            ai_invasion_lock_days: g("ai_invasion_lock_days", 90).max(1) as u64,
+        }
+    }
+
+    #[inline]
+    fn from_world(world: &WorldV2) -> Self {
+        use crate::v2::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<GroundWarfareDailyCfg>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        *LAST.with(|cached| DerivedRules::load(cached, world, Self::from_bundle))
+    }
 }
 
 // ============================= 1. Complete 19-Unit Catalog =============================
@@ -317,11 +434,7 @@ impl CombatTheater {
             Self::ExtremeHeatVolcanic => 24,
             Self::SubterraneanCavern => 18,
         };
-        gw_data_i64(
-            data,
-            &format!("theater_default_frontage/{}", self.as_str()),
-            fallback,
-        )
+        gw_data_i64_segments(data, &["theater_default_frontage", self.as_str()], fallback)
     }
 
     pub fn default_frontage_limit(self) -> i64 {
@@ -568,9 +681,9 @@ impl GroundTrainingRigor {
             Self::Hardened => 11_500,
             Self::Crucible => 13_000,
         };
-        gw_data_i64(
+        gw_data_i64_segments(
             data,
-            &format!("training_rigor/{}/combat_mult_bp", self.as_str()),
+            &["training_rigor", self.as_str(), "combat_mult_bp"],
             fallback,
         ) as i128
     }
@@ -580,9 +693,9 @@ impl GroundTrainingRigor {
             Self::Hardened => 13_500,
             Self::Crucible => 17_500,
         };
-        gw_data_i64(
+        gw_data_i64_segments(
             data,
-            &format!("training_rigor/{}/time_and_cost_mult_bp", self.as_str()),
+            &["training_rigor", self.as_str(), "time_and_cost_mult_bp"],
             fallback,
         ) as i128
     }
@@ -648,7 +761,7 @@ impl GroundEnvKitFocus {
         } else {
             ("off_focus_mult_bp", 9_400)
         };
-        gw_data_i64(data, &format!("env_kits/{}/{field}", self.as_str()), fallback) as i128
+        gw_data_i64_segments(data, &["env_kits", self.as_str(), field], fallback) as i128
     }
     pub fn theater_bonus_bp(self, theater: CombatTheater) -> i128 {
         self.theater_bonus_bp_for_data(
@@ -1075,7 +1188,9 @@ pub fn resolve_front_round_with_data_and_luts(
     let def_fort_power_bp: i128 = luts
         .and_then(|l| {
             l.baked_rules
-                .pointer(&format!("/ground/fort_def_power_lut/{clamped_fort_lv}"))
+                .get("ground")
+                .and_then(|v| v.get("fort_def_power_lut"))
+                .and_then(|v| v.get(clamped_fort_lv))
                 .and_then(|v| v.as_i64())
         })
         .unwrap_or_else(|| {
@@ -1084,7 +1199,9 @@ pub fn resolve_front_round_with_data_and_luts(
     let def_fort_stat_bp: i128 = luts
         .and_then(|l| {
             l.baked_rules
-                .pointer(&format!("/ground/fort_def_stat_lut/{clamped_fort_lv}"))
+                .get("ground")
+                .and_then(|v| v.get("fort_def_stat_lut"))
+                .and_then(|v| v.get(clamped_fort_lv))
                 .and_then(|v| v.as_i64())
         })
         .unwrap_or_else(|| {
@@ -1642,22 +1759,26 @@ fn has_hostile_warships_in_orbit(
     false
 }
 
-/// Read-only embarked ground troop headcount across a fleet's alive ships (counts reconciled `ship_ground_slices`
-/// AND raw `ShipCohortRole::Marine` cohorts so newly built warships are detected immediately!).
-fn fleet_embarked_heads_readonly(world: &WorldV2, ship_ids: &[ShipId]) -> i64 {
-    let mut total = 0i64;
-    for sid in ship_ids {
-        if world.assets.ships.get(sid).is_none_or(|s| s.hp_milli <= 0) {
-            continue;
-        }
-        let slice_sum: i64 = world
+#[inline]
+fn ship_embarked_heads_fast(
+    world: &WorldV2,
+    sid: &str,
+    has_ground_slices: bool,
+    has_ship_cohorts: bool,
+) -> i64 {
+    let slice_sum: i64 = if has_ground_slices {
+        world
             .governance
             .ground_warfare
             .ship_ground_slices
             .get(sid)
             .map(|v| v.iter().map(|s| s.heads.max(0)).sum())
-            .unwrap_or(0);
-        let marine_sum: i64 = world
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let marine_sum: i64 = if has_ship_cohorts {
+        world
             .assets
             .ship_cohorts
             .get(sid)
@@ -1667,8 +1788,40 @@ fn fleet_embarked_heads_readonly(world: &WorldV2, ship_ids: &[ShipId]) -> i64 {
                     .map(|c| c.persons)
                     .sum()
             })
-            .unwrap_or(0);
-        total += slice_sum.max(marine_sum);
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    slice_sum.max(marine_sum)
+}
+
+#[inline]
+fn ship_embarked_heads_readonly(world: &WorldV2, sid: &str) -> i64 {
+    if world.assets.ships.get(sid).is_none_or(|s| s.hp_milli <= 0) {
+        return 0;
+    }
+    let has_ground_slices = !world.governance.ground_warfare.ship_ground_slices.is_empty();
+    let has_ship_cohorts = !world.assets.ship_cohorts.is_empty();
+    if !has_ground_slices && !has_ship_cohorts {
+        return 0;
+    }
+    ship_embarked_heads_fast(world, sid, has_ground_slices, has_ship_cohorts)
+}
+
+/// Read-only embarked ground troop headcount across a fleet's alive ships (counts reconciled `ship_ground_slices`
+/// AND raw `ShipCohortRole::Marine` cohorts so newly built warships are detected immediately!).
+fn fleet_embarked_heads_readonly(world: &WorldV2, ship_ids: &[ShipId]) -> i64 {
+    let has_ground_slices = !world.governance.ground_warfare.ship_ground_slices.is_empty();
+    let has_ship_cohorts = !world.assets.ship_cohorts.is_empty();
+    if !has_ground_slices && !has_ship_cohorts {
+        return 0;
+    }
+    let mut total = 0i64;
+    for sid in ship_ids {
+        if world.assets.ships.get(sid).is_none_or(|s| s.hp_milli <= 0) {
+            continue;
+        }
+        total += ship_embarked_heads_fast(world, sid, has_ground_slices, has_ship_cohorts);
     }
     total
 }
@@ -3067,6 +3220,7 @@ pub fn conclude_ground_campaigns_for_war_pair(world: &mut WorldV2, pol_a: &str, 
 
 pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let rules_data = world.data_arc();
+    let daily_cfg = GroundWarfareDailyCfg::from_world(world);
     let mut notes = Vec::new();
     let data = world_data_arc(world);
     // Clean up ground slices for destroyed ships
@@ -3223,12 +3377,12 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             *b_days = b_days.saturating_add(1);
 
             // Orbital bombardment fort attrition under `SelectiveBombard` / `HeavySiege` (driven by baked_combat.lua!)
-            let max_ships = gw_world_i64(world, "bombard_max_counted_ships", 20).max(1) as u32;
-            let sel_base = gw_world_i64(world, "selective_bombard_base", 180).max(0) as u32;
-            let sel_ship = gw_world_i64(world, "selective_bombard_per_ship", 18).max(0) as u32;
-            let hvy_base = gw_world_i64(world, "heavy_siege_bombard_base", 340).max(0) as u32;
-            let hvy_ship = gw_world_i64(world, "heavy_siege_bombard_per_ship", 32).max(0) as u32;
-            let cavern_mult = gw_world_i64(world, "cavern_bombard_mult_bp", 2_500).max(1) as u64;
+            let max_ships = daily_cfg.bombard_max_counted_ships;
+            let sel_base = daily_cfg.selective_bombard_base;
+            let sel_ship = daily_cfg.selective_bombard_per_ship;
+            let hvy_base = daily_cfg.heavy_siege_bombard_base;
+            let hvy_ship = daily_cfg.heavy_siege_bombard_per_ship;
+            let cavern_mult = daily_cfg.cavern_bombard_mult_bp;
             let base_fort_dmg_bp: u32 = match stance {
                 OrbitalStance::BlockadeOnly => 0,
                 OrbitalStance::SelectiveBombard => sel_base + orb_warships.min(max_ships) * sel_ship,
@@ -3459,8 +3613,8 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             .get(&pl_id)
             .copied()
             .unwrap_or(0);
-        let starve_days = gw_world_i64(world, "blockade_starvation_days", 180).max(1) as u32;
-        let starved_mult_bp = gw_world_i64(world, "blockade_starved_def_mult_bp", 6_500) as i128;
+        let starve_days = daily_cfg.blockade_starvation_days;
+        let starved_mult_bp = daily_cfg.blockade_starved_def_mult_bp;
         let defender_extra_mult_bp: i128 = if blockade_days >= starve_days {
             starved_mult_bp
         } else {
@@ -3550,13 +3704,13 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let def_remaining: i64 = def_units.values().sum::<i64>().saturating_sub(def_dead);
 
         // Hard `control_power > 0` gate: occupation_progress_bp ONLY advances when `att_remaining > 0 && outcome.attacker_control_power > 0`!
-        let unc_div = gw_world_i64(world, "uncontested_progress_power_div", 25).max(1) as i128;
-        let unc_min = gw_world_i64(world, "uncontested_progress_min_bp", 450) as i128;
-        let unc_max = gw_world_i64(world, "uncontested_progress_max_bp", 3_500).max(unc_min as i64) as i128;
-        let con_scale = gw_world_i64(world, "contested_progress_scale_bp", 1_800) as i128;
-        let con_min = gw_world_i64(world, "contested_progress_min_bp", 80) as i128;
-        let con_max = gw_world_i64(world, "contested_progress_max_bp", 950).max(con_min as i64) as i128;
-        let timeout_days = gw_world_i64(world, "campaign_timeout_days", 180).max(1) as u32;
+        let unc_div = daily_cfg.uncontested_progress_power_div;
+        let unc_min = daily_cfg.uncontested_progress_min_bp;
+        let unc_max = daily_cfg.uncontested_progress_max_bp;
+        let con_scale = daily_cfg.contested_progress_scale_bp;
+        let con_min = daily_cfg.contested_progress_min_bp;
+        let con_max = daily_cfg.contested_progress_max_bp;
+        let timeout_days = daily_cfg.campaign_timeout_days;
 
         if att_remaining > 0 && outcome.attacker_control_power > 0 {
             if def_remaining <= 0 {
@@ -3750,7 +3904,7 @@ pub fn polity_has_active_invasion_lock(
     {
         return true;
     }
-    let lock_days = gw_world_i64(world, "ai_invasion_lock_days", 90).max(1) as u64;
+    let lock_days = GroundWarfareDailyCfg::from_world(world).ai_invasion_lock_days;
     world
         .governance
         .ground_warfare
@@ -3908,6 +4062,390 @@ fn choose_ai_branch_for_target(
     }
 }
 
+#[inline]
+fn effective_planet_defender_ref<'a>(world: &'a WorldV2, planet_id: &str) -> Option<&'a str> {
+    if let Some(sc) = world
+        .governance
+        .ground_warfare
+        .planet_forces
+        .get(planet_id)
+        .and_then(|pf| pf.surface_controller.as_deref())
+    {
+        return Some(sc);
+    }
+    world
+        .galaxy
+        .planets
+        .get(planet_id)
+        .and_then(|pl| pl.owner_polity.as_deref())
+}
+
+#[inline]
+fn is_eligible_ai_ground_polity(world: &WorldV2, pid: &str) -> bool {
+    world.polities.get(pid).is_some_and(|p| {
+        !p.defeated
+            && matches!(p.controller, ControllerKind::Ai { .. })
+            && !crate::v2::wild_factions::is_non_civilized_polity(pid)
+    })
+}
+
+/// Fast zero-allocation pre-check: returns `true` iff `plan_ai_daily_ground_invasions` has at least
+/// one eligible active AI polity to process today.
+pub(crate) fn has_any_daily_ground_invasion_candidates(world: &WorldV2) -> bool {
+    if world
+        .governance
+        .ground_warfare
+        .ai_invasion_tasks
+        .keys()
+        .any(|pid| is_eligible_ai_ground_polity(world, pid))
+    {
+        return true;
+    }
+    for (pid, pol) in &world.polities {
+        if pol.defeated
+            || !matches!(pol.controller, ControllerKind::Ai { .. })
+            || crate::v2::wild_factions::is_non_civilized_polity(pid)
+        {
+            continue;
+        }
+        if pol.diplomacy.iter().any(|(oid, d)| {
+            oid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                && matches!(d, crate::v2::types::DiplomaticState::War { .. })
+        }) {
+            return true;
+        }
+    }
+    for sys in world.galaxy.systems.values() {
+        if let Some(ref ctrl) = sys.orbital_control_by {
+            if ctrl != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                && is_eligible_ai_ground_polity(world, ctrl)
+            {
+                return true;
+            }
+        }
+    }
+    for (pl_id, pf) in &world.governance.ground_warfare.planet_forces {
+        if pf.surface_controller.is_some() {
+            if let Some(owner) = world
+                .galaxy
+                .planets
+                .get(pl_id)
+                .and_then(|p| p.owner_polity.as_deref())
+            {
+                if is_eligible_ai_ground_polity(world, owner) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct OpPlanetEntry<'a> {
+    planet_id: &'a str,
+    system_id: &'a str,
+    owner_polity: Option<&'a str>,
+    eff_def: &'a str,
+    is_wild_def: bool,
+    def_heads: i64,
+    orb_ctrl_polity: Option<&'a str>,
+    starbase_hp: Option<i64>,
+}
+
+/// Lazy, borrowed (`&'a str`) per-day read index for `plan_ai_daily_ground_invasions`.
+/// Avoids building planet tables, galaxy-wide orbital warship maps, wild occupation counts, or
+/// per-polity fleet stats on days where they are never queried!
+struct DailyGroundInvasionIndex<'a> {
+    has_ground_slices: bool,
+    has_ship_cohorts: bool,
+    standing_and_pickup: Option<(BTreeMap<&'a str, i64>, BTreeMap<&'a str, &'a str>)>,
+    op_planets: Option<Vec<OpPlanetEntry<'a>>>,
+    orbit_warship_polities_by_sys: Option<BTreeMap<&'a str, Vec<&'a str>>>,
+    wild_occupied_counts: Option<BTreeMap<PolityId, usize>>,
+    royal_fleet_stats: BTreeMap<&'a str, (BTreeMap<&'a str, (i64, usize)>, usize)>,
+}
+
+impl<'a> DailyGroundInvasionIndex<'a> {
+    fn new(world: &'a WorldV2) -> Self {
+        Self {
+            has_ground_slices: !world.governance.ground_warfare.ship_ground_slices.is_empty(),
+            has_ship_cohorts: !world.assets.ship_cohorts.is_empty(),
+            standing_and_pickup: None,
+            op_planets: None,
+            orbit_warship_polities_by_sys: None,
+            wild_occupied_counts: None,
+            royal_fleet_stats: BTreeMap::new(),
+        }
+    }
+
+    fn ensure_standing_and_pickup(&mut self, world: &'a WorldV2) {
+        if self.standing_and_pickup.is_some() {
+            return;
+        }
+        let mut polity_standing_garrison: BTreeMap<&'a str, i64> = BTreeMap::new();
+        let mut polity_first_pickup_sys: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+        for pl in world.galaxy.planets.values() {
+            if !matches!(pl.stage, ColonizationStage::Operational) {
+                continue;
+            }
+            let Some(owner) = pl.owner_polity.as_deref() else {
+                continue;
+            };
+            let pf = world.governance.ground_warfare.planet_forces.get(&pl.id);
+            if pf.and_then(|p| p.surface_controller.as_ref()).is_some() {
+                continue;
+            }
+            let garrison_sum: i64 = pf
+                .map(|p| p.garrison_slices.iter().map(|s| s.heads.max(0)).sum())
+                .unwrap_or(0);
+            *polity_standing_garrison.entry(owner).or_insert(0) += garrison_sum;
+            if garrison_sum >= 400 {
+                polity_first_pickup_sys
+                    .entry(owner)
+                    .or_insert(pl.system_id.as_str());
+            }
+        }
+        self.standing_and_pickup = Some((polity_standing_garrison, polity_first_pickup_sys));
+    }
+
+    fn standing_garrison(&mut self, world: &'a WorldV2, polity_id: &str) -> i64 {
+        self.ensure_standing_and_pickup(world);
+        self.standing_and_pickup
+            .as_ref()
+            .and_then(|(m, _)| m.get(polity_id).copied())
+            .unwrap_or(0)
+    }
+
+    fn first_pickup_sys(&mut self, world: &'a WorldV2, polity_id: &str) -> Option<&'a str> {
+        self.ensure_standing_and_pickup(world);
+        self.standing_and_pickup
+            .as_ref()
+            .and_then(|(_, m)| m.get(polity_id).copied())
+    }
+
+    fn op_planets(&mut self, world: &'a WorldV2) -> &[OpPlanetEntry<'a>] {
+        if self.op_planets.is_none() {
+            let mut entries: Vec<OpPlanetEntry<'a>> = Vec::new();
+            for pl in world.galaxy.planets.values() {
+                if !matches!(pl.stage, ColonizationStage::Operational) {
+                    continue;
+                }
+                let Some(eff_def) = effective_planet_defender_ref(world, &pl.id) else {
+                    continue;
+                };
+                if eff_def == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                    continue;
+                }
+                let pf = world.governance.ground_warfare.planet_forces.get(&pl.id);
+                let is_wild_def = crate::v2::wild_factions::is_wild_faction_polity(eff_def);
+                let def_heads = if is_wild_def {
+                    pf.map(|p| p.wild_occupier_garrison.values().sum::<i64>())
+                        .unwrap_or(0)
+                } else {
+                    pf.map(|p| p.garrison_slices.iter().map(|s| s.heads.max(0)).sum())
+                        .unwrap_or(0)
+                };
+                let (orb_ctrl_polity, starbase_hp) = world
+                    .galaxy
+                    .systems
+                    .get(&pl.system_id)
+                    .map(|s| (s.orbital_control_by.as_deref(), Some(s.starbase_hp)))
+                    .unwrap_or((None, None));
+                entries.push(OpPlanetEntry {
+                    planet_id: pl.id.as_str(),
+                    system_id: pl.system_id.as_str(),
+                    owner_polity: pl.owner_polity.as_deref(),
+                    eff_def,
+                    is_wild_def,
+                    def_heads,
+                    orb_ctrl_polity,
+                    starbase_hp,
+                });
+            }
+            self.op_planets = Some(entries);
+        }
+        self.op_planets.as_deref().unwrap_or(&[])
+    }
+
+    fn ensure_polity_fleet_stats(&mut self, world: &'a WorldV2, polity_id: &'a str) {
+        if self.royal_fleet_stats.contains_key(polity_id) {
+            return;
+        }
+        let mut royal_map: BTreeMap<&'a str, (i64, usize)> = BTreeMap::new();
+        let mut total_warships = 0usize;
+        if let Some(pol) = world.polities.get(polity_id) {
+            for flt in pol.fleets.values() {
+                if flt.owner_house.is_some() || flt.ship_ids.is_empty() {
+                    continue;
+                }
+                let mut warships = 0usize;
+                let mut embarked = 0i64;
+                for sid in &flt.ship_ids {
+                    let Some(ship) = world.assets.ships.get(sid) else {
+                        continue;
+                    };
+                    if ship.hp_milli <= 0 {
+                        continue;
+                    }
+                    if crate::v2::military::is_warship(ship.specs.hull_class) {
+                        warships += 1;
+                    }
+                    if self.has_ground_slices || self.has_ship_cohorts {
+                        embarked += ship_embarked_heads_fast(
+                            world,
+                            sid,
+                            self.has_ground_slices,
+                            self.has_ship_cohorts,
+                        );
+                    }
+                }
+                total_warships += warships;
+                royal_map.insert(flt.id.as_str(), (embarked, warships));
+            }
+        }
+        self.royal_fleet_stats
+            .insert(polity_id, (royal_map, total_warships));
+    }
+
+    fn fleet_embarked_cached(&self, world: &WorldV2, polity_id: &str, fleet: &crate::v2::types::FleetV2) -> i64 {
+        if let Some((map, _)) = self.royal_fleet_stats.get(polity_id) {
+            if let Some(&(emb, _)) = map.get(fleet.id.as_str()) {
+                return emb;
+            }
+        }
+        if !self.has_ground_slices && !self.has_ship_cohorts {
+            return 0;
+        }
+        let mut total = 0i64;
+        for sid in &fleet.ship_ids {
+            if world.assets.ships.get(sid).is_none_or(|s| s.hp_milli <= 0) {
+                continue;
+            }
+            total += ship_embarked_heads_fast(
+                world,
+                sid,
+                self.has_ground_slices,
+                self.has_ship_cohorts,
+            );
+        }
+        total
+    }
+
+    fn wild_occupied_count(&mut self, world: &'a WorldV2, wf_pid: &str) -> usize {
+        if self.wild_occupied_counts.is_none() {
+            let counts = if world.governance.wild_factions.awakened {
+                crate::v2::wild_factions::count_all_wild_occupied_planets(world)
+            } else {
+                BTreeMap::new()
+            };
+            self.wild_occupied_counts = Some(counts);
+        }
+        self.wild_occupied_counts
+            .as_ref()
+            .and_then(|m| m.get(wf_pid).copied())
+            .unwrap_or(0)
+    }
+
+    fn has_hostile_warships_in_orbit(
+        &mut self,
+        world: &'a WorldV2,
+        attacker_polity: &str,
+        defender_polity: &str,
+        system_id: &str,
+    ) -> bool {
+        if self.orbit_warship_polities_by_sys.is_none() {
+            let mut map: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+            for (pid, pol) in &world.polities {
+                let cached_royal = self.royal_fleet_stats.get(pid.as_str());
+                for flt in pol.fleets.values() {
+                    if flt.travel_days_left != 0 || flt.ship_ids.is_empty() {
+                        continue;
+                    }
+                    let has_alive_warship = if flt.owner_house.is_none() {
+                        if let Some((rmap, _)) = cached_royal {
+                            rmap.get(flt.id.as_str()).is_some_and(|&(_, ws)| ws > 0)
+                        } else {
+                            flt.ship_ids.iter().any(|sid| {
+                                world.assets.ships.get(sid).is_some_and(|s| {
+                                    s.hp_milli > 0
+                                        && crate::v2::military::is_warship(s.specs.hull_class)
+                                })
+                            })
+                        }
+                    } else {
+                        flt.ship_ids.iter().any(|sid| {
+                            world.assets.ships.get(sid).is_some_and(|s| {
+                                s.hp_milli > 0
+                                    && crate::v2::military::is_warship(s.specs.hull_class)
+                            })
+                        })
+                    };
+                    if has_alive_warship {
+                        let entry = map.entry(flt.system_id.as_str()).or_default();
+                        if entry.last().copied() != Some(pid.as_str()) {
+                            entry.push(pid.as_str());
+                        }
+                    }
+                }
+            }
+            self.orbit_warship_polities_by_sys = Some(map);
+        }
+        let Some(polities_in_sys) = self
+            .orbit_warship_polities_by_sys
+            .as_ref()
+            .and_then(|m| m.get(system_id))
+        else {
+            return false;
+        };
+        for &other_pid in polities_in_sys {
+            if other_pid == attacker_polity {
+                continue;
+            }
+            if other_pid == defender_polity
+                || crate::v2::military::polities_at_war(world, attacker_polity, other_pid)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn can_orbit_land_now_indexed<'a>(
+    world: &'a WorldV2,
+    idx: &mut DailyGroundInvasionIndex<'a>,
+    attacker_polity: &str,
+    planet_id: &str,
+    eff_def: &str,
+    sys_id: &str,
+) -> bool {
+    let Some(sys) = world.galaxy.systems.get(sys_id) else {
+        return false;
+    };
+    let target_is_wild_enclave = is_active_wild_enclave_planet(world, planet_id, eff_def);
+    let pl_legal_owner = world
+        .galaxy
+        .planets
+        .get(planet_id)
+        .and_then(|p| p.owner_polity.as_deref());
+    let is_liberation = !target_is_wild_enclave
+        && pl_legal_owner.is_some_and(|legal| {
+            legal == attacker_polity
+                || (legal != eff_def
+                    && !crate::v2::military::polities_at_war(world, attacker_polity, legal))
+        });
+    let own_starbase_intact = is_liberation
+        && sys.owner_polity.as_deref() == Some(attacker_polity)
+        && sys.orbital_control_by.is_none()
+        && sys.occupied_by.is_none();
+    let orbit_ok = sys.orbital_control_by.as_deref() == Some(attacker_polity)
+        || sys.occupied_by.as_deref() == Some(attacker_polity)
+        || sys.starbase_hp <= 0
+        || target_is_wild_enclave
+        || own_starbase_intact;
+    orbit_ok && !idx.has_hostile_warships_in_orbit(world, attacker_polity, eff_def, sys_id)
+}
+
 fn can_orbit_land_now(
     world: &WorldV2,
     attacker_polity: &str,
@@ -3943,11 +4481,12 @@ fn can_orbit_land_now(
 }
 
 /// Select the highest-priority royal fleet for an `AiInvasionTask`, excluding fleets locked to other tasks.
-fn select_royal_fleet_for_task(
+fn select_royal_fleet_for_task_with_stats(
     world: &WorldV2,
     polity_id: &str,
     target_sys_id: &str,
     excluded_fleets: &BTreeSet<FleetId>,
+    fleet_stats: Option<&BTreeMap<&str, (i64, usize)>>,
 ) -> Option<FleetId> {
     let pol = world.polities.get(polity_id)?;
     let mut best: Option<(u8, i64, usize, FleetId)> = None;
@@ -3958,19 +4497,28 @@ fn select_royal_fleet_for_task(
         {
             continue;
         }
-        let warships = flt
-            .ship_ids
-            .iter()
-            .filter(|sid| {
-                world.assets.ships.get(*sid).is_some_and(|s| {
-                    s.hp_milli > 0 && crate::v2::military::is_warship(s.specs.hull_class)
+        let (embarked, warships) = if let Some(&(emb, ws)) =
+            fleet_stats.and_then(|m| m.get(flt.id.as_str()))
+        {
+            (emb, ws)
+        } else {
+            let ws = flt
+                .ship_ids
+                .iter()
+                .filter(|sid| {
+                    world.assets.ships.get(*sid).is_some_and(|s| {
+                        s.hp_milli > 0 && crate::v2::military::is_warship(s.specs.hull_class)
+                    })
                 })
-            })
-            .count();
+                .count();
+            if ws == 0 {
+                continue;
+            }
+            (fleet_embarked_heads_readonly(world, &flt.ship_ids), ws)
+        };
         if warships == 0 {
             continue;
         }
-        let embarked = fleet_embarked_heads_readonly(world, &flt.ship_ids);
         let in_target = flt.system_id == target_sys_id && flt.travel_days_left == 0;
         let tier = if in_target && embarked >= 400 {
             4u8
@@ -4044,41 +4592,66 @@ fn required_ai_landing_heads(world: &WorldV2, pl_id: &str, eff_def: &str) -> i64
     }
 }
 
-fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
-    let Some(is_eligible_ai) = world.polities.get(polity_id).map(|p| {
+pub(crate) struct PlannedInvasionTaskUpdate {
+    polity_id: PolityId,
+    tasks: Vec<AiInvasionTask>,
+    /// Indices inside `tasks` that need `world.ids.alloc("itask")` on deterministic commit.
+    alloc_indices: Vec<usize>,
+}
+
+/// Read-only output of `plan_ai_daily_ground_invasions(&WorldV2)` so daily ground-invasion AI
+/// executes concurrently inside `daily_pool::daily_par_map` and commits deterministically on the main thread.
+pub(crate) struct DailyGroundInvasionPlan {
+    task_updates: Vec<PlannedInvasionTaskUpdate>,
+    /// `(system_id, stance, force_overwrite)` replayed in exact loop order.
+    orbital_stance_updates: Vec<(SystemId, OrbitalStance, bool)>,
+    cmds: Vec<(Seat, SeatCommand)>,
+}
+
+fn plan_refresh_ai_invasion_tasks_for_polity<'a>(
+    world: &'a WorldV2,
+    polity_id: &'a str,
+    mut idx: Option<&mut DailyGroundInvasionIndex<'a>>,
+) -> Option<PlannedInvasionTaskUpdate> {
+    let is_eligible_ai = world.polities.get(polity_id).map(|p| {
         !p.defeated
             && matches!(p.controller, ControllerKind::Ai { .. })
             && !crate::v2::wild_factions::is_non_civilized_polity(polity_id)
-    }) else {
-        return;
-    };
+    })?;
     if !is_eligible_ai {
-        world
-            .governance
-            .ground_warfare
-            .ai_invasion_tasks
-            .remove(polity_id);
-        return;
+        return Some(PlannedInvasionTaskUpdate {
+            polity_id: polity_id.to_string(),
+            tasks: Vec::new(),
+            alloc_indices: Vec::new(),
+        });
     }
 
     let now_day = world.clock.day;
+    let standing = match idx.as_deref_mut() {
+        Some(i) => i.standing_garrison(world, polity_id),
+        None => polity_total_standing_garrison(world, polity_id),
+    };
+    if let Some(i) = idx.as_deref_mut() {
+        i.ensure_polity_fleet_stats(world, polity_id);
+    }
     let mut tasks = world
         .governance
         .ground_warfare
         .ai_invasion_tasks
-        .remove(polity_id)
+        .get(polity_id)
+        .cloned()
         .unwrap_or_default();
 
     // 1. Validate & advance existing tasks
     let mut retained: Vec<AiInvasionTask> = Vec::new();
+    let mut alloc_indices: Vec<usize> = Vec::new();
     let mut locked_fleets: BTreeSet<FleetId> = BTreeSet::new();
 
     for mut task in tasks.drain(..) {
         if task.stage == AiInvasionTaskStage::Release || task.failed_attempts >= 2 {
             continue;
         }
-        let eff_def = crate::v2::occupation::effective_planet_defender(world, &task.target_planet_id);
-        let Some(cur_def) = eff_def else {
+        let Some(cur_def) = effective_planet_defender_ref(world, &task.target_planet_id) else {
             continue;
         };
         if cur_def == polity_id || cur_def == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
@@ -4089,34 +4662,44 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
                 .governance
                 .wild_factions
                 .factions
-                .get(&cur_def)
+                .get(cur_def)
                 .is_none_or(|f| f.purged)
             {
                 continue;
             }
         } else if task.is_liberation {
-            task.defender_polity = cur_def.clone();
-        } else if !crate::v2::military::polities_at_war(world, polity_id, &cur_def) {
+            if task.defender_polity != cur_def {
+                task.defender_polity = cur_def.to_string();
+            }
+        } else if !crate::v2::military::polities_at_war(world, polity_id, cur_def) {
             continue;
-        } else {
-            task.defender_polity = cur_def.clone();
+        } else if task.defender_polity != cur_def {
+            task.defender_polity = cur_def.to_string();
         }
+
+        let fleet_stats = idx
+            .as_deref()
+            .and_then(|i| i.royal_fleet_stats.get(polity_id).map(|(m, _)| m));
 
         // Validate assigned fleet still exists & has alive warships
         if let Some(ref fid) = task.assigned_fleet_id {
-            let valid_fleet = world
-                .polities
-                .get(polity_id)
-                .and_then(|p| p.fleets.get(fid))
-                .is_some_and(|f| {
-                    f.owner_house.is_none()
-                        && f.ship_ids.iter().any(|sid| {
-                            world.assets.ships.get(sid).is_some_and(|s| {
-                                s.hp_milli > 0
-                                    && crate::v2::military::is_warship(s.specs.hull_class)
+            let valid_fleet = if let Some(stats) = fleet_stats {
+                stats.get(fid.as_str()).is_some_and(|&(_, ws)| ws > 0)
+            } else {
+                world
+                    .polities
+                    .get(polity_id)
+                    .and_then(|p| p.fleets.get(fid))
+                    .is_some_and(|f| {
+                        f.owner_house.is_none()
+                            && f.ship_ids.iter().any(|sid| {
+                                world.assets.ships.get(sid).is_some_and(|s| {
+                                    s.hp_milli > 0
+                                        && crate::v2::military::is_warship(s.specs.hull_class)
+                                })
                             })
-                        })
-                });
+                    })
+            };
             if !valid_fleet {
                 task.assigned_fleet_id = None;
                 if matches!(
@@ -4169,17 +4752,24 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
         }
 
         // Assign royal fleet once troops exist or fleet already carries embarked ground units
-        let standing = polity_total_standing_garrison(world, polity_id);
         if task.assigned_fleet_id.is_none() {
-            if let Some(fid) =
-                select_royal_fleet_for_task(world, polity_id, &task.target_system_id, &locked_fleets)
-            {
-                let flt_emb = world
-                    .polities
-                    .get(polity_id)
-                    .and_then(|p| p.fleets.get(&fid))
-                    .map(|f| fleet_embarked_heads_readonly(world, &f.ship_ids))
-                    .unwrap_or(0);
+            if let Some(fid) = select_royal_fleet_for_task_with_stats(
+                world,
+                polity_id,
+                &task.target_system_id,
+                &locked_fleets,
+                fleet_stats,
+            ) {
+                let flt_emb = if let Some(stats) = fleet_stats {
+                    stats.get(fid.as_str()).map(|&(emb, _)| emb).unwrap_or(0)
+                } else {
+                    world
+                        .polities
+                        .get(polity_id)
+                        .and_then(|p| p.fleets.get(&fid))
+                        .map(|f| fleet_embarked_heads_readonly(world, &f.ship_ids))
+                        .unwrap_or(0)
+                };
                 if flt_emb >= 400 || standing >= 400 {
                     task.assigned_fleet_id = Some(fid);
                 }
@@ -4187,15 +4777,19 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
         }
 
         // Recompute stage from live fleet/troop state (assemble sufficient mass before launching!)
-        let req_heads = required_ai_landing_heads(world, &task.target_planet_id, &cur_def);
+        let req_heads = required_ai_landing_heads(world, &task.target_planet_id, cur_def);
         let next_stage = if let Some(ref fid) = task.assigned_fleet_id {
             let (emb, at_target) = world
                 .polities
                 .get(polity_id)
                 .and_then(|p| p.fleets.get(fid))
                 .map(|f| {
+                    let e = fleet_stats
+                        .and_then(|m| m.get(fid.as_str()))
+                        .map(|&(emb, _)| emb)
+                        .unwrap_or_else(|| fleet_embarked_heads_readonly(world, &f.ship_ids));
                     (
-                        fleet_embarked_heads_readonly(world, &f.ship_ids),
+                        e,
                         f.system_id == task.target_system_id && f.travel_days_left == 0,
                     )
                 })
@@ -4246,61 +4840,124 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
     let has_war_or_lib = retained.iter().any(|t| !t.is_wild_crusade);
     if !has_war_or_lib && retained.len() < 2 {
         // Priority: (0 = own wild/enemy-occupied liberation, 1 = enemy planet with orbital control/starbase down, 2 = active war enemy planet)
-        let mut best: Option<(u8, i64, PlanetId, SystemId, PolityId, bool)> = None;
-        for pl in world.galaxy.planets.values() {
-            if !matches!(pl.stage, ColonizationStage::Operational) {
-                continue;
+        let mut best: Option<(u8, i64, &'a str, &'a str, &'a str, bool)> = None;
+        if let Some(i) = idx.as_deref_mut() {
+            for e in i.op_planets(world) {
+                if e.eff_def == polity_id {
+                    continue;
+                }
+                let is_own_lib = e.owner_polity == Some(polity_id);
+                let is_war_target = !e.is_wild_def
+                    && crate::v2::military::polities_at_war(world, polity_id, e.eff_def);
+                if !is_own_lib && !is_war_target {
+                    continue;
+                }
+                let orb_ready = e.starbase_hp.is_some_and(|hp| {
+                    e.orb_ctrl_polity == Some(polity_id) || hp <= 0
+                });
+                let prio = if is_own_lib {
+                    0u8
+                } else if orb_ready {
+                    1u8
+                } else {
+                    2u8
+                };
+                let better = match best {
+                    None => true,
+                    Some(prev) => (prio, e.def_heads, e.planet_id) < (prev.0, prev.1, prev.2),
+                };
+                if better {
+                    best = Some((
+                        prio,
+                        e.def_heads,
+                        e.planet_id,
+                        e.system_id,
+                        e.eff_def,
+                        is_own_lib,
+                    ));
+                }
             }
-            let Some(eff_def) = crate::v2::occupation::effective_planet_defender(world, &pl.id)
-            else {
-                continue;
-            };
-            if eff_def == polity_id || eff_def == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
-                continue;
-            }
-            let is_own_lib = pl.owner_polity.as_deref() == Some(polity_id);
-            let is_war_target = !crate::v2::wild_factions::is_wild_faction_polity(&eff_def)
-                && crate::v2::military::polities_at_war(world, polity_id, &eff_def);
-            if !is_own_lib && !is_war_target {
-                continue;
-            }
-            let orb_ready = world.galaxy.systems.get(&pl.system_id).is_some_and(|s| {
-                s.orbital_control_by.as_deref() == Some(polity_id) || s.starbase_hp <= 0
-            });
-            let prio = if is_own_lib {
-                0u8
-            } else if orb_ready {
-                1u8
-            } else {
-                2u8
-            };
-            let def_heads = if crate::v2::wild_factions::is_wild_faction_polity(&eff_def) {
-                world
-                    .governance
-                    .ground_warfare
-                    .planet_forces
-                    .get(&pl.id)
-                    .map(|pf| pf.wild_occupier_garrison.values().sum::<i64>())
-                    .unwrap_or(0)
-            } else {
-                planet_total_standing_garrison(world, &pl.id)
-            };
-            let cand = (prio, def_heads, pl.id.clone(), pl.system_id.clone(), eff_def, is_own_lib);
-            let better = match &best {
-                None => true,
-                Some(prev) => (cand.0, cand.1, &cand.2) < (prev.0, prev.1, &prev.2),
-            };
-            if better {
-                best = Some(cand);
+        } else {
+            for pl in world.galaxy.planets.values() {
+                if !matches!(pl.stage, ColonizationStage::Operational) {
+                    continue;
+                }
+                let Some(eff_def) = effective_planet_defender_ref(world, &pl.id) else {
+                    continue;
+                };
+                if eff_def == polity_id || eff_def == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                    continue;
+                }
+                let is_own_lib = pl.owner_polity.as_deref() == Some(polity_id);
+                let is_war_target = !crate::v2::wild_factions::is_wild_faction_polity(eff_def)
+                    && crate::v2::military::polities_at_war(world, polity_id, eff_def);
+                if !is_own_lib && !is_war_target {
+                    continue;
+                }
+                let orb_ready = world.galaxy.systems.get(&pl.system_id).is_some_and(|s| {
+                    s.orbital_control_by.as_deref() == Some(polity_id) || s.starbase_hp <= 0
+                });
+                let prio = if is_own_lib {
+                    0u8
+                } else if orb_ready {
+                    1u8
+                } else {
+                    2u8
+                };
+                let def_heads = if crate::v2::wild_factions::is_wild_faction_polity(eff_def) {
+                    world
+                        .governance
+                        .ground_warfare
+                        .planet_forces
+                        .get(&pl.id)
+                        .map(|pf| pf.wild_occupier_garrison.values().sum::<i64>())
+                        .unwrap_or(0)
+                } else {
+                    planet_total_standing_garrison(world, &pl.id)
+                };
+                let cand = (
+                    prio,
+                    def_heads,
+                    pl.id.as_str(),
+                    pl.system_id.as_str(),
+                    eff_def,
+                    is_own_lib,
+                );
+                let better = match best {
+                    None => true,
+                    Some(prev) => (cand.0, cand.1, cand.2) < (prev.0, prev.1, prev.2),
+                };
+                if better {
+                    best = Some(cand);
+                }
             }
         }
         if let Some((_, _, target_pl, target_sys, def_pid, is_lib)) = best {
-            let fid = select_royal_fleet_for_task(world, polity_id, &target_sys, &locked_fleets);
-            let standing = polity_total_standing_garrison(world, polity_id);
+            let fleet_stats = idx
+                .as_deref()
+                .and_then(|i| i.royal_fleet_stats.get(polity_id).map(|(m, _)| m));
+            let fid = select_royal_fleet_for_task_with_stats(
+                world,
+                polity_id,
+                target_sys,
+                &locked_fleets,
+                fleet_stats,
+            );
             let flt_emb = fid
                 .as_ref()
-                .and_then(|id| world.polities.get(polity_id).and_then(|p| p.fleets.get(id)))
-                .map(|f| fleet_embarked_heads_readonly(world, &f.ship_ids))
+                .map(|id| {
+                    fleet_stats
+                        .and_then(|m| m.get(id.as_str()))
+                        .map(|&(emb, _)| emb)
+                        .unwrap_or_else(|| {
+                            world
+                                .polities
+                                .get(polity_id)
+                                .and_then(|p| p.fleets.get(id))
+                                .map(|f| fleet_embarked_heads_readonly(world, &f.ship_ids))
+                                .unwrap_or(0)
+                        })
+                })
                 .unwrap_or(0);
             let (assigned, stage) = if flt_emb >= 400 {
                 (fid, AiInvasionTaskStage::Transit)
@@ -4312,12 +4969,12 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
             if let Some(ref id) = assigned {
                 locked_fleets.insert(id.clone());
             }
-            let tid = world.ids.alloc("itask");
+            alloc_indices.push(retained.len());
             retained.push(AiInvasionTask {
-                task_id: tid,
-                target_planet_id: target_pl,
-                target_system_id: target_sys,
-                defender_polity: def_pid,
+                task_id: String::new(),
+                target_planet_id: target_pl.to_string(),
+                target_system_id: target_sys.to_string(),
+                defender_polity: def_pid.to_string(),
                 assigned_fleet_id: assigned,
                 stage,
                 created_day: now_day,
@@ -4335,29 +4992,40 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
     let has_wild_crusade = retained.iter().any(|t| t.is_wild_crusade);
     let has_own_lib_task = retained.iter().any(|t| t.is_liberation);
     if !has_wild_crusade && !has_own_lib_task && retained.len() < 2 && world.governance.wild_factions.awakened {
-        let total_warships: usize = world
-            .polities
-            .get(polity_id)
-            .map(|p| {
-                p.fleets
-                    .values()
-                    .filter(|f| f.owner_house.is_none())
-                    .flat_map(|f| f.ship_ids.iter())
-                    .filter(|sid| {
-                        world.assets.ships.get(*sid).is_some_and(|s| {
-                            s.hp_milli > 0 && crate::v2::military::is_warship(s.specs.hull_class)
+        let total_warships: usize = match idx.as_deref() {
+            Some(i) => i
+                .royal_fleet_stats
+                .get(polity_id)
+                .map(|&(_, ws)| ws)
+                .unwrap_or(0),
+            None => world
+                .polities
+                .get(polity_id)
+                .map(|p| {
+                    p.fleets
+                        .values()
+                        .filter(|f| f.owner_house.is_none())
+                        .flat_map(|f| f.ship_ids.iter())
+                        .filter(|sid| {
+                            world.assets.ships.get(*sid).is_some_and(|s| {
+                                s.hp_milli > 0
+                                    && crate::v2::military::is_warship(s.specs.hull_class)
+                            })
                         })
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
+                        .count()
+                })
+                .unwrap_or(0),
+        };
         if total_warships >= 6 {
-            let mut best_wild: Option<(u8, PolityId, PlanetId, SystemId)> = None;
+            let mut best_wild: Option<(u8, &'a str, &'a str, &'a str)> = None;
             for (wf_pid, wf) in &world.governance.wild_factions.factions {
                 if wf.purged {
                     continue;
                 }
-                let wild_held = crate::v2::wild_factions::count_wild_occupied_planets(world, wf_pid);
+                let wild_held = match idx.as_deref_mut() {
+                    Some(i) => i.wild_occupied_count(world, wf_pid),
+                    None => crate::v2::wild_factions::count_wild_occupied_planets(world, wf_pid),
+                };
                 let direct_hostile = wf.crusade_enemies.contains(polity_id)
                     || (wf.crusade_target_polity.as_deref() == Some(polity_id) && wf.is_active_invasion())
                     || (crate::v2::military::polities_at_war(world, polity_id, wf_pid)
@@ -4370,25 +5038,44 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
                 let prio = if direct_hostile { 0u8 } else { 1u8 };
                 let cand = (
                     prio,
-                    wf_pid.clone(),
-                    wf.enclave_planet_id.clone(),
-                    wf.enclave_system_id.clone(),
+                    wf_pid.as_str(),
+                    wf.enclave_planet_id.as_str(),
+                    wf.enclave_system_id.as_str(),
                 );
-                let better = match &best_wild {
+                let better = match best_wild {
                     None => true,
-                    Some(prev) => (cand.0, &cand.1) < (prev.0, &prev.1),
+                    Some(prev) => (cand.0, cand.1) < (prev.0, prev.1),
                 };
                 if better {
                     best_wild = Some(cand);
                 }
             }
             if let Some((_, wf_pid, enc_pl, enc_sys)) = best_wild {
-                let fid = select_royal_fleet_for_task(world, polity_id, &enc_sys, &locked_fleets);
-                let standing = polity_total_standing_garrison(world, polity_id);
+                let fleet_stats = idx
+                    .as_deref()
+                    .and_then(|i| i.royal_fleet_stats.get(polity_id).map(|(m, _)| m));
+                let fid = select_royal_fleet_for_task_with_stats(
+                    world,
+                    polity_id,
+                    enc_sys,
+                    &locked_fleets,
+                    fleet_stats,
+                );
                 let flt_emb = fid
                     .as_ref()
-                    .and_then(|id| world.polities.get(polity_id).and_then(|p| p.fleets.get(id)))
-                    .map(|f| fleet_embarked_heads_readonly(world, &f.ship_ids))
+                    .map(|id| {
+                        fleet_stats
+                            .and_then(|m| m.get(id.as_str()))
+                            .map(|&(emb, _)| emb)
+                            .unwrap_or_else(|| {
+                                world
+                                    .polities
+                                    .get(polity_id)
+                                    .and_then(|p| p.fleets.get(id))
+                                    .map(|f| fleet_embarked_heads_readonly(world, &f.ship_ids))
+                                    .unwrap_or(0)
+                            })
+                    })
                     .unwrap_or(0);
                 let (assigned, stage) = if flt_emb >= 400 {
                     (fid, AiInvasionTaskStage::Transit)
@@ -4397,12 +5084,12 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
                 } else {
                     (None, AiInvasionTaskStage::Recruit)
                 };
-                let tid = world.ids.alloc("itask");
+                alloc_indices.push(retained.len());
                 retained.push(AiInvasionTask {
-                    task_id: tid,
-                    target_planet_id: enc_pl,
-                    target_system_id: enc_sys,
-                    defender_polity: wf_pid,
+                    task_id: String::new(),
+                    target_planet_id: enc_pl.to_string(),
+                    target_system_id: enc_sys.to_string(),
+                    defender_polity: wf_pid.to_string(),
                     assigned_fleet_id: assigned,
                     stage,
                     created_day: now_day,
@@ -4415,40 +5102,63 @@ fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
         }
     }
 
-    if retained.is_empty() {
+    Some(PlannedInvasionTaskUpdate {
+        polity_id: polity_id.to_string(),
+        tasks: retained,
+        alloc_indices,
+    })
+}
+
+fn apply_planned_invasion_task_update(world: &mut WorldV2, mut upd: PlannedInvasionTaskUpdate) {
+    for idx in upd.alloc_indices {
+        upd.tasks[idx].task_id = world.ids.alloc("itask");
+    }
+    if upd.tasks.is_empty() {
         world
             .governance
             .ground_warfare
             .ai_invasion_tasks
-            .remove(polity_id);
+            .remove(&upd.polity_id);
     } else {
         world
             .governance
             .ground_warfare
             .ai_invasion_tasks
-            .insert(polity_id.to_string(), retained);
+            .insert(upd.polity_id, upd.tasks);
     }
 }
 
-/// Fast O(active_tasks + orbital_controlled_systems) daily event-driven AI ground invasion step (`06_final_design.md §3.3`)!
-/// - Whenever an AI fleet carrying embarked ground troops (`>= 400` heads) orbits an enemy operational planet,
-///   own wild-occupied planet, or hostile wild enclave with cleared orbit, IMMEDIATELY emits `LaunchPlanetaryInvasion`!
-/// - Moves idle embarked task fleets straight toward `target_system_id` and embarks standing troops when docked.
-pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCommand)> {
-    let mut cmds: Vec<(Seat, SeatCommand)> = Vec::new();
+fn refresh_ai_invasion_tasks_for_polity(world: &mut WorldV2, polity_id: &str) {
+    if let Some(upd) = plan_refresh_ai_invasion_tasks_for_polity(world, polity_id, None) {
+        apply_planned_invasion_task_update(world, upd);
+    }
+}
 
-    // Collect ONLY AI polities with active tasks, non-Swarm orbital control, occupied colonies, or non-Swarm wars!
-    let mut candidate_polities: BTreeSet<PolityId> = BTreeSet::new();
-    let mut urgent_polities: BTreeSet<PolityId> = BTreeSet::new();
+/// Read-only planner for `step_ai_daily_ground_invasions`: runs safely inside `daily_pool::daily_par_map`
+/// overlapped with `react_daily` polities/corps, producing 100% bit-exact task/stance updates and commands.
+pub(crate) fn plan_ai_daily_ground_invasions(world: &WorldV2) -> DailyGroundInvasionPlan {
+    let mut plan = DailyGroundInvasionPlan {
+        task_updates: Vec::new(),
+        orbital_stance_updates: Vec::new(),
+        cmds: Vec::new(),
+    };
+
+    // Collect ONLY eligible AI polities with active tasks, non-Swarm orbital control, occupied colonies, or non-Swarm wars!
+    let mut active_ai_polities: BTreeSet<&str> = BTreeSet::new();
+    let mut urgent_polities: BTreeSet<&str> = BTreeSet::new();
     for pid in world.governance.ground_warfare.ai_invasion_tasks.keys() {
-        candidate_polities.insert(pid.clone());
-        urgent_polities.insert(pid.clone());
+        if is_eligible_ai_ground_polity(world, pid) {
+            active_ai_polities.insert(pid.as_str());
+            urgent_polities.insert(pid.as_str());
+        }
     }
     for sys in world.galaxy.systems.values() {
         if let Some(ref ctrl) = sys.orbital_control_by {
-            if ctrl != crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
-                candidate_polities.insert(ctrl.clone());
-                urgent_polities.insert(ctrl.clone());
+            if ctrl != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                && is_eligible_ai_ground_polity(world, ctrl)
+            {
+                active_ai_polities.insert(ctrl.as_str());
+                urgent_polities.insert(ctrl.as_str());
             }
         }
     }
@@ -4458,9 +5168,11 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                 .galaxy
                 .planets
                 .get(pl_id)
-                .and_then(|p| p.owner_polity.clone())
+                .and_then(|p| p.owner_polity.as_deref())
             {
-                candidate_polities.insert(owner);
+                if is_eligible_ai_ground_polity(world, owner) {
+                    active_ai_polities.insert(owner);
+                }
             }
         }
     }
@@ -4477,203 +5189,179 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                 && matches!(d, crate::v2::types::DiplomaticState::War { .. })
         });
         if at_non_swarm_war {
-            candidate_polities.insert(pid.clone());
+            active_ai_polities.insert(pid.as_str());
         }
     }
-    if candidate_polities.is_empty() {
-        return cmds;
+    if active_ai_polities.is_empty() {
+        return plan;
     }
 
-    let mut targeted_planets: BTreeSet<PlanetId> = BTreeSet::new();
+    let mut idx = DailyGroundInvasionIndex::new(world);
+    let mut targeted_planets: BTreeSet<&str> = BTreeSet::new();
     let is_refresh_tick = world.clock.day % 5 == 0;
 
-    for pid in candidate_polities {
-        let is_active_ai = world.polities.get(&pid).is_some_and(|p| {
-            !p.defeated
-                && matches!(p.controller, ControllerKind::Ai { .. })
-                && !crate::v2::wild_factions::is_non_civilized_polity(&pid)
-        });
-        if !is_active_ai {
-            continue;
-        }
-
+    for pid in active_ai_polities {
         // Refresh task stages immediately for urgent polities or every 5 days for newly opened fronts
-        if is_refresh_tick || urgent_polities.contains(&pid) {
-            refresh_ai_invasion_tasks_for_polity(world, &pid);
-        }
-
-        let mut used_fleets: BTreeSet<FleetId> = BTreeSet::new();
-
-        // 1. Immediate orbital landing check across all idle royal fleets carrying >= 400 embarked ground troops
-        let fleet_snapshots: Vec<(FleetId, SystemId, i64)> = world
-            .polities
-            .get(&pid)
-            .map(|p| {
-                p.fleets
-                    .values()
-                    .filter(|f| {
-                        f.owner_house.is_none()
-                            && f.travel_days_left == 0
-                            && !f.ship_ids.is_empty()
-                    })
-                    .map(|f| {
-                        (
-                            f.id.clone(),
-                            f.system_id.clone(),
-                            fleet_embarked_heads_readonly(world, &f.ship_ids),
-                        )
-                    })
-                    .filter(|(_, _, emb)| *emb >= 400)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (fid, sys_id, emb) in fleet_snapshots {
-            if used_fleets.contains(&fid) {
-                continue;
-            }
-            let Some(pl_ids) = world
-                .galaxy
-                .systems
-                .get(&sys_id)
-                .map(|s| s.planet_ids.clone())
-            else {
-                continue;
+        let refreshed_tasks_idx: Option<usize> =
+            if is_refresh_tick || urgent_polities.contains(pid) {
+                plan_refresh_ai_invasion_tasks_for_polity(world, pid, Some(&mut idx)).map(|upd| {
+                    let pos = plan.task_updates.len();
+                    plan.task_updates.push(upd);
+                    pos
+                })
+            } else {
+                None
             };
-            for pl_id in pl_ids {
-                if world
-                    .governance
-                    .ground_warfare
-                    .active_campaigns
-                    .contains_key(&pl_id)
-                    || targeted_planets.contains(&pl_id)
+        let effective_tasks: &[AiInvasionTask] = match refreshed_tasks_idx {
+            Some(pos) => plan.task_updates[pos].tasks.as_slice(),
+            None => world
+                .governance
+                .ground_warfare
+                .ai_invasion_tasks
+                .get(pid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        };
+
+        let mut used_fleets: BTreeSet<&str> = BTreeSet::new();
+
+        // 1. Immediate orbital landing check across all idle royal fleets carrying >= 400 embarked ground troops.
+        // Pre-filter candidate planets in `flt.system_id` BEFORE computing embarked heads so fleets
+        // parked at peaceful home systems skip per-ship cohort lookups completely!
+        if let Some(pol) = world.polities.get(pid) {
+            for flt in pol.fleets.values() {
+                if flt.owner_house.is_some()
+                    || flt.travel_days_left != 0
+                    || flt.ship_ids.is_empty()
+                    || used_fleets.contains(flt.id.as_str())
                 {
                     continue;
                 }
-                let Some(eff_def) = crate::v2::occupation::effective_planet_defender(world, &pl_id)
-                else {
+                let sys_id = flt.system_id.as_str();
+                let Some(sys) = world.galaxy.systems.get(sys_id) else {
                     continue;
                 };
-                if eff_def == pid || eff_def == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                if sys.planet_ids.is_empty() {
                     continue;
                 }
-                let is_enclave = is_active_wild_enclave_planet(world, &pl_id, &eff_def);
-                let pl_info = world
-                    .galaxy
-                    .planets
-                    .get(&pl_id)
-                    .map(|p| (matches!(p.stage, ColonizationStage::Operational), p.owner_polity.clone()));
-                let Some((is_op, legal_owner)) = pl_info else {
-                    continue;
-                };
-                if !is_op && !is_enclave {
-                    continue;
-                }
-                let is_own_lib = legal_owner.as_deref() == Some(pid.as_str());
-                let is_wild_def = crate::v2::wild_factions::is_wild_faction_polity(&eff_def);
-                let is_war_enemy = !is_wild_def
-                    && crate::v2::military::polities_at_war(world, &pid, &eff_def);
-                let is_hostile_enclave = is_enclave
-                    && (world
-                        .governance
-                        .wild_factions
-                        .factions
-                        .get(&eff_def)
-                        .is_some_and(|wf| {
-                            wf.crusade_enemies.contains(&pid)
-                                || wf.crusade_target_polity.as_deref() == Some(pid.as_str())
-                                || wf.is_active_invasion()
-                        })
-                        || world
-                            .governance
-                            .ground_warfare
-                            .ai_invasion_tasks
-                            .get(&pid)
-                            .is_some_and(|ts| ts.iter().any(|t| t.target_planet_id == pl_id)));
-
-                if !(is_own_lib || is_war_enemy || is_hostile_enclave) {
-                    continue;
-                }
-                if !can_orbit_land_now(world, &pid, &pl_id, &eff_def, &sys_id) {
-                    continue;
-                }
-
-                // Prevent 400-man suicide landings against 4,000-man fortified worlds: bombard while understrength!
-                let req_heads = required_ai_landing_heads(world, &pl_id, &eff_def);
-                let b_days = world
-                    .governance
-                    .occupation
-                    .blockade_days_by_planet
-                    .get(&pl_id)
-                    .copied()
-                    .unwrap_or(0);
-                let strong_enough = emb >= req_heads
-                    || (b_days >= 90 && emb >= (req_heads * 7) / 10)
-                    || (req_heads <= 400 && emb >= 400);
-                if !strong_enough {
+                let mut cached_emb: Option<i64> = None;
+                for pl_id in &sys.planet_ids {
                     if world
-                        .galaxy
-                        .systems
-                        .get(&sys_id)
-                        .is_some_and(|s| s.orbital_control_by.as_deref() == Some(pid.as_str()))
+                        .governance
+                        .ground_warfare
+                        .active_campaigns
+                        .contains_key(pl_id)
+                        || targeted_planets.contains(pl_id.as_str())
                     {
-                        world
-                            .governance
-                            .occupation
-                            .orbital_stances
-                            .insert(sys_id.clone(), OrbitalStance::HeavySiege);
+                        continue;
                     }
-                    continue;
-                }
+                    let Some(eff_def) = effective_planet_defender_ref(world, pl_id) else {
+                        continue;
+                    };
+                    if eff_def == pid || eff_def == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                        continue;
+                    }
+                    let is_enclave = is_active_wild_enclave_planet(world, pl_id, eff_def);
+                    let Some(pl) = world.galaxy.planets.get(pl_id) else {
+                        continue;
+                    };
+                    let is_op = matches!(pl.stage, ColonizationStage::Operational);
+                    if !is_op && !is_enclave {
+                        continue;
+                    }
+                    let is_own_lib = pl.owner_polity.as_deref() == Some(pid);
+                    let is_wild_def = crate::v2::wild_factions::is_wild_faction_polity(eff_def);
+                    let is_war_enemy = !is_wild_def
+                        && crate::v2::military::polities_at_war(world, pid, eff_def);
+                    let is_hostile_enclave = is_enclave
+                        && (world
+                            .governance
+                            .wild_factions
+                            .factions
+                            .get(eff_def)
+                            .is_some_and(|wf| {
+                                wf.crusade_enemies.contains(pid)
+                                    || wf.crusade_target_polity.as_deref() == Some(pid)
+                                    || wf.is_active_invasion()
+                            })
+                            || effective_tasks.iter().any(|t| t.target_planet_id == *pl_id));
 
-                cmds.push((
-                    Seat::Lord {
-                        polity_id: pid.clone(),
-                    },
-                    SeatCommand::LaunchPlanetaryInvasion {
-                        planet_id: pl_id.clone(),
-                        attacker_fleet_id: fid.clone(),
-                    },
-                ));
-                used_fleets.insert(fid.clone());
-                targeted_planets.insert(pl_id);
-                break;
+                    if !(is_own_lib || is_war_enemy || is_hostile_enclave) {
+                        continue;
+                    }
+
+                    // Only now compute embarked headcount for this fleet (once per fleet!)
+                    let emb = *cached_emb
+                        .get_or_insert_with(|| idx.fleet_embarked_cached(world, pid, flt));
+                    if emb < 400 {
+                        break;
+                    }
+
+                    if !can_orbit_land_now_indexed(world, &mut idx, pid, pl_id, eff_def, sys_id) {
+                        continue;
+                    }
+
+                    // Prevent 400-man suicide landings against 4,000-man fortified worlds: bombard while understrength!
+                    let req_heads = required_ai_landing_heads(world, pl_id, eff_def);
+                    let b_days = world
+                        .governance
+                        .occupation
+                        .blockade_days_by_planet
+                        .get(pl_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let strong_enough = emb >= req_heads
+                        || (b_days >= 90 && emb >= (req_heads * 7) / 10)
+                        || (req_heads <= 400 && emb >= 400);
+                    if !strong_enough {
+                        if sys.orbital_control_by.as_deref() == Some(pid) {
+                            plan.orbital_stance_updates.push((
+                                sys_id.to_string(),
+                                OrbitalStance::HeavySiege,
+                                true,
+                            ));
+                        }
+                        continue;
+                    }
+
+                    plan.cmds.push((
+                        Seat::Lord {
+                            polity_id: pid.to_string(),
+                        },
+                        SeatCommand::LaunchPlanetaryInvasion {
+                            planet_id: pl_id.clone(),
+                            attacker_fleet_id: flt.id.clone(),
+                        },
+                    ));
+                    used_fleets.insert(flt.id.as_str());
+                    targeted_planets.insert(pl_id.as_str());
+                    break;
+                }
             }
         }
 
         // 2. Move idle embarked task fleets toward `target_system_id`, embark docked garrison troops, & set orbital bombard
-        let tasks_snap = world
-            .governance
-            .ground_warfare
-            .ai_invasion_tasks
-            .get(&pid)
-            .cloned()
-            .unwrap_or_default();
-        for task in tasks_snap {
+        for task in effective_tasks {
             if matches!(
                 task.stage,
                 AiInvasionTaskStage::Land | AiInvasionTaskStage::Release
             ) {
                 continue;
             }
-            let Some(fid) = task.assigned_fleet_id.clone() else {
+            let Some(ref fid) = task.assigned_fleet_id else {
                 continue;
             };
-            if used_fleets.contains(&fid) {
+            if used_fleets.contains(fid.as_str()) {
                 continue;
             }
-            let Some((flt_sys, flt_ships, travel_left)) = world
-                .polities
-                .get(&pid)
-                .and_then(|p| p.fleets.get(&fid))
-                .map(|f| (f.system_id.clone(), f.ship_ids.clone(), f.travel_days_left))
-            else {
+            let Some(flt) = world.polities.get(pid).and_then(|p| p.fleets.get(fid)) else {
                 continue;
             };
-            if travel_left > 0 || flt_ships.is_empty() {
+            if flt.travel_days_left > 0 || flt.ship_ids.is_empty() {
                 continue;
             }
-            let emb = fleet_embarked_heads_readonly(world, &flt_ships);
+            let flt_sys = flt.system_id.as_str();
+            let emb = idx.fleet_embarked_cached(world, pid, flt);
             let req_heads =
                 required_ai_landing_heads(world, &task.target_planet_id, &task.defender_polity);
             let ready_for_transit = matches!(
@@ -4682,7 +5370,8 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
             ) && (emb >= req_heads || emb >= 1_200 || (req_heads <= 400 && emb >= 400));
             if ready_for_transit {
                 if flt_sys != task.target_system_id {
-                    let min_fuel_bp = flt_ships
+                    let min_fuel_bp = flt
+                        .ship_ids
                         .iter()
                         .filter_map(|sid| world.assets.ships.get(sid))
                         .filter(|s| s.hp_milli > 0)
@@ -4692,23 +5381,23 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                     let dest_sys = if min_fuel_bp == 0 {
                         world
                             .polities
-                            .get(&pid)
-                            .map(|p| p.capital_system_id.clone())
-                            .unwrap_or_else(|| task.target_system_id.clone())
+                            .get(pid)
+                            .map(|p| p.capital_system_id.as_str())
+                            .unwrap_or(task.target_system_id.as_str())
                     } else {
-                        task.target_system_id.clone()
+                        task.target_system_id.as_str()
                     };
                     if dest_sys != flt_sys {
-                        cmds.push((
+                        plan.cmds.push((
                             Seat::Lord {
-                                polity_id: pid.clone(),
+                                polity_id: pid.to_string(),
                             },
                             SeatCommand::MoveFleet {
                                 fleet_id: fid.clone(),
-                                destination: dest_sys,
+                                destination: dest_sys.to_string(),
                             },
                         ));
-                        used_fleets.insert(fid);
+                        used_fleets.insert(flt.id.as_str());
                     }
                 } else {
                     // Already at target system: enable HeavySiege/SelectiveBombard when holding orbit against fortified worlds!
@@ -4716,7 +5405,7 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                         .galaxy
                         .systems
                         .get(&task.target_system_id)
-                        .is_some_and(|s| s.orbital_control_by.as_deref() == Some(pid.as_str()));
+                        .is_some_and(|s| s.orbital_control_by.as_deref() == Some(pid));
                     let fort = world
                         .governance
                         .ground_warfare
@@ -4725,36 +5414,30 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                         .map(|pf| pf.fort_level)
                         .unwrap_or(1);
                     if has_orb && fort >= 1 {
-                        world
-                            .governance
-                            .occupation
-                            .orbital_stances
-                            .entry(task.target_system_id.clone())
-                            .or_insert(if fort >= 2 {
+                        plan.orbital_stance_updates.push((
+                            task.target_system_id.clone(),
+                            if fort >= 2 {
                                 OrbitalStance::HeavySiege
                             } else {
                                 OrbitalStance::SelectiveBombard
-                            });
+                            },
+                            false,
+                        ));
                     }
                 }
             } else if task.stage == AiInvasionTaskStage::Embark {
                 // If docked at a friendly planet with standing garrison, embark immediately; else move to garrison planet!
                 let mut embarked_here = false;
-                if let Some(sys_pl_ids) = world
-                    .galaxy
-                    .systems
-                    .get(&flt_sys)
-                    .map(|s| s.planet_ids.clone())
-                {
-                    for g_pl in sys_pl_ids {
-                        let own_unocc = world.galaxy.planets.get(&g_pl).is_some_and(|p| {
-                            p.owner_polity.as_deref() == Some(pid.as_str())
+                if let Some(sys) = world.galaxy.systems.get(flt_sys) {
+                    for g_pl in &sys.planet_ids {
+                        let own_unocc = world.galaxy.planets.get(g_pl).is_some_and(|p| {
+                            p.owner_polity.as_deref() == Some(pid)
                                 && matches!(p.stage, ColonizationStage::Operational)
                         }) && world
                             .governance
                             .ground_warfare
                             .planet_forces
-                            .get(&g_pl)
+                            .get(g_pl)
                             .and_then(|pf| pf.surface_controller.as_ref())
                             .is_none();
                         if !own_unocc {
@@ -4764,7 +5447,7 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                             .governance
                             .ground_warfare
                             .planet_forces
-                            .get(&g_pl)
+                            .get(g_pl)
                             .and_then(|pf| {
                                 pf.garrison_slices
                                     .iter()
@@ -4772,30 +5455,29 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                                     .map(|s| (s.canonical_unit_id().to_string(), s.heads))
                             })
                         {
-                            if let Some(ship_id) = flt_ships.iter().find(|sid| {
+                            if let Some(ship_id) = flt.ship_ids.iter().find(|sid| {
                                 world.assets.ships.get(*sid).is_some_and(|s| {
                                     s.hp_milli > 0
                                         && crate::v2::military::is_warship(s.specs.hull_class)
-                                }) && fleet_embarked_heads_readonly(world, &[(*sid).clone()])
-                                    < 4_500
+                                }) && ship_embarked_heads_readonly(world, sid) < 4_500
                             }) {
                                 let take = if unit_id == "gene_paladin" {
                                     heads.min(200)
                                 } else {
                                     heads.min(2_000)
                                 };
-                                cmds.push((
+                                plan.cmds.push((
                                     Seat::Lord {
-                                        polity_id: pid.clone(),
+                                        polity_id: pid.to_string(),
                                     },
                                     SeatCommand::EmbarkGroundForces {
-                                        planet_id: g_pl,
+                                        planet_id: g_pl.clone(),
                                         ship_id: ship_id.clone(),
                                         unit_kind: unit_id,
                                         heads: take,
                                     },
                                 ));
-                                used_fleets.insert(fid.clone());
+                                used_fleets.insert(flt.id.as_str());
                                 embarked_here = true;
                                 break;
                             }
@@ -4804,35 +5486,18 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                 }
                 if !embarked_here {
                     // Move assigned fleet to a friendly planet that has >= 400 standing garrison ready for pickup!
-                    if let Some(pickup_sys) = world
-                        .galaxy
-                        .planets
-                        .values()
-                        .find(|p| {
-                            p.owner_polity.as_deref() == Some(pid.as_str())
-                                && matches!(p.stage, ColonizationStage::Operational)
-                                && world
-                                    .governance
-                                    .ground_warfare
-                                    .planet_forces
-                                    .get(&p.id)
-                                    .and_then(|pf| pf.surface_controller.as_ref())
-                                    .is_none()
-                                && planet_total_standing_garrison(world, &p.id) >= 400
-                        })
-                        .map(|p| p.system_id.clone())
-                    {
+                    if let Some(pickup_sys) = idx.first_pickup_sys(world, pid) {
                         if pickup_sys != flt_sys {
-                            cmds.push((
+                            plan.cmds.push((
                                 Seat::Lord {
-                                    polity_id: pid.clone(),
+                                    polity_id: pid.to_string(),
                                 },
                                 SeatCommand::MoveFleet {
                                     fleet_id: fid.clone(),
-                                    destination: pickup_sys,
+                                    destination: pickup_sys.to_string(),
                                 },
                             ));
-                            used_fleets.insert(fid);
+                            used_fleets.insert(flt.id.as_str());
                         }
                     }
                 }
@@ -4840,7 +5505,42 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
         }
     }
 
-    cmds
+    plan
+}
+
+pub(crate) fn commit_ai_daily_ground_invasion_plan(
+    world: &mut WorldV2,
+    plan: DailyGroundInvasionPlan,
+) -> Vec<(Seat, SeatCommand)> {
+    for upd in plan.task_updates {
+        apply_planned_invasion_task_update(world, upd);
+    }
+    for (sys_id, stance, force_overwrite) in plan.orbital_stance_updates {
+        if force_overwrite {
+            world
+                .governance
+                .occupation
+                .orbital_stances
+                .insert(sys_id, stance);
+        } else {
+            world
+                .governance
+                .occupation
+                .orbital_stances
+                .entry(sys_id)
+                .or_insert(stance);
+        }
+    }
+    plan.cmds
+}
+
+/// Fast O(active_tasks + orbital_controlled_systems) daily event-driven AI ground invasion step (`06_final_design.md §3.3`)!
+/// - Whenever an AI fleet carrying embarked ground troops (`>= 400` heads) orbits an enemy operational planet,
+///   own wild-occupied planet, or hostile wild enclave with cleared orbit, IMMEDIATELY emits `LaunchPlanetaryInvasion`!
+/// - Moves idle embarked task fleets straight toward `target_system_id` and embarks standing troops when docked.
+pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCommand)> {
+    let plan = plan_ai_daily_ground_invasions(world);
+    commit_ai_daily_ground_invasion_plan(world, plan)
 }
 
 /// Pure-Rust AI monthly planner (called inside Rayon `plan_month_ai` over read-only `&WorldV2`):

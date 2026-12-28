@@ -17,7 +17,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::milli::Milli;
@@ -72,6 +71,64 @@ pub const MULTIPOLAR_WAR_SUPPORT_FLOOR_BP: i64 = 1_650;
 const GEO_SCRIPT: &str = "ai/geopolitical_game_ai.lua";
 const SOV_CORP_SCRIPT: &str = "ai/sovereign_and_corp_ai.lua";
 
+#[inline]
+fn baked_cfg_i64(obj: Option<&Value>, key: &str, fallback: i64) -> i64 {
+    obj.and_then(|m| m.get(key))
+        .and_then(Value::as_i64)
+        .unwrap_or(fallback)
+}
+
+#[derive(Clone, Copy)]
+struct WarshipPowerFactors {
+    uncrewed_bp: i64,
+    hp_div: i64,
+    arm_div: i64,
+}
+
+impl WarshipPowerFactors {
+    #[inline]
+    fn from_world(world: &WorldV2) -> Self {
+        let cp_cfg = world
+            .luts()
+            .rule_at("/daily_polity/geopolitics/composite_power");
+        Self {
+            uncrewed_bp: baked_cfg_i64(cp_cfg, "uncrewed_warship_factor_bp", 2_000),
+            hp_div: baked_cfg_i64(cp_cfg, "warship_hp_div", 5).max(1),
+            arm_div: baked_cfg_i64(cp_cfg, "warship_armor_div", 4).max(1),
+        }
+    }
+
+    #[inline]
+    fn ship_contrib(&self, ship: &ShipInstance, non_civ: bool) -> i64 {
+        let base_i128 = i128::from(ship.specs.firepower_milli.max(0))
+            + i128::from(ship.specs.max_hp_milli.max(0) / self.hp_div)
+            + i128::from(ship.specs.armor_milli.max(0) / self.arm_div);
+        if non_civ {
+            base_i128 as i64
+        } else if ship.crew_assigned < ship.specs.crew_min {
+            if self.uncrewed_bp == 10_000 {
+                base_i128 as i64
+            } else if base_i128 <= (i64::MAX / 100_000) as i128
+                && self.uncrewed_bp.unsigned_abs() <= 100_000
+            {
+                ((base_i128 as i64) * self.uncrewed_bp) / 10_000
+            } else {
+                ((base_i128 * i128::from(self.uncrewed_bp)) / 10_000) as i64
+            }
+        } else if ship.specs.crew_nominal == 0 || ship.crew_assigned >= ship.specs.crew_nominal {
+            base_i128 as i64
+        } else {
+            let crew_factor_bp =
+                (i64::from(ship.crew_assigned) * 10_000) / i64::from(ship.specs.crew_nominal);
+            if base_i128 <= (i64::MAX / 10_000) as i128 {
+                ((base_i128 as i64) * crew_factor_bp) / 10_000
+            } else {
+                ((base_i128 * i128::from(crew_factor_bp)) / 10_000) as i64
+            }
+        }
+    }
+}
+
 // ============================= 0. Deterministic All-Pairs Hyperlane BFS =============================
 
 /// Precomputed all-pairs shortest-path hyperlane hop table over `world.galaxy.systems`.
@@ -85,32 +142,76 @@ pub struct SovereignRouteTable {
 }
 
 impl SovereignRouteTable {
-    fn topology_fingerprint(world: &WorldV2) -> (usize, u64) {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for (sid, sys) in &world.galaxy.systems {
-            for &b in sid.as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
+    #[inline]
+    fn mix_topology_str_fast(mut h: u64, s: &str) -> u64 {
+        let b = s.as_bytes();
+        let len = b.len();
+        h = (h ^ (len as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        match len {
+            0 => {}
+            1..=3 => {
+                let w = u64::from(b[0])
+                    | (u64::from(b[len >> 1]) << 8)
+                    | (u64::from(b[len - 1]) << 16);
+                h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             }
-            h ^= 0xff;
-            h = h.wrapping_mul(0x0100_0000_01b3);
-            for nb in &sys.neighbors {
-                for &b in nb.as_bytes() {
-                    h ^= u64::from(b);
-                    h = h.wrapping_mul(0x0100_0000_01b3);
+            4..=7 => {
+                let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+                let hi =
+                    u32::from_le_bytes([b[len - 4], b[len - 3], b[len - 2], b[len - 1]]) as u64;
+                h = (h ^ (lo | (hi << 32))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+            8 => {
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+            _ => {
+                let mut i = 0usize;
+                while i + 8 <= len {
+                    let w = u64::from_le_bytes([
+                        b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7],
+                    ]);
+                    h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    i += 8;
                 }
-                h ^= 0xfe;
-                h = h.wrapping_mul(0x0100_0000_01b3);
+                if i < len {
+                    let w = u64::from_le_bytes([
+                        b[len - 8],
+                        b[len - 7],
+                        b[len - 6],
+                        b[len - 5],
+                        b[len - 4],
+                        b[len - 3],
+                        b[len - 2],
+                        b[len - 1],
+                    ]);
+                    h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                }
             }
         }
-        (world.galaxy.systems.len(), h)
+        h
+    }
+
+    fn topology_fingerprint(world: &WorldV2) -> (usize, usize, u64) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut total_edges: usize = 0;
+        for (sid, sys) in &world.galaxy.systems {
+            h = Self::mix_topology_str_fast(h, sid);
+            let deg = sys.neighbors.len();
+            total_edges += deg;
+            h = (h ^ (deg as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for nb in &sys.neighbors {
+                h = Self::mix_topology_str_fast(h, nb);
+            }
+        }
+        (world.galaxy.systems.len(), total_edges, h)
     }
 
     pub fn build_cached(world: &WorldV2) -> std::sync::Arc<Self> {
         use std::cell::RefCell;
         use std::sync::Arc;
         thread_local! {
-            static ROUTE_CACHE: RefCell<Option<((usize, u64), Arc<SovereignRouteTable>)>> =
+            static ROUTE_CACHE: RefCell<Option<((usize, usize, u64), Arc<SovereignRouteTable>)>> =
                 const { RefCell::new(None) };
         }
         let fp = Self::topology_fingerprint(world);
@@ -199,6 +300,13 @@ impl SovereignRouteTable {
     #[inline]
     pub fn hops(&self, from: &str, to: &str) -> Option<usize> {
         let u = self.idx(from)?;
+        let v = self.idx(to)?;
+        let d = self.dist[u * self.n + v];
+        (d != u16::MAX).then_some(d as usize)
+    }
+
+    #[inline]
+    fn hops_from_idx(&self, u: usize, to: &str) -> Option<usize> {
         let v = self.idx(to)?;
         let d = self.dist[u * self.n + v];
         (d != u16::MAX).then_some(d as usize)
@@ -495,18 +603,7 @@ fn collect_polity_warship_records(world: &WorldV2, polity_id: &str) -> Vec<Value
 }
 
 pub(crate) fn observable_polity_warship_power_baked(world: &WorldV2, polity_id: &str) -> i64 {
-    let luts = world.luts();
-    let uncrewed_bp = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/uncrewed_warship_factor_bp",
-        2_000,
-    ) as i128;
-    let hp_div = luts
-        .rule_i64("/daily_polity/geopolitics/composite_power/warship_hp_div", 5)
-        .max(1) as i128;
-    let arm_div = luts
-        .rule_i64("/daily_polity/geopolitics/composite_power/warship_armor_div", 4)
-        .max(1) as i128;
-
+    let factors = WarshipPowerFactors::from_world(world);
     let royal_owner = OwnerId::Polity(polity_id.to_string());
     let loyal_houses: BTreeSet<&str> = world
         .governance
@@ -530,20 +627,7 @@ pub(crate) fn observable_polity_warship_power_baked(world: &WorldV2, polity_id: 
         if !belongs && ship.owner != royal_owner {
             continue;
         }
-        let crew_factor_bp: i128 = if non_civ {
-            10_000
-        } else if ship.crew_assigned < ship.specs.crew_min {
-            uncrewed_bp
-        } else if ship.specs.crew_nominal > 0 {
-            ((ship.crew_assigned.min(ship.specs.crew_nominal) as i128) * 10_000)
-                / (ship.specs.crew_nominal as i128)
-        } else {
-            10_000
-        };
-        let base = (ship.specs.firepower_milli.max(0) as i128)
-            + (ship.specs.max_hp_milli.max(0) as i128) / hp_div
-            + (ship.specs.armor_milli.max(0) as i128) / arm_div;
-        power = power.saturating_add(((base * crew_factor_bp) / 10_000) as i64);
+        power = power.saturating_add(factors.ship_contrib(ship, non_civ));
     }
     power
 }
@@ -889,14 +973,7 @@ pub fn evaluate_geopolitical_system_with_routes(
             })
             .count() as i64;
 
-        let pol_report = policy::report(world, pid);
-        let max_fat = pol_report
-            .state
-            .planets
-            .values()
-            .map(|p| p.fatigue_bp)
-            .max()
-            .unwrap_or(0);
+        let max_fat = policy::max_planet_fatigue_bp(world, pid);
         let at_war_any_alive = pol.diplomacy.iter().any(|(oid, d)| {
             matches!(d, DiplomaticState::War { .. })
                 && world.polities.get(oid).is_some_and(|op| !op.defeated)
@@ -949,11 +1026,7 @@ pub fn evaluate_geopolitical_system_with_routes(
     };
 
     let polities_json: Vec<Value> = if civ_pids.len() >= PAR_GEO_POLITY_THRESHOLD {
-        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-        civ_pids
-            .par_iter()
-            .map(|pid| daily_tok.run(|| build_polity_json(pid)))
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&civ_pids, build_polity_json)
     } else {
         civ_pids.iter().map(build_polity_json).collect()
     };
@@ -1032,268 +1105,518 @@ fn parse_lua_geo_eval(
     })
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WarshipSysStats {
+    pub(crate) accel_sum: i128,
+    pub(crate) evasion_sum: i128,
+    pub(crate) cnt: i128,
+    pub(crate) has_capital_prize: bool,
+}
+
+/// Single-pass daily ship index built alongside `evaluate_geopolitical_system_with_routes_baked`,
+/// eliminating redundant per-polity `world.assets.ships.values()` scans in `react_daily`.
+#[derive(Default)]
+pub(crate) struct DailyTacticalShipIndex<'a> {
+    pub(crate) undercrewed_by_polity: BTreeMap<&'a str, Vec<(u8, &'a ShipInstance)>>,
+    pub(crate) crisis_warship_systems_by_polity: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    pub(crate) polity_warship_sys_stats: BTreeMap<&'a str, BTreeMap<&'a str, WarshipSysStats>>,
+}
+
+#[inline]
+fn compute_single_warship_contrib(
+    ship: &ShipInstance,
+    non_civ: bool,
+    hp_div_i64: i64,
+    arm_div_i64: i64,
+    uncrewed_bp_i64: i64,
+) -> i64 {
+    let base_i128 = i128::from(ship.specs.firepower_milli.max(0))
+        + i128::from(ship.specs.max_hp_milli.max(0) / hp_div_i64)
+        + i128::from(ship.specs.armor_milli.max(0) / arm_div_i64);
+    if non_civ {
+        base_i128 as i64
+    } else if ship.crew_assigned < ship.specs.crew_min {
+        if uncrewed_bp_i64 == 10_000 {
+            base_i128 as i64
+        } else if base_i128 <= (i64::MAX / 100_000) as i128
+            && uncrewed_bp_i64.unsigned_abs() <= 100_000
+        {
+            ((base_i128 as i64) * uncrewed_bp_i64) / 10_000
+        } else {
+            ((base_i128 * i128::from(uncrewed_bp_i64)) / 10_000) as i64
+        }
+    } else if ship.specs.crew_nominal == 0 || ship.crew_assigned >= ship.specs.crew_nominal {
+        base_i128 as i64
+    } else {
+        let crew_factor_bp =
+            (i64::from(ship.crew_assigned) * 10_000) / i64::from(ship.specs.crew_nominal);
+        if base_i128 <= (i64::MAX / 10_000) as i128 {
+            ((base_i128 as i64) * crew_factor_bp) / 10_000
+        } else {
+            ((base_i128 * i128::from(crew_factor_bp)) / 10_000) as i64
+        }
+    }
+}
+
+#[inline]
+fn engine_swarm_ship_composite_power(specs: &crate::v2::types::FrozenShipSpecs) -> i64 {
+    specs
+        .firepower_milli
+        .saturating_add(specs.armor_milli / 2)
+        .saturating_add(specs.max_hp_milli / 10)
+        .max(1)
+}
+
 /// Zero-Lua (`DailyLuaCalls == 0`) daily geopolitical evaluator backed 100% by `baked_ai.lua`
 /// (`world.luts().baked_rules`).
 pub(crate) fn evaluate_geopolitical_system_with_routes_baked(
     world: &WorldV2,
     routes: &SovereignRouteTable,
 ) -> GeopoliticalSystemEvaluation {
+    evaluate_geopolitical_and_tactical_daily_baked_inner(world, routes, false, false).0
+}
+
+/// Fused single-pass daily geopolitical evaluator + tactical ship index (`DailyLuaCalls == 0`).
+pub(crate) fn evaluate_geopolitical_and_tactical_daily_baked<'a>(
+    world: &'a WorldV2,
+    routes: &SovereignRouteTable,
+    collect_warship_sys: bool,
+) -> (GeopoliticalSystemEvaluation, DailyTacticalShipIndex<'a>) {
+    evaluate_geopolitical_and_tactical_daily_baked_inner(world, routes, true, collect_warship_sys)
+}
+
+fn evaluate_geopolitical_and_tactical_daily_baked_inner<'a>(
+    world: &'a WorldV2,
+    routes: &SovereignRouteTable,
+    collect_undercrewed: bool,
+    collect_warship_sys: bool,
+) -> (GeopoliticalSystemEvaluation, DailyTacticalShipIndex<'a>) {
     let luts = world.luts();
-    let uncrewed_bp = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/uncrewed_warship_factor_bp",
-        2_000,
-    ) as i128;
-    let hp_div = luts
-        .rule_i64("/daily_polity/geopolitics/composite_power/warship_hp_div", 5)
-        .max(1) as i128;
-    let arm_div = luts
-        .rule_i64("/daily_polity/geopolitics/composite_power/warship_armor_div", 4)
-        .max(1) as i128;
-    let dist_w = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/planet_district_weight",
-        16_000,
-    );
-    let fh_w = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/planet_foundry_hitech_weight",
-        48_000,
-    );
-    let fort_w = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/planet_fortress_weight",
-        24_000,
-    );
-    let gdp_div = luts
-        .rule_i64("/daily_polity/geopolitics/composite_power/planet_gdp_div", 8)
-        .max(1);
-    let pop_mult = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/planet_pop_mult",
-        18,
-    );
-    let infra_min = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/planet_infra_min_bp",
-        3_000,
-    ) as i128;
-    let infra_max = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/planet_infra_max_bp",
-        14_000,
-    ) as i128;
-    let cb_small = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/corp_berth_small",
-        32_000,
-    );
-    let cb_med = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/corp_berth_medium",
-        78_000,
-    );
-    let cb_cap = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/corp_berth_capital",
-        165_000,
-    );
-    let rb_small = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/regional_bay_small",
-        24_000,
-    );
-    let rb_med = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/regional_bay_medium",
-        58_000,
-    );
-    let rb_cap = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/regional_bay_capital",
-        125_000,
-    );
-    let rprof_min = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/regional_prof_min_bp",
-        3_000,
-    ) as i128;
-    let rprof_max = luts.rule_i64(
-        "/daily_polity/geopolitics/composite_power/regional_prof_max_bp",
-        13_000,
-    ) as i128;
+    let geo_cfg = luts.rule_at("/daily_polity/geopolitics");
+    let cp_cfg = geo_cfg.and_then(|v| v.get("composite_power"));
+    let thr_cfg = geo_cfg.and_then(|v| v.get("thresholds"));
+    let prox_cfg = geo_cfg.and_then(|v| v.get("swarm_proximity_decay_bp"));
 
-    let compute_warship_power = || -> BTreeMap<&str, i64> {
-        let mut house_to_loyal_polity: BTreeMap<&str, &str> = BTreeMap::new();
-        for (hid, h) in &world.governance.houses {
-            if h.stance != HouseStance::Revolting {
-                house_to_loyal_polity.insert(hid.as_str(), h.polity_id.as_str());
+    let uncrewed_bp_i64 = baked_cfg_i64(cp_cfg, "uncrewed_warship_factor_bp", 2_000);
+    let hp_div_i64 = baked_cfg_i64(cp_cfg, "warship_hp_div", 5).max(1);
+    let arm_div_i64 = baked_cfg_i64(cp_cfg, "warship_armor_div", 4).max(1);
+    let dist_w = baked_cfg_i64(cp_cfg, "planet_district_weight", 16_000);
+    let fh_w = baked_cfg_i64(cp_cfg, "planet_foundry_hitech_weight", 48_000);
+    let fort_w = baked_cfg_i64(cp_cfg, "planet_fortress_weight", 24_000);
+    let gdp_div = baked_cfg_i64(cp_cfg, "planet_gdp_div", 8).max(1);
+    let pop_mult = baked_cfg_i64(cp_cfg, "planet_pop_mult", 18);
+    let infra_min = baked_cfg_i64(cp_cfg, "planet_infra_min_bp", 3_000);
+    let infra_max = baked_cfg_i64(cp_cfg, "planet_infra_max_bp", 14_000);
+    let cb_small = baked_cfg_i64(cp_cfg, "corp_berth_small", 32_000);
+    let cb_med = baked_cfg_i64(cp_cfg, "corp_berth_medium", 78_000);
+    let cb_cap = baked_cfg_i64(cp_cfg, "corp_berth_capital", 165_000);
+    let rb_small = baked_cfg_i64(cp_cfg, "regional_bay_small", 24_000);
+    let rb_med = baked_cfg_i64(cp_cfg, "regional_bay_medium", 58_000);
+    let rb_cap = baked_cfg_i64(cp_cfg, "regional_bay_capital", 125_000);
+    let rprof_min = baked_cfg_i64(cp_cfg, "regional_prof_min_bp", 3_000);
+    let rprof_max = baked_cfg_i64(cp_cfg, "regional_prof_max_bp", 13_000);
+
+    let n_pol = world.polities.len();
+    let mut pol_keys: Vec<&'a str> = Vec::with_capacity(n_pol);
+    let mut pol_non_civ: Vec<bool> = Vec::with_capacity(n_pol);
+    let mut pol_defeated: Vec<bool> = Vec::with_capacity(n_pol);
+    let mut pol_is_crisis: Vec<bool> = Vec::with_capacity(n_pol);
+    let mut pol_is_wild: Vec<bool> = Vec::with_capacity(n_pol);
+    let mut active_crisis_indices: Vec<usize> = Vec::new();
+
+    for (pid, pol) in &world.polities {
+        let ps = pid.as_str();
+        let idx = pol_keys.len();
+        let is_crisis = is_crisis_polity(world, ps);
+        pol_keys.push(ps);
+        pol_non_civ.push(crate::v2::wild_factions::is_non_civilized_polity(ps));
+        pol_defeated.push(pol.defeated);
+        pol_is_crisis.push(is_crisis);
+        pol_is_wild.push(crate::v2::wild_factions::is_wild_faction_polity(ps));
+        if !pol.defeated && is_crisis {
+            active_crisis_indices.push(idx);
+        }
+    }
+
+    // Sorted by house_id (since `world.governance.houses` is a `BTreeMap`):
+    // `(house_id, polity_idx, polity_id, is_loyal, polity_alive)`.
+    let house_info: Vec<(&'a str, Option<usize>, &'a str, bool, bool)> = world
+        .governance
+        .houses
+        .iter()
+        .map(|(hid, h)| {
+            let p_idx = pol_keys.binary_search(&h.polity_id.as_str()).ok();
+            let p_alive = p_idx.is_some_and(|i| !pol_defeated[i]);
+            (
+                hid.as_str(),
+                p_idx,
+                h.polity_id.as_str(),
+                h.stance != HouseStance::Revolting,
+                p_alive,
+            )
+        })
+        .collect();
+
+    let swarm_book = &world.governance.void_swarm;
+    let is_brood_invasion = swarm_book.enabled
+        && swarm_book.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+
+    // 1) SINGLE pass over `world.assets.ships`: computes polity composite warship power,
+    //    Swarm/Civilized engine fleet power (during BroodInvasion), undercrewed ship lists,
+    //    and per-(polity, system) tactical warship aggregates simultaneously!
+    let mut pol_warship: Vec<i64> = vec![0; n_pol];
+    let mut swarm_engine_fleet_power: i64 = 0;
+    let mut civ_engine_fleet_power: i64 = 0;
+    let mut tactical_idx = DailyTacticalShipIndex::default();
+
+    let mut last_pid: &str = "";
+    let mut last_idx: Option<usize> = None;
+    let mut last_non_civ = false;
+    let mut last_crisis = false;
+    let mut last_wild = false;
+    let mut last_alive = false;
+
+    for ship in world.assets.ships.values() {
+        if collect_undercrewed && ship.crew_assigned < ship.specs.crew_nominal {
+            if let OwnerId::Polity(ref pid) = ship.owner {
+                let prio = if is_warship(ship.specs.hull_class) {
+                    if ship.crew_assigned < ship.specs.crew_min {
+                        0u8
+                    } else {
+                        1u8
+                    }
+                } else {
+                    2u8
+                };
+                tactical_idx
+                    .undercrewed_by_polity
+                    .entry(pid.as_str())
+                    .or_default()
+                    .push((prio, ship));
             }
         }
-        let mut warship_power_map: BTreeMap<&str, i64> = BTreeMap::new();
-        for ship in world.assets.ships.values() {
-            if ship.hp_milli <= 0 || !is_warship(ship.specs.hull_class) {
-                continue;
-            }
-            let owner_pid: Option<&str> = match &ship.owner {
-                OwnerId::Polity(pid) => Some(pid.as_str()),
-                OwnerId::NobleHouse(hid) => house_to_loyal_polity.get(hid.as_str()).copied(),
-                _ => None,
-            };
-            let Some(pid) = owner_pid else {
-                continue;
-            };
-            let crew_factor_bp: i128 = if crate::v2::wild_factions::is_non_civilized_polity(pid) {
-                10_000
-            } else if ship.crew_assigned < ship.specs.crew_min {
-                uncrewed_bp
-            } else if ship.specs.crew_nominal > 0 {
-                ((ship.crew_assigned.min(ship.specs.crew_nominal) as i128) * 10_000)
-                    / (ship.specs.crew_nominal as i128)
-            } else {
-                10_000
-            };
-            let base = (ship.specs.firepower_milli.max(0) as i128)
-                + (ship.specs.max_hp_milli.max(0) as i128) / hp_div
-                + (ship.specs.armor_milli.max(0) as i128) / arm_div;
-            let p = warship_power_map.entry(pid).or_insert(0);
-            *p = p.saturating_add(((base * crew_factor_bp) / 10_000) as i64);
-        }
-        warship_power_map
-    };
 
-    let compute_ind_power = || -> BTreeMap<&str, i64> {
-        let mut ind_power_map: BTreeMap<&str, i64> = BTreeMap::new();
-        for pl in world.galaxy.planets.values() {
-            let Some(pid) = pl.owner_polity.as_deref() else {
-                continue;
-            };
-            if pl.stage != ColonizationStage::Operational {
-                continue;
+        if ship.hp_milli <= 0 {
+            continue;
+        }
+
+        if is_brood_invasion {
+            if let OwnerId::Polity(ref pid) = ship.owner {
+                if pid == VOID_SWARM_POLITY_ID {
+                    swarm_engine_fleet_power = swarm_engine_fleet_power
+                        .saturating_add(engine_swarm_ship_composite_power(&ship.specs));
+                }
             }
-            let occupied_hostile = world
+        }
+
+        if !is_warship(ship.specs.hull_class) {
+            continue;
+        }
+
+        match &ship.owner {
+            OwnerId::Polity(ref pid_s) => {
+                let pid = pid_s.as_str();
+                let (idx_opt, non_civ, is_crisis, is_wild, is_alive) =
+                    if pid == last_pid && !last_pid.is_empty() {
+                        (last_idx, last_non_civ, last_crisis, last_wild, last_alive)
+                    } else {
+                        let found = pol_keys.binary_search(&pid).ok();
+                        let (nc, cr, wl, al) = match found {
+                            Some(i) => (
+                                pol_non_civ[i],
+                                pol_is_crisis[i],
+                                pol_is_wild[i],
+                                !pol_defeated[i],
+                            ),
+                            None => (
+                                crate::v2::wild_factions::is_non_civilized_polity(pid),
+                                is_crisis_polity(world, pid),
+                                crate::v2::wild_factions::is_wild_faction_polity(pid),
+                                false,
+                            ),
+                        };
+                        last_pid = pid;
+                        last_idx = found;
+                        last_non_civ = nc;
+                        last_crisis = cr;
+                        last_wild = wl;
+                        last_alive = al;
+                        (found, nc, cr, wl, al)
+                    };
+
+                if is_brood_invasion && !non_civ && is_alive {
+                    civ_engine_fleet_power = civ_engine_fleet_power
+                        .saturating_add(engine_swarm_ship_composite_power(&ship.specs));
+                }
+
+                if let Some(i) = idx_opt {
+                    let contrib = compute_single_warship_contrib(
+                        ship,
+                        non_civ,
+                        hp_div_i64,
+                        arm_div_i64,
+                        uncrewed_bp_i64,
+                    );
+                    pol_warship[i] = pol_warship[i].saturating_add(contrib);
+                }
+
+                if collect_warship_sys {
+                    if let LocationId::System(ref s) | LocationId::Depot(ref s) = ship.location {
+                        let ship_sys = s.as_str();
+                        if is_crisis {
+                            tactical_idx
+                                .crisis_warship_systems_by_polity
+                                .entry(pid)
+                                .or_default()
+                                .insert(ship_sys);
+                        } else {
+                            let agg = tactical_idx
+                                .polity_warship_sys_stats
+                                .entry(pid)
+                                .or_default()
+                                .entry(ship_sys)
+                                .or_default();
+                            agg.accel_sum += ship.specs.accel_milli.max(1) as i128;
+                            agg.evasion_sum += i128::from(ship.specs.evasion_bp);
+                            agg.cnt += 1;
+                            if !is_wild
+                                && !agg.has_capital_prize
+                                && ship_is_high_value_boarding_prize(world, ship)
+                            {
+                                agg.has_capital_prize = true;
+                            }
+                        }
+                    }
+                }
+            }
+            OwnerId::NobleHouse(ref hid_s) => {
+                if let Ok(hi) = house_info.binary_search_by_key(&hid_s.as_str(), |x| x.0) {
+                    let (_, idx_opt, _, is_loyal, is_alive) = house_info[hi];
+                    if is_brood_invasion && is_alive {
+                        civ_engine_fleet_power = civ_engine_fleet_power
+                            .saturating_add(engine_swarm_ship_composite_power(&ship.specs));
+                    }
+                    if is_loyal {
+                        if let Some(i) = idx_opt {
+                            let contrib = compute_single_warship_contrib(
+                                ship,
+                                pol_non_civ[i],
+                                hp_div_i64,
+                                arm_div_i64,
+                                uncrewed_bp_i64,
+                            );
+                            pol_warship[i] = pol_warship[i].saturating_add(contrib);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if collect_undercrewed {
+        for vec in tactical_idx.undercrewed_by_polity.values_mut() {
+            vec.sort_by_key(|&(prio, _)| prio);
+        }
+    }
+
+    // 2) Collect Swarm facts + detect whether any star system is currently occupied (single galaxy pass).
+    let mut swarm_wp: i64 = 0;
+    let mut swarm_nodes: i64 = 0;
+    let mut swarm_systems: BTreeSet<String> = BTreeSet::new();
+    let mut swarm_presence = false;
+    let mut any_occupied_system = false;
+
+    for &ci in &active_crisis_indices {
+        let cpid = pol_keys[ci];
+        let sp = pol_warship[ci];
+        swarm_wp = swarm_wp.saturating_add(sp);
+        if sp > 0 {
+            swarm_presence = true;
+        }
+        if let Some(pol) = world.polities.get(cpid) {
+            for flt in pol.fleets.values() {
+                if !flt.ship_ids.is_empty()
+                    && flt
+                        .ship_ids
+                        .iter()
+                        .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0))
+                {
+                    swarm_systems.insert(flt.system_id.clone());
+                    swarm_presence = true;
+                }
+            }
+        }
+    }
+    for sys in world.galaxy.systems.values() {
+        if sys.occupied_by.is_some() {
+            any_occupied_system = true;
+        }
+        if !active_crisis_indices.is_empty() {
+            let own = sys.owner_polity.as_deref();
+            let occ = sys.occupied_by.as_deref();
+            for &ci in &active_crisis_indices {
+                let cpid = pol_keys[ci];
+                if own == Some(cpid) || occ == Some(cpid) {
+                    swarm_systems.insert(sys.id.clone());
+                    swarm_nodes += 1;
+                    swarm_presence = true;
+                }
+            }
+        }
+    }
+    if is_brood_invasion {
+        for hsid in &swarm_book.hive_system_ids {
+            swarm_systems.insert(hsid.clone());
+            swarm_nodes += 1;
+            swarm_presence = true;
+        }
+    }
+
+    // 3) Industrial power (flat `Vec<i64>`, skips `systems.get` completely when no system is occupied).
+    let mut pol_ind: Vec<i64> = vec![0; n_pol];
+    let mut last_ind_pid: &str = "";
+    let mut last_ind_idx: Option<usize> = None;
+    for pl in world.galaxy.planets.values() {
+        let Some(pid) = pl.owner_polity.as_deref() else {
+            continue;
+        };
+        if pl.stage != ColonizationStage::Operational {
+            continue;
+        }
+        if any_occupied_system
+            && world
                 .galaxy
                 .systems
                 .get(&pl.system_id)
                 .and_then(|s| s.occupied_by.as_deref())
-                .is_some_and(|occ| occ != pid);
-            if occupied_hostile {
-                continue;
-            }
-            let districts: i64 = pl
-                .dev
-                .districts
-                .values()
-                .map(|&v| i64::from(v))
-                .sum::<i64>()
-                .max(1);
-            let foundries = i64::from(count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry));
-            let hitech = i64::from(count_building(&pl.dev, PlanetBuildingKind::HiTechFab));
-            let fortresses =
-                i64::from(count_building(&pl.dev, PlanetBuildingKind::PlanetaryFortress));
-            let raw_planet = districts * dist_w
-                + (foundries + hitech) * fh_w
-                + fortresses * fort_w
-                + (pl.dev.economy.monthly_gdp.raw().max(0)) / gdp_div
-                + pl.population.max(0) * pop_mult;
-            let infra_bp = i128::from(pl.infra_score_bp).clamp(infra_min, infra_max);
-            let ind = ind_power_map.entry(pid).or_insert(0);
-            *ind = ind.saturating_add(((raw_planet as i128 * infra_bp) / 10_000) as i64);
+                .is_some_and(|occ| occ != pid)
+        {
+            continue;
         }
-        ind_power_map
-    };
+        let idx_opt = if pid == last_ind_pid && !last_ind_pid.is_empty() {
+            last_ind_idx
+        } else {
+            let found = pol_keys.binary_search(&pid).ok();
+            last_ind_pid = pid;
+            last_ind_idx = found;
+            found
+        };
+        let Some(pi) = idx_opt else {
+            continue;
+        };
+        let districts: i64 = pl
+            .dev
+            .districts
+            .values()
+            .map(|&v| i64::from(v))
+            .sum::<i64>()
+            .max(1);
+        let mut foundries: i64 = 0;
+        let mut hitech: i64 = 0;
+        let mut fortresses: i64 = 0;
+        for &b in &pl.dev.buildings {
+            match b {
+                PlanetBuildingKind::AlloyFoundry => foundries += 1,
+                PlanetBuildingKind::HiTechFab => hitech += 1,
+                PlanetBuildingKind::PlanetaryFortress => fortresses += 1,
+                _ => {}
+            }
+        }
+        let raw_planet = districts * dist_w
+            + (foundries + hitech) * fh_w
+            + fortresses * fort_w
+            + (pl.dev.economy.monthly_gdp.raw().max(0)) / gdp_div
+            + pl.population.max(0) * pop_mult;
+        let infra_bp = i64::from(pl.infra_score_bp).clamp(infra_min, infra_max);
+        let term: i64 = if raw_planet.unsigned_abs() <= (i64::MAX / 100_000) as u64
+            && infra_bp.unsigned_abs() <= 100_000
+        {
+            (raw_planet * infra_bp) / 10_000
+        } else {
+            ((i128::from(raw_planet) * i128::from(infra_bp)) / 10_000) as i64
+        };
+        pol_ind[pi] = pol_ind[pi].saturating_add(term);
+    }
 
-    let compute_slip_power = || -> BTreeMap<&str, i64> {
-        let mut slip_power_map: BTreeMap<&str, i64> = BTreeMap::new();
-        for corp in world.corps.values() {
-            if corp.receivership_active {
-                continue;
-            }
-            let slip = slip_power_map.entry(corp.host_polity_id.as_str()).or_insert(0);
-            for (scale, yard) in &corp.assembly_yards {
-                let per_berth = match scale {
-                    YardScale::Small => cb_small,
-                    YardScale::Medium => cb_med,
-                    YardScale::Capital => cb_cap,
-                };
-                *slip = slip.saturating_add(per_berth * i64::from(yard.berths));
-            }
+    // 4) Slipway power (flat `Vec<i64>`, zero intermediate `BTreeMap`).
+    let mut pol_slip: Vec<i64> = vec![0; n_pol];
+    for corp in world.corps.values() {
+        if corp.receivership_active {
+            continue;
         }
-        for yard in world.contracts.regional_shipyards.yards.values() {
-            if yard.is_shutdown_by_crown
-                || world
+        let Ok(pi) = pol_keys.binary_search(&corp.host_polity_id.as_str()) else {
+            continue;
+        };
+        let slip = &mut pol_slip[pi];
+        for (scale, yard) in &corp.assembly_yards {
+            let per_berth = match scale {
+                YardScale::Small => cb_small,
+                YardScale::Medium => cb_med,
+                YardScale::Capital => cb_cap,
+            };
+            *slip = slip.saturating_add(per_berth * i64::from(yard.berths));
+        }
+    }
+    let has_shutdown_gov = !world
+        .governance
+        .regime_book
+        .shutdown_governor_shipyards
+        .is_empty();
+    for yard in world.contracts.regional_shipyards.yards.values() {
+        if yard.is_shutdown_by_crown
+            || (has_shutdown_gov
+                && world
                     .governance
                     .regime_book
                     .shutdown_governor_shipyards
-                    .contains(&yard.planet_id)
-            {
-                continue;
-            }
-            let base_bay = match yard.max_yard_scale {
-                YardScale::Small => rb_small,
-                YardScale::Medium => rb_med,
-                YardScale::Capital => rb_cap,
-            };
-            let prof_bp = i128::from(yard.proficiency_bp_with_luts(luts, yard.max_yard_scale))
-                .clamp(rprof_min, rprof_max);
-            let term =
-                ((base_bay as i128 * i128::from(yard.slipway_bays.max(1))) * prof_bp) / 10_000;
-            let slip = slip_power_map.entry(yard.polity_id.as_str()).or_insert(0);
-            *slip = slip.saturating_add(term as i64);
+                    .contains(&yard.planet_id))
+        {
+            continue;
         }
-        slip_power_map
-    };
+        let Ok(pi) = pol_keys.binary_search(&yard.polity_id.as_str()) else {
+            continue;
+        };
+        let base_bay = match yard.max_yard_scale {
+            YardScale::Small => rb_small,
+            YardScale::Medium => rb_med,
+            YardScale::Capital => rb_cap,
+        };
+        let prof_bp = i64::from(yard.proficiency_bp_with_luts(luts, yard.max_yard_scale))
+            .clamp(rprof_min, rprof_max);
+        let bays = i64::from(yard.slipway_bays.max(1));
+        let term: i64 = if base_bay.unsigned_abs() <= (i64::MAX / 1_000_000) as u64
+            && bays <= 10
+            && prof_bp.unsigned_abs() <= 100_000
+        {
+            ((base_bay * bays) * prof_bp) / 10_000
+        } else {
+            (((i128::from(base_bay) * i128::from(bays)) * i128::from(prof_bp)) / 10_000) as i64
+        };
+        pol_slip[pi] = pol_slip[pi].saturating_add(term);
+    }
 
-    const PAR_BAKED_GEO_THRESHOLD: usize = 32;
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-    let (
-        (warship_power_map, ind_power_map),
-        (
-            slip_power_map,
-            ((swarm_wp, swarm_nodes, swarm_systems, swarm_presence), swarm_threat_precomp),
-        ),
-    ) = if world.polities.len() >= PAR_BAKED_GEO_THRESHOLD {
-        rayon::join(
-            || {
-                rayon::join(
-                    || daily_tok.run(compute_warship_power),
-                    || daily_tok.run(compute_ind_power),
-                )
-            },
-            || {
-                rayon::join(
-                    || daily_tok.run(compute_slip_power),
-                    || {
-                        rayon::join(
-                            || daily_tok.run(|| collect_swarm_facts(world, false)),
-                            || {
-                                daily_tok.run(|| {
-                                    crate::v2::void_swarm::DailySwarmThreatPrecomp::build(world)
-                                })
-                            },
-                        )
-                    },
-                )
-            },
-        )
-    } else {
-        (
-            (compute_warship_power(), compute_ind_power()),
-            (
-                compute_slip_power(),
-                (
-                    collect_swarm_facts(world, false),
-                    crate::v2::void_swarm::DailySwarmThreatPrecomp::build(world),
-                ),
-            ),
-        )
-    };
-
+    // 5) Civilized polity composite power table.
     let mut power_by_polity: BTreeMap<String, PolityCompositePower> = BTreeMap::new();
+    let mut civ_pol_indices: Vec<(usize, &'a str)> = Vec::with_capacity(n_pol);
     let mut total_civilized_power: i64 = 0;
-    for (pid, pol) in &world.polities {
-        if pol.defeated
-            || is_crisis_polity(world, pid)
-            || crate::v2::wild_factions::is_wild_faction_polity(pid)
+    for (i, &pid) in pol_keys.iter().enumerate() {
+        if pol_defeated[i]
+            || pol_is_crisis[i]
+            || pol_is_wild[i]
             || world.governance.regime_book.active_civil_wars.contains_key(pid)
         {
             continue;
         }
-        let wp = warship_power_map.get(pid.as_str()).copied().unwrap_or(0);
-        let ip = ind_power_map.get(pid.as_str()).copied().unwrap_or(0);
-        let sp = slip_power_map.get(pid.as_str()).copied().unwrap_or(0);
+        let wp = pol_warship[i];
+        let ip = pol_ind[i];
+        let sp = pol_slip[i];
         let tot = (wp + ip + sp).max(1);
         total_civilized_power = total_civilized_power.saturating_add(tot);
+        civ_pol_indices.push((i, pid));
         power_by_polity.insert(
-            pid.clone(),
+            pid.to_string(),
             PolityCompositePower {
-                polity_id: pid.clone(),
+                polity_id: pid.to_string(),
                 warship_power: wp,
                 industrial_power: ip,
                 slipway_power: sp,
@@ -1326,51 +1649,153 @@ pub(crate) fn evaluate_geopolitical_system_with_routes_baked(
         }
     }
 
-    let hive_node_pwr = luts.rule_i64(
-        "/daily_polity/geopolitics/thresholds/swarm_hive_node_power",
-        85_000,
-    );
+    let hive_node_pwr = baked_cfg_i64(thr_cfg, "swarm_hive_node_power", 85_000);
     let swarm_total_power = swarm_wp.saturating_add(swarm_nodes.saturating_mul(hive_node_pwr));
     let swarm_active = swarm_presence && swarm_total_power > 0;
-    let swarm_unity_thr = luts.rule_i64(
-        "/daily_polity/geopolitics/thresholds/swarm_unity_front_threshold_bp",
-        2_200,
-    );
-    let swarm_ratio_floor = luts.rule_i64(
-        "/daily_polity/geopolitics/thresholds/swarm_base_ratio_floor_bp",
-        2_650,
-    );
-    let swarm_ref_div = luts
-        .rule_i64(
-            "/daily_polity/geopolitics/thresholds/swarm_civ_power_ref_div",
-            3,
-        )
-        .max(1);
+    let swarm_unity_thr = baked_cfg_i64(thr_cfg, "swarm_unity_front_threshold_bp", 2_200);
+    let swarm_ratio_floor = baked_cfg_i64(thr_cfg, "swarm_base_ratio_floor_bp", 2_650);
+    let swarm_ref_div = baked_cfg_i64(thr_cfg, "swarm_civ_power_ref_div", 3).max(1);
 
-    let hop_0_bp = luts.rule_i64(
-        "/daily_polity/geopolitics/swarm_proximity_decay_bp/hop_0",
-        16_000,
-    );
-    let hop_1_bp = luts.rule_i64(
-        "/daily_polity/geopolitics/swarm_proximity_decay_bp/hop_1",
-        14_200,
-    );
-    let hop_2_bp = luts.rule_i64(
-        "/daily_polity/geopolitics/swarm_proximity_decay_bp/hop_2",
-        12_600,
-    );
-    let hop_3_4_bp = luts.rule_i64(
-        "/daily_polity/geopolitics/swarm_proximity_decay_bp/hop_3_4",
-        11_200,
-    );
-    let hop_5_7_bp = luts.rule_i64(
-        "/daily_polity/geopolitics/swarm_proximity_decay_bp/hop_5_7",
-        9_800,
-    );
-    let hop_far_bp = luts.rule_i64(
-        "/daily_polity/geopolitics/swarm_proximity_decay_bp/hop_far",
-        8_400,
-    );
+    let hop_0_bp = baked_cfg_i64(prox_cfg, "hop_0", 16_000);
+    let hop_1_bp = baked_cfg_i64(prox_cfg, "hop_1", 14_200);
+    let hop_2_bp = baked_cfg_i64(prox_cfg, "hop_2", 12_600);
+    let hop_3_4_bp = baked_cfg_i64(prox_cfg, "hop_3_4", 11_200);
+    let hop_5_7_bp = baked_cfg_i64(prox_cfg, "hop_5_7", 9_800);
+    let hop_far_bp = baked_cfg_i64(prox_cfg, "hop_far", 8_400);
+
+    // 6) Engine Swarm threat via `routes.dist` directly (ZERO redundant ship scans, ZERO BFS BTreeMap!).
+    let mut engine_threat_by_pol: Vec<i64> = vec![0; n_pol];
+    if swarm_book.enabled {
+        match swarm_book.stage {
+            crate::v2::void_swarm::VoidSwarmStage::Dormant
+            | crate::v2::void_swarm::VoidSwarmStage::Purged => {}
+            crate::v2::void_swarm::VoidSwarmStage::SubspaceTremors => {
+                let daily = luts.rule_at("/swarm_daily").unwrap();
+                let threat_bp =
+                    i64::from(daily["threat"]["tremors_threat_bp"].as_i64().unwrap() as u32);
+                for &(pi, pid) in &civ_pol_indices {
+                    if pid != VOID_SWARM_POLITY_ID {
+                        engine_threat_by_pol[pi] = threat_bp;
+                    }
+                }
+            }
+            crate::v2::void_swarm::VoidSwarmStage::BroodInvasion => {
+                let daily = luts.rule_at("/swarm_daily").unwrap();
+                let tm = |key: &str| i128::from(daily["threat"][key].as_i64().unwrap());
+                let base = tm("invasion_base_bp");
+                let power = (i128::from(swarm_engine_fleet_power) * tm("power_weight_bp")
+                    / i128::from(civ_engine_fleet_power.max(1)))
+                .clamp(tm("power_floor_bp"), tm("power_cap_bp"));
+                let hives = (swarm_book.hive_system_ids.len() as i128
+                    * tm("per_hive_pressure_bp"))
+                .min(tm("max_hive_pressure_bp"));
+                let pressure_offset_bp = tm("pressure_offset_bp");
+                let hop_far_bonus_bp = tm("hop_far_bonus_bp");
+                let proximity_by_hop: Vec<i128> = daily["proximity"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| v.as_i64().map(i128::from).unwrap_or(hop_far_bonus_bp))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut swarm_sources: BTreeSet<&str> = swarm_book
+                    .hive_system_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                if let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) {
+                    for f in sw.fleets.values() {
+                        if !f.ship_ids.is_empty() {
+                            swarm_sources.insert(f.system_id.as_str());
+                        }
+                    }
+                }
+                if swarm_sources.is_empty() {
+                    for sid in &swarm_book.tremor_system_ids {
+                        swarm_sources.insert(sid.as_str());
+                    }
+                }
+
+                let mut src_idxs: Vec<usize> = Vec::with_capacity(swarm_sources.len());
+                let mut has_unmapped_source = false;
+                for &src in &swarm_sources {
+                    if let Some(u) = routes.idx(src) {
+                        src_idxs.push(u);
+                    } else {
+                        has_unmapped_source = true;
+                    }
+                }
+
+                let mut dist_from_swarm: Vec<u16> = vec![u16::MAX; routes.n];
+                for &src in &src_idxs {
+                    let row = &routes.dist[src * routes.n..(src + 1) * routes.n];
+                    for (dst, &d) in row.iter().enumerate() {
+                        if d < dist_from_swarm[dst] {
+                            dist_from_swarm[dst] = d;
+                        }
+                    }
+                }
+
+                let mut min_owned_hops_by_pol: Vec<u16> = vec![u16::MAX; n_pol];
+                if !src_idxs.is_empty() {
+                    for (i, sys) in world.galaxy.systems.values().enumerate() {
+                        let Some(owner) = sys.owner_polity.as_deref() else {
+                            continue;
+                        };
+                        let u_opt =
+                            if routes.sys_ids.get(i).map(String::as_str) == Some(sys.id.as_str()) {
+                                Some(i)
+                            } else {
+                                routes.idx(&sys.id)
+                            };
+                        if let Some(u) = u_opt {
+                            let d = dist_from_swarm[u];
+                            if d != u16::MAX {
+                                if let Ok(pi) = pol_keys.binary_search(&owner) {
+                                    if d < min_owned_hops_by_pol[pi] {
+                                        min_owned_hops_by_pol[pi] = d;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for &(pi, pid) in &civ_pol_indices {
+                    if pid == VOID_SWARM_POLITY_ID {
+                        continue;
+                    }
+                    let owned_d =
+                        (min_owned_hops_by_pol[pi] != u16::MAX).then_some(min_owned_hops_by_pol[pi]);
+                    let cap_d = world.polities.get(pid).and_then(|pol| {
+                        let cap = pol.capital_system_id.as_str();
+                        if has_unmapped_source && swarm_sources.contains(cap) {
+                            return Some(0u16);
+                        }
+                        routes
+                            .idx(cap)
+                            .map(|u| dist_from_swarm[u])
+                            .filter(|&d| d != u16::MAX)
+                    });
+                    let hops = match (owned_d, cap_d) {
+                        (Some(a), Some(b)) => a.min(b) as usize,
+                        (Some(a), None) | (None, Some(a)) => a as usize,
+                        (None, None) => 99,
+                    };
+                    let proximity = proximity_by_hop
+                        .get(hops)
+                        .copied()
+                        .unwrap_or(hop_far_bonus_bp);
+                    engine_threat_by_pol[pi] = i64::from(
+                        (base + power + proximity + hives - pressure_offset_bp)
+                            .clamp(base, 10_000) as u32,
+                    );
+                }
+            }
+        }
+    }
 
     let swarm_hop_idx = if swarm_active {
         Some(SwarmHopIndex::build(world, routes, &swarm_systems))
@@ -1385,10 +1810,10 @@ pub(crate) fn evaluate_geopolitical_system_with_routes_baked(
         0
     };
 
-    let civ_pids: Vec<&String> = power_by_polity.keys().collect();
-    let eval_swarm_threat = |pid: &&String| -> (String, i64) {
-        let engine_t = i64::from(swarm_threat_precomp.threat_bp_for_polity(world, pid));
-        if let Some(ref hop_idx) = swarm_hop_idx {
+    let mut swarm_threat_bp_by_polity: BTreeMap<String, i64> = BTreeMap::new();
+    for &(pi, pid) in &civ_pol_indices {
+        let engine_t = engine_threat_by_pol[pi];
+        let val = if let Some(ref hop_idx) = swarm_hop_idx {
             let min_d = hop_idx.min_hops_for_polity(world, routes, pid);
             let prox_bp = match min_d {
                 Some(0) => hop_0_bp,
@@ -1400,40 +1825,19 @@ pub(crate) fn evaluate_geopolitical_system_with_routes_baked(
             };
             let t_bp = ((base_ratio as i128 * prox_bp as i128) / 10_000)
                 .clamp(swarm_unity_thr as i128, 10_000) as i64;
-            ((*pid).clone(), t_bp.max(engine_t))
+            t_bp.max(engine_t)
         } else {
-            ((*pid).clone(), engine_t)
-        }
-    };
-
-    let swarm_threat_bp_by_polity: BTreeMap<String, i64> =
-        if civ_pids.len() >= PAR_BAKED_GEO_THRESHOLD {
-            civ_pids
-                .par_iter()
-                .map(|pid| daily_tok.run(|| eval_swarm_threat(pid)))
-                .collect()
-        } else {
-            civ_pids.iter().map(eval_swarm_threat).collect()
+            engine_t
         };
+        swarm_threat_bp_by_polity.insert(pid.to_string(), val);
+    }
 
     let civ_count = power_by_polity.len();
-    let min_pols = luts.rule_i64(
-        "/daily_polity/geopolitics/thresholds/hegemon_min_polities",
-        3,
-    ) as usize;
-    let heg_base_thr = luts.rule_i64(
-        "/daily_polity/geopolitics/thresholds/hegemon_power_share_threshold_bp",
-        2_350,
-    );
-    let heg_sym_margin = luts.rule_i64(
-        "/daily_polity/geopolitics/thresholds/hegemon_symmetric_margin_bp",
-        700,
-    );
+    let min_pols = baked_cfg_i64(thr_cfg, "hegemon_min_polities", 3) as usize;
+    let heg_base_thr = baked_cfg_i64(thr_cfg, "hegemon_power_share_threshold_bp", 2_350);
+    let heg_sym_margin = baked_cfg_i64(thr_cfg, "hegemon_symmetric_margin_bp", 700);
     let hegemon_threshold_bp = if civ_count < min_pols {
-        luts.rule_i64(
-            "/daily_polity/geopolitics/thresholds/hegemon_disabled_threshold_bp",
-            10_001,
-        )
+        baked_cfg_i64(thr_cfg, "hegemon_disabled_threshold_bp", 10_001)
     } else {
         heg_base_thr.max((10_000 / (civ_count as i64)) + heg_sym_margin)
     };
@@ -1441,19 +1845,22 @@ pub(crate) fn evaluate_geopolitical_system_with_routes_baked(
         (civ_count >= min_pols && share >= hegemon_threshold_bp).then_some(hid)
     });
 
-    GeopoliticalSystemEvaluation {
-        power_by_polity,
-        total_civilized_power,
-        max_power_share_bp,
-        hegemon_threshold_bp,
-        hegemon_polity_id,
-        b2_balancing_coalition: BTreeSet::new(),
-        b2_coalition_ready_to_contain: false,
-        swarm_active,
-        swarm_total_power,
-        swarm_systems,
-        swarm_threat_bp_by_polity,
-    }
+    (
+        GeopoliticalSystemEvaluation {
+            power_by_polity,
+            total_civilized_power,
+            max_power_share_bp,
+            hegemon_threshold_bp,
+            hegemon_polity_id,
+            b2_balancing_coalition: BTreeSet::new(),
+            b2_coalition_ready_to_contain: false,
+            swarm_active,
+            swarm_total_power,
+            swarm_systems,
+            swarm_threat_bp_by_polity,
+        },
+        tactical_idx,
+    )
 }
 
 pub(crate) fn classify_polity_equilibrium_with_world(
@@ -1711,14 +2118,7 @@ pub fn compute_war_bargaining_surplus_bp(
             })
     });
 
-    let rep = policy::report(world, attacker_id);
-    let max_fat = rep
-        .state
-        .planets
-        .values()
-        .map(|p| p.fatigue_bp)
-        .max()
-        .unwrap_or(0);
+    let max_fat = policy::max_planet_fatigue_bp(world, attacker_id);
     let treasury = world.ledger.balance(&AccountId::Polity(attacker_id.to_string()));
 
     let flank_max_hops = world.data().i64_at(
@@ -2090,14 +2490,7 @@ pub fn plan_geopolitical_diplomacy_and_charter(
     let own_power = observable_polity_warship_power(world, &polity.id);
     let war_support_bp = policy::support_bp(world, &polity.id);
     let homeland_threatened = policy::homeland_threatened(world, &polity.id);
-    let pol_report = policy::report(world, &polity.id);
-    let max_fatigue = pol_report
-        .state
-        .planets
-        .values()
-        .map(|p| p.fatigue_bp)
-        .max()
-        .unwrap_or(0);
+    let max_fatigue = policy::max_planet_fatigue_bp(world, &polity.id);
 
     let pending_corp_charter = if polity.id == world.player_polity_id {
         world.charter.pending_proposal.as_ref().and_then(|prop| {
@@ -2383,6 +2776,55 @@ pub fn plan_geopolitical_diplomacy_and_charter(
     cmds
 }
 
+#[inline]
+fn compute_observable_fleet_warship_power_baked_with_factors(
+    world: &WorldV2,
+    fleet: &FleetV2,
+    non_civ: bool,
+    factors: WarshipPowerFactors,
+) -> i64 {
+    let mut power: i64 = 0;
+    for sid in &fleet.ship_ids {
+        let Some(ship) = world.assets.ships.get(sid) else {
+            continue;
+        };
+        if ship.hp_milli <= 0 || !is_warship(ship.specs.hull_class) {
+            continue;
+        }
+        power = power.saturating_add(factors.ship_contrib(ship, non_civ));
+    }
+    power
+}
+
+fn collect_crisis_warship_power_by_system_with_factors(
+    world: &WorldV2,
+    factors: WarshipPowerFactors,
+) -> BTreeMap<String, i64> {
+    let mut by_sys: BTreeMap<String, i64> = BTreeMap::new();
+    for (pid, pol) in &world.polities {
+        if pol.defeated || !is_crisis_polity(world, pid) {
+            continue;
+        }
+        for flt in pol.fleets.values() {
+            if flt.ship_ids.is_empty() {
+                continue;
+            }
+            let pwr = compute_observable_fleet_warship_power_baked_with_factors(
+                world, flt, true, factors,
+            );
+            if pwr > 0 {
+                let target_key = flt.route.last().unwrap_or(&flt.system_id).clone();
+                let entry = by_sys.entry(flt.system_id.clone()).or_insert(0);
+                *entry = entry.saturating_add(pwr);
+                if target_key != flt.system_id {
+                    by_sys.entry(target_key).or_insert(0);
+                }
+            }
+        }
+    }
+    by_sys
+}
+
 fn plan_crisis_expeditionary_fleet_routing_inner(
     world: &WorldV2,
     polity: &PolityState,
@@ -2406,6 +2848,9 @@ fn plan_crisis_expeditionary_fleet_routing_inner(
         return cmds;
     }
 
+    let wp_factors = WarshipPowerFactors::from_world(world);
+    let swarm_power_by_sys =
+        collect_crisis_warship_power_by_system_with_factors(world, wp_factors);
     let mut swarm_targets: Vec<(u8, String)> = Vec::new();
     if use_lua {
         let mut sys_facts: Vec<Value> = Vec::new();
@@ -2432,6 +2877,7 @@ fn plan_crisis_expeditionary_fleet_routing_inner(
                             .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
                     }));
             let is_active_hive = world.governance.void_swarm.hive_system_ids.contains(sid);
+            let sp = swarm_power_by_sys.get(sid).copied().unwrap_or(0);
             sys_facts.push(json!({
                 "system_id": sid,
                 "is_own": is_own,
@@ -2439,6 +2885,7 @@ fn plan_crisis_expeditionary_fleet_routing_inner(
                 "is_populated_human": is_populated_human,
                 "is_active_hive": is_active_hive,
                 "is_chokepoint": sys.is_chokepoint,
+                "swarm_power": sp,
             }));
         }
         let ctx = json!({ "swarm_systems": sys_facts });
@@ -2460,6 +2907,11 @@ fn plan_crisis_expeditionary_fleet_routing_inner(
             }
         }
     } else {
+        // Zero-Lua daily mirror of `geopolitical_game_ai.lua::score_crisis_expeditionary_targets`
+        let mut primary_focus_id: Option<&str> = None;
+        let mut best_focus_pwr: i64 = 0;
+        let mut best_focus_human = false;
+        let mut metas: Vec<(&str, bool, bool, i64)> = Vec::with_capacity(eval.swarm_systems.len());
         for sid in &eval.swarm_systems {
             let Some(sys) = world.galaxy.systems.get(sid) else {
                 continue;
@@ -2482,15 +2934,44 @@ fn plan_crisis_expeditionary_fleet_routing_inner(
                             .get(pid)
                             .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
                     }));
-            let is_active_hive = world.governance.void_swarm.hive_system_ids.contains(sid);
-            let tier = if is_own || is_populated_human {
-                0
-            } else if is_active_hive || is_allied_human || sys.is_chokepoint {
-                1
-            } else {
+            let sp = swarm_power_by_sys.get(sid).copied().unwrap_or(0);
+            let hum = is_own || is_populated_human;
+            if sp > 0 {
+                let better = match primary_focus_id {
+                    None => true,
+                    Some(prev_id) => {
+                        if sp != best_focus_pwr {
+                            sp < best_focus_pwr
+                        } else if hum != best_focus_human {
+                            hum && !best_focus_human
+                        } else {
+                            sid.as_str() < prev_id
+                        }
+                    }
+                };
+                if better {
+                    primary_focus_id = Some(sid.as_str());
+                    best_focus_pwr = sp;
+                    best_focus_human = hum;
+                }
+            }
+            metas.push((sid.as_str(), is_own, is_populated_human, sp));
+        }
+        for (sid, is_own, is_populated_human, sp) in metas {
+            let tier = if sp <= 0 {
+                if is_own || is_populated_human {
+                    0
+                } else {
+                    1
+                }
+            } else if primary_focus_id == Some(sid) {
                 2
+            } else if is_own || is_populated_human {
+                3
+            } else {
+                4
             };
-            swarm_targets.push((tier, sid.clone()));
+            swarm_targets.push((tier, sid.to_string()));
         }
     }
 
@@ -2500,13 +2981,54 @@ fn plan_crisis_expeditionary_fleet_routing_inner(
         return cmds;
     }
 
-    let luts = world.luts();
-    let cap_guard_hops = luts
-        .rule_i64("/tactical_fleet/expedition_swarm_cap_guard_hops", 2)
-        .max(0) as usize;
-    let min_hp_pct = luts.rule_i64("/tactical_fleet/expedition_min_hp_pct", 45);
-    let min_fuel_gate = luts.rule_i64("/tactical_fleet/expedition_min_fuel_bp", 4_500) as u32;
-    let full_port_fuel = luts.rule_i64("/tactical_fleet/expedition_port_full_fuel_bp", 9_000) as u32;
+    let tf_cfg = world.luts().rule_at("/tactical_fleet");
+    let cap_guard_hops = baked_cfg_i64(tf_cfg, "expedition_swarm_cap_guard_hops", 2).max(0) as usize;
+    let min_hp_pct = baked_cfg_i64(tf_cfg, "expedition_min_hp_pct", 45);
+    let min_fuel_gate = baked_cfg_i64(tf_cfg, "expedition_min_fuel_bp", 4_500) as u32;
+    let full_port_fuel = baked_cfg_i64(tf_cfg, "expedition_port_full_fuel_bp", 9_000) as u32;
+    let empty_hive_local_max_hops =
+        baked_cfg_i64(tf_cfg, "expedition_empty_hive_local_max_hops", 3).max(1) as usize;
+    let focus_engage_ratio_bp = baked_cfg_i64(tf_cfg, "expedition_focus_engage_ratio_bp", 7_500)
+        .clamp(1_000, 30_000) as i128;
+    let galaxy_muster_share_bp = baked_cfg_i64(tf_cfg, "expedition_galaxy_muster_share_bp", 6_000)
+        .clamp(1_000, 10_000) as i128;
+    let desperate_min_ratio_bp = baked_cfg_i64(tf_cfg, "expedition_desperate_min_ratio_bp", 3_000)
+        .clamp(500, 10_000) as i128;
+    let rally_max_hops = baked_cfg_i64(tf_cfg, "expedition_rally_max_hops", 2).max(1) as usize;
+
+    // Observable coalition fleet readiness map across surviving civilized polities (anti-piecemeal rally!)
+    let mut ready_civ_power_by_sys: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut enroute_civ_power_by_dest: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut total_ready_civ_power: i64 = 0;
+    for (cpid, cpol) in &world.polities {
+        if cpol.defeated
+            || is_crisis_polity(world, cpid)
+            || crate::v2::wild_factions::is_wild_faction_polity(cpid)
+        {
+            continue;
+        }
+        for cflt in cpol.fleets.values() {
+            if cflt.ship_ids.is_empty() {
+                continue;
+            }
+            let fpwr = compute_observable_fleet_warship_power_baked_with_factors(
+                world, cflt, false, wp_factors,
+            );
+            if fpwr <= 0 {
+                continue;
+            }
+            total_ready_civ_power = total_ready_civ_power.saturating_add(fpwr);
+            if let Some(dest) = cflt.route.last() {
+                let e = enroute_civ_power_by_dest.entry(dest.as_str()).or_insert(0);
+                *e = e.saturating_add(fpwr);
+            } else {
+                let e = ready_civ_power_by_sys
+                    .entry(cflt.system_id.as_str())
+                    .or_insert(0);
+                *e = e.saturating_add(fpwr);
+            }
+        }
+    }
 
     let seat = Seat::Lord {
         polity_id: polity.id.clone(),
@@ -2578,8 +3100,12 @@ fn plan_crisis_expeditionary_fleet_routing_inner(
         if ready_ship_count == 0 || low_hp || min_fuel_bp < min_fuel_gate || min_rem_dv == i64::MAX {
             continue;
         }
+        let own_flt_power = compute_observable_fleet_warship_power_baked_with_factors(
+            world, fleet, false, wp_factors,
+        );
 
-        let mut best_dest: Option<(u8, usize, String)> = None;
+        // Pick best target system (and whether we can reach it directly vs via intermediate fuel hop)
+        let mut best_choice: Option<((u8, usize, String), String, bool)> = None;
         for (tier, target_sys) in &swarm_targets {
             if target_sys == &fleet.system_id {
                 continue;
@@ -2588,28 +3114,102 @@ fn plan_crisis_expeditionary_fleet_routing_inner(
                 continue;
             };
             let hops = path.len().saturating_sub(1);
+            let target_sp = swarm_power_by_sys.get(target_sys).copied().unwrap_or(0);
+            let is_own_sys = world
+                .galaxy
+                .systems
+                .get(target_sys)
+                .and_then(|s| s.owner_polity.as_deref())
+                == Some(polity.id.as_str());
+            // Distant empires (>3 hops) defer undefended empty hives to nearby liberators while
+            // marching on the coalition's primary focus-fire Swarm fleet first!
+            let eff_tier = if target_sp <= 0 && !is_own_sys && hops > empty_hive_local_max_hops {
+                tier.saturating_add(2)
+            } else {
+                *tier
+            };
+
             let needed_dv = ((hops as i64) + 1) * hop_dv;
             let one_way_dv = (hops as i64) * hop_dv;
-            if min_rem_dv >= needed_dv
+            let can_reach_target = min_rem_dv >= needed_dv
                 || (is_friendly_or_allied_port(&fleet.system_id)
                     && min_fuel_bp >= full_port_fuel
-                    && min_rem_dv >= one_way_dv)
-            {
-                let cand = (*tier, hops, target_sys.clone());
-                if best_dest.as_ref().is_none_or(|b| cand < *b) {
-                    best_dest = Some(cand);
+                    && min_rem_dv >= one_way_dv);
+
+            if can_reach_target {
+                let key = (eff_tier, hops, target_sys.clone());
+                if best_choice.as_ref().is_none_or(|b| key < b.0) {
+                    best_choice = Some((key, target_sys.clone(), true));
                 }
             } else if let Some(fi) = (1..path.len()).rev().find(|&i| {
                 is_friendly_or_allied_port(path[i]) && ((i as i64) * hop_dv) <= min_rem_dv
             }) {
-                let cand = (*tier + 1, hops, path[fi].to_string());
-                if best_dest.as_ref().is_none_or(|b| cand < *b) {
-                    best_dest = Some(cand);
+                let key = (eff_tier.saturating_add(1), hops, path[fi].to_string());
+                if best_choice.as_ref().is_none_or(|b| key < b.0) {
+                    best_choice = Some((key, path[fi].to_string(), false));
                 }
             }
         }
 
-        if let Some((_, _, dest)) = best_dest {
+        if let Some(((_, _, chosen_target_or_hop), mut dest, direct_to_swarm)) = best_choice {
+            if direct_to_swarm {
+                let target_sys = &chosen_target_or_hop;
+                let target_sp = swarm_power_by_sys.get(target_sys).copied().unwrap_or(0);
+                if target_sp > 0 && target_sys != &polity.capital_system_id {
+                    // Sum coalition power already en route to `target_sys` or ready within `<= rally_max_hops`
+                    let mut committed_pwr: i128 = enroute_civ_power_by_dest
+                        .get(target_sys.as_str())
+                        .copied()
+                        .unwrap_or(0) as i128;
+                    for (&rsys, &rpwr) in &ready_civ_power_by_sys {
+                        if routes
+                            .hops(rsys, target_sys)
+                            .is_some_and(|h| h <= rally_max_hops)
+                        {
+                            committed_pwr += rpwr as i128;
+                        }
+                    }
+                    let solo_ok =
+                        (own_flt_power as i128) * 10_000 >= (target_sp as i128) * focus_engage_ratio_bp;
+                    let coalition_ok =
+                        committed_pwr * 10_000 >= (target_sp as i128) * focus_engage_ratio_bp;
+                    let full_muster_ok = total_ready_civ_power > 0
+                        && committed_pwr * 10_000
+                            >= (total_ready_civ_power as i128) * galaxy_muster_share_bp
+                        && committed_pwr * 10_000
+                            >= (target_sp as i128) * desperate_min_ratio_bp;
+
+                    if !(solo_ok || coalition_ok || full_muster_ok) {
+                        // Rally inside the front-line staging ring (`1..=rally_max_hops` outside `target_sys`)
+                        // instead of suicide-trickling 1 fleet at a time; distant fleets march forward to the ring!
+                        if let Some(path) = routes.path(&fleet.system_id, target_sys) {
+                            let total_hops = path.len().saturating_sub(1);
+                            let ring_port = (0..total_hops).rev().find(|&i| {
+                                (total_hops - i) <= rally_max_hops
+                                    && !eval.swarm_systems.contains(path[i])
+                                    && is_friendly_or_allied_port(path[i])
+                                    && (i == 0 || ((i as i64) * hop_dv) <= min_rem_dv)
+                            });
+                            if let Some(si) = ring_port {
+                                dest = path[si].to_string();
+                            } else if let Some(fwd_port) = (1..total_hops).rev().find(|&i| {
+                                !eval.swarm_systems.contains(path[i])
+                                    && is_friendly_or_allied_port(path[i])
+                                    && ((i as i64) * hop_dv) <= min_rem_dv
+                            }) {
+                                dest = path[fwd_port].to_string();
+                            } else if let Some(fwd_step) = (1..total_hops).rev().find(|&i| {
+                                !eval.swarm_systems.contains(path[i])
+                                    && ((i as i64) * hop_dv) <= min_rem_dv
+                            }) {
+                                dest = path[fwd_step].to_string();
+                            } else {
+                                dest = fleet.system_id.clone();
+                            }
+                        }
+                    }
+                }
+            }
             if dest != fleet.system_id {
                 cmds.push((
                     seat.clone(),
@@ -2710,7 +3310,7 @@ fn extract_bottleneck_candidates_ctx(world: &WorldV2, polity: &PolityState) -> O
         5_500,
     );
 
-    let pol_report = policy::report(world, &polity.id);
+    let pol_state = policy::state_ref(world, &polity.id);
     let mut risk_planets: BTreeSet<String> = BTreeSet::new();
     let mut risk_houses: BTreeSet<String> = BTreeSet::new();
 
@@ -2739,10 +3339,8 @@ fn extract_bottleneck_candidates_ctx(world: &WorldV2, polity: &PolityState) -> O
         {
             continue;
         }
-        let fat = pol_report
-            .state
-            .planets
-            .get(pl_id)
+        let fat = pol_state
+            .and_then(|s| s.planets.get(pl_id))
             .map(|p| p.fatigue_bp)
             .unwrap_or(0);
         match &rec.governance {
@@ -3375,19 +3973,19 @@ pub fn plan_stackelberg_internal_governance(
 
 // ============================= 2B. 1A Parliamentary Prime Minister AI =============================
 
-fn compute_minimum_whip_grant_for_bill_baked(
+fn compute_minimum_whip_grant_for_bill_baked_with_cfg(
     world: &WorldV2,
     polity_id: &str,
     bill: &ParliamentBill,
+    dp_cfg: Option<&Value>,
 ) -> Option<(String, Milli)> {
     if bill.status != ParliamentBillStatus::OpenForVote || bill.yea_seats >= bill.majority_seats {
         return None;
     }
     let st = world.governance.regime_book.polities.get(polity_id)?;
-    let luts = world.luts();
-    let und_per = luts.rule_i64("/daily_polity/whip_undecided_per_seat_milli", 25_000);
-    let und_min = luts.rule_i64("/daily_polity/whip_undecided_planet_min_milli", 40_000);
-    let nay_per = luts.rule_i64("/daily_polity/whip_nay_per_seat_milli", 55_000);
+    let und_per = baked_cfg_i64(dp_cfg, "whip_undecided_per_seat_milli", 25_000);
+    let und_min = baked_cfg_i64(dp_cfg, "whip_undecided_planet_min_milli", 40_000);
+    let nay_per = baked_cfg_i64(dp_cfg, "whip_nay_per_seat_milli", 55_000);
 
     let seats_needed = bill.majority_seats.saturating_sub(bill.yea_seats);
     let mut flip_steps: Vec<(u16, i64)> = Vec::new();
@@ -3482,7 +4080,12 @@ pub fn compute_minimum_whip_grant_for_bill(
         let grant = Milli(val.get("grant_amount_milli")?.as_i64()?);
         return Some((tactic, grant));
     }
-    compute_minimum_whip_grant_for_bill_baked(world, polity_id, bill)
+    compute_minimum_whip_grant_for_bill_baked_with_cfg(
+        world,
+        polity_id,
+        bill,
+        world.luts().rule_at("/daily_polity"),
+    )
 }
 
 fn plan_parliament_prime_minister_whip_inner(
@@ -3502,10 +4105,10 @@ fn plan_parliament_prime_minister_whip_inner(
     let Some(st) = world.governance.regime_book.polities.get(&polity.id) else {
         return cmds;
     };
-    let luts = world.luts();
-    let partial_min = Milli(luts.rule_i64("/daily_polity/whip_partial_min_spend_milli", 50_000));
-    let partial_share = luts.rule_i64("/daily_polity/whip_partial_share_bp", 8_000);
-    let partial_floor = Milli(luts.rule_i64("/daily_polity/whip_partial_floor_milli", 40_000));
+    let dp_cfg = world.luts().rule_at("/daily_polity");
+    let partial_min = Milli(baked_cfg_i64(dp_cfg, "whip_partial_min_spend_milli", 50_000));
+    let partial_share = baked_cfg_i64(dp_cfg, "whip_partial_share_bp", 8_000);
+    let partial_floor = Milli(baked_cfg_i64(dp_cfg, "whip_partial_floor_milli", 40_000));
 
     let seat = Seat::Lord {
         polity_id: polity.id.clone(),
@@ -3519,7 +4122,7 @@ fn plan_parliament_prime_minister_whip_inner(
         let res = if use_lua {
             compute_minimum_whip_grant_for_bill(world, &polity.id, bill)
         } else {
-            compute_minimum_whip_grant_for_bill_baked(world, &polity.id, bill)
+            compute_minimum_whip_grant_for_bill_baked_with_cfg(world, &polity.id, bill, dp_cfg)
         };
         let Some((tactic, exact_grant)) = res else {
             continue;
@@ -3585,7 +4188,8 @@ fn build_stationary_bandit_ctx(
     tariff_protect_ratio_bp: u32,
 ) -> Value {
     let data = world.data();
-    let pol_report = policy::report(world, &polity.id);
+    let pol_state = policy::state_ref(world, &polity.id);
+    let homeland_threatened = policy::homeland_threatened(world, &polity.id);
     let t_swarm = eval
         .swarm_threat_bp_by_polity
         .get(&polity.id)
@@ -3599,7 +4203,7 @@ fn build_stationary_bandit_ctx(
         "/ai/sovereign_geopolitics/thresholds/swarm_unity_front_threshold_bp",
         2_200,
     );
-    let existential_emergency = pol_report.homeland_threatened || t_swarm >= swarm_unity_thr;
+    let existential_emergency = homeland_threatened || t_swarm >= swarm_unity_thr;
 
     let mut max_fatigue: i64 = 0;
     let mut max_pp_loss_bp: i64 = 0;
@@ -3625,7 +4229,7 @@ fn build_stationary_bandit_ctx(
         }
         total_pop += pl.population.max(0);
         total_consumption_spend += pl.dev.economy.city_consumption_spend.raw().max(0);
-        if let Some(pr) = pol_report.state.planets.get(&pl.id) {
+        if let Some(pr) = pol_state.and_then(|s| s.planets.get(&pl.id)) {
             max_fatigue = max_fatigue.max(pr.fatigue_bp);
             max_pp_loss_bp = max_pp_loss_bp.max(pr.purchasing_power_loss_bp);
             total_sec_need += pr.need;
@@ -3673,15 +4277,14 @@ fn build_stationary_bandit_ctx(
     } else {
         "peace"
     };
-    let desired_credit = pol_report.homeland_threatened || existential_emergency;
+    let desired_credit = homeland_threatened || existential_emergency;
     let base_preset = policy::presets_with_data(data)
         .into_iter()
         .find(|p| p.mode == desired_mode)
         .unwrap_or_default();
 
     let raw_bundles: Vec<(PollTaxTier, u16, u16, u16)> = data
-        .merged_json_root
-        .pointer("/ai/sovereign_geopolitics/stationary_bandit_fiscal/candidate_bundles")
+        .section("/ai/sovereign_geopolitics/stationary_bandit_fiscal/candidate_bundles")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -3815,11 +4418,7 @@ fn build_stationary_bandit_ctx(
         .unwrap_or(0);
 
     let regime = polity_regime(world, &polity.id);
-    let cur_plan = pol_report
-        .state
-        .pending
-        .as_ref()
-        .unwrap_or(&pol_report.state.active);
+    let cur_plan = policy::active_or_pending_plan(world, &polity.id);
     let cur_lux_bp = polity
         .fiscal
         .sector_tax_bp
@@ -3830,7 +4429,7 @@ fn build_stationary_bandit_ctx(
     json!({
         "swarm_threat_bp": t_swarm,
         "at_war": at_war,
-        "homeland_threatened": pol_report.homeland_threatened,
+        "homeland_threatened": homeland_threatened,
         "is_republic": regime == RegimeKind::ParliamentaryRepublic,
         "is_feudal": regime == RegimeKind::FeudalEmpire,
         "max_fatigue_bp": max_fatigue,
@@ -3869,7 +4468,7 @@ fn build_stationary_bandit_ctx(
         "has_poll_tax_mandate": has_unconsumed_parliament_mandate(world, &polity.id, "tax_reform", None, None),
         "max_tax_mandate_bp": max_tax_mandate_bp,
         "has_open_tax_bill": has_open_parliament_bill(world, &polity.id, "tax_reform", None),
-        "policy_applied_month": pol_report.state.applied_month,
+        "policy_applied_month": pol_state.map(|s| s.applied_month).unwrap_or(0),
         "cur_plan_mode": cur_plan.mode,
         "cur_plan_rates": cur_plan.rates,
         "cur_plan_security_milli": cur_plan.security.raw(),
@@ -4260,6 +4859,16 @@ pub fn plan_admiralty_counter_threat_pitches_daily(
     polity: &PolityState,
     eval: &GeopoliticalSystemEvaluation,
 ) -> Vec<(Seat, SeatCommand)> {
+    plan_admiralty_counter_threat_pitches_daily_with_context(world, polity, eval, None, None)
+}
+
+pub(crate) fn plan_admiralty_counter_threat_pitches_daily_with_context(
+    world: &WorldV2,
+    polity: &PolityState,
+    eval: &GeopoliticalSystemEvaluation,
+    precomputed_sla: Option<Milli>,
+    pre_filtered_pitches: Option<&[&ship_pitch::BlueprintPitchProposal]>,
+) -> Vec<(Seat, SeatCommand)> {
     let mut base_cmds = ship_pitch::plan_admiralty_daily_commands(world, polity);
     if polity.defeated
         || is_crisis_polity(world, &polity.id)
@@ -4268,97 +4877,126 @@ pub fn plan_admiralty_counter_threat_pitches_daily(
         return Vec::new();
     }
 
-    let luts = world.luts();
-    let res_extra = Milli(luts.rule_i64("/daily_polity/admiralty_reserve_extra_milli", 800_000));
-    let series_mult_bp = luts.rule_i64("/daily_polity/counter_pitch_series_mult_bp", 11_500);
-    let spend_cap_bp = luts.rule_i64("/daily_polity/counter_pitch_spend_cap_bp", 6_500);
-    let direct_floor_bp = luts.rule_i64("/daily_polity/counter_pitch_direct_cost_floor_bp", 11_200);
-    let overrun_bp = luts.rule_i64("/daily_polity/counter_pitch_overrun_share_bp", 5_000) as u16;
-    let adv_bp = luts.rule_i64("/daily_polity/counter_pitch_advance_bp", 3_500);
-    let swarm_min_pd = luts.rule_i64("/daily_polity/sea_trial_swarm_min_pd_milli", 18_000);
-    let trunc_mult = luts.rule_i64("/daily_polity/sea_trial_truncate_treasury_mult", 2);
+    let has_reject = base_cmds.iter().any(|(_, c)| {
+        matches!(
+            c,
+            SeatCommand::ReviewBlueprintPitch { decision, .. } if decision == "reject"
+        )
+    });
+    let has_candidate_pitches = match pre_filtered_pitches {
+        Some(slice) => !slice.is_empty(),
+        None => !world.contracts.pitch_book.proposals.is_empty(),
+    };
+    if !has_reject && !has_candidate_pitches {
+        return base_cmds;
+    }
+
+    let dp_cfg = world.luts().rule_at("/daily_polity");
+    let res_extra = Milli(baked_cfg_i64(dp_cfg, "admiralty_reserve_extra_milli", 800_000));
+    let series_mult_bp = baked_cfg_i64(dp_cfg, "counter_pitch_series_mult_bp", 11_500);
+    let spend_cap_bp = baked_cfg_i64(dp_cfg, "counter_pitch_spend_cap_bp", 6_500);
+    let direct_floor_bp = baked_cfg_i64(dp_cfg, "counter_pitch_direct_cost_floor_bp", 11_200);
+    let overrun_bp = baked_cfg_i64(dp_cfg, "counter_pitch_overrun_share_bp", 5_000) as u16;
+    let adv_bp = baked_cfg_i64(dp_cfg, "counter_pitch_advance_bp", 3_500);
+    let swarm_min_pd = baked_cfg_i64(dp_cfg, "sea_trial_swarm_min_pd_milli", 18_000);
+    let trunc_mult = baked_cfg_i64(dp_cfg, "sea_trial_truncate_treasury_mult", 2);
 
     let seat = Seat::Lord {
         polity_id: polity.id.clone(),
     };
     let treasury = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
-    let reserve = crate::v2::public_finance::reserve(world, polity) + res_extra;
-    let spendable = (treasury - reserve).max(Milli::ZERO);
-
-    let handled_ids: BTreeSet<String> = base_cmds
-        .iter()
-        .filter_map(|(_, c)| match c {
-            SeatCommand::ReviewBlueprintPitch { pitch_id, .. }
-            | SeatCommand::SettleSeaTrialCalibration { pitch_id, .. }
-            | SeatCommand::RevisePitchDesign { pitch_id, .. } => Some(pitch_id.clone()),
-            _ => None,
+    let mut spendable_cache: Option<Milli> = None;
+    let mut get_spendable = || -> Milli {
+        *spendable_cache.get_or_insert_with(|| {
+            let base_reserve = match precomputed_sla {
+                Some(sla) => crate::v2::public_finance::reserve_with_sla(world, polity, sla),
+                None => crate::v2::public_finance::reserve(world, polity),
+            };
+            (treasury - (base_reserve + res_extra)).max(Milli::ZERO)
         })
-        .collect();
+    };
 
-    for (_, cmd) in &mut base_cmds {
-        if let SeatCommand::ReviewBlueprintPitch {
-            pitch_id,
-            decision,
-            counter_price,
-            overrun_share_bp,
-            reason,
-        } = cmd
-        {
-            if decision == "reject" {
-                if let Some(prop) = world.contracts.pitch_book.proposals.get(pitch_id) {
-                    if prop.predicted_specs.valid
-                        && specs_counter_active_threats(
-                            world,
-                            polity,
-                            eval,
-                            &prop.predicted_specs,
-                            prop.frozen_blueprint.block_layout.as_ref(),
-                        )
-                    {
-                        let max_val = prop
-                            .schedule
-                            .monopoly_series_unit_price
-                            .mul_bp(series_mult_bp)
-                            .min(spendable.mul_bp_floor(spend_cap_bp));
-                        let scale = prop.hull_class.yard_scale();
-                        let berth_and_supply_ready = world.corps.get(&prop.corp_id).is_some_and(|c| {
-                            let berths = c.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
-                            let busy = c
-                                .shipyard_jobs
-                                .iter()
-                                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
-                                .count() as u32;
-                            if busy >= berths {
-                                return false;
+    let handled_ids: BTreeSet<String> = if has_candidate_pitches {
+        base_cmds
+            .iter()
+            .filter_map(|(_, c)| match c {
+                SeatCommand::ReviewBlueprintPitch { pitch_id, .. }
+                | SeatCommand::SettleSeaTrialCalibration { pitch_id, .. }
+                | SeatCommand::RevisePitchDesign { pitch_id, .. } => Some(pitch_id.clone()),
+                _ => None,
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    if has_reject {
+        let spendable = get_spendable();
+        for (_, cmd) in &mut base_cmds {
+            if let SeatCommand::ReviewBlueprintPitch {
+                pitch_id,
+                decision,
+                counter_price,
+                overrun_share_bp,
+                reason,
+            } = cmd
+            {
+                if decision == "reject" {
+                    if let Some(prop) = world.contracts.pitch_book.proposals.get(pitch_id) {
+                        if prop.predicted_specs.valid
+                            && specs_counter_active_threats(
+                                world,
+                                polity,
+                                eval,
+                                &prop.predicted_specs,
+                                prop.frozen_blueprint.block_layout.as_ref(),
+                            )
+                        {
+                            let max_val = prop
+                                .schedule
+                                .monopoly_series_unit_price
+                                .mul_bp(series_mult_bp)
+                                .min(spendable.mul_bp_floor(spend_cap_bp));
+                            let scale = prop.hull_class.yard_scale();
+                            let berth_and_supply_ready = world.corps.get(&prop.corp_id).is_some_and(|c| {
+                                let berths = c.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
+                                let busy = c
+                                    .shipyard_jobs
+                                    .iter()
+                                    .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
+                                    .count() as u32;
+                                if busy >= berths {
+                                    return false;
+                                }
+                                let any_firms = world.galaxy.planets.values().any(|p| !p.dev.firms.is_empty());
+                                if any_firms && c.blueprints.contains_key(&prop.blueprint_id) {
+                                    let q = crate::v2::corp_industry::quote_with_advance(
+                                        world,
+                                        &prop.corp_id,
+                                        &prop.blueprint_id,
+                                        None,
+                                        Some("pitch_prototype"),
+                                        crate::v2::types::JitProcurementChannel::AutoCheapest,
+                                        prop.current_ask_price.mul_bp_floor(adv_bp),
+                                    );
+                                    q.valid || q.can_stage
+                                } else {
+                                    true
+                                }
+                            });
+                            if max_val >= prop.current_ask_price && prop.current_ask_price.raw() > 0 {
+                                if berth_and_supply_ready {
+                                    *decision = "approve_prototype".to_string();
+                                    *counter_price = Some(prop.current_ask_price);
+                                    *overrun_share_bp = Some(prop.cost_overrun_share_bp);
+                                    *reason = Some("战时反制威胁急需，海军部特批原型立项".to_string());
+                                }
+                            } else if max_val >= prop.schedule.estimated_direct_cost.mul_bp(direct_floor_bp) {
+                                *decision = "counter_offer".to_string();
+                                *counter_price = Some(max_val);
+                                *overrun_share_bp = Some(overrun_bp);
+                                *reason = Some("海军部按反制威胁战备估值发出紧急还价".to_string());
                             }
-                            let any_firms = world.galaxy.planets.values().any(|p| !p.dev.firms.is_empty());
-                            if any_firms && c.blueprints.contains_key(&prop.blueprint_id) {
-                                let q = crate::v2::corp_industry::quote_with_advance(
-                                    world,
-                                    &prop.corp_id,
-                                    &prop.blueprint_id,
-                                    None,
-                                    Some("pitch_prototype"),
-                                    crate::v2::types::JitProcurementChannel::AutoCheapest,
-                                    prop.current_ask_price.mul_bp_floor(adv_bp),
-                                );
-                                q.valid || q.can_stage
-                            } else {
-                                true
-                            }
-                        });
-                        if max_val >= prop.current_ask_price && prop.current_ask_price.raw() > 0 {
-                            if berth_and_supply_ready {
-                                *decision = "approve_prototype".to_string();
-                                *counter_price = Some(prop.current_ask_price);
-                                *overrun_share_bp = Some(prop.cost_overrun_share_bp);
-                                *reason = Some("战时反制威胁急需，海军部特批原型立项".to_string());
-                            }
-                        } else if max_val >= prop.schedule.estimated_direct_cost.mul_bp(direct_floor_bp) {
-                            *decision = "counter_offer".to_string();
-                            *counter_price = Some(max_val);
-                            *overrun_share_bp = Some(overrun_bp);
-                            *reason = Some("海军部按反制威胁战备估值发出紧急还价".to_string());
                         }
                     }
                 }
@@ -4366,73 +5004,85 @@ pub fn plan_admiralty_counter_threat_pitches_daily(
         }
     }
 
-    for prop in world.contracts.pitch_book.proposals.values() {
-        if prop.target_polity_id != polity.id || handled_ids.contains(&prop.id) {
-            continue;
-        }
-        match &prop.stage {
-            PitchStage::SeaTrialCompleted {
-                measured_specs,
-                outcome,
-                ..
-            } => {
-                if *outcome == SeaTrialOutcome::MinorShortfall
-                    && specs_counter_active_threats(
-                        world,
-                        polity,
-                        eval,
-                        measured_specs,
-                        prop.frozen_blueprint.block_layout.as_ref(),
-                    )
-                {
-                    let agreed_cr = prop
-                        .agreed_prototype_price
-                        .unwrap_or(prop.current_ask_price)
-                        .raw()
-                        / 1_000;
-                    let treasury_cr = treasury.raw() / 1_000;
-                    let (act, dir) = if eval.swarm_active
-                        && measured_specs.pd_intercept_milli < swarm_min_pd
-                        && prop.revision_count == 0
-                    {
-                        ("request_revision", "boost_thermal_anti_swarm")
-                    } else if treasury_cr * trunc_mult < agreed_cr && prop.bare_hull_core_stage {
-                        ("accept_lead_truncate_series", "")
-                    } else if prop.bare_hull_core_stage {
-                        ("outfit_bare_hull_to_lead_ship", "")
-                    } else {
-                        ("accept_recalibrated", "")
-                    };
-                    if let Some(c) = map_sea_trial_choice_to_command(prop, *outcome, act, dir) {
-                        base_cmds.push((seat.clone(), c));
-                    }
-                }
+    if has_candidate_pitches {
+        let mut handle_prop = |prop: &ship_pitch::BlueprintPitchProposal| {
+            if prop.target_polity_id != polity.id || handled_ids.contains(&prop.id) {
+                return;
             }
-            PitchStage::RectificationOffered {
-                adjusted_ceiling_price,
-                ..
-            } => {
-                if let Some(ref rep) = prop.sea_trial_report {
-                    if spendable >= *adjusted_ceiling_price
+            match &prop.stage {
+                PitchStage::SeaTrialCompleted {
+                    measured_specs,
+                    outcome,
+                    ..
+                } => {
+                    if *outcome == SeaTrialOutcome::MinorShortfall
                         && specs_counter_active_threats(
                             world,
                             polity,
                             eval,
-                            &rep.measured_specs,
+                            measured_specs,
                             prop.frozen_blueprint.block_layout.as_ref(),
                         )
                     {
-                        base_cmds.push((
-                            seat.clone(),
-                            SeatCommand::SettleSeaTrialCalibration {
-                                pitch_id: prop.id.clone(),
-                                action: "accept_adjusted_budget".into(),
-                            },
-                        ));
+                        let agreed_cr = prop
+                            .agreed_prototype_price
+                            .unwrap_or(prop.current_ask_price)
+                            .raw()
+                            / 1_000;
+                        let treasury_cr = treasury.raw() / 1_000;
+                        let (act, dir) = if eval.swarm_active
+                            && measured_specs.pd_intercept_milli < swarm_min_pd
+                            && prop.revision_count == 0
+                        {
+                            ("request_revision", "boost_thermal_anti_swarm")
+                        } else if treasury_cr * trunc_mult < agreed_cr && prop.bare_hull_core_stage {
+                            ("accept_lead_truncate_series", "")
+                        } else if prop.bare_hull_core_stage {
+                            ("outfit_bare_hull_to_lead_ship", "")
+                        } else {
+                            ("accept_recalibrated", "")
+                        };
+                        if let Some(c) = map_sea_trial_choice_to_command(prop, *outcome, act, dir) {
+                            base_cmds.push((seat.clone(), c));
+                        }
                     }
                 }
+                PitchStage::RectificationOffered {
+                    adjusted_ceiling_price,
+                    ..
+                } => {
+                    if let Some(ref rep) = prop.sea_trial_report {
+                        let spendable = get_spendable();
+                        if spendable >= *adjusted_ceiling_price
+                            && specs_counter_active_threats(
+                                world,
+                                polity,
+                                eval,
+                                &rep.measured_specs,
+                                prop.frozen_blueprint.block_layout.as_ref(),
+                            )
+                        {
+                            base_cmds.push((
+                                seat.clone(),
+                                SeatCommand::SettleSeaTrialCalibration {
+                                    pitch_id: prop.id.clone(),
+                                    action: "accept_adjusted_budget".into(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        };
+        if let Some(slice) = pre_filtered_pitches {
+            for prop in slice {
+                handle_prop(prop);
+            }
+        } else {
+            for prop in world.contracts.pitch_book.proposals.values() {
+                handle_prop(prop);
+            }
         }
     }
 
@@ -4503,6 +5153,24 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
     routes: &SovereignRouteTable,
     allow_boarding_launch: bool,
 ) -> Vec<(Seat, SeatCommand)> {
+    plan_tactical_fleet_aim_and_boarding_commands_indexed(
+        world,
+        polity,
+        eval,
+        routes,
+        allow_boarding_launch,
+        None,
+    )
+}
+
+pub(crate) fn plan_tactical_fleet_aim_and_boarding_commands_indexed<'a>(
+    world: &'a WorldV2,
+    polity: &PolityState,
+    eval: &GeopoliticalSystemEvaluation,
+    routes: &SovereignRouteTable,
+    allow_boarding_launch: bool,
+    ship_index: Option<&DailyTacticalShipIndex<'a>>,
+) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
     if polity.defeated
         || is_crisis_polity(world, &polity.id)
@@ -4510,20 +5178,14 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
     {
         return cmds;
     }
-    let luts = world.luts();
-    let near_hops = luts
-        .rule_i64("/tactical_aim_boarding/aim_near_hops", 2)
-        .max(0) as usize;
-    let rel_accel_bp = luts.rule_i64("/tactical_aim_boarding/aim_kiter_rel_accel_bp", 11_200) as i128;
-    let abs_accel_milli =
-        luts.rule_i64("/tactical_aim_boarding/aim_kiter_abs_accel_milli", 9_000) as i128;
-    let kiter_evasion_bp =
-        luts.rule_i64("/tactical_aim_boarding/aim_kiter_evasion_bp", 1_800) as i128;
-    let spare_crew_min =
-        luts.rule_i64("/tactical_aim_boarding/boarding_spare_crew_min", 30).max(0) as u32;
-    let prize_fp_w = luts.rule_i64("/tactical_aim_boarding/prize_firepower_weight", 4);
-    let swarm_unity_thr =
-        luts.rule_i64("/tactical_aim_boarding/swarm_unity_front_threshold_bp", 2_200);
+    let tab_cfg = world.luts().rule_at("/tactical_aim_boarding");
+    let near_hops = baked_cfg_i64(tab_cfg, "aim_near_hops", 2).max(0) as usize;
+    let rel_accel_bp = baked_cfg_i64(tab_cfg, "aim_kiter_rel_accel_bp", 11_200) as i128;
+    let abs_accel_milli = baked_cfg_i64(tab_cfg, "aim_kiter_abs_accel_milli", 9_000) as i128;
+    let kiter_evasion_bp = baked_cfg_i64(tab_cfg, "aim_kiter_evasion_bp", 1_800) as i128;
+    let spare_crew_min = baked_cfg_i64(tab_cfg, "boarding_spare_crew_min", 30).max(0) as u32;
+    let prize_fp_w = baked_cfg_i64(tab_cfg, "prize_firepower_weight", 4);
+    let swarm_unity_thr = baked_cfg_i64(tab_cfg, "swarm_unity_front_threshold_bp", 2_200);
 
     let seat = Seat::Lord {
         polity_id: polity.id.clone(),
@@ -4542,8 +5204,12 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
         return cmds;
     }
 
-    let mut claimed_boarding_targets: BTreeSet<String> =
-        world.assets.active_boardings.keys().cloned().collect();
+    let has_active_boardings = !world.assets.active_boardings.is_empty();
+    let mut claimed_boarding_targets: BTreeSet<String> = if allow_boarding_launch {
+        world.assets.active_boardings.keys().cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
 
     struct HostileSysAgg<'a> {
         has_swarm: bool,
@@ -4553,48 +5219,128 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
         has_capital_prize: bool,
         prize_ships: Vec<(&'a str, i64)>,
     }
-    let mut hostile_by_sys: BTreeMap<&str, HostileSysAgg<'_>> = BTreeMap::new();
-    for ship in world.assets.ships.values() {
-        if ship.hp_milli <= 0 || !is_warship(ship.specs.hull_class) {
-            continue;
+    let mut hostile_by_sys: BTreeMap<&'a str, HostileSysAgg<'a>> = BTreeMap::new();
+    if !allow_boarding_launch {
+        if let Some(sidx) = ship_index {
+            for (&ep, sys_set) in &sidx.crisis_warship_systems_by_polity {
+                if active_war_enemies.contains(ep) || t_swarm >= swarm_unity_thr {
+                    for &ship_sys in sys_set {
+                        let agg = hostile_by_sys.entry(ship_sys).or_insert_with(|| HostileSysAgg {
+                            has_swarm: false,
+                            enemy_accel_sum: 0,
+                            enemy_evasion_sum: 0,
+                            enemy_cnt: 0,
+                            has_capital_prize: false,
+                            prize_ships: Vec::new(),
+                        });
+                        agg.has_swarm = true;
+                    }
+                }
+            }
+            for &ep in &active_war_enemies {
+                if let Some(sys_map) = sidx.polity_warship_sys_stats.get(ep) {
+                    for (&ship_sys, stats) in sys_map {
+                        let agg = hostile_by_sys.entry(ship_sys).or_insert_with(|| HostileSysAgg {
+                            has_swarm: false,
+                            enemy_accel_sum: 0,
+                            enemy_evasion_sum: 0,
+                            enemy_cnt: 0,
+                            has_capital_prize: false,
+                            prize_ships: Vec::new(),
+                        });
+                        agg.enemy_accel_sum += stats.accel_sum;
+                        agg.enemy_evasion_sum += stats.evasion_sum;
+                        agg.enemy_cnt += stats.cnt;
+                        agg.has_capital_prize |= stats.has_capital_prize;
+                    }
+                }
+            }
+        } else {
+            for ship in world.assets.ships.values() {
+                if ship.hp_milli <= 0 || !is_warship(ship.specs.hull_class) {
+                    continue;
+                }
+                let OwnerId::Polity(ref ep) = ship.owner else {
+                    continue;
+                };
+                let is_crisis = is_crisis_polity(world, ep);
+                let is_war_enemy = active_war_enemies.contains(ep.as_str());
+                let is_hostile = is_war_enemy || (t_swarm >= swarm_unity_thr && is_crisis);
+                if !is_hostile {
+                    continue;
+                }
+                let Some(ship_sys) = (match &ship.location {
+                    LocationId::System(s) | LocationId::Depot(s) => Some(s.as_str()),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let agg = hostile_by_sys.entry(ship_sys).or_insert_with(|| HostileSysAgg {
+                    has_swarm: false,
+                    enemy_accel_sum: 0,
+                    enemy_evasion_sum: 0,
+                    enemy_cnt: 0,
+                    has_capital_prize: false,
+                    prize_ships: Vec::new(),
+                });
+                if is_crisis {
+                    agg.has_swarm = true;
+                    continue;
+                }
+                agg.enemy_accel_sum += ship.specs.accel_milli.max(1) as i128;
+                agg.enemy_evasion_sum += i128::from(ship.specs.evasion_bp);
+                agg.enemy_cnt += 1;
+                if !crate::v2::wild_factions::is_wild_faction_polity(ep)
+                    && !agg.has_capital_prize
+                    && ship_is_high_value_boarding_prize(world, ship)
+                {
+                    agg.has_capital_prize = true;
+                }
+            }
         }
-        let OwnerId::Polity(ref ep) = ship.owner else {
-            continue;
-        };
-        let is_crisis = is_crisis_polity(world, ep);
-        let is_war_enemy = active_war_enemies.contains(ep.as_str());
-        let is_hostile = is_war_enemy || (t_swarm >= swarm_unity_thr && is_crisis);
-        if !is_hostile {
-            continue;
-        }
-        let Some(ship_sys) = (match &ship.location {
-            LocationId::System(s) | LocationId::Depot(s) => Some(s.as_str()),
-            _ => None,
-        }) else {
-            continue;
-        };
-        let agg = hostile_by_sys.entry(ship_sys).or_insert_with(|| HostileSysAgg {
-            has_swarm: false,
-            enemy_accel_sum: 0,
-            enemy_evasion_sum: 0,
-            enemy_cnt: 0,
-            has_capital_prize: false,
-            prize_ships: Vec::new(),
-        });
-        if is_crisis {
-            agg.has_swarm = true;
-            continue;
-        }
-        agg.enemy_accel_sum += ship.specs.accel_milli.max(1) as i128;
-        agg.enemy_evasion_sum += i128::from(ship.specs.evasion_bp);
-        agg.enemy_cnt += 1;
-        if !crate::v2::wild_factions::is_wild_faction_polity(ep)
-            && ship_is_high_value_boarding_prize(world, ship)
-        {
-            agg.has_capital_prize = true;
-            if allow_boarding_launch && is_war_enemy {
-                let val = ship.specs.max_hp_milli + ship.specs.firepower_milli * prize_fp_w;
-                agg.prize_ships.push((ship.id.as_str(), val));
+    } else {
+        for ship in world.assets.ships.values() {
+            if ship.hp_milli <= 0 || !is_warship(ship.specs.hull_class) {
+                continue;
+            }
+            let OwnerId::Polity(ref ep) = ship.owner else {
+                continue;
+            };
+            let is_crisis = is_crisis_polity(world, ep);
+            let is_war_enemy = active_war_enemies.contains(ep.as_str());
+            let is_hostile = is_war_enemy || (t_swarm >= swarm_unity_thr && is_crisis);
+            if !is_hostile {
+                continue;
+            }
+            let Some(ship_sys) = (match &ship.location {
+                LocationId::System(s) | LocationId::Depot(s) => Some(s.as_str()),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let agg = hostile_by_sys.entry(ship_sys).or_insert_with(|| HostileSysAgg {
+                has_swarm: false,
+                enemy_accel_sum: 0,
+                enemy_evasion_sum: 0,
+                enemy_cnt: 0,
+                has_capital_prize: false,
+                prize_ships: Vec::new(),
+            });
+            if is_crisis {
+                agg.has_swarm = true;
+                continue;
+            }
+            agg.enemy_accel_sum += ship.specs.accel_milli.max(1) as i128;
+            agg.enemy_evasion_sum += i128::from(ship.specs.evasion_bp);
+            agg.enemy_cnt += 1;
+            if !crate::v2::wild_factions::is_wild_faction_polity(ep)
+                && ship_is_high_value_boarding_prize(world, ship)
+            {
+                agg.has_capital_prize = true;
+                if is_war_enemy {
+                    let val = ship.specs.max_hp_milli + ship.specs.firepower_milli * prize_fp_w;
+                    agg.prize_ships.push((ship.id.as_str(), val));
+                }
             }
         }
     }
@@ -4608,6 +5354,7 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
             .last()
             .map(String::as_str)
             .unwrap_or(fleet.system_id.as_str());
+        let focus_sys_idx = routes.idx(focus_sys);
 
         let mut own_accel_sum: i128 = 0;
         let mut own_cnt: i128 = 0;
@@ -4623,12 +5370,18 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
             continue;
         }
         let own_avg_accel = own_accel_sum / own_cnt;
-        let any_own_ship_being_boarded = fleet
-            .ship_ids
-            .iter()
-            .any(|sid| world.assets.active_boardings.contains_key(sid));
-        let can_board =
-            !any_own_ship_being_boarded && fleet_has_boarding_capability(world, fleet, spare_crew_min);
+        let any_own_ship_being_boarded = has_active_boardings
+            && fleet
+                .ship_ids
+                .iter()
+                .any(|sid| world.assets.active_boardings.contains_key(sid));
+        let mut can_board_cache: Option<bool> = None;
+        let mut get_can_board = || -> bool {
+            *can_board_cache.get_or_insert_with(|| {
+                !any_own_ship_being_boarded
+                    && fleet_has_boarding_capability(world, fleet, spare_crew_min)
+            })
+        };
 
         let mut facing_swarm = eval.swarm_systems.contains(focus_sys)
             || eval.swarm_systems.contains(&fleet.system_id);
@@ -4641,7 +5394,9 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
         for (&ship_sys, agg) in &hostile_by_sys {
             let near = ship_sys == fleet.system_id
                 || ship_sys == focus_sys
-                || routes.hops(focus_sys, ship_sys).is_some_and(|h| h <= near_hops);
+                || focus_sys_idx
+                    .and_then(|u| routes.hops_from_idx(u, ship_sys))
+                    .is_some_and(|h| h <= near_hops);
             if !near {
                 continue;
             }
@@ -4654,9 +5409,9 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
             if agg.has_capital_prize {
                 enemy_has_capital_prize = true;
                 if allow_boarding_launch
-                    && can_board
                     && fleet.travel_days_left == 0
                     && ship_sys == fleet.system_id
+                    && get_can_board()
                 {
                     for &(ship_id, val) in &agg.prize_ships {
                         if !claimed_boarding_targets.contains(ship_id)
@@ -4682,7 +5437,7 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
             TargetRegionDoctrine::Balanced
         } else if facing_swarm {
             TargetRegionDoctrine::WeaponMounts
-        } else if can_board && enemy_has_capital_prize {
+        } else if enemy_has_capital_prize && get_can_board() {
             TargetRegionDoctrine::PointDefenseAirlocks
         } else if enemy_cnt > 0 {
             let enemy_avg_accel = enemy_accel_sum / enemy_cnt;
@@ -6167,5 +6922,108 @@ mod tests {
         assert_eq!(bandit_after.poll_tax_tier, PollTaxTier::VeryLow);
         assert_eq!(bandit_after.city_consumption_tax_bp, 555);
         assert_eq!(w.daily_lua_calls, 0);
+    }
+
+    #[test]
+    fn crisis_focus_fire_prioritizes_empty_hives_and_weakest_wave_and_hot_reloads() {
+        use crate::v2::policy_host::V2LuaPolicyHost;
+        use std::sync::Arc;
+
+        let out_sovereign_insolv = crate::v2::policy_host::eval_data_lua_policy(
+            &sc_v2_data::types::CompiledV2Data::official_base(),
+            "economy/macro_and_market.lua",
+            "evaluate_sovereign_month",
+            &json!({
+                "insolvent_months": 5,
+                "treasury_after_milli": 0,
+                "at_bond_cap": false,
+                "orderly_amortizing": false,
+                "bond_default": true,
+                "fiscal_deficit": false,
+                "capital_falls_now": false,
+                "relocation_candidates": [],
+                "is_human_player": false,
+                "has_operational_world": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            out_sovereign_insolv["trigger_ai_debt_restructure"].as_bool(),
+            Some(true),
+            "Matured bond default at 0 Cr treasury MUST trigger AI debt restructuring even below theoretical war_bond_cap!"
+        );
+
+        let score_ctx = json!({
+            "swarm_systems": [
+                { "system_id": "sys_heavy", "is_own": false, "is_populated_human": true, "is_active_hive": true, "swarm_power": 5_000_000 },
+                { "system_id": "sys_weak", "is_own": false, "is_populated_human": false, "is_active_hive": true, "swarm_power": 1_200_000 },
+                { "system_id": "sys_empty_pop", "is_own": false, "is_populated_human": true, "is_active_hive": true, "swarm_power": 0 },
+                { "system_id": "sys_empty_hive", "is_own": false, "is_populated_human": false, "is_active_hive": true, "swarm_power": 0 },
+            ]
+        });
+        let base_data = sc_v2_data::types::CompiledV2Data::official_base();
+        let scored = crate::v2::policy_host::eval_data_lua_policy(
+            &base_data,
+            GEO_SCRIPT,
+            "score_crisis_expeditionary_targets",
+            &score_ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            scored["primary_focus_system_id"].as_str(),
+            Some("sys_weak"),
+            "Coalition focus-fire must designate weakest active Swarm stack as primary_focus_system_id"
+        );
+        let mut tiers = BTreeMap::new();
+        for t in scored["targets"].as_array().unwrap() {
+            tiers.insert(
+                t["system_id"].as_str().unwrap().to_string(),
+                t["tier"].as_i64().unwrap(),
+            );
+        }
+        assert_eq!(tiers["sys_empty_pop"], 0);
+        assert_eq!(tiers["sys_empty_hive"], 1);
+        assert_eq!(tiers["sys_weak"], 2);
+        assert_eq!(tiers["sys_heavy"], 3);
+
+        // Hot-reload `geopolitical_game_ai.lua` to flip primary focus onto `sys_heavy` without recompiling Rust!
+        let mut custom = (*base_data).clone();
+        custom.bundle_hash = format!("{}-focus-override", custom.bundle_hash);
+        let orig_lua = custom
+            .lua_sources
+            .get(GEO_SCRIPT)
+            .unwrap()
+            .trim_end()
+            .strip_suffix("return M")
+            .unwrap()
+            .to_string();
+        let patched_lua = format!(
+            "{orig_lua}\n\
+            function M.score_crisis_expeditionary_targets(ctx)\n\
+              local list = ctx.swarm_systems or {{}}\n\
+              local out = {{}}\n\
+              for i = 1, #list do\n\
+                local sid = list[i].system_id\n\
+                local t = 4\n\
+                if sid == \"sys_heavy\" then t = 0 end\n\
+                out[i] = {{ system_id = sid, tier = t }}\n\
+              end\n\
+              return {{ targets = out, primary_focus_system_id = \"sys_heavy\" }}\n\
+            end\nreturn M\n"
+        );
+        custom.lua_sources.insert(GEO_SCRIPT.to_string(), patched_lua);
+        let custom_arc = Arc::new(custom);
+        let _host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        let scored_after = crate::v2::policy_host::eval_data_lua_policy(
+            &custom_arc,
+            GEO_SCRIPT,
+            "score_crisis_expeditionary_targets",
+            &score_ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            scored_after["primary_focus_system_id"].as_str(),
+            Some("sys_heavy")
+        );
     }
 }

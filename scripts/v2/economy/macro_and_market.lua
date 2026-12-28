@@ -384,9 +384,9 @@ function M.evaluate_sovereign_month(ctx)
   local fiscal_deficit = ctx.fiscal_deficit == true
 
   local next_insolvent = cur_insolvent
-  if treas_milli == 0 and at_bond_cap and (not orderly_amortizing) and (bond_default or fiscal_deficit) then
+  if treas_milli == 0 and (not orderly_amortizing) and (bond_default or (at_bond_cap and fiscal_deficit)) then
     next_insolvent = cur_insolvent + 1
-  elseif treas_milli > 0 or (not at_bond_cap) or orderly_amortizing then
+  elseif treas_milli > 0 or ((not bond_default) and (not at_bond_cap)) or orderly_amortizing then
     next_insolvent = 0
   end
 

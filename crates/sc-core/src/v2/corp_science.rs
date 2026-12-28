@@ -12,12 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rayon::prelude::*;
-
 use sc_v2_data::ops::fitting::{
-    refit_domain_model_with_cfg, FittingConfig, Observation, ObservationPool, RecommendedProbe,
-    SliceContext, SliceCurveProjection, FAILURE_OK, SOURCE_BENCH, SOURCE_SEA_TRIAL,
-    SOURCE_WRECKAGE,
+    refit_domain_model_with_cfg, FittedDomainModel, FittingConfig, Observation, ObservationPool,
+    RecommendedProbe, SliceContext, SliceCurveProjection, FAILURE_OK, SOURCE_BENCH,
+    SOURCE_SEA_TRIAL, SOURCE_WRECKAGE,
 };
 use sc_v2_data::ops::lut::BakedLutBank;
 use sc_v2_data::types::CompiledV2Data;
@@ -1719,6 +1717,41 @@ pub fn evaluate_component_specs_with_outcome(
     )
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EvalSpecsCacheKey {
+    category: ComponentCategory,
+    subtype: String,
+    material_family: MaterialFamily,
+    process_id: String,
+    intensity_bp: u16,
+    tuning_bp: u16,
+    law_fit_bp: u32,
+    best_sample_opt: Option<u16>,
+    mat_char_bp: u32,
+    fitted_pred_opt: Option<i64>,
+    outcome: Option<(i64, i64, i64, u8)>,
+}
+
+struct ThreadEvalSpecsCache {
+    bundle_hash: String,
+    entries: BTreeMap<EvalSpecsCacheKey, ComponentSpecsV2>,
+}
+
+impl ThreadEvalSpecsCache {
+    const MAX_ENTRIES: usize = 1024;
+    const fn new() -> Self {
+        Self {
+            bundle_hash: String::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static EVAL_SPECS_LUA_CACHE: std::cell::RefCell<ThreadEvalSpecsCache> =
+        const { std::cell::RefCell::new(ThreadEvalSpecsCache::new()) };
+}
+
 /// Core pure-integer subsystem specification synthesizer consuming Lua-baked `science_daily`
 /// engineering formulas & BOM tables (`0` daily Lua VM calls, 100% bit-exact parity with `component_and_lab.lua`).
 #[allow(clippy::too_many_arguments)]
@@ -1726,6 +1759,37 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
     data: &std::sync::Arc<CompiledV2Data>,
     luts: Option<&BakedLutBank>,
     science: &CorpScienceBook,
+    category: ComponentCategory,
+    subtype: &str,
+    material_family: MaterialFamily,
+    process_id: &str,
+    intensity_bp: u16,
+    tuning_bp: u16,
+    outcome: Option<&ObservationOutcome>,
+) -> ComponentSpecsV2 {
+    evaluate_component_specs_from_parts(
+        data,
+        luts,
+        &science.physics_laws,
+        &science.materials,
+        &science.domain_states,
+        category,
+        subtype,
+        material_family,
+        process_id,
+        intensity_bp,
+        tuning_bp,
+        outcome,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_component_specs_from_parts(
+    data: &std::sync::Arc<CompiledV2Data>,
+    luts: Option<&BakedLutBank>,
+    physics_laws: &BTreeMap<PhysicsDomain, PhysicsLawState>,
+    materials: &BTreeMap<MaterialFamily, MaterialScienceState>,
+    domain_states: &BTreeMap<String, DomainObservationState>,
     category: ComponentCategory,
     subtype: &str,
     material_family: MaterialFamily,
@@ -1757,7 +1821,7 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
         "/fees_and_gates/init_material_char_bp",
         3_800,
     ) as u32;
-    let (law_fit_bp, best_sample_opt) = match science.physics_laws.get(&law_dom) {
+    let (law_fit_bp, best_sample_opt) = match physics_laws.get(&law_dom) {
         Some(l) => (
             l.fit_precision_bp,
             l.samples
@@ -1767,8 +1831,7 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
         ),
         None => (init_law_fit, None),
     };
-    let mat_char_bp = science
-        .materials
+    let mat_char_bp = materials
         .get(&material_family)
         .map_or(init_mat_char, |m| m.characterization_bp);
 
@@ -1777,7 +1840,7 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
     let tune = i64::from(tuning_bp).clamp(0, 10_000);
 
     let fitted_pred_opt = if outcome.is_none() {
-        science.domain_states.get(cosmic_dom).and_then(|ds| {
+        domain_states.get(cosmic_dom).and_then(|ds| {
             if ds.fitted.n_ok_observations > 0 {
                 let fit_cfg = FittingConfig::from_bundle(data, eff_luts);
                 let p = ds.fitted.predict_point_with_cfg(
@@ -1800,6 +1863,36 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
     };
 
     if !policy_host::is_in_daily_sim_phase() {
+        let cache_key = EvalSpecsCacheKey {
+            category,
+            subtype: subtype.to_owned(),
+            material_family,
+            process_id: process_id.to_owned(),
+            intensity_bp,
+            tuning_bp,
+            law_fit_bp,
+            best_sample_opt,
+            mat_char_bp,
+            fitted_pred_opt,
+            outcome: outcome.map(|o| {
+                (
+                    o.measured_y_bp,
+                    o.measured_heat_bp,
+                    o.measured_instability_bp,
+                    o.failure_code,
+                )
+            }),
+        };
+        if let Some(cached) = EVAL_SPECS_LUA_CACHE.with(|c| {
+            let guard = c.borrow();
+            if guard.bundle_hash == data.bundle_hash {
+                guard.entries.get(&cache_key).cloned()
+            } else {
+                None
+            }
+        }) {
+            return cached;
+        }
         if let Ok(lua_out) = policy_host::eval_data_lua_policy(
             data,
             "science/component_and_lab.lua",
@@ -1835,7 +1928,7 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
                     }
                 }
             }
-            return ComponentSpecsV2 {
+            let result = ComponentSpecsV2 {
                 mass_milli: lua_out["mass_milli"].as_i64().unwrap_or(10_000),
                 thrust_milli: lua_out["thrust_milli"].as_i64().unwrap_or(0),
                 isp_milli: lua_out["isp_milli"].as_i64().unwrap_or(0),
@@ -1871,6 +1964,18 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
                 burst_capacity_bp: lua_out["burst_capacity_bp"].as_u64().unwrap_or(0) as u32,
                 pd_intercept_milli: lua_out["pd_intercept_milli"].as_i64().unwrap_or(0),
             };
+            EVAL_SPECS_LUA_CACHE.with(|c| {
+                let mut guard = c.borrow_mut();
+                if guard.bundle_hash != data.bundle_hash {
+                    guard.entries.clear();
+                    guard.bundle_hash.clear();
+                    guard.bundle_hash.push_str(&data.bundle_hash);
+                } else if guard.entries.len() >= ThreadEvalSpecsCache::MAX_ENTRIES {
+                    guard.entries.clear();
+                }
+                guard.entries.insert(cache_key, result.clone());
+            });
+            return result;
         }
     }
 
@@ -2144,12 +2249,127 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FomCacheKey {
+    category: ComponentCategory,
+    mass_milli: i64,
+    isp_milli: i64,
+    thrust_milli: i64,
+    struct_cap_bonus_milli: i64,
+    hp_bonus_milli: i64,
+    armor_milli: i64,
+    kinetic_resist_bp: u32,
+    thermal_resist_bp: u32,
+    power_gen_milli: i64,
+    heat_gen_milli: i64,
+    heat_diss_milli: i64,
+    burst_capacity_bp: u32,
+    firepower_milli: i64,
+    penetration_milli: i64,
+    pd_intercept_milli: i64,
+    accuracy_bonus_bp: i32,
+    crew_reduction_bp: u32,
+    ew_power_bp: u32,
+    ew_resist_bp: i32,
+    colony_speed_bp: u32,
+    supply_save_bp: u32,
+    damage_control_bp: u32,
+    fleet_cmd_bp: u32,
+    cargo_cap_milli: i64,
+    reliability_bp: u32,
+}
+
+impl FomCacheKey {
+    #[inline]
+    fn from_specs(specs: &ComponentSpecsV2, category: ComponentCategory) -> Self {
+        Self {
+            category,
+            mass_milli: specs.mass_milli,
+            isp_milli: specs.isp_milli,
+            thrust_milli: specs.thrust_milli,
+            struct_cap_bonus_milli: specs.struct_cap_bonus_milli,
+            hp_bonus_milli: specs.hp_bonus_milli,
+            armor_milli: specs.armor_milli,
+            kinetic_resist_bp: specs.kinetic_resist_bp,
+            thermal_resist_bp: specs.thermal_resist_bp,
+            power_gen_milli: specs.power_gen_milli,
+            heat_gen_milli: specs.heat_gen_milli,
+            heat_diss_milli: specs.heat_diss_milli,
+            burst_capacity_bp: specs.burst_capacity_bp,
+            firepower_milli: specs.firepower_milli,
+            penetration_milli: specs.penetration_milli,
+            pd_intercept_milli: specs.pd_intercept_milli,
+            accuracy_bonus_bp: specs.accuracy_bonus_bp,
+            crew_reduction_bp: specs.crew_reduction_bp,
+            ew_power_bp: specs.ew_power_bp,
+            ew_resist_bp: specs.ew_resist_bp,
+            colony_speed_bp: specs.colony_speed_bp,
+            supply_save_bp: specs.supply_save_bp,
+            damage_control_bp: specs.damage_control_bp,
+            fleet_cmd_bp: specs.fleet_cmd_bp,
+            cargo_cap_milli: specs.cargo_cap_milli,
+            reliability_bp: specs.reliability_bp,
+        }
+    }
+}
+
+struct ThreadFomCache {
+    bundle_hash: String,
+    entries: BTreeMap<FomCacheKey, i64>,
+}
+
+impl ThreadFomCache {
+    const MAX_ENTRIES: usize = 2048;
+    const fn new() -> Self {
+        Self {
+            bundle_hash: String::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static FOM_LUA_CACHE: std::cell::RefCell<ThreadFomCache> =
+        const { std::cell::RefCell::new(ThreadFomCache::new()) };
+}
+
+#[inline]
+fn lookup_fom_lua_cache(bundle_hash: &str, key: &FomCacheKey) -> Option<i64> {
+    FOM_LUA_CACHE.with(|c| {
+        let guard = c.borrow();
+        if guard.bundle_hash == bundle_hash {
+            guard.entries.get(key).copied()
+        } else {
+            None
+        }
+    })
+}
+
+#[inline]
+fn store_fom_lua_cache(bundle_hash: &str, key: FomCacheKey, fom: i64) {
+    FOM_LUA_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.bundle_hash != bundle_hash {
+            guard.entries.clear();
+            guard.bundle_hash.clear();
+            guard.bundle_hash.push_str(bundle_hash);
+        } else if guard.entries.len() >= ThreadFomCache::MAX_ENTRIES {
+            guard.entries.clear();
+        }
+        guard.entries.insert(key, fom);
+    });
+}
+
 fn eval_component_physical_fom_bp_lua(
     data: &std::sync::Arc<CompiledV2Data>,
     specs: &ComponentSpecsV2,
     category: ComponentCategory,
 ) -> Option<i64> {
-    policy_host::eval_data_lua_policy(
+    let key = FomCacheKey::from_specs(specs, category);
+    if let Some(cached) = lookup_fom_lua_cache(&data.bundle_hash, &key) {
+        return Some(cached);
+    }
+    let fom = policy_host::eval_data_lua_policy(
         data,
         "science/component_and_lab.lua",
         "compute_component_physical_fom_bp",
@@ -2183,7 +2403,9 @@ fn eval_component_physical_fom_bp_lua(
         }),
     )
     .ok()
-    .and_then(|v| v["fom_bp"].as_i64())
+    .and_then(|v| v["fom_bp"].as_i64())?;
+    store_fom_lua_cache(&data.bundle_hash, key, fom);
+    Some(fom)
 }
 
 fn compute_component_physical_fom_bp_baked_inner(
@@ -2317,6 +2539,10 @@ pub fn compute_component_physical_fom_bp_with_bundle(
     category: ComponentCategory,
 ) -> i64 {
     if !policy_host::is_in_daily_sim_phase() {
+        let key = FomCacheKey::from_specs(specs, category);
+        if let Some(fom) = lookup_fom_lua_cache(&data.bundle_hash, &key) {
+            return fom;
+        }
         let arc = data_arc_from_ref(data);
         if let Some(fom) = eval_component_physical_fom_bp_lua(&arc, specs, category) {
             return fom;
@@ -5190,7 +5416,7 @@ pub fn run_corp_science_ai_month(
     }
 
     // Collect eligible AI-controlled MegaCorps and compute their pure-math fitting/grid-search
-    // `CorpScienceAiInput` concurrently across CPU cores (`rayon::par_iter()` over immutable `&WorldV2`),
+    // `CorpScienceAiInput` concurrently across CPU cores (`daily_pool::daily_par_filter_map` over immutable `&WorldV2`),
     // preserving strict sorted `corp_ids` order before sequential Lua `PolicyHost` evaluation!
     let eligible_cids: Vec<String> = corp_ids
         .iter()
@@ -5213,20 +5439,17 @@ pub fn run_corp_science_ai_month(
         .collect();
 
     let built_inputs: Vec<(String, CorpScienceAiInput)> = if eligible_cids.len() >= 2 {
-        eligible_cids
-            .par_iter()
-            .filter_map(|cid| {
-                let corp = world.corps.get(cid)?;
-                let input = build_corp_science_ai_input(world, corp, month);
-                if input.cash_milli - input.probe_cost_milli < input.cash_floor_milli
-                    || input.candidate_probes.is_empty()
-                {
-                    None
-                } else {
-                    Some((cid.clone(), input))
-                }
-            })
-            .collect()
+        crate::v2::daily_pool::daily_par_filter_map(&eligible_cids, |cid| {
+            let corp = world.corps.get(cid)?;
+            let input = build_corp_science_ai_input(world, corp, month);
+            if input.cash_milli - input.probe_cost_milli < input.cash_floor_milli
+                || input.candidate_probes.is_empty()
+            {
+                None
+            } else {
+                Some((cid.clone(), input))
+            }
+        })
     } else {
         eligible_cids
             .iter()
@@ -5434,76 +5657,132 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                 24,
             )
             .max(4) as usize;
+        // 1. Ensure domain states exist, record SeaTrial legacy samples in exact original order
+        //    (multiple cosmic domains can share one PhysicsDomain), and group (pool insert + refit)
+        //    by independent `(cid, domain_id)` preserving exact intra-group observation order!
+        type RefitItem = (Observation, bool, Option<u32>);
+        let mut grouped: BTreeMap<(String, String), Vec<RefitItem>> = BTreeMap::new();
         for ((cid, q), outcome) in queued_daily_obs.into_iter().zip(outcomes.into_iter()) {
-            if let Some(corp) = world.corps.get_mut(&cid) {
-                ensure_corp_domain_states(&mut corp.science);
-                match q.kind {
-                    PendingObsKindV2::Wreckage => {
-                        if let Some(ds) = corp.science.domain_states.get_mut(&q.domain_id) {
-                            let obs = Observation {
-                                x1_bp: q.x1_bp,
-                                x2_bp: q.x2_bp,
-                                scale_bp: q.scale_bp,
-                                material_idx: q.material_family.index() as u8,
-                                u1_bp: 0,
-                                u2_bp: 0,
-                                y_bp: outcome.measured_y_bp,
-                                heat_bp: outcome.measured_heat_bp,
-                                instability_bp: outcome.measured_instability_bp,
-                                failure_code: outcome.failure_code,
-                                noise_tier: outcome.noise_tier,
-                                weight_bp: q.grant_w,
-                                source_kind: SOURCE_WRECKAGE,
-                                day: q.day,
-                            };
-                            ds.pool.insert_with_cfg(obs, false, &fit_cfg);
-                            ds.fitted = refit_domain_model_with_cfg(
-                                &ds.pool,
-                                Some(&ds.fitted),
-                                &fit_cfg,
-                            );
-                        }
+            let Some(corp) = world.corps.get_mut(&cid) else {
+                continue;
+            };
+            ensure_corp_domain_states(&mut corp.science);
+            match q.kind {
+                PendingObsKindV2::Wreckage => {
+                    if corp.science.domain_states.contains_key(&q.domain_id) {
+                        let obs = Observation {
+                            x1_bp: q.x1_bp,
+                            x2_bp: q.x2_bp,
+                            scale_bp: q.scale_bp,
+                            material_idx: q.material_family.index() as u8,
+                            u1_bp: 0,
+                            u2_bp: 0,
+                            y_bp: outcome.measured_y_bp,
+                            heat_bp: outcome.measured_heat_bp,
+                            instability_bp: outcome.measured_instability_bp,
+                            failure_code: outcome.failure_code,
+                            noise_tier: outcome.noise_tier,
+                            weight_bp: q.grant_w,
+                            source_kind: SOURCE_WRECKAGE,
+                            day: q.day,
+                        };
+                        grouped
+                            .entry((cid, q.domain_id))
+                            .or_default()
+                            .push((obs, false, None));
                     }
-                    PendingObsKindV2::SeaTrial { pub_u1, pub_u2, .. } => {
-                        if let Some(ds) = corp.science.domain_states.get_mut(&q.domain_id) {
-                            let obs = Observation {
-                                x1_bp: q.x1_bp,
-                                x2_bp: q.x2_bp,
-                                scale_bp: q.scale_bp,
-                                material_idx: q.material_family.index() as u8,
-                                u1_bp: pub_u1,
-                                u2_bp: pub_u2,
-                                y_bp: outcome.measured_y_bp,
-                                heat_bp: outcome.measured_heat_bp,
-                                instability_bp: outcome.measured_instability_bp,
-                                failure_code: outcome.failure_code,
-                                noise_tier: outcome.noise_tier,
-                                weight_bp: q.grant_w,
-                                source_kind: SOURCE_SEA_TRIAL,
-                                day: q.day,
-                            };
-                            ds.pool.insert_with_cfg(obs, true, &fit_cfg);
-                            ds.fitted = refit_domain_model_with_cfg(
-                                &ds.pool,
-                                Some(&ds.fitted),
-                                &fit_cfg,
-                            );
-                            ds.last_slice_scale_bp = q.scale_bp.max(0) as u32;
-                        }
-                        let pdom = physics_domain_for_cosmic_domain(&q.domain_id);
-                        if let Some(law) = corp.science.physics_laws.get_mut(&pdom) {
-                            law.samples.push(EmpiricalSamplePoint {
-                                intensity_bp: q.x1_bp.clamp(0, u16::MAX as i64) as u16,
-                                tuning_bp: q.x2_bp.clamp(0, u16::MAX as i64) as u16,
-                                measured_yield_bp: outcome.measured_y_bp,
-                                day: q.day,
-                            });
-                            if law.samples.len() > sample_cap {
-                                law.samples.remove(0);
-                            }
+                }
+                PendingObsKindV2::SeaTrial { pub_u1, pub_u2, .. } => {
+                    if corp.science.domain_states.contains_key(&q.domain_id) {
+                        let obs = Observation {
+                            x1_bp: q.x1_bp,
+                            x2_bp: q.x2_bp,
+                            scale_bp: q.scale_bp,
+                            material_idx: q.material_family.index() as u8,
+                            u1_bp: pub_u1,
+                            u2_bp: pub_u2,
+                            y_bp: outcome.measured_y_bp,
+                            heat_bp: outcome.measured_heat_bp,
+                            instability_bp: outcome.measured_instability_bp,
+                            failure_code: outcome.failure_code,
+                            noise_tier: outcome.noise_tier,
+                            weight_bp: q.grant_w,
+                            source_kind: SOURCE_SEA_TRIAL,
+                            day: q.day,
+                        };
+                        grouped
+                            .entry((cid, q.domain_id.clone()))
+                            .or_default()
+                            .push((obs, true, Some(q.scale_bp.max(0) as u32)));
+                    }
+                    let pdom = physics_domain_for_cosmic_domain(&q.domain_id);
+                    if let Some(law) = corp.science.physics_laws.get_mut(&pdom) {
+                        law.samples.push(EmpiricalSamplePoint {
+                            intensity_bp: q.x1_bp.clamp(0, u16::MAX as i64) as u16,
+                            tuning_bp: q.x2_bp.clamp(0, u16::MAX as i64) as u16,
+                            measured_yield_bp: outcome.measured_y_bp,
+                            day: q.day,
+                        });
+                        if law.samples.len() > sample_cap {
+                            law.samples.remove(0);
                         }
                     }
                 }
+            }
+        }
+        // 2. Execute pool insertions & empirical model refits in parallel across independent `(cid, domain_id)` groups.
+        let mut refit_tasks: Vec<(
+            String,
+            String,
+            ObservationPool,
+            FittedDomainModel,
+            u32,
+            Vec<RefitItem>,
+        )> = Vec::with_capacity(grouped.len());
+        for ((cid, dom_id), items) in grouped {
+            if let Some(ds) = world
+                .corps
+                .get_mut(&cid)
+                .and_then(|c| c.science.domain_states.get_mut(&dom_id))
+            {
+                let pool = std::mem::take(&mut ds.pool);
+                let fitted = std::mem::take(&mut ds.fitted);
+                let last_scale = ds.last_slice_scale_bp;
+                refit_tasks.push((cid, dom_id, pool, fitted, last_scale, items));
+            }
+        }
+        let run_refit_group = |(_cid, _dom_id, pool, fitted, last_scale, items): &mut (
+            String,
+            String,
+            ObservationPool,
+            FittedDomainModel,
+            u32,
+            Vec<RefitItem>,
+        )| {
+            for (obs, is_landmark, opt_scale) in items.drain(..) {
+                pool.insert_with_cfg(obs, is_landmark, &fit_cfg);
+                *fitted = refit_domain_model_with_cfg(&*pool, Some(&*fitted), &fit_cfg);
+                if let Some(sc) = opt_scale {
+                    *last_scale = sc;
+                }
+            }
+        };
+        if refit_tasks.len() >= 2 {
+            crate::v2::daily_pool::daily_par_for_each_mut(&mut refit_tasks, run_refit_group);
+        } else {
+            for task in &mut refit_tasks {
+                run_refit_group(task);
+            }
+        }
+        for (cid, dom_id, pool, fitted, last_scale, _) in refit_tasks {
+            if let Some(ds) = world
+                .corps
+                .get_mut(&cid)
+                .and_then(|c| c.science.domain_states.get_mut(&dom_id))
+            {
+                ds.pool = pool;
+                ds.fitted = fitted;
+                ds.last_slice_scale_bp = last_scale;
             }
         }
         // Only clear persisted daily observation queues AFTER TruthHost evaluation and pool commit succeed!
@@ -5572,22 +5851,105 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
         });
 
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    for cid in &corp_ids {
+        if let Some(c) = world.corps.get_mut(cid) {
+            if c.science.physics_laws.is_empty() {
+                c.science = init_corp_science_with_data(&world.rng_secret, &data);
+            }
+        }
+    }
 
-    for cid in corp_ids {
+    // Pre-evaluate all Open-License Patent Royalty Lua estimates in parallel across corps.
+    let mut royalty_jobs: Vec<(String, usize, u32, bool, i64)> = Vec::new();
+    for cid in &corp_ids {
+        let Some(c) = world.corps.get(cid) else {
+            continue;
+        };
+        let is_syndicate = c.doctrine == CorpDoctrine::PatentSyndicate;
+        let trade_pacts = world
+            .polities
+            .get(&c.host_polity_id)
+            .map(|p| {
+                p.diplomacy
+                    .values()
+                    .filter(|d| matches!(d, crate::v2::types::DiplomaticState::TradePact))
+                    .count()
+            })
+            .unwrap_or(0) as i64;
+        for (idx, pat) in c.science.patents.values().enumerate() {
+            if pat.policy == PatentPolicy::OpenLicense {
+                royalty_jobs.push((
+                    cid.clone(),
+                    idx,
+                    pat.innovation_score_bp,
+                    is_syndicate,
+                    trade_pacts,
+                ));
+            }
+        }
+    }
+
+    let eval_royalty_job = |(cid, idx, inno_bp, is_syndicate, trade_pacts): &(
+        String,
+        usize,
+        u32,
+        bool,
+        i64,
+    )| -> Result<((String, usize), Milli), CoreError> {
+        let roy_out = policy_host::eval_data_lua_policy(
+            &data,
+            "science/component_and_lab.lua",
+            "evaluate_lab_monthly_and_royalties",
+            &serde_json::json!({
+                "mode": "estimate_royalty",
+                "is_open_license": true,
+                "innovation_score_bp": *inno_bp,
+                "is_patent_syndicate": *is_syndicate,
+                "trade_pacts": *trade_pacts,
+            }),
+        )?;
+        let est = Milli(roy_out["eff_royalty_milli"].as_i64().unwrap_or(0));
+        Ok(((cid.clone(), *idx), est))
+    };
+
+    let royalty_results: Vec<((String, usize), Milli)> = if royalty_jobs.len() >= 2 {
+        crate::v2::daily_pool::daily_par_try_map(&royalty_jobs, eval_royalty_job)?
+    } else {
+        royalty_jobs
+            .iter()
+            .map(eval_royalty_job)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut royalty_est_map: BTreeMap<(String, usize), Milli> = BTreeMap::new();
+    for (k, v) in royalty_results {
+        royalty_est_map.insert(k, v);
+    }
+
+    // Pass 1 (Sequential in exact sorted `cid` order): cash transfers, physical lab catalysts,
+    // and Open-License Patent Royalty ledger transfers from shared NPC payers.
+    struct CorpScienceMonthPass1 {
+        paid_basic: Milli,
+        paid_mat: Milli,
+        total_sci_paid: Milli,
+        energy_catalyst: bool,
+        mat_catalysts: [bool; 4],
+        open_mature_count: u32,
+        total_royalties: Milli,
+    }
+
+    let mut pass1_by_corp: BTreeMap<String, CorpScienceMonthPass1> = BTreeMap::new();
+    for cid in &corp_ids {
         let unified_frontiers_active = world
             .contracts
             .patent_ecosystem
             .corp_rd_plans
-            .get(&cid)
+            .get(cid)
             .is_some_and(|p| !p.active_frontiers.is_empty());
 
-        let (host_pid, hq_sys, doctrine, receivership, want_basic, want_mat) = {
-            let Some(c) = world.corps.get_mut(&cid) else {
+        let (host_pid, hq_sys, receivership, want_basic, want_mat) = {
+            let Some(c) = world.corps.get(cid) else {
                 continue;
             };
-            if c.science.physics_laws.is_empty() {
-                c.science = init_corp_science_with_data(&world.rng_secret, &data);
-            }
             let basic_done = !c.science.physics_laws.is_empty()
                 && c.science
                     .physics_laws
@@ -5601,7 +5963,6 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             (
                 c.host_polity_id.clone(),
                 c.hq_system_id.clone(),
-                c.doctrine,
                 c.receivership_active,
                 if basic_done || unified_frontiers_active {
                     Milli::ZERO
@@ -5623,7 +5984,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
 
         let wage_reserve = world
             .corps
-            .get(&cid)
+            .get(cid)
             .map(|c| {
                 let active_opex =
                     crate::v2::vic3_economy::fixed_operating_costs_for_world(world, c, false).2;
@@ -5701,33 +6062,14 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
         }
 
         // Settle Open-License Patent Royalties from NPC sector manufacturers (strictly closed Ledger!).
-        let trade_pacts = world
-            .polities
-            .get(&host_pid)
-            .map(|p| {
-                p.diplomacy
-                    .values()
-                    .filter(|d| matches!(d, crate::v2::types::DiplomaticState::TradePact))
-                    .count()
-            })
-            .unwrap_or(0) as i64;
-
-        let patent_snapshots: Vec<(String, String, u32, PatentPolicy, u32)> = world
+        let patent_snapshots: Vec<(String, PatentPolicy, u32)> = world
             .corps
-            .get(&cid)
+            .get(cid)
             .map(|c| {
                 c.science
                     .patents
                     .values()
-                    .map(|p| {
-                        (
-                            p.id.clone(),
-                            p.title.clone(),
-                            p.innovation_score_bp,
-                            p.policy,
-                            p.months_licensed,
-                        )
-                    })
+                    .map(|p| (p.id.clone(), p.policy, p.months_licensed))
                     .collect()
             })
             .unwrap_or_default();
@@ -5735,25 +6077,14 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
         let mut total_royalties = Milli::ZERO;
         let mut open_mature_count = 0u32;
 
-        for (idx, (pat_id, _title, inno_bp, policy, months_lic)) in
-            patent_snapshots.into_iter().enumerate()
-        {
+        for (idx, (pat_id, policy, months_lic)) in patent_snapshots.into_iter().enumerate() {
             if policy != PatentPolicy::OpenLicense {
                 continue;
             }
-            let roy_out = policy_host::eval_data_lua_policy(
-                &data,
-                "science/component_and_lab.lua",
-                "evaluate_lab_monthly_and_royalties",
-                &serde_json::json!({
-                    "mode": "estimate_royalty",
-                    "is_open_license": true,
-                    "innovation_score_bp": inno_bp,
-                    "is_patent_syndicate": doctrine == CorpDoctrine::PatentSyndicate,
-                    "trade_pacts": trade_pacts,
-                }),
-            )?;
-            let est = Milli(roy_out["eff_royalty_milli"].as_i64().unwrap_or(0));
+            let est = royalty_est_map
+                .get(&(cid.clone(), idx))
+                .copied()
+                .unwrap_or(Milli::ZERO);
             let payer_id = &npc_payers[idx % npc_payers.len()];
             let payer_acc = AccountId::NpcEco(payer_id.clone());
             let pay = est.min(world.ledger.balance(&payer_acc).mul_bp_floor(npc_payer_cap_bp));
@@ -5770,7 +6101,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             if months_lic >= mature_months {
                 open_mature_count += 1;
             }
-            if let Some(c) = world.corps.get_mut(&cid) {
+            if let Some(c) = world.corps.get_mut(cid) {
                 if let Some(pat) = c.science.patents.get_mut(&pat_id) {
                     pat.monthly_royalty_est = est;
                     pat.total_royalties_earned += pay;
@@ -5779,9 +6110,36 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             }
         }
 
-        // Advance Basic Science Physics Law Fitting, Materials Science Characterization & Diffusion via Lua!
-        if let Some(corp) = world.corps.get_mut(&cid) {
-            corp.monthly_rd_acc += total_sci_paid;
+        pass1_by_corp.insert(
+            cid.clone(),
+            CorpScienceMonthPass1 {
+                paid_basic,
+                paid_mat,
+                total_sci_paid,
+                energy_catalyst,
+                mat_catalysts,
+                open_mature_count,
+                total_royalties,
+            },
+        );
+    }
+
+    // Pass 2 (Parallel across independent corporations in exact sorted `cid` order):
+    // Basic Science Physics Law Fitting, Materials Science Characterization, unlocked tags,
+    // un-certified draft spec refresh, and per-corp note collection.
+    let mut corp_muts: Vec<(&String, &mut CorpState, Vec<String>)> = world
+        .corps
+        .iter_mut()
+        .map(|(cid, corp)| (cid, corp, Vec::new()))
+        .collect();
+    let eval_corp_lab = |(cid, corp, out_notes): &mut (&String, &mut CorpState, Vec<String>)| -> Result<(), CoreError> {
+        let cid: &String = *cid;
+        let corp: &mut CorpState = *corp;
+        let Some(p1) = pass1_by_corp.get(cid) else {
+            return Ok(());
+        };
+        let mut local_notes = Vec::new();
+            corp.monthly_rd_acc += p1.total_sci_paid;
 
             let laws_json: Vec<serde_json::Value> = PhysicsDomain::ALL
                 .iter()
@@ -5802,7 +6160,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                         "char_bp": m.map_or(3_800, |x| x.characterization_bp),
                         "weight_bp": m.map_or(2_500, |x| x.allocated_weight_bp),
                         "emp_tests": m.map_or(0, |x| x.empirical_test_count),
-                        "has_catalyst": mat_catalysts[fam.index()],
+                        "has_catalyst": p1.mat_catalysts[fam.index()],
                     })
                 })
                 .collect();
@@ -5813,13 +6171,13 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                 "evaluate_lab_monthly_and_royalties",
                 &serde_json::json!({
                     "mode": "monthly_lab",
-                    "is_skunkworks": doctrine == CorpDoctrine::SkunkWorks,
-                    "paid_basic_milli": paid_basic.raw(),
-                    "energy_catalyst": energy_catalyst,
+                    "is_skunkworks": corp.doctrine == CorpDoctrine::SkunkWorks,
+                    "paid_basic_milli": p1.paid_basic.raw(),
+                    "energy_catalyst": p1.energy_catalyst,
                     "laws": laws_json,
-                    "paid_mat_milli": paid_mat.raw(),
+                    "paid_mat_milli": p1.paid_mat.raw(),
                     "materials": mats_json,
-                    "open_mature_count": open_mature_count,
+                    "open_mature_count": p1.open_mature_count,
                 }),
             )?;
 
@@ -5852,7 +6210,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                                 material_grade_for_bp_with_data(&data, mat.characterization_bp)
                             });
                         if mat.grade_unlocked > prev_grade {
-                            notes.push(format!(
+                            local_notes.push(format!(
                                 "材料科学突破：「{}」本构表征晋升至 Mk.{} 级（解锁更高极限工况与精密工艺）",
                                 fam.label_zh(),
                                 mat.grade_unlocked
@@ -5865,62 +6223,74 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             sync_science_unlocked_tags_with_data(&data, corp);
 
             // Refresh predicted specs on all un-certified drafts as law/material models sharpen!
-            let sci_clone = corp.science.clone();
-            for d in corp.science.components.values_mut() {
-                if !d.is_baseline_gen0 && d.stage != ComponentDevStage::Certified {
-                    let mut refreshed = evaluate_component_specs_with_outcome_and_bundle(
-                        &data,
-                        Some(&luts),
-                        &sci_clone,
-                        d.category,
-                        &d.subtype,
-                        d.material_family,
-                        &d.process_id,
-                        d.intensity_bp,
-                        d.tuning_bp,
-                        None,
-                    );
-                    let (target_lo, target_hi, init_lo, init_hi, teething_sub) =
-                        duane_bounds_from_data(&data, d.intensity_bp);
-                    let target_mature = refreshed.reliability_bp.clamp(target_lo, target_hi);
-                    let teething_init = refreshed
-                        .reliability_bp
-                        .saturating_sub(teething_sub)
-                        .clamp(init_lo, init_hi)
-                        .min(target_mature);
-                    let tel = corp
-                        .science
-                        .reliability_telemetry
-                        .entry(d.id.clone())
-                        .or_insert_with(|| ComponentReliabilityTelemetry {
-                            initial_teething_rel_bp: teething_init,
-                            target_mature_rel_bp: target_mature,
-                            current_matured_rel_bp: teething_init,
-                            ..ComponentReliabilityTelemetry::default()
-                        });
-                    tel.target_mature_rel_bp = tel.target_mature_rel_bp.max(target_mature);
-                    let matured = compute_duane_matured_reliability_bp_with_bundle(
-                        &data,
-                        &luts,
-                        tel.initial_teething_rel_bp,
-                        tel.target_mature_rel_bp,
-                        tel.bench_test_cycles,
-                        tel.sea_trial_cycles,
-                        tel.combat_stress_cycles,
-                        tel.fleet_operating_part_months,
-                    );
-                    tel.current_matured_rel_bp = matured;
-                    refreshed.reliability_bp = matured;
-                    d.predicted_specs = refreshed;
+            let has_uncertified = corp
+                .science
+                .components
+                .values()
+                .any(|d| !d.is_baseline_gen0 && d.stage != ComponentDevStage::Certified);
+            if has_uncertified {
+                let sci = &mut corp.science;
+                let physics_laws = &sci.physics_laws;
+                let materials = &sci.materials;
+                let domain_states = &sci.domain_states;
+                let components = &mut sci.components;
+                let reliability_telemetry = &mut sci.reliability_telemetry;
+                for d in components.values_mut() {
+                    if !d.is_baseline_gen0 && d.stage != ComponentDevStage::Certified {
+                        let mut refreshed = evaluate_component_specs_from_parts(
+                            &data,
+                            Some(&luts),
+                            physics_laws,
+                            materials,
+                            domain_states,
+                            d.category,
+                            &d.subtype,
+                            d.material_family,
+                            &d.process_id,
+                            d.intensity_bp,
+                            d.tuning_bp,
+                            None,
+                        );
+                        let (target_lo, target_hi, init_lo, init_hi, teething_sub) =
+                            duane_bounds_from_data(&data, d.intensity_bp);
+                        let target_mature = refreshed.reliability_bp.clamp(target_lo, target_hi);
+                        let teething_init = refreshed
+                            .reliability_bp
+                            .saturating_sub(teething_sub)
+                            .clamp(init_lo, init_hi)
+                            .min(target_mature);
+                        let tel = reliability_telemetry
+                            .entry(d.id.clone())
+                            .or_insert_with(|| ComponentReliabilityTelemetry {
+                                initial_teething_rel_bp: teething_init,
+                                target_mature_rel_bp: target_mature,
+                                current_matured_rel_bp: teething_init,
+                                ..ComponentReliabilityTelemetry::default()
+                            });
+                        tel.target_mature_rel_bp = tel.target_mature_rel_bp.max(target_mature);
+                        let matured = compute_duane_matured_reliability_bp_with_bundle(
+                            &data,
+                            &luts,
+                            tel.initial_teething_rel_bp,
+                            tel.target_mature_rel_bp,
+                            tel.bench_test_cycles,
+                            tel.sea_trial_cycles,
+                            tel.combat_stress_cycles,
+                            tel.fleet_operating_part_months,
+                        );
+                        tel.current_matured_rel_bp = matured;
+                        refreshed.reliability_bp = matured;
+                        d.predicted_specs = refreshed;
+                    }
                 }
             }
 
-            if total_royalties.raw() > 0 {
-                corp.monthly_revenue_acc += total_royalties;
-                corp.science.royalties_this_month += total_royalties;
-                notes.push(format!(
+            if p1.total_royalties.raw() > 0 {
+                corp.monthly_revenue_acc += p1.total_royalties;
+                corp.science.royalties_this_month += p1.total_royalties;
+                local_notes.push(format!(
                     "专利组合月度授权版税到账 {} 贸易额（开放授权 {} 项）",
-                    fmt_milli(total_royalties),
+                    fmt_milli(p1.total_royalties),
                     corp.science
                         .patents
                         .values()
@@ -5931,7 +6301,20 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             corp.science.npc_tech_diffusion_bp = lab_out["npc_tech_diffusion_bp"]
                 .as_u64()
                 .unwrap_or(0) as u32;
+
+        *out_notes = local_notes;
+        Ok(())
+    };
+
+    if corp_muts.len() >= 2 {
+        crate::v2::daily_pool::daily_par_try_for_each_mut(&mut corp_muts, eval_corp_lab)?;
+    } else {
+        for item in &mut corp_muts {
+            eval_corp_lab(item)?;
         }
+    }
+    for (_, _, local_notes) in corp_muts {
+        notes.extend(local_notes);
     }
 
     Ok(notes)

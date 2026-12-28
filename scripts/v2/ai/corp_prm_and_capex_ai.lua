@@ -277,7 +277,8 @@ function M.fold_observed_threat_vector(ctx)
     local lost = r.client_ships_lost or 0
     local crew_lost = r.client_crew_lost or 0
     local rounds = r.rounds or 1
-    local intensity = (lost * tel.report_ship_lost_weight + rounds * tel.report_round_weight + tel.report_base_intensity) * rec_w
+    local cnt = r.count or 1
+    local intensity = (lost * tel.report_ship_lost_weight + rounds * tel.report_round_weight + cnt * tel.report_base_intensity) * rec_w
 
     local tag = r.archetype_tag or "armor"
     if tag == "swarm" then

@@ -334,12 +334,54 @@ function M.evaluate_receivership_plan(ctx)
     discount_bp = cfg.branch2_stock_discount_bp
   end
 
+  local min_small = cfg.branch3_min_small_berths or 1
+  if min_small < 1 then min_small = 1 end
+  local small_berths = ctx.small_berths or 1
+  local med_berths = ctx.med_berths or 0
+  local cap_berths = ctx.cap_berths or 0
+  local busy_small = ctx.busy_small or 0
+  local busy_med = ctx.busy_med or 0
+  local busy_cap = ctx.busy_cap or 0
+
+  local keep_small = math.max(min_small, busy_small)
+  local shed_small = math.max(0, small_berths - keep_small)
+  local shed_med = math.max(0, med_berths - busy_med)
+  local shed_cap = math.max(0, cap_berths - busy_cap)
+  local total_shed = shed_small + shed_med + shed_cap
+
+  local bay_proceeds = cfg.branch3_bay_sale_proceeds_cr * 1000
+  local pol_cash = ctx.polity_cash_milli or 0
+  local pol_reserve = (cfg.branch3_polity_reserve_floor_cr or 400) * 1000
+  local state_buy_bays = 0
+  if branch == 3 and total_shed > 0 and bay_proceeds > 0 then
+    if pol_cash >= bay_proceeds then
+      local spendable_pol = math.max(bay_proceeds, pol_cash - pol_reserve)
+      state_buy_bays = math.min(total_shed, spendable_pol // bay_proceeds)
+    end
+  end
+
+  local min_distress = cfg.branch3_chapter11_min_distress_months or 12
+  local distress_m = ctx.distress_months or 0
+  local discharge_residual = (branch == 3)
+    and (cfg.branch3_restructure_discharge_residual == true)
+    and (distress_m >= min_distress)
+  local restructure_share = math.min(
+    cfg.branch3_restructure_profit_share_cap_bp or cfg.branch1_profit_share_cap_bp,
+    cur_share + (cfg.branch3_restructure_profit_share_add_bp or 500)
+  )
+
   return {
     bailout_milli = bailout,
     next_profit_share_bp = next_share,
     stock_discount_bp = discount_bp,
-    bay_sale_proceeds_milli = cfg.branch3_bay_sale_proceeds_cr * 1000,
+    bay_sale_proceeds_milli = bay_proceeds,
     matching_suspend_months = cfg.branch2_matching_suspend_months,
+    shed_small_berths = shed_small,
+    shed_med_berths = shed_med,
+    shed_cap_berths = shed_cap,
+    state_buy_bays = state_buy_bays,
+    restructure_discharge_residual = discharge_residual,
+    restructure_next_profit_share_bp = restructure_share,
   }
 end
 

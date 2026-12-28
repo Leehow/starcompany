@@ -2,11 +2,9 @@
 //! save keeps its legacy tax schedule until its lord adopts a bundle.
 use super::types::*;
 use crate::{hooks::CoreError, milli::Milli};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const PAR_POLICY_PLANET_THRESHOLD: usize = 3;
 const PAR_POLICY_SETTLE_THRESHOLD: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,25 +16,137 @@ pub struct Plan {
 }
 impl Default for Plan {
     fn default() -> Self {
-        plan_default_from_data(&sc_v2_data::types::CompiledV2Data::official_base())
+        plan_default_from_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 }
 
-pub fn plan_default_from_data(data: &sc_v2_data::types::CompiledV2Data) -> Plan {
-    if let Some(first) = data
-        .merged_json_root
-        .pointer("/governance/court_dynasty_policy/policy/presets/0")
-    {
-        if let Some(p) = parse_plan_preset_json(first) {
-            return p;
+struct PolicyDataCache {
+    default_plan: Plan,
+    presets: [Plan; 3],
+    rate_caps: BTreeMap<String, u16>,
+    distressed_firm_months: u32,
+    min_firm_health_bp: i128,
+    mobilized_payroll_cutoff_bp: i64,
+}
+
+impl PolicyDataCache {
+    fn from_data(data: &sc_v2_data::types::CompiledV2Data) -> Self {
+        let policy_root = data
+            .merged_json_root
+            .get("governance")
+            .and_then(|v| v.get("court_dynasty_policy"))
+            .and_then(|v| v.get("policy"));
+        let presets_arr = policy_root
+            .and_then(|v| v.get("presets"))
+            .and_then(|v| v.as_array());
+
+        let default_plan = presets_arr
+            .and_then(|arr| arr.first())
+            .and_then(parse_plan_preset_json)
+            .unwrap_or_else(|| Plan {
+                mode: "peace".into(),
+                rates: [1500, 1000, 500, 1000, 1500, 2000, 2500, 3000],
+                security: Milli::ZERO,
+                defense_credit: false,
+            });
+
+        let presets = presets_arr
+            .filter(|arr| arr.len() >= 3)
+            .and_then(|arr| {
+                Some([
+                    parse_plan_preset_json(&arr[0])?,
+                    parse_plan_preset_json(&arr[1])?,
+                    parse_plan_preset_json(&arr[2])?,
+                ])
+            })
+            .unwrap_or_else(|| {
+                [
+                    Plan {
+                        mode: "peace".into(),
+                        rates: [1500, 1000, 500, 1000, 1500, 2000, 2500, 3000],
+                        security: Milli::ZERO,
+                        defense_credit: false,
+                    },
+                    Plan {
+                        mode: "mobilization".into(),
+                        rates: [2000, 1500, 200, 500, 2000, 1000, 1500, 1500],
+                        security: Milli::ZERO,
+                        defense_credit: false,
+                    },
+                    Plan {
+                        mode: "war".into(),
+                        rates: [2500, 2000, 0, 0, 2500, 0, 1000, 500],
+                        security: Milli::ZERO,
+                        defense_credit: false,
+                    },
+                ]
+            });
+
+        let mut rate_caps = BTreeMap::new();
+        if let Some(map) = policy_root
+            .and_then(|v| v.get("rate_caps"))
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in map {
+                if let Some(x) = v.as_u64() {
+                    rate_caps.insert(k.clone(), x.min(10_000) as u16);
+                }
+            }
+        }
+
+        let fatigue = policy_root.and_then(|v| v.get("fatigue_and_pp"));
+        let distressed_firm_months = fatigue
+            .and_then(|v| v.get("distressed_firm_months"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2) as u32;
+        let min_firm_health_bp = fatigue
+            .and_then(|v| v.get("min_firm_health_bp"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2_000) as i128;
+        let mobilized_payroll_cutoff_bp = fatigue
+            .and_then(|v| v.get("mobilized_payroll_cutoff_bp"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1_500);
+
+        Self {
+            default_plan,
+            presets,
+            rate_caps,
+            distressed_firm_months,
+            min_firm_health_bp,
+            mobilized_payroll_cutoff_bp,
         }
     }
-    Plan {
-        mode: "peace".into(),
-        rates: [1500, 1000, 500, 1000, 1500, 2000, 2500, 3000],
-        security: Milli::ZERO,
-        defense_credit: false,
-    }
+}
+
+thread_local! {
+    static POLICY_DATA_CACHE: std::cell::RefCell<Option<(String, PolicyDataCache)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn with_policy_data_cache<R>(
+    data: &sc_v2_data::types::CompiledV2Data,
+    f: impl FnOnce(&PolicyDataCache) -> R,
+) -> R {
+    POLICY_DATA_CACHE.with(|cell| {
+        {
+            let borrow = cell.borrow();
+            if let Some((ref hash, ref cached)) = *borrow {
+                if hash == &data.bundle_hash {
+                    return f(cached);
+                }
+            }
+        }
+        let built = PolicyDataCache::from_data(data);
+        let out = f(&built);
+        cell.replace(Some((data.bundle_hash.clone(), built)));
+        out
+    })
+}
+
+pub fn plan_default_from_data(data: &sc_v2_data::types::CompiledV2Data) -> Plan {
+    with_policy_data_cache(data, |c| c.default_plan.clone())
 }
 
 fn parse_plan_preset_json(val: &serde_json::Value) -> Option<Plan> {
@@ -58,55 +168,17 @@ fn parse_plan_preset_json(val: &serde_json::Value) -> Option<Plan> {
 }
 
 pub fn presets_with_data(data: &sc_v2_data::types::CompiledV2Data) -> [Plan; 3] {
-    if let Some(arr) = data
-        .merged_json_root
-        .pointer("/governance/court_dynasty_policy/policy/presets")
-        .and_then(|v| v.as_array())
-    {
-        if arr.len() >= 3 {
-            if let (Some(p0), Some(p1), Some(p2)) = (
-                parse_plan_preset_json(&arr[0]),
-                parse_plan_preset_json(&arr[1]),
-                parse_plan_preset_json(&arr[2]),
-            ) {
-                return [p0, p1, p2];
-            }
-        }
-    }
-    [
-        Plan {
-            mode: "peace".into(),
-            rates: [1500, 1000, 500, 1000, 1500, 2000, 2500, 3000],
-            security: Milli::ZERO,
-            defense_credit: false,
-        },
-        Plan {
-            mode: "mobilization".into(),
-            rates: [2000, 1500, 200, 500, 2000, 1000, 1500, 1500],
-            security: Milli::ZERO,
-            defense_credit: false,
-        },
-        Plan {
-            mode: "war".into(),
-            rates: [2500, 2000, 0, 0, 2500, 0, 1000, 500],
-            security: Milli::ZERO,
-            defense_credit: false,
-        },
-    ]
+    with_policy_data_cache(data, |c| c.presets.clone())
 }
 
 pub fn presets() -> [Plan; 3] {
-    presets_with_data(&sc_v2_data::types::CompiledV2Data::official_base())
+    presets_with_data(sc_v2_data::types::CompiledV2Data::official_base_static())
 }
 
 fn policy_rate_cap_u16(w: &WorldV2, key: &str, fallback: u16) -> u16 {
-    w.data()
-        .merged_json_root
-        .pointer("/governance/court_dynasty_policy/policy/rate_caps")
-        .and_then(|v| v.get(key))
-        .and_then(serde_json::Value::as_u64)
-        .map(|x| x.min(10_000) as u16)
-        .unwrap_or(fallback)
+    with_policy_data_cache(w.data(), |c| {
+        c.rate_caps.get(key).copied().unwrap_or(fallback)
+    })
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -208,6 +280,18 @@ pub fn active_or_pending_plan(w: &WorldV2, id: &str) -> Plan {
     } else {
         plan_default_from_data(w.data())
     }
+}
+
+/// Zero-Lua borrowed lookup for a polity's economic policy state (`None` before first policy mutation).
+pub fn state_ref<'a>(w: &'a WorldV2, id: &str) -> Option<&'a State> {
+    w.ledger.mobilization.get(id).map(|b| &b.policy)
+}
+
+/// Zero-Lua maximum planetary war fatigue (bp) across a polity's tracked planets (`0` if none).
+pub fn max_planet_fatigue_bp(w: &WorldV2, id: &str) -> i64 {
+    state_ref(w, id)
+        .and_then(|s| s.planets.values().map(|p| p.fatigue_bp).max())
+        .unwrap_or(0)
 }
 
 fn ensure_mob_book<'a>(w: &'a mut WorldV2, id: &str) -> &'a mut super::mobilization::Book {
@@ -543,23 +627,83 @@ pub fn defender_in_enemy_territory(w: &WorldV2, war: &WarRecord) -> bool {
 }
 
 fn sync_war_records(w: &mut WorldV2) {
+    if w.ledger.wars.is_empty() {
+        return;
+    }
     let day = w.clock.day;
-    let keys: Vec<String> = w.ledger.wars.keys().cloned().collect();
-    for key in keys {
-        let Some(war_snap) = w.ledger.wars.get(&key).cloned() else {
-            continue;
-        };
-        let active = w
-            .polities
-            .get(&war_snap.initiator)
-            .and_then(|p| p.diplomacy.get(&war_snap.defender))
-            .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
-        if !active {
-            w.ledger.wars.remove(&key);
-            continue;
+    let mut inactive_keys: Vec<String> = Vec::new();
+    let mut active_updates: Vec<(String, bool, bool)> = Vec::new();
+    {
+        let mut active_wars: Vec<(&str, &str, &str)> = Vec::new();
+        let mut involved: BTreeSet<&str> = BTreeSet::new();
+        for (key, war) in &w.ledger.wars {
+            let active = w
+                .polities
+                .get(&war.initiator)
+                .and_then(|p| p.diplomacy.get(&war.defender))
+                .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
+            if !active {
+                inactive_keys.push(key.clone());
+            } else {
+                involved.insert(war.initiator.as_str());
+                involved.insert(war.defender.as_str());
+                active_wars.push((key.as_str(), war.initiator.as_str(), war.defender.as_str()));
+            }
         }
-        let safe = is_defender_homeland_safe(w, &war_snap);
-        let in_enemy = defender_in_enemy_territory(w, &war_snap);
+        if !active_wars.is_empty() {
+            let mut non_house_warship_sys: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+            for &pid in &involved {
+                if let Some(pol) = w.polities.get(pid) {
+                    let mut sys_set: BTreeSet<&str> = BTreeSet::new();
+                    for f in pol.fleets.values() {
+                        if f.owner_house.is_some() || sys_set.contains(f.system_id.as_str()) {
+                            continue;
+                        }
+                        if f.ship_ids.iter().any(|ship| {
+                            w.assets.ships.get(ship).is_some_and(|h| {
+                                h.hp_milli > 0 && super::military::is_warship(h.specs.hull_class)
+                            })
+                        }) {
+                            sys_set.insert(f.system_id.as_str());
+                        }
+                    }
+                    if !sys_set.is_empty() {
+                        non_house_warship_sys.insert(pid, sys_set);
+                    }
+                }
+            }
+            let mut owned_sys: BTreeMap<&str, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+            for sys in w.galaxy.systems.values() {
+                if let Some(owner) = sys.owner_polity.as_deref() {
+                    if involved.contains(owner) {
+                        owned_sys
+                            .entry(owner)
+                            .or_default()
+                            .push((sys.id.as_str(), sys.occupied_by.as_deref()));
+                    }
+                }
+            }
+            for (key, initiator, defender) in active_wars {
+                let init_ships = non_house_warship_sys.get(initiator);
+                let def_ships = non_house_warship_sys.get(defender);
+                let safe = !owned_sys.get(defender).is_some_and(|syss| {
+                    syss.iter().any(|&(sid, occ)| {
+                        occ == Some(initiator) || init_ships.is_some_and(|set| set.contains(sid))
+                    })
+                });
+                let in_enemy = owned_sys.get(initiator).is_some_and(|syss| {
+                    syss.iter().any(|&(sid, occ)| {
+                        occ == Some(defender) || def_ships.is_some_and(|set| set.contains(sid))
+                    })
+                });
+                active_updates.push((key.to_string(), safe, in_enemy));
+            }
+        }
+    }
+    for key in inactive_keys {
+        w.ledger.wars.remove(&key);
+    }
+    for (key, safe, in_enemy) in active_updates {
         if let Some(war) = w.ledger.wars.get_mut(&key) {
             if !safe {
                 war.defender_homeland_invaded = true;
@@ -585,213 +729,283 @@ pub(super) fn advance_support(w: &mut WorldV2) {
     let gain_cap = w.rules_cfg.war_support_daily_gain_cap_bp.max(1);
     let decay_cap = w.rules_cfg.war_support_daily_decay_cap_bp.max(1);
 
-    let surprise_window = w
-        .luts()
-        .rule_i64("/policy_daily/surprise_window_days", 7)
-        .max(1) as u64;
-    let max_shortage_tags = w
-        .luts()
-        .rule_i64("/policy_daily/max_shortage_tags", 3)
-        .max(0) as usize;
-    let offensive_after_days = w
-        .luts()
-        .rule_i64("/policy_daily/offensive_after_days", 180)
-        .max(0) as u64;
-    let offensive_weariness_cfg = w
-        .luts()
-        .rule_i64("/policy_daily/offensive_weariness_bp", 400);
-    let homeland_rally_cfg = w.luts().rule_i64("/policy_daily/homeland_rally_bp", 1_500);
-    let shortage_drag_wt = w
-        .luts()
-        .rule_i64("/policy_daily/shortage_drag_weight_bp", 350) as i128;
-    let exposure_wt = w
-        .luts()
-        .rule_i64("/policy_daily/exposure_weight_bp", 5_500) as i128;
-    let cap_danger_bonus = w
-        .luts()
-        .rule_i64("/policy_daily/capital_danger_bonus_bp", 3_000);
-    let casualty_drag_cap = w
-        .luts()
-        .rule_i64("/policy_daily/casualty_drag_cap_bp", 3_500);
-    let shock_cd_days = w
-        .luts()
-        .rule_i64("/policy_daily/shock_cooldown_days", 360)
-        .max(1) as u64;
-    let shock_boost = w.luts().rule_i64("/policy_daily/shock_boost_bp", 3_500);
-    let drag_decay_war = w.luts().rule_i64("/policy_daily/drag_decay_war_bp", 4);
-    let drag_decay_peace = w.luts().rule_i64("/policy_daily/drag_decay_peace_bp", 10);
+    let mut updates: Vec<(String, Sentiment)> = Vec::new();
+    {
+        let luts = w.luts();
+        let base_div = luts.rule_i64("/policy_daily/base_stability_div", 4).max(1);
+        let surprise_window = luts
+            .rule_i64("/policy_daily/surprise_window_days", 7)
+            .max(1) as u64;
+        let max_shortage_tags = luts
+            .rule_i64("/policy_daily/max_shortage_tags", 3)
+            .max(0) as usize;
+        let offensive_after_days = luts
+            .rule_i64("/policy_daily/offensive_after_days", 180)
+            .max(0) as u64;
+        let offensive_weariness_cfg = luts.rule_i64("/policy_daily/offensive_weariness_bp", 400);
+        let homeland_rally_cfg = luts.rule_i64("/policy_daily/homeland_rally_bp", 1_500);
+        let shortage_drag_wt =
+            luts.rule_i64("/policy_daily/shortage_drag_weight_bp", 350) as i128;
+        let exposure_wt = luts.rule_i64("/policy_daily/exposure_weight_bp", 5_500) as i128;
+        let cap_danger_bonus = luts.rule_i64("/policy_daily/capital_danger_bonus_bp", 3_000);
+        let casualty_drag_cap = luts.rule_i64("/policy_daily/casualty_drag_cap_bp", 3_500);
+        let shock_cd_days = luts
+            .rule_i64("/policy_daily/shock_cooldown_days", 360)
+            .max(1) as u64;
+        let shock_boost = luts.rule_i64("/policy_daily/shock_boost_bp", 3_500);
+        let drag_decay_war = luts.rule_i64("/policy_daily/drag_decay_war_bp", 4);
+        let drag_decay_peace = luts.rule_i64("/policy_daily/drag_decay_peace_bp", 10);
 
-    let polity_ids: Vec<String> = w.polities.keys().cloned().collect();
-    for id in polity_ids {
-        if crate::v2::wild_factions::is_non_civilized_polity(&id) {
-            continue;
-        }
-        let Some(p) = w.polities.get(&id) else {
-            continue;
-        };
-        if p.defeated {
-            continue;
-        }
-        let mut s = w
-            .ledger
-            .mobilization
-            .get(&id)
-            .map(|b| b.policy.sentiment.clone())
-            .unwrap_or_default();
-        if s.last_day == Some(day) {
-            continue;
-        }
-        let war = |who: &str| matches!(p.diplomacy.get(who), Some(DiplomaticState::War { .. }));
-        let any_war = p
-            .diplomacy
-            .values()
-            .any(|d| matches!(d, DiplomaticState::War { .. }));
-        s.incoming.retain(|who, _| war(who));
-        let mut danger = BTreeSet::new();
-        let mut shock = false;
-        for (enemy, rel) in &p.diplomacy {
-            if !matches!(rel, DiplomaticState::War { .. }) {
+        let mut eligible: Vec<(&str, &PolityState, bool)> = Vec::new();
+        let mut war_polities: BTreeSet<&str> = BTreeSet::new();
+        let mut war_enemies: BTreeSet<&str> = BTreeSet::new();
+
+        for (id, p) in &w.polities {
+            if crate::v2::wild_factions::is_non_civilized_polity(id) || p.defeated {
                 continue;
             }
-            let surprise = s
-                .incoming
-                .get(enemy)
-                .is_some_and(|start| day.saturating_sub(*start) < surprise_window);
-            for sys in w
-                .galaxy
-                .systems
-                .values()
-                .filter(|sys| sys.owner_polity.as_deref() == Some(id.as_str()))
+            if w.ledger
+                .mobilization
+                .get(id)
+                .and_then(|b| b.policy.sentiment.last_day)
+                == Some(day)
             {
-                let occupied = sys.occupied_by.as_ref() == Some(enemy);
-                let in_battle = w.battles.iter().any(|b| {
-                    b.system_id == sys.id
-                        && ((b.attacker_polity == id && &b.defender_polity == enemy)
-                            || (&b.attacker_polity == enemy && b.defender_polity == id))
-                });
-                let fleet = w.polities.get(enemy).is_some_and(|e| {
-                    e.fleets.values().any(|f| {
-                        f.system_id == sys.id
-                            && f.ship_ids.iter().any(|ship| {
-                                w.assets.ships.get(ship).is_some_and(|h| {
-                                    h.hp_milli > 0
-                                        && super::military::is_warship(h.specs.hull_class)
-                                })
+                continue;
+            }
+            let mut any_war = false;
+            for (enemy, rel) in &p.diplomacy {
+                if matches!(rel, DiplomaticState::War { .. }) {
+                    any_war = true;
+                    war_enemies.insert(enemy.as_str());
+                }
+            }
+            if any_war {
+                war_polities.insert(id.as_str());
+            }
+            eligible.push((id.as_str(), p, any_war));
+        }
+
+        if eligible.is_empty() {
+            return;
+        }
+
+        let mut owned_systems_by_polity: BTreeMap<&str, Vec<&SystemNode>> = BTreeMap::new();
+        let mut planets_by_polity: BTreeMap<&str, Vec<&PlanetNode>> = BTreeMap::new();
+        let mut enemy_warship_systems: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+
+        if !war_polities.is_empty() {
+            for sys in w.galaxy.systems.values() {
+                if let Some(owner) = sys.owner_polity.as_deref() {
+                    if war_polities.contains(owner) {
+                        owned_systems_by_polity.entry(owner).or_default().push(sys);
+                    }
+                }
+            }
+            for pl in w.galaxy.planets.values() {
+                if let Some(owner) = pl.owner_polity.as_deref() {
+                    if war_polities.contains(owner)
+                        && matches!(
+                            pl.stage,
+                            ColonizationStage::Operational | ColonizationStage::Colony { .. }
+                        )
+                        && pl.population > 0
+                    {
+                        planets_by_polity.entry(owner).or_default().push(pl);
+                    }
+                }
+            }
+            for &enemy in &war_enemies {
+                if let Some(e) = w.polities.get(enemy) {
+                    let mut sys_set: BTreeSet<&str> = BTreeSet::new();
+                    for f in e.fleets.values() {
+                        if sys_set.contains(f.system_id.as_str()) {
+                            continue;
+                        }
+                        if f.ship_ids.iter().any(|ship| {
+                            w.assets.ships.get(ship).is_some_and(|h| {
+                                h.hp_milli > 0 && super::military::is_warship(h.specs.hull_class)
                             })
-                    })
-                });
-                if occupied || fleet || in_battle {
-                    danger.insert(sys.id.clone());
-                    if surprise && sys.id == p.capital_system_id {
-                        shock = true
+                        }) {
+                            sys_set.insert(f.system_id.as_str());
+                        }
+                    }
+                    if !sys_set.is_empty() {
+                        enemy_warship_systems.insert(enemy, sys_set);
                     }
                 }
             }
         }
-        let mut total = 0i128;
-        let mut exposed = 0i128;
-        let mut shortage = 0i128;
-        for pl in w.galaxy.planets.values().filter(|pl| {
-            pl.owner_polity.as_deref() == Some(id.as_str())
-                && matches!(
-                    pl.stage,
-                    ColonizationStage::Operational | ColonizationStage::Colony { .. }
-                )
-                && pl.population > 0
-        }) {
-            let labor_units_per_pop =
-                (crate::v2::types::PERSONS_PER_POP / crate::v2::types::LABOR_PERSONS_PER_UNIT).max(1);
-            let weight = i128::from(pl.population.max(0))
-                + pl.dev
-                    .firms
-                    .values()
-                    .map(|f| i128::from(f.labor_employed.max(0)) / i128::from(labor_units_per_pop))
-                    .sum::<i128>();
-            total += weight;
-            if danger.contains(&pl.system_id) {
-                exposed += weight;
+
+        let labor_units_per_pop =
+            (crate::v2::types::PERSONS_PER_POP / crate::v2::types::LABOR_PERSONS_PER_UNIT).max(1);
+        let has_wars = !w.ledger.wars.is_empty();
+        updates.reserve(eligible.len());
+
+        for (id, p, any_war) in eligible {
+            let mut s = w
+                .ledger
+                .mobilization
+                .get(id)
+                .map(|b| b.policy.sentiment.clone())
+                .unwrap_or_default();
+            if !s.incoming.is_empty() {
+                if any_war {
+                    s.incoming.retain(|who, _| {
+                        matches!(p.diplomacy.get(who), Some(DiplomaticState::War { .. }))
+                    });
+                } else {
+                    s.incoming.clear();
+                }
             }
-            shortage += weight * pl.dev.economy.shortage_tags.len().min(max_shortage_tags) as i128;
+
+            let mut danger: BTreeSet<&str> = BTreeSet::new();
+            let mut shock = false;
+            let mut total = 0i128;
+            let mut exposed = 0i128;
+            let mut shortage = 0i128;
+            let mut capital = false;
+
+            if any_war {
+                if let Some(syss) = owned_systems_by_polity.get(id) {
+                    for (enemy, rel) in &p.diplomacy {
+                        if !matches!(rel, DiplomaticState::War { .. }) {
+                            continue;
+                        }
+                        let surprise = s
+                            .incoming
+                            .get(enemy)
+                            .is_some_and(|start| day.saturating_sub(*start) < surprise_window);
+                        let enemy_fleets = enemy_warship_systems.get(enemy.as_str());
+                        for &sys in syss {
+                            let occupied = sys.occupied_by.as_ref() == Some(enemy);
+                            let fleet =
+                                enemy_fleets.is_some_and(|set| set.contains(sys.id.as_str()));
+                            let in_battle = !occupied
+                                && !fleet
+                                && w.battles.iter().any(|b| {
+                                    b.system_id == sys.id
+                                        && ((b.attacker_polity == id
+                                            && &b.defender_polity == enemy)
+                                            || (&b.attacker_polity == enemy
+                                                && b.defender_polity == id))
+                                });
+                            if occupied || fleet || in_battle {
+                                danger.insert(sys.id.as_str());
+                                if surprise && sys.id == p.capital_system_id {
+                                    shock = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(pls) = planets_by_polity.get(id) {
+                    for &pl in pls {
+                        let weight = i128::from(pl.population.max(0))
+                            + pl.dev
+                                .firms
+                                .values()
+                                .map(|f| {
+                                    i128::from(f.labor_employed.max(0))
+                                        / i128::from(labor_units_per_pop)
+                                })
+                                .sum::<i128>();
+                        total += weight;
+                        if danger.contains(pl.system_id.as_str()) {
+                            exposed += weight;
+                        }
+                        shortage += weight
+                            * pl.dev.economy.shortage_tags.len().min(max_shortage_tags) as i128;
+                    }
+                }
+                capital = danger.contains(p.capital_system_id.as_str());
+            }
+
+            // Pursuing an offensive Annex/Vassalize goal while homeland is already safe applies a
+            // modest weariness drag so counter-offensive wars of conquest visibly test public backing.
+            let offensive_goal_active = danger.is_empty()
+                && has_wars
+                && w.ledger.wars.values().any(|war| {
+                    (war.defender == id
+                        && matches!(war.defender_goal, WarGoal::Annex | WarGoal::Vassalize))
+                        || (war.initiator == id
+                            && war.start_day + offensive_after_days <= day
+                            && matches!(war.initiator_goal, WarGoal::Annex | WarGoal::Vassalize))
+                });
+            s.offensive_weariness_bp = if offensive_goal_active {
+                offensive_weariness_cfg
+            } else {
+                0
+            };
+
+            // Populated homeland invasion rallies public defense backing (while empty unpopulated border
+            // rocks keep `exposed == 0` and pay zero support); local trade specialization tags only erode
+            // support during foreign wars when the homeland itself is safe.
+            let homeland_rally_bp = if exposed > 0 { homeland_rally_cfg } else { 0 };
+            let shortage_drag_bp = if any_war && danger.is_empty() {
+                (shortage * shortage_drag_wt / total.max(1)) as i64
+            } else {
+                0
+            };
+
+            let base_bp = w
+                .galaxy
+                .planets
+                .get(&p.capital_planet_id)
+                .map_or(0, |pl| pl.stability_bp.clamp(0, 10000) as i64 / base_div);
+            let casualty_drag = s.recent_casualty_drag_bp.clamp(0, casualty_drag_cap);
+            let old = s.current.unwrap_or(base_bp).clamp(0, 10000);
+            s.target_bp = (base_bp
+                + homeland_rally_bp
+                + (exposed * exposure_wt / total.max(1)) as i64
+                + if capital { cap_danger_bonus } else { 0 }
+                - shortage_drag_bp
+                - casualty_drag
+                - s.offensive_weariness_bp)
+                .clamp(0, 10000);
+            let mut value = old + (s.target_bp - old).clamp(-decay_cap, gain_cap);
+            if shock
+                && s.last_shock
+                    .is_none_or(|last| day.saturating_sub(last) >= shock_cd_days)
+            {
+                value = value.max((old + shock_boost).min(s.target_bp));
+                s.last_shock = Some(day);
+                // Consume all current windows so simultaneous attacks cannot stack.
+                s.incoming.clear();
+            }
+            // Gently decay rolling casualty drag over time so post-war recovery works smoothly.
+            let drag_decay = if any_war {
+                drag_decay_war
+            } else {
+                drag_decay_peace
+            };
+            s.recent_casualty_drag_bp = s.recent_casualty_drag_bp.saturating_sub(drag_decay);
+
+            s.change_bp = value - old;
+            s.current = Some(value);
+            s.last_day = Some(day);
+            updates.push((id.to_string(), s));
         }
-        let capital = danger.contains(&p.capital_system_id);
+    }
 
-        // Pursuing an offensive Annex/Vassalize goal while homeland is already safe applies a
-        // modest weariness drag so counter-offensive wars of conquest visibly test public backing.
-        let offensive_goal_active = danger.is_empty()
-            && w.ledger.wars.values().any(|war| {
-                (war.defender == id
-                    && matches!(war.defender_goal, WarGoal::Annex | WarGoal::Vassalize))
-                    || (war.initiator == id
-                        && war.start_day + offensive_after_days <= day
-                        && matches!(war.initiator_goal, WarGoal::Annex | WarGoal::Vassalize))
-            });
-        s.offensive_weariness_bp = if offensive_goal_active {
-            offensive_weariness_cfg
-        } else {
-            0
-        };
-
-        // Populated homeland invasion rallies public defense backing (while empty unpopulated border
-        // rocks keep `exposed == 0` and pay zero support); local trade specialization tags only erode
-        // support during foreign wars when the homeland itself is safe.
-        let homeland_rally_bp = if exposed > 0 { homeland_rally_cfg } else { 0 };
-        let shortage_drag_bp = if any_war && danger.is_empty() {
-            (shortage * shortage_drag_wt / total.max(1)) as i64
-        } else {
-            0
-        };
-
-        let casualty_drag = s.recent_casualty_drag_bp.clamp(0, casualty_drag_cap);
-        let old = support_bp(w, &id);
-        s.target_bp = (base(w, &id)
-            + homeland_rally_bp
-            + (exposed * exposure_wt / total.max(1)) as i64
-            + if capital { cap_danger_bonus } else { 0 }
-            - shortage_drag_bp
-            - casualty_drag
-            - s.offensive_weariness_bp)
-            .clamp(0, 10000);
-        let mut value = old + (s.target_bp - old).clamp(-decay_cap, gain_cap);
-        if shock
-            && s.last_shock
-                .is_none_or(|last| day.saturating_sub(last) >= shock_cd_days)
-        {
-            value = value.max((old + shock_boost).min(s.target_bp));
-            s.last_shock = Some(day);
-            // Consume all current windows so simultaneous attacks cannot stack.
-            s.incoming.clear();
-        }
-        // Gently decay rolling casualty drag over time so post-war recovery works smoothly.
-        let drag_decay = if any_war {
-            drag_decay_war
-        } else {
-            drag_decay_peace
-        };
-        s.recent_casualty_drag_bp = s.recent_casualty_drag_bp.saturating_sub(drag_decay);
-
-        s.change_bp = value - old;
-        s.current = Some(value);
-        s.last_day = Some(day);
+    for (id, s) in updates {
         ensure_mob_book(w, &id).policy.sentiment = s;
     }
 }
 
-fn compute_firm_health_bp(w: &WorldV2, pl: &PlanetNode) -> i64 {
+fn firm_health_bounds(w: &WorldV2) -> (u32, i128) {
+    with_policy_data_cache(w.data(), |c| {
+        (c.distressed_firm_months, c.min_firm_health_bp)
+    })
+}
+
+fn compute_firm_health_bp_with_bounds(
+    pl: &PlanetNode,
+    distressed_m: u32,
+    min_health: i128,
+) -> i64 {
     if pl.dev.firms.is_empty() {
         return 10_000;
     }
-    let distressed_m = w
-        .data()
-        .merged_json_root
-        .pointer("/governance/court_dynasty_policy/policy/fatigue_and_pp/distressed_firm_months")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(2) as u32;
-    let min_health = w
-        .data()
-        .merged_json_root
-        .pointer("/governance/court_dynasty_policy/policy/fatigue_and_pp/min_firm_health_bp")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(2_000) as i128;
     let mut tot_scale = 0i128;
     let mut active_scale = 0i128;
     for f in pl.dev.firms.values() {
@@ -810,6 +1024,14 @@ fn compute_firm_health_bp(w: &WorldV2, pl: &PlanetNode) -> i64 {
     } else {
         10_000
     }
+}
+
+fn compute_firm_health_bp(w: &WorldV2, pl: &PlanetNode) -> i64 {
+    if pl.dev.firms.is_empty() {
+        return 10_000;
+    }
+    let (distressed_m, min_health) = firm_health_bounds(w);
+    compute_firm_health_bp_with_bounds(pl, distressed_m, min_health)
 }
 
 struct PlanetBurdenEval {
@@ -947,8 +1169,9 @@ pub fn preview_plan(w: &WorldV2, id: &str, plan: &Plan) -> PolicyPreview {
         })
 }
 
-/// Evaluate one or more candidate `Plan`s for polity `id`, computing each planet's current
-/// baseline evaluation once and parallelizing planet × plan Lua evaluations across Rayon workers.
+/// Evaluate one or more candidate `Plan`s for polity `id` in a single batched Lua invocation
+/// (`governance/court_and_policy.lua::evaluate_policy_planet` `op = "preview_polity_batch"`),
+/// hoisting polity-wide domestic prices and firm-health rules once and avoiding nested Rayon fan-out.
 pub fn preview_plans_batch(w: &WorldV2, id: &str, plans: &[Plan]) -> Vec<PolicyPreview> {
     if plans.is_empty() {
         return Vec::new();
@@ -998,6 +1221,12 @@ pub fn preview_plans_batch(w: &WorldV2, id: &str, plans: &[Plan]) -> Vec<PolicyP
         .any(|d| matches!(d, DiplomaticState::War { .. }));
     let cur_mode = book_opt.map_or("peace", |b| b.policy.active.mode.as_str());
 
+    let food = super::vic3_economy::domestic_price(w, id, "food");
+    let energy = super::vic3_economy::domestic_price(w, id, "energy");
+    let goods = super::vic3_economy::domestic_price(w, id, "consumer_goods");
+    let basket_base_milli = (food + energy + goods).raw().max(1);
+    let (distressed_m, min_health) = firm_health_bounds(w);
+
     let op_planets: Vec<&PlanetNode> = w
         .galaxy
         .planets
@@ -1009,143 +1238,140 @@ pub fn preview_plans_batch(w: &WorldV2, id: &str, plans: &[Plan]) -> Vec<PolicyP
 
     let mut total_wages = Milli::ZERO;
     let mut total_corp_profit = Milli::ZERO;
+    let mut planets_json = Vec::with_capacity(op_planets.len());
     for pl in &op_planets {
         total_wages += pl.dev.economy.household_wage_income;
         total_corp_profit += pl.dev.economy.corporate_profit_total.max(Milli::ZERO);
+
+        let s = &w.galaxy.systems[&pl.system_id];
+        let local_blockade =
+            s.blockaded_days > 0 || s.occupied_by.as_deref().is_some_and(|owner| owner != id);
+        let drafted_persons = pol
+            .pop_pools
+            .get(&pl.id)
+            .map_or(0, |pool| pool.monthly_drafted_persons);
+        let city_tax_bp = super::planetary::effective_city_consumption_tax_bp(w, id, pl) as i64;
+        let firm_health_bp = compute_firm_health_bp_with_bounds(pl, distressed_m, min_health);
+        let pop_persons = (pl.population * PERSONS_PER_POP).max(1);
+        let (baseline_real_pp, monthly_casualties, cur_fatigue_bp) = book_opt
+            .and_then(|b| b.policy.planets.get(&pl.id))
+            .map_or((0, 0, 0), |p| {
+                (p.baseline_real_pp, p.monthly_casualties, p.fatigue_bp)
+            });
+
+        planets_json.push(serde_json::json!({
+            "local_wage_milli": pl.dev.local_wage_milli.raw(),
+            "firm_health_bp": firm_health_bp,
+            "population": pl.population.max(0),
+            "pop_persons": pop_persons,
+            "basket_base_milli": basket_base_milli,
+            "city_tax_bp": city_tax_bp,
+            "baseline_real_pp": baseline_real_pp,
+            "drafted_persons": drafted_persons,
+            "monthly_casualties": monthly_casualties,
+            "shortage_tags_len": pl.dev.economy.shortage_tags.len(),
+            "local_blockade": local_blockade,
+            "cur_fatigue_bp": cur_fatigue_bp,
+        }));
     }
 
-    let eval_planet = |pl: &&PlanetNode| -> Vec<(i64, Milli)> {
-        let cur_p = book_opt
-            .and_then(|b| b.policy.planets.get(&pl.id))
-            .cloned()
-            .unwrap_or_default();
-        let baseline_pp = if cur_p.baseline_real_pp > 0 {
-            cur_p.baseline_real_pp
-        } else {
-            compute_real_pp(w, id, pl, cur_payroll_bp.min(1_500))
-        };
-        let cur_eval = evaluate_planet_burden_and_step(
-            w,
-            id,
-            pl,
-            cur_payroll_bp,
-            baseline_pp,
-            cur_p.monthly_casualties,
-            cur_p.fatigue_bp,
-            war,
-            cur_mode,
-        );
-        plans
-            .iter()
-            .map(|plan| {
-                let new_payroll_bp = i64::from(plan.rates[1]);
-                let new_eval = evaluate_planet_burden_and_step(
-                    w,
-                    id,
-                    pl,
-                    new_payroll_bp,
-                    baseline_pp,
-                    cur_p.monthly_casualties,
-                    cur_p.fatigue_bp,
-                    war,
-                    &plan.mode,
-                );
-                (
-                    new_eval.next_fatigue_bp - cur_eval.next_fatigue_bp,
-                    new_eval.need,
-                )
+    let plans_json: Vec<serde_json::Value> = plans
+        .iter()
+        .map(|plan| {
+            serde_json::json!({
+                "mode": plan.mode,
+                "payroll_bp": i64::from(plan.rates[1]),
+                "raw_bp": i64::from(plan.rates[2]),
+                "alloy_bp": i64::from(plan.rates[3]),
+                "goods_bp": i64::from(plan.rates[4]),
+                "parts_bp": i64::from(plan.rates[5]),
             })
-            .collect()
-    };
+        })
+        .collect();
 
-    let allow_par = true;
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-    let per_planet_results: Vec<Vec<(i64, Milli)>> =
-        if allow_par && op_planets.len() >= PAR_POLICY_PLANET_THRESHOLD {
-            op_planets
-                .par_iter()
-                .with_max_len(1)
-                .map(|pl| daily_tok.run(|| eval_planet(pl)))
-                .collect()
-        } else {
-            op_planets.iter().map(eval_planet).collect()
-        };
+    let batch_ctx = serde_json::json!({
+        "op": "preview_polity_batch",
+        "cur_payroll_bp": cur_payroll_bp,
+        "cur_mode": cur_mode,
+        "war": war,
+        "mobilized_cutoff_bp": 1_500i64,
+        "cur_raw_bp": cur_raw_bp,
+        "cur_alloy_bp": cur_alloy_bp,
+        "cur_goods_bp": cur_goods_bp,
+        "cur_parts_bp": cur_parts_bp,
+        "pp_weight_bp": w.rules_cfg.policy_fatigue_pp_weight_bp,
+        "casualty_weight_bp": w.rules_cfg.policy_fatigue_casualty_weight_bp,
+        "shortage_weight_bp": w.rules_cfg.policy_fatigue_shortage_bp,
+        "war_amp_bp": w.rules_cfg.policy_fatigue_war_amp_bp.max(0),
+        "recovery_bp": w.rules_cfg.policy_fatigue_recovery_bp.max(1),
+        "plans": plans_json,
+        "planets": planets_json,
+    });
+
+    let batch_val = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "governance/court_and_policy.lua",
+        "evaluate_policy_planet",
+        &batch_ctx,
+    )
+    .unwrap_or_default();
+    let batch_plans_arr = batch_val.get("plans").and_then(serde_json::Value::as_array);
 
     let cur_recurring = super::public_finance::recurring_expense(w, pol);
     let cur_treasury_net = pol.last_monthly_tax_revenue - cur_recurring;
     let cur_after_tax_profit = total_corp_profit.mul_bp_floor((10_000 - cur_corp_bp).max(0));
 
-    let eval_plan_summary = |(plan_idx, plan): (usize, &Plan)| -> PolicyPreview {
-        let mut max_fatigue_delta_bp = 0i64;
-        let mut projected_security_need = Milli::ZERO;
-        for pl_vec in &per_planet_results {
-            let (delta, need) = pl_vec[plan_idx];
-            if delta.abs() > max_fatigue_delta_bp.abs() {
-                max_fatigue_delta_bp = delta;
+    plans
+        .iter()
+        .enumerate()
+        .map(|(plan_idx, plan)| {
+            let plan_eval = batch_plans_arr.and_then(|arr| arr.get(plan_idx));
+            let max_fatigue_delta_bp = plan_eval
+                .and_then(|v| v.get("max_fatigue_delta_bp"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let projected_security_need = Milli(
+                plan_eval
+                    .and_then(|v| v.get("projected_security_need_milli"))
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0),
+            );
+            let ship_cost_delta_bp = plan_eval
+                .and_then(|v| v.get("ship_cost_delta_bp"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let living_price_delta_bp = plan_eval
+                .and_then(|v| v.get("living_price_delta_bp"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+
+            let corp_tax_delta =
+                total_corp_profit.mul_bp_floor(i64::from(plan.rates[0]) - cur_corp_bp);
+            let payroll_tax_delta =
+                total_wages.mul_bp_floor(i64::from(plan.rates[1]) - cur_payroll_bp);
+            let security_delta = plan.security.min(projected_security_need)
+                - cur_security.min(projected_security_need);
+
+            let treasury_net_delta = corp_tax_delta + payroll_tax_delta - security_delta;
+            let projected_treasury_net = cur_treasury_net + treasury_net_delta;
+
+            let corp_profit_delta = -corp_tax_delta;
+            let projected_corp_profit = (cur_after_tax_profit + corp_profit_delta).max(Milli::ZERO);
+
+            PolicyPreview {
+                mode: plan.mode.clone(),
+                projected_treasury_net,
+                treasury_net_delta,
+                projected_corp_profit,
+                corp_profit_delta,
+                ship_cost_delta_bp,
+                living_price_delta_bp,
+                projected_max_fatigue_delta_bp: max_fatigue_delta_bp,
+                projected_security_need,
             }
-            projected_security_need += need;
-        }
-
-        let corp_tax_delta = total_corp_profit.mul_bp_floor(i64::from(plan.rates[0]) - cur_corp_bp);
-        let payroll_tax_delta = total_wages.mul_bp_floor(i64::from(plan.rates[1]) - cur_payroll_bp);
-        let security_delta =
-            plan.security.min(projected_security_need) - cur_security.min(projected_security_need);
-
-        let treasury_net_delta = corp_tax_delta + payroll_tax_delta - security_delta;
-        let projected_treasury_net = cur_treasury_net + treasury_net_delta;
-
-        let corp_profit_delta = -corp_tax_delta;
-        let projected_corp_profit = (cur_after_tax_profit + corp_profit_delta).max(Milli::ZERO);
-
-        let idx_eval = crate::v2::policy_host::eval_world_lua_policy(
-            w,
-            "governance/court_and_policy.lua",
-            "evaluate_policy_planet",
-            &serde_json::json!({
-                "op": "preview_indices",
-                "cur_raw_bp": cur_raw_bp,
-                "new_raw_bp": i64::from(plan.rates[2]),
-                "cur_alloy_bp": cur_alloy_bp,
-                "new_alloy_bp": i64::from(plan.rates[3]),
-                "cur_goods_bp": cur_goods_bp,
-                "new_goods_bp": i64::from(plan.rates[4]),
-                "cur_parts_bp": cur_parts_bp,
-                "new_parts_bp": i64::from(plan.rates[5]),
-            }),
-        )
-        .unwrap_or_default();
-        let ship_cost_delta_bp = idx_eval
-            .get("ship_cost_delta_bp")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let living_price_delta_bp = idx_eval
-            .get("living_price_delta_bp")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
-        PolicyPreview {
-            mode: plan.mode.clone(),
-            projected_treasury_net,
-            treasury_net_delta,
-            projected_corp_profit,
-            corp_profit_delta,
-            ship_cost_delta_bp,
-            living_price_delta_bp,
-            projected_max_fatigue_delta_bp: max_fatigue_delta_bp,
-            projected_security_need,
-        }
-    };
-
-    if allow_par && plans.len() >= PAR_POLICY_PLANET_THRESHOLD {
-        plans
-            .par_iter()
-            .enumerate()
-            .with_max_len(1)
-            .map(|item| daily_tok.run(|| eval_plan_summary(item)))
-            .collect()
-    } else {
-        plans.iter().enumerate().map(eval_plan_summary).collect()
-    }
+        })
+        .collect()
 }
 
 /// Advance monthly birth cohorts with age-cohort workforce lag.
@@ -1243,10 +1469,8 @@ pub(super) fn advance_planet_demographics_batch(
         })
         .collect();
 
-    let evals: Vec<(i64, i64, i64)> = inputs
-        .par_iter()
-        .with_max_len(1)
-        .map(|&(current_pop, cur_fatigue)| {
+    let evals: Vec<(i64, i64, i64)> =
+        crate::v2::daily_pool::daily_par_map(&inputs, |&(current_pop, cur_fatigue)| {
             let dem_eval = crate::v2::policy_host::eval_data_lua_policy(
                 &data_arc,
                 "governance/court_and_policy.lua",
@@ -1272,8 +1496,7 @@ pub(super) fn advance_planet_demographics_batch(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(10_000);
             (baseline_births, actual_births, trend_bp)
-        })
-        .collect();
+        });
 
     let mut out = Vec::with_capacity(operational_planets.len());
     for ((pid, pl_id, _), (baseline_births, actual_births, trend_bp)) in
@@ -1353,12 +1576,8 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = vec![];
     let unrest_thresh = w.rules_cfg.policy_unrest_threshold_bp;
     let unrest_cooldown = w.rules_cfg.policy_unrest_cooldown_months.max(1);
-    let mobilized_cutoff_bp = w
-        .data()
-        .merged_json_root
-        .pointer("/governance/court_dynasty_policy/policy/fatigue_and_pp/mobilized_payroll_cutoff_bp")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(1_500);
+    let mobilized_cutoff_bp =
+        with_policy_data_cache(w.data(), |c| c.mobilized_payroll_cutoff_bp);
     let month_idx = w.clock.month_index();
 
     struct PolitySettleWork {
@@ -1461,7 +1680,7 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
 
     let burden_outputs: Vec<(i64, PlanetBurdenEval)> =
         if burden_inputs.len() >= PAR_POLICY_SETTLE_THRESHOLD {
-            burden_inputs.par_iter().map(eval_burden_task).collect()
+            crate::v2::daily_pool::daily_par_map(&burden_inputs, eval_burden_task)
         } else {
             burden_inputs.iter().map(eval_burden_task).collect()
         };
@@ -1572,7 +1791,7 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
 
     let unrest_results: Vec<Result<serde_json::Value, CoreError>> =
         if unrest_inputs.len() >= PAR_POLICY_SETTLE_THRESHOLD {
-            unrest_inputs.par_iter().map(eval_unrest_task).collect()
+            crate::v2::daily_pool::daily_par_map(&unrest_inputs, eval_unrest_task)
         } else {
             unrest_inputs.iter().map(eval_unrest_task).collect()
         };
@@ -2204,5 +2423,229 @@ mod tests {
         let rep = report(&w, &a);
         assert_eq!(rep.presets[2].rates[0], 3000);
         assert_eq!(rep.presets[2].rates[1], 2400);
+    }
+
+    #[test]
+    fn preview_plans_batch_matches_per_planet_burden_and_step_bit_identically() {
+        let mut w = world();
+        let a = w.player_polity_id.clone();
+        let b = w.polities.keys().find(|id| **id != a).unwrap().clone();
+        let cap_pid = w.polities[&a].capital_planet_id.clone();
+
+        // Assign a second operational planet with distinct population, shortages, fatigue,
+        // casualties, nonzero baseline_real_pp, and local system blockade so both baseline branches
+        // and multi-planet tie-breaking are exercised.
+        let extra_pid = w
+            .galaxy
+            .planets
+            .keys()
+            .find(|pid| **pid != cap_pid)
+            .cloned()
+            .expect("second planet exists");
+        let extra_sys = w.galaxy.planets[&extra_pid].system_id.clone();
+        if let Some(pl) = w.galaxy.planets.get_mut(&extra_pid) {
+            pl.owner_polity = Some(a.clone());
+            pl.stage = ColonizationStage::Operational;
+            pl.population = 420;
+            pl.dev.economy.shortage_tags = vec!["缺粮".into(), "缺电".into()];
+            pl.dev.economy.household_wage_income = Milli::from_int(1_250);
+            pl.dev.economy.corporate_profit_total = Milli::from_int(840);
+        }
+        if let Some(sys) = w.galaxy.systems.get_mut(&extra_sys) {
+            sys.blockaded_days = 4;
+        }
+        {
+            let book = ensure_mob_book(&mut w, &a);
+            book.tax_bp = 1_800;
+            let p_cap = book.policy.planets.entry(cap_pid.clone()).or_default();
+            p_cap.baseline_real_pp = 0; // exercises dynamic baseline_pp computation
+            p_cap.fatigue_bp = 1_400;
+            let p_extra = book.policy.planets.entry(extra_pid.clone()).or_default();
+            p_extra.baseline_real_pp = 6_500;
+            p_extra.fatigue_bp = 4_200;
+            p_extra.monthly_casualties = 120;
+        }
+
+        let mut candidate_plans: Vec<Plan> = presets().to_vec();
+        candidate_plans.push(Plan {
+            mode: "war".into(),
+            rates: [2_800, 3_200, 150, 750, 2_200, 1_100, 1_000, 500],
+            security: Milli::from_int(80),
+            defense_credit: true,
+        });
+
+        let verify_against_per_planet = |world_ref: &WorldV2, plans: &[Plan]| {
+            let batched = preview_plans_batch(world_ref, &a, plans);
+            let pol = &world_ref.polities[&a];
+            let book_opt = world_ref.ledger.mobilization.get(&a);
+            let cur_payroll_bp = book_opt.map_or(0, |bk| bk.tax_bp as i64);
+            let cur_corp_bp = pol
+                .fiscal
+                .sector_tax_bp
+                .get(&FirmSector::HeavyAlloy)
+                .copied()
+                .unwrap_or(1500) as i64;
+            let cur_raw_bp = pol
+                .fiscal
+                .tariffs
+                .get("minerals")
+                .map_or(500, |t| t.import_bp as i64);
+            let cur_alloy_bp = pol
+                .fiscal
+                .tariffs
+                .get("alloys")
+                .map_or(1000, |t| t.import_bp as i64);
+            let cur_goods_bp = pol
+                .fiscal
+                .tariffs
+                .get("consumer_goods")
+                .map_or(1500, |t| t.import_bp as i64);
+            let cur_parts_bp = pol
+                .fiscal
+                .tariffs
+                .get("composites")
+                .map_or(2000, |t| t.import_bp as i64);
+            let cur_security = book_opt.map_or(Milli::ZERO, |bk| bk.policy.active.security);
+            let war = pol
+                .diplomacy
+                .values()
+                .any(|d| matches!(d, DiplomaticState::War { .. }));
+            let cur_mode = book_opt.map_or("peace", |bk| bk.policy.active.mode.as_str());
+            let op_planets: Vec<&PlanetNode> = world_ref
+                .galaxy
+                .planets
+                .values()
+                .filter(|pl| {
+                    pl.owner_polity.as_deref() == Some(a.as_str())
+                        && pl.stage == ColonizationStage::Operational
+                })
+                .collect();
+            let mut total_wages = Milli::ZERO;
+            let mut total_corp_profit = Milli::ZERO;
+            for pl in &op_planets {
+                total_wages += pl.dev.economy.household_wage_income;
+                total_corp_profit += pl.dev.economy.corporate_profit_total.max(Milli::ZERO);
+            }
+            let cur_recurring = crate::v2::public_finance::recurring_expense(world_ref, pol);
+            let cur_treasury_net = pol.last_monthly_tax_revenue - cur_recurring;
+            let cur_after_tax_profit = total_corp_profit.mul_bp_floor((10_000 - cur_corp_bp).max(0));
+
+            let per_planet: Vec<Vec<(i64, Milli)>> = op_planets
+                .iter()
+                .map(|pl| {
+                    let cur_p = book_opt
+                        .and_then(|bk| bk.policy.planets.get(&pl.id))
+                        .cloned()
+                        .unwrap_or_default();
+                    let baseline_pp = if cur_p.baseline_real_pp > 0 {
+                        cur_p.baseline_real_pp
+                    } else {
+                        compute_real_pp(world_ref, &a, pl, cur_payroll_bp.min(1_500))
+                    };
+                    let cur_eval = evaluate_planet_burden_and_step(
+                        world_ref,
+                        &a,
+                        pl,
+                        cur_payroll_bp,
+                        baseline_pp,
+                        cur_p.monthly_casualties,
+                        cur_p.fatigue_bp,
+                        war,
+                        cur_mode,
+                    );
+                    plans
+                        .iter()
+                        .map(|plan| {
+                            let new_eval = evaluate_planet_burden_and_step(
+                                world_ref,
+                                &a,
+                                pl,
+                                i64::from(plan.rates[1]),
+                                baseline_pp,
+                                cur_p.monthly_casualties,
+                                cur_p.fatigue_bp,
+                                war,
+                                &plan.mode,
+                            );
+                            (
+                                new_eval.next_fatigue_bp - cur_eval.next_fatigue_bp,
+                                new_eval.need,
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let expected: Vec<PolicyPreview> = plans
+                .iter()
+                .enumerate()
+                .map(|(plan_idx, plan)| {
+                    let mut max_fatigue_delta_bp = 0i64;
+                    let mut projected_security_need = Milli::ZERO;
+                    for pl_vec in &per_planet {
+                        let (delta, need) = pl_vec[plan_idx];
+                        if delta.abs() > max_fatigue_delta_bp.abs() {
+                            max_fatigue_delta_bp = delta;
+                        }
+                        projected_security_need += need;
+                    }
+                    let corp_tax_delta =
+                        total_corp_profit.mul_bp_floor(i64::from(plan.rates[0]) - cur_corp_bp);
+                    let payroll_tax_delta =
+                        total_wages.mul_bp_floor(i64::from(plan.rates[1]) - cur_payroll_bp);
+                    let security_delta = plan.security.min(projected_security_need)
+                        - cur_security.min(projected_security_need);
+                    let treasury_net_delta = corp_tax_delta + payroll_tax_delta - security_delta;
+                    let projected_treasury_net = cur_treasury_net + treasury_net_delta;
+                    let corp_profit_delta = -corp_tax_delta;
+                    let projected_corp_profit =
+                        (cur_after_tax_profit + corp_profit_delta).max(Milli::ZERO);
+                    let idx_eval = crate::v2::policy_host::eval_world_lua_policy(
+                        world_ref,
+                        "governance/court_and_policy.lua",
+                        "evaluate_policy_planet",
+                        &serde_json::json!({
+                            "op": "preview_indices",
+                            "cur_raw_bp": cur_raw_bp,
+                            "new_raw_bp": i64::from(plan.rates[2]),
+                            "cur_alloy_bp": cur_alloy_bp,
+                            "new_alloy_bp": i64::from(plan.rates[3]),
+                            "cur_goods_bp": cur_goods_bp,
+                            "new_goods_bp": i64::from(plan.rates[4]),
+                            "cur_parts_bp": cur_parts_bp,
+                            "new_parts_bp": i64::from(plan.rates[5]),
+                        }),
+                    )
+                    .unwrap_or_default();
+                    PolicyPreview {
+                        mode: plan.mode.clone(),
+                        projected_treasury_net,
+                        treasury_net_delta,
+                        projected_corp_profit,
+                        corp_profit_delta,
+                        ship_cost_delta_bp: idx_eval
+                            .get("ship_cost_delta_bp")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0),
+                        living_price_delta_bp: idx_eval
+                            .get("living_price_delta_bp")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0),
+                        projected_max_fatigue_delta_bp: max_fatigue_delta_bp,
+                        projected_security_need,
+                    }
+                })
+                .collect();
+
+            assert_eq!(batched, expected);
+        };
+
+        // Check peacetime parity.
+        verify_against_per_planet(&w, &candidate_plans);
+
+        // Check wartime parity with active mobilization policy.
+        super::super::military::set_diplomacy(&mut w, &a, &b, "declare_war").unwrap();
+        ensure_mob_book(&mut w, &a).policy.active.mode = "mobilization".into();
+        verify_against_per_planet(&w, &candidate_plans);
     }
 }

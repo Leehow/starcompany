@@ -37,10 +37,36 @@ impl DailyPhaseToken {
 
     #[inline]
     pub(crate) fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        let Some(ref counter) = self.0 else {
+        let needs_swap = self.0.is_some()
+            || THREAD_DAILY_LUA_COUNTER.with(|c| c.borrow().is_some());
+        if !needs_swap {
             return f();
-        };
-        let prev = THREAD_DAILY_LUA_COUNTER.with(|c| c.borrow_mut().replace(Arc::clone(counter)));
+        }
+        let prev = THREAD_DAILY_LUA_COUNTER
+            .with(|c| std::mem::replace(&mut *c.borrow_mut(), self.0.clone()));
+        struct RestoreGuard(Option<Arc<AtomicU64>>);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                let prev = self.0.take();
+                THREAD_DAILY_LUA_COUNTER.with(|c| {
+                    *c.borrow_mut() = prev;
+                });
+            }
+        }
+        let _guard = RestoreGuard(prev);
+        f()
+    }
+
+    /// Suspend the active daily-phase Lua counter on the calling thread while it drives a
+    /// Rayon `par_iter`/`join` (so Rayon work-stealing of concurrent rooms' or tests' monthly
+    /// tasks on this thread is never misattributed to this world's `daily_lua_calls`), while
+    /// every spawned daily task re-arms the counter via `self.run(...)`.
+    #[inline]
+    pub(crate) fn suspend_during<R>(&self, f: impl FnOnce() -> R) -> R {
+        if self.0.is_none() {
+            return f();
+        }
+        let prev = THREAD_DAILY_LUA_COUNTER.with(|c| c.borrow_mut().take());
         struct RestoreGuard(Option<Arc<AtomicU64>>);
         impl Drop for RestoreGuard {
             fn drop(&mut self) {
@@ -387,16 +413,16 @@ pub fn eval_data_lua_policy(
             trace.push(format!("{script_path}:{fn_name}"));
         }
     });
-    let key = data.bundle_hash.clone();
+    let key = data.bundle_hash.as_str();
     BUNDLE_LUA_RUNTIMES.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if !cache.contains_key(&key) {
+        if !cache.contains_key(key) {
             if cache.len() >= 4 {
                 if let Some(oldest) = cache.keys().next().cloned() {
                     cache.remove(&oldest);
                 }
             }
-            let rt = if key == CompiledV2Data::official_base().bundle_hash {
+            let rt = if key == CompiledV2Data::official_base().bundle_hash.as_str() {
                 V2LuaRuntime::from_compiled_with_luts(Arc::clone(data), official_base_luts())
             } else {
                 V2LuaRuntime::compile_and_bake(Arc::clone(data))
@@ -406,9 +432,9 @@ pub fn eval_data_lua_policy(
                     "Lua bundle runtime init failed ({script_path}:{fn_name}): {e}"
                 ))
             })?;
-            cache.insert(key.clone(), rt);
+            cache.insert(key.to_owned(), rt);
         }
-        let rt = cache.get(&key).expect("runtime inserted above");
+        let rt = cache.get(key).expect("runtime inserted above");
         rt.eval_json_policy_value(script_path, fn_name, ctx_json)
             .map_err(|e| {
                 CoreError::InvalidAction(format!("Lua policy {script_path}:{fn_name} error: {e}"))
@@ -513,6 +539,20 @@ mod daily_counter_tests {
                 &serde_json::json!({ "seat_role": "lord", "cmd_kind": "move_fleet" }),
             )
             .unwrap();
+            // Simulate a stolen monthly task (`DailyPhaseToken::default()` has `None`) running on
+            // a worker currently inside another room's `run_in_daily_sim_phase`: counting must be
+            // suspended during the nested monthly closure and cleanly restored afterwards.
+            DailyPhaseToken::default().run(|| {
+                assert!(!is_in_daily_sim_phase());
+                let _ = eval_data_lua_policy(
+                    &data,
+                    "ui/tutorials_and_keyframes.lua",
+                    "classify_tutorial_command",
+                    &serde_json::json!({ "seat_role": "lord", "cmd_kind": "move_fleet" }),
+                )
+                .unwrap();
+            });
+            assert!(is_in_daily_sim_phase());
             let daily_tok = DailyPhaseToken::capture();
             let items = [1u8, 2u8];
             items.par_iter().for_each(|_| {

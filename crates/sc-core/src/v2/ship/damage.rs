@@ -8,6 +8,7 @@
 //! `BakedLutBank.baked_rules["/ship_damage/..."]` (baked from `data/v2/shipbuilding/alien_and_damage.json`
 //! + `scripts/v2/formulas/baked_ship_damage.lua`), keeping `DailyLuaCalls == 0`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -20,8 +21,7 @@ use crate::v2::regional_combat::{
     THRUSTER_IMMOBILIZED_THRESHOLD_BP,
 };
 use crate::v2::ship::geometry::{
-    build_3d_structural_edges_with_data, build_coord_id_maps_with_data,
-    build_deck_geometry_with_data, DeckGeometryCanvas,
+    cached_chassis_geometry_with_data, CachedChassisGeometry, DeckGeometryCanvas,
 };
 use crate::v2::ship::layout::{
     CellId, DeckHitTelemetryEvent, DeckLayout, Dir6, ExternalMountKind, FaceId, FixedCompartment,
@@ -29,6 +29,7 @@ use crate::v2::ship::layout::{
     SystemGroupMountHealth,
 };
 use crate::v2::ship::networks::evaluate_ship_networks_baked;
+use crate::v2::ship_blocks::{BlockChassisTier, FitOutKind};
 use crate::v2::ship_cohorts::ShipOriginCohort;
 use crate::v2::types::ComponentCategory;
 
@@ -45,6 +46,652 @@ fn round_div_i128(n: i128, d: i128) -> i128 {
         (n + d / 2) / d
     } else {
         (n - d / 2) / d
+    }
+}
+
+#[inline]
+fn chassis_idx(chassis: BlockChassisTier) -> usize {
+    match chassis {
+        BlockChassisTier::Small => 0,
+        BlockChassisTier::Medium => 1,
+        BlockChassisTier::Capital => 2,
+        BlockChassisTier::Titan => 3,
+    }
+}
+
+#[inline]
+fn dir6_idx(dir: Dir6) -> usize {
+    match dir {
+        Dir6::Fore => 0,
+        Dir6::Aft => 1,
+        Dir6::Port => 2,
+        Dir6::Starboard => 3,
+        Dir6::Dorsal => 4,
+        Dir6::Ventral => 5,
+    }
+}
+
+#[inline]
+fn surface_mount_idx(skin: SurfaceMountKind) -> usize {
+    match skin {
+        SurfaceMountKind::BareReinforcedHull => 0,
+        SurfaceMountKind::CompositeKineticArmor => 1,
+        SurfaceMountKind::AblativeThermalArmor => 2,
+        SurfaceMountKind::DeflectorShieldEmitter => 3,
+        SurfaceMountKind::StealthEcmSkin => 4,
+        SurfaceMountKind::ReactiveSpallLiner => 5,
+    }
+}
+
+#[inline]
+fn external_mount_idx(ext: ExternalMountKind) -> usize {
+    match ext {
+        ExternalMountKind::HeavyRailTurret => 0,
+        ExternalMountKind::SpinalEmitter => 1,
+        ExternalMountKind::ThermalLanceBattery => 2,
+        ExternalMountKind::MissileSalvoPod => 3,
+        ExternalMountKind::PointDefenseCluster => 4,
+        ExternalMountKind::ExternalCraftDockRack => 5,
+        ExternalMountKind::DeployableRadiatorFin => 6,
+        ExternalMountKind::LightReconPdPod => 7,
+    }
+}
+
+#[inline]
+fn fitout_idx(fo: FitOutKind) -> usize {
+    match fo {
+        FitOutKind::BulkCargoRacks => 0,
+        FitOutKind::ShipboardArmsFactory => 1,
+        FitOutKind::ShipboardComponentWorkshop => 2,
+        FitOutKind::StarCommercialPromenade => 3,
+        FitOutKind::AssaultShuttleHangar => 4,
+        FitOutKind::HeavyOreSolarRefinery => 5,
+        FitOutKind::CivilianHabitatCity => 6,
+        FitOutKind::HeavyMarineBarracks => 7,
+        FitOutKind::FireControlSupercomputer => 8,
+        FitOutKind::FieldHospitalBioLab => 9,
+        FitOutKind::FusionReactorCore => 10,
+        FitOutKind::ArmoredCommandBridge => 11,
+        FitOutKind::HeavyTurretOrSpinalMount => 12,
+        FitOutKind::PointDefenseArray => 13,
+        FitOutKind::ThermalRadiatorWing => 14,
+        FitOutKind::MagneticTorchEngine => 15,
+    }
+}
+
+const FIXED_COMP_VARIANTS: [FixedCompartment; 8] = [
+    FixedCompartment::EngineRoom {
+        is_auxiliary_backup: false,
+    },
+    FixedCompartment::EngineRoom {
+        is_auxiliary_backup: true,
+    },
+    FixedCompartment::EnergyPool,
+    FixedCompartment::ThermalChamber,
+    FixedCompartment::OrdnanceMagazine,
+    FixedCompartment::CitadelBridge,
+    FixedCompartment::ServiceTrunk,
+    FixedCompartment::SealedLegacyVoid,
+];
+
+#[inline]
+fn fixed_comp_idx(comp: FixedCompartment) -> Option<usize> {
+    match comp {
+        FixedCompartment::EngineRoom {
+            is_auxiliary_backup: false,
+        } => Some(0),
+        FixedCompartment::EngineRoom {
+            is_auxiliary_backup: true,
+        } => Some(1),
+        FixedCompartment::EnergyPool => Some(2),
+        FixedCompartment::ThermalChamber => Some(3),
+        FixedCompartment::OrdnanceMagazine => Some(4),
+        FixedCompartment::CitadelBridge => Some(5),
+        FixedCompartment::ServiceTrunk => Some(6),
+        FixedCompartment::SealedLegacyVoid => Some(7),
+        FixedCompartment::SpaceBay { .. } => None,
+    }
+}
+
+/// Pre-bundled per-`(bundle_hash, BakedLutBank)` damage rules and static enum tables
+/// eliminating per-hit `luts.rule_i64` / `fast_json_pointer` / `format!` overhead.
+struct ShipDamageRuleCache {
+    max_recent_hit_events: usize,
+    shield_mult_thermal_bp: i128,
+    shield_mult_kinetic_bp: i128,
+    shield_mult_missile_bp: i128,
+    mount_armor_base: i128,
+    mount_dmg_div_mult: i128,
+    mount_dmg_min_bp: i128,
+    mount_dmg_max_bp: i128,
+    mount_missile_loss_den: i128,
+    mount_residual_pct: i128,
+    armor_scale_mult: i128,
+    armor_min_skin_hp_bp: i128,
+    armor_deflect_pen_mult: i128,
+    armor_deflect_min_bp: i128,
+    armor_skin_mit_min_bp: i128,
+    armor_dmg_min_scale: i128,
+    armor_dmg_div_mult: i128,
+    armor_dmg_min_bp: i128,
+    armor_dmg_max_bp: i128,
+    armor_thick_stop_min_hp_bp: u16,
+    armor_thick_stop_max_deflect_bp: i128,
+    armor_thick_stop_residual_pct: i128,
+    armor_telemetry_min_dmg_bp: u16,
+    ray_max_depth: u8,
+    ray_abs_honeycomb_bp: i128,
+    ray_abs_citadel_bp: i128,
+    ray_abs_open_bay_bp: i128,
+    ray_abs_default_bp: i128,
+    ray_cell_hp_scale_base: i128,
+    ray_cell_dmg_div_mult: i128,
+    ray_cell_dmg_min_bp: i128,
+    ray_cell_dmg_max_bp: i128,
+    ray_dirty_hp_quantum: u16,
+    ray_overpen_hp_threshold_bp: u16,
+    ray_next_cell_energy_den: i128,
+    cookoff_hp_bp: u16,
+    cookoff_ammo_div: i64,
+    cookoff_raw_min: i64,
+    cookoff_raw_max: i64,
+    cookoff_atten_honey: i128,
+    cookoff_atten_citadel: i128,
+    cookoff_atten_default: i128,
+    max_cookoff_sec_bp: u16,
+    depress_breach_hp: u16,
+    depress_open_first_cas_pct: i128,
+    depress_open_first_min_bp: i128,
+    depress_open_first_max_bp: i128,
+    depress_sealed_cas_pct: i128,
+    depress_sealed_min_bp: i128,
+    depress_sealed_max_bp: i128,
+    aim_w_base: u32,
+    aim_w_thruster: u32,
+    aim_w_weapons: u32,
+    aim_w_pd: u32,
+    aim_w_thermal: u32,
+    aim_w_bridge: u32,
+    aim_w_bal_mount: u32,
+    mob_main_cap: i128,
+    mob_aux_cap: i128,
+    mob_aux_min_hp: i128,
+    mob_asym_yaw_max_bp: i128,
+    mob_min_avg_hull_bp: i128,
+    mob_safe_thrust_pct: i32,
+    mob_aux_escape_floor_bp: u16,
+    mob_sku_damaged_threshold_bp: u16,
+    thruster_immob_bp: u16,
+    limp_home_subsys_bp: u16,
+    clear_breach_hp: u16,
+    clear_cookoff_hp: u16,
+    chassis_mass_scale: [i128; 4],
+    deck_face_shield_pool_milli: [[i64; 6]; 4],
+    ext_aperture_bp: [u16; 8],
+    ext_has_firepower: [bool; 8],
+    ext_short_zh: [String; 8],
+    ext_workshop_cat: [ComponentCategory; 8],
+    skin_base_armor_points: [i128; 6],
+    skin_resist_bp: [(i128, i128, i128); 6],
+    skin_short_zh: [String; 6],
+    skin_workshop_cat: [ComponentCategory; 6],
+    dir_label_zh: [String; 6],
+    fixed_workshop_cat: [ComponentCategory; 8],
+    fitout_workshop_cat: [ComponentCategory; 16],
+}
+
+impl ShipDamageRuleCache {
+    fn build(data: &CompiledV2Data, luts: &BakedLutBank) -> Self {
+        let shield_face_mult = i128::from(data.i64_at(
+            "/shipbuilding/modules_3d_catalog/physics_synthesis_3d/shield_face_mult",
+            1,
+        ));
+        let deck_face_shield_pool_milli = std::array::from_fn(|ci| {
+            let chassis = BlockChassisTier::ALL[ci];
+            let shield_by_skin = luts
+                .rule_at("/industry_daily/deck_face_shield_pool_milli")
+                .and_then(|v| v.get(chassis.as_str()));
+            let topo = data.hull_topologies.chassis.get(chassis.as_str());
+            let scale_div = i128::from(
+                topo.map(|t| t.deck_scale_divisor_bp)
+                    .unwrap_or(10_000)
+                    .max(1),
+            );
+            let fusion_gain = i128::from(topo.map(|t| t.fusion_scale_bp).unwrap_or(10_000));
+            let raw_mass_scale = i128::from(data.i64_at(
+                &format!(
+                    "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}/mass_scale",
+                    chassis.as_str()
+                ),
+                1,
+            ));
+            std::array::from_fn(|si| {
+                let skin = SurfaceMountKind::ALL[si];
+                shield_by_skin
+                    .and_then(|m| m.get(skin.as_str()))
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_else(|| {
+                        let base_sh = skin.base_shield_points_with_data(data);
+                        if base_sh <= 0 {
+                            0
+                        } else {
+                            (round_div_i128(base_sh * fusion_gain * raw_mass_scale, scale_div)
+                                * shield_face_mult) as i64
+                        }
+                    })
+            })
+        });
+
+        Self {
+            max_recent_hit_events: luts
+                .rule_i64("/ship_damage/dockyard_repair/max_recent_hit_events", 24)
+                .max(1) as usize,
+            shield_mult_thermal_bp: i128::from(
+                luts.rule_i64("/ship_damage/shield_channel_mult_bp/thermal", 12_000),
+            )
+            .max(1),
+            shield_mult_kinetic_bp: i128::from(
+                luts.rule_i64("/ship_damage/shield_channel_mult_bp/kinetic", 8_500),
+            )
+            .max(1),
+            shield_mult_missile_bp: i128::from(
+                luts.rule_i64("/ship_damage/shield_channel_mult_bp/missile", 10_000),
+            )
+            .max(1),
+            mount_armor_base: i128::from(
+                luts.rule_i64("/ship_damage/mount_hit/mount_armor_base", 18_000),
+            ),
+            mount_dmg_div_mult: i128::from(
+                luts.rule_i64("/ship_damage/mount_hit/dmg_div_mult", 8),
+            )
+            .max(1),
+            mount_dmg_min_bp: i128::from(
+                luts.rule_i64("/ship_damage/mount_hit/dmg_min_bp", 400),
+            ),
+            mount_dmg_max_bp: i128::from(
+                luts.rule_i64("/ship_damage/mount_hit/dmg_max_bp", 10_000),
+            ),
+            mount_missile_loss_den: i128::from(
+                luts.rule_i64("/ship_damage/mount_hit/missile_pod_ammo_loss_den", 20_000),
+            )
+            .max(1),
+            mount_residual_pct: i128::from(
+                luts.rule_i64("/ship_damage/mount_hit/residual_energy_pct", 45),
+            ),
+            armor_scale_mult: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/scale_armor_mult", 1_200),
+            ),
+            armor_min_skin_hp_bp: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/min_skin_hp_bp", 1_500),
+            ),
+            armor_deflect_pen_mult: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/deflect_pen_mult", 3),
+            ),
+            armor_deflect_min_bp: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/deflect_min_bp", 1_500),
+            ),
+            armor_skin_mit_min_bp: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/skin_mit_min_bp", 1_000),
+            ),
+            armor_dmg_min_scale: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/armor_dmg_min_scale", 5_000),
+            ),
+            armor_dmg_div_mult: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/armor_dmg_div_mult", 14),
+            )
+            .max(1),
+            armor_dmg_min_bp: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/armor_dmg_min_bp", 150),
+            ),
+            armor_dmg_max_bp: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/armor_dmg_max_bp", 6_500),
+            ),
+            armor_thick_stop_min_hp_bp: luts
+                .rule_i64("/ship_damage/armor_hit/thick_stop_min_hp_bp", 3_000)
+                as u16,
+            armor_thick_stop_max_deflect_bp: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/thick_stop_max_deflect_bp", 3_500),
+            ),
+            armor_thick_stop_residual_pct: i128::from(
+                luts.rule_i64("/ship_damage/armor_hit/thick_stop_residual_pct", 20),
+            ),
+            armor_telemetry_min_dmg_bp: luts
+                .rule_i64("/ship_damage/armor_hit/telemetry_min_dmg_bp", 800)
+                as u16,
+            ray_max_depth: luts
+                .rule_i64("/ship_damage/ray_penetration/max_depth", 3)
+                .clamp(1, 16) as u8,
+            ray_abs_honeycomb_bp: i128::from(luts.rule_i64(
+                "/ship_damage/ray_penetration/bulkhead_abs_honeycomb_bp",
+                4_200,
+            )),
+            ray_abs_citadel_bp: i128::from(luts.rule_i64(
+                "/ship_damage/ray_penetration/bulkhead_abs_citadel_energy_bp",
+                3_600,
+            )),
+            ray_abs_open_bay_bp: i128::from(luts.rule_i64(
+                "/ship_damage/ray_penetration/bulkhead_abs_open_bay_bp",
+                1_200,
+            )),
+            ray_abs_default_bp: i128::from(luts.rule_i64(
+                "/ship_damage/ray_penetration/bulkhead_abs_default_bp",
+                2_500,
+            )),
+            ray_cell_hp_scale_base: i128::from(luts.rule_i64(
+                "/ship_damage/ray_penetration/cell_hp_scale_base",
+                24_000,
+            )),
+            ray_cell_dmg_div_mult: i128::from(
+                luts.rule_i64("/ship_damage/ray_penetration/cell_dmg_div_mult", 10),
+            )
+            .max(1),
+            ray_cell_dmg_min_bp: i128::from(
+                luts.rule_i64("/ship_damage/ray_penetration/cell_dmg_min_bp", 120),
+            ),
+            ray_cell_dmg_max_bp: i128::from(
+                luts.rule_i64("/ship_damage/ray_penetration/cell_dmg_max_bp", 8_500),
+            ),
+            ray_dirty_hp_quantum: luts
+                .rule_i64("/ship_damage/ray_penetration/dirty_hp_quantum_bp", 2_000)
+                .max(1) as u16,
+            ray_overpen_hp_threshold_bp: luts
+                .rule_i64("/ship_damage/ray_penetration/overpen_hp_threshold_bp", 3_500)
+                as u16,
+            ray_next_cell_energy_den: i128::from(luts.rule_i64(
+                "/ship_damage/ray_penetration/next_cell_energy_den",
+                20_000,
+            ))
+            .max(1),
+            cookoff_hp_bp: luts.rule_i64("/ship_damage/cookoff/hp_threshold_bp", 3_000) as u16,
+            cookoff_ammo_div: luts
+                .rule_i64("/ship_damage/cookoff/ammo_splash_div", 4_000)
+                .max(1),
+            cookoff_raw_min: luts.rule_i64("/ship_damage/cookoff/raw_splash_min_bp", 800),
+            cookoff_raw_max: luts.rule_i64("/ship_damage/cookoff/raw_splash_max_bp", 3_200),
+            cookoff_atten_honey: i128::from(
+                luts.rule_i64("/ship_damage/cookoff/atten_honeycomb_bp", 4_000),
+            ),
+            cookoff_atten_citadel: i128::from(
+                luts.rule_i64("/ship_damage/cookoff/atten_citadel_bp", 5_000),
+            ),
+            cookoff_atten_default: i128::from(
+                luts.rule_i64("/ship_damage/cookoff/atten_default_bp", 10_000),
+            ),
+            max_cookoff_sec_bp: luts
+                .rule_i64(
+                    "/ship_damage/max_cookoff_secondary_bp_per_round",
+                    i64::from(MAX_COOKOFF_SECONDARY_BP_PER_ROUND),
+                )
+                .clamp(0, 10_000) as u16,
+            depress_breach_hp: luts
+                .rule_i64("/ship_damage/depressurization/breach_hp_threshold_bp", 4_500)
+                as u16,
+            depress_open_first_cas_pct: i128::from(
+                luts.rule_i64("/ship_damage/depressurization/open_first_cas_pct", 45),
+            ),
+            depress_open_first_min_bp: i128::from(
+                luts.rule_i64("/ship_damage/depressurization/open_first_min_bp", 300),
+            ),
+            depress_open_first_max_bp: i128::from(
+                luts.rule_i64("/ship_damage/depressurization/open_first_max_bp", 3_500),
+            ),
+            depress_sealed_cas_pct: i128::from(
+                luts.rule_i64("/ship_damage/depressurization/sealed_cas_pct", 18),
+            ),
+            depress_sealed_min_bp: i128::from(
+                luts.rule_i64("/ship_damage/depressurization/sealed_min_bp", 80),
+            ),
+            depress_sealed_max_bp: i128::from(
+                luts.rule_i64("/ship_damage/depressurization/sealed_max_bp", 1_400),
+            ),
+            aim_w_base: luts
+                .rule_i64("/ship_damage/aim_doctrine_weights/base_weight", 10)
+                .max(1) as u32,
+            aim_w_thruster: luts
+                .rule_i64("/ship_damage/aim_doctrine_weights/thruster_nozzles", 48)
+                .max(1) as u32,
+            aim_w_weapons: luts
+                .rule_i64("/ship_damage/aim_doctrine_weights/weapon_mounts", 46)
+                .max(1) as u32,
+            aim_w_pd: luts
+                .rule_i64(
+                    "/ship_damage/aim_doctrine_weights/point_defense_airlocks",
+                    42,
+                )
+                .max(1) as u32,
+            aim_w_thermal: luts
+                .rule_i64("/ship_damage/aim_doctrine_weights/thermal_power_trunk", 48)
+                .max(1) as u32,
+            aim_w_bridge: luts
+                .rule_i64(
+                    "/ship_damage/aim_doctrine_weights/command_bridge_sensors",
+                    50,
+                )
+                .max(1) as u32,
+            aim_w_bal_mount: luts
+                .rule_i64("/ship_damage/aim_doctrine_weights/balanced_with_mount", 14)
+                .max(1) as u32,
+            mob_main_cap: i128::from(luts.rule_i64("/ship_damage/mobility/main_engine_cap", 120)),
+            mob_aux_cap: i128::from(luts.rule_i64("/ship_damage/mobility/aux_engine_cap", 45)),
+            mob_aux_min_hp: i128::from(
+                luts.rule_i64("/ship_damage/mobility/aux_online_min_hp_bp", 2_500),
+            ),
+            mob_asym_yaw_max_bp: i128::from(
+                luts.rule_i64("/ship_damage/mobility/asym_yaw_max_bp", 2_800),
+            ),
+            mob_min_avg_hull_bp: i128::from(
+                luts.rule_i64("/ship_damage/mobility/min_avg_hull_bp", 1_500),
+            ),
+            mob_safe_thrust_pct: luts.rule_i64("/ship_damage/mobility/safe_thrust_pct", 115) as i32,
+            mob_aux_escape_floor_bp: luts
+                .rule_i64("/ship_damage/mobility/aux_escape_floor_bp", 1_500)
+                as u16,
+            mob_sku_damaged_threshold_bp: luts
+                .rule_i64("/ship_damage/mobility/sku_damaged_threshold_bp", 7_000)
+                as u16,
+            thruster_immob_bp: luts
+                .rule_i64(
+                    "/regional/thresholds/thruster_immobilized_bp",
+                    data.i64_at(
+                        "/combat/naval_and_regional/regional_combat/thruster_immobilized_bp",
+                        i64::from(THRUSTER_IMMOBILIZED_THRESHOLD_BP),
+                    ),
+                )
+                .clamp(0, 10_000) as u16,
+            limp_home_subsys_bp: luts
+                .rule_i64(
+                    "/regional/thresholds/limp_home_subsystem_bp",
+                    data.i64_at(
+                        "/combat/naval_and_regional/regional_combat/limp_home_subsystem_bp",
+                        i64::from(LIMP_HOME_SUBSYSTEM_THRESHOLD_BP),
+                    ),
+                )
+                .clamp(0, 10_000) as u16,
+            clear_breach_hp: luts
+                .rule_i64("/ship_damage/dockyard_repair/clear_breach_hp_bp", 7_500)
+                as u16,
+            clear_cookoff_hp: luts
+                .rule_i64("/ship_damage/dockyard_repair/clear_cookoff_hp_bp", 9_000)
+                as u16,
+            chassis_mass_scale: std::array::from_fn(|i| {
+                BlockChassisTier::ALL[i].mass_scale_with_data(data)
+            }),
+            deck_face_shield_pool_milli,
+            ext_aperture_bp: std::array::from_fn(|i| {
+                ExternalMountKind::ALL[i].aperture_bp_with_data(data)
+            }),
+            ext_has_firepower: std::array::from_fn(|i| {
+                let fp = ExternalMountKind::ALL[i].firepower_profile_with_data(data);
+                fp.0 + fp.1 + fp.2 > 0
+            }),
+            ext_short_zh: std::array::from_fn(|i| {
+                ExternalMountKind::ALL[i].short_zh_with_data(data).to_string()
+            }),
+            ext_workshop_cat: std::array::from_fn(|i| {
+                ExternalMountKind::ALL[i].workshop_category_with_data(data)
+            }),
+            skin_base_armor_points: std::array::from_fn(|i| {
+                SurfaceMountKind::ALL[i].base_armor_points_with_data(data)
+            }),
+            skin_resist_bp: std::array::from_fn(|i| {
+                SurfaceMountKind::ALL[i].resist_profile_bp_with_data(data)
+            }),
+            skin_short_zh: std::array::from_fn(|i| {
+                SurfaceMountKind::ALL[i].short_zh_with_data(data).to_string()
+            }),
+            skin_workshop_cat: std::array::from_fn(|i| {
+                SurfaceMountKind::ALL[i].workshop_category_with_data(data)
+            }),
+            dir_label_zh: std::array::from_fn(|i| Dir6::ALL[i].label_zh_with_data(data).to_string()),
+            fixed_workshop_cat: std::array::from_fn(|i| {
+                FIXED_COMP_VARIANTS[i].workshop_category_with_data(data)
+            }),
+            fitout_workshop_cat: std::array::from_fn(|i| {
+                FixedCompartment::SpaceBay {
+                    shell: SpaceBayShell::OpenMegaBay,
+                    fitout: Some(FitOutKind::ALL[i]),
+                    spin_grav_ring: false,
+                }
+                .workshop_category_with_data(data)
+            }),
+        }
+    }
+
+    #[inline]
+    fn comp_workshop_category(&self, comp: FixedCompartment) -> ComponentCategory {
+        if let Some(idx) = fixed_comp_idx(comp) {
+            return self.fixed_workshop_cat[idx];
+        }
+        match comp {
+            FixedCompartment::SpaceBay {
+                fitout: Some(fo), ..
+            } => self.fitout_workshop_cat[fitout_idx(fo)],
+            FixedCompartment::SpaceBay { fitout: None, .. } => ComponentCategory::Cabin,
+            _ => ComponentCategory::HullShell,
+        }
+    }
+}
+
+struct ShipDamageCacheEntry {
+    luts_ptr: usize,
+    ship_damage_ptr: usize,
+    regional_ptr: usize,
+    industry_daily_ptr: usize,
+    bake_us: u64,
+    rules: Arc<ShipDamageRuleCache>,
+}
+
+thread_local! {
+    /// Deterministic per-thread ship-damage rule cache keyed by `data.bundle_hash` + `BakedLutBank` identity (max 4 bundles).
+    static SHIP_DAMAGE_RULE_CACHE: RefCell<BTreeMap<String, ShipDamageCacheEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+fn cached_ship_damage_rules(
+    data: &CompiledV2Data,
+    luts: &BakedLutBank,
+) -> Arc<ShipDamageRuleCache> {
+    if data.bundle_hash.is_empty() {
+        return Arc::new(ShipDamageRuleCache::build(data, luts));
+    }
+    let luts_ptr = luts as *const BakedLutBank as usize;
+    let ship_damage_ptr = luts
+        .baked_rules
+        .get("ship_damage")
+        .map(|v| v as *const serde_json::Value as usize)
+        .unwrap_or(0);
+    let regional_ptr = luts
+        .baked_rules
+        .get("regional")
+        .map(|v| v as *const serde_json::Value as usize)
+        .unwrap_or(0);
+    let industry_daily_ptr = luts
+        .baked_rules
+        .get("industry_daily")
+        .map(|v| v as *const serde_json::Value as usize)
+        .unwrap_or(0);
+    let bake_us = luts.bake_us;
+
+    if let Some(hit) = SHIP_DAMAGE_RULE_CACHE.with(|cell| {
+        cell.borrow().get(data.bundle_hash.as_str()).and_then(|e| {
+            if e.luts_ptr == luts_ptr
+                && e.ship_damage_ptr == ship_damage_ptr
+                && e.regional_ptr == regional_ptr
+                && e.industry_daily_ptr == industry_daily_ptr
+                && e.bake_us == bake_us
+            {
+                Some(Arc::clone(&e.rules))
+            } else {
+                None
+            }
+        })
+    }) {
+        return hit;
+    }
+
+    let rules = Arc::new(ShipDamageRuleCache::build(data, luts));
+    SHIP_DAMAGE_RULE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(data.bundle_hash.as_str()) && cache.len() >= 4 {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            data.bundle_hash.clone(),
+            ShipDamageCacheEntry {
+                luts_ptr,
+                ship_damage_ptr,
+                regional_ptr,
+                industry_daily_ptr,
+                bake_us,
+                rules: Arc::clone(&rules),
+            },
+        );
+    });
+    rules
+}
+
+/// Stack-first per-cell compartment map (zero heap allocations for all `<= 64`-cell ships; `BTreeMap` overflow for modded >64 hulls).
+struct FastCellComp {
+    small: [Option<FixedCompartment>; 64],
+    overflow: BTreeMap<CellId, FixedCompartment>,
+}
+
+impl FastCellComp {
+    #[inline]
+    fn from_layout(cached_geo: &CachedChassisGeometry, layout: &DeckLayout) -> Self {
+        let mut out = Self {
+            small: [None; 64],
+            overflow: BTreeMap::new(),
+        };
+        for blk in &layout.blocks {
+            if let Some(&(r0, c0, z0)) = cached_geo.id_to_coord.get(&blk.anchor_cell) {
+                for dr in 0..blk.span_rows.max(1) {
+                    for dc in 0..blk.span_cols.max(1) {
+                        if let Some(&cid) = cached_geo.coord_to_id.get(&(r0 + dr, c0 + dc, z0)) {
+                            let ci = cid as usize;
+                            if ci < 64 {
+                                out.small[ci] = Some(blk.compartment);
+                            } else {
+                                out.overflow.insert(cid, blk.compartment);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn get(&self, cid: CellId) -> Option<FixedCompartment> {
+        let ci = cid as usize;
+        if ci < 64 {
+            self.small[ci]
+        } else {
+            self.overflow.get(&cid).copied()
+        }
     }
 }
 
@@ -90,15 +737,15 @@ pub fn init_ship_deck_runtime_state_with_data(
     total_ordnance_milli: i64,
     ship_cohorts: &[ShipOriginCohort],
 ) -> ShipDeckRuntimeState {
-    let geo = build_deck_geometry_with_data(data, layout.chassis);
-    let cell_comp = build_cell_comp_map(data, &geo, &layout);
-    let shield_by_skin = luts
-        .rule_at("/industry_daily/deck_face_shield_pool_milli")
-        .and_then(|v| v.get(layout.chassis.as_str()));
+    let cached_geo = cached_chassis_geometry_with_data(data, layout.chassis);
+    let geo = &cached_geo.canvas;
+    let rules = cached_ship_damage_rules(data, luts);
+    let cell_comp = FastCellComp::from_layout(&cached_geo, &layout);
+    let shield_row = &rules.deck_face_shield_pool_milli[chassis_idx(layout.chassis)];
     let mut max_shield_pool_milli = 0i64;
     for cdef in &geo.cells {
         if cell_comp
-            .get(&cdef.cell_id)
+            .get(cdef.cell_id)
             .is_some_and(|c| c.is_sealed_legacy())
         {
             continue;
@@ -113,38 +760,7 @@ pub fn init_ship_deck_runtime_state_with_data(
                 .get(&face)
                 .copied()
                 .unwrap_or(SurfaceMountKind::BareReinforcedHull);
-            let face_sh = shield_by_skin
-                .and_then(|m| m.get(skin.as_str()))
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or_else(|| {
-                    // Fallback purely from active JSON data if baked table absent (0 Lua calls!)
-                    let base_sh = skin.base_shield_points_with_data(data);
-                    if base_sh <= 0 {
-                        0
-                    } else {
-                        let topo = data.hull_topologies.chassis.get(layout.chassis.as_str());
-                        let scale_div = i128::from(
-                            topo.map(|t| t.deck_scale_divisor_bp)
-                                .unwrap_or(10_000)
-                                .max(1),
-                        );
-                        let fusion_gain = i128::from(
-                            topo.map(|t| t.fusion_scale_bp).unwrap_or(10_000),
-                        );
-                        let mass_scale = i128::from(data.i64_at(
-                            &format!(
-                                "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}/mass_scale",
-                                layout.chassis.as_str()
-                            ),
-                            1,
-                        ));
-                        let mult = i128::from(data.i64_at(
-                            "/shipbuilding/modules_3d_catalog/physics_synthesis_3d/shield_face_mult",
-                            1,
-                        ));
-                        (round_div_i128(base_sh * fusion_gain * mass_scale, scale_div) * mult) as i64
-                    }
-                });
+            let face_sh = shield_row[surface_mount_idx(skin)];
             max_shield_pool_milli = max_shield_pool_milli.saturating_add(face_sh);
         }
     }
@@ -164,12 +780,12 @@ pub fn init_ship_deck_runtime_state_with_data(
 
     let mut cell_ordnance_milli = vec![0i64; n];
     distribute_ordnance_to_cells(
-        &geo,
+        geo,
         &layout,
         total_ordnance_milli.max(0),
         &mut cell_ordnance_milli,
     );
-    let cell_cohorts = distribute_cohorts_to_cells(&geo, &layout, ship_cohorts);
+    let cell_cohorts = distribute_cohorts_to_cells(geo, &layout, ship_cohorts);
 
     let mut state = ShipDeckRuntimeState {
         layout,
@@ -310,29 +926,23 @@ pub fn resolve_hit_packet_with_data(
         return delta;
     }
 
-    let geo = build_deck_geometry_with_data(data, state.layout.chassis);
-    let (coord_to_id, id_to_coord) = build_coord_id_maps_with_data(data, state.layout.chassis);
-    let cell_comp = build_cell_comp_map(data, &geo, &state.layout);
-    let mass_scale = state.layout.chassis.mass_scale_with_data(data);
-    let max_events = luts
-        .rule_i64("/ship_damage/dockyard_repair/max_recent_hit_events", 24)
-        .max(1) as usize;
+    let cached_geo = cached_chassis_geometry_with_data(data, state.layout.chassis);
+    let geo = &cached_geo.canvas;
+    let coord_to_id = &cached_geo.coord_to_id;
+    let id_to_coord = &cached_geo.id_to_coord;
+    let rules = cached_ship_damage_rules(data, luts);
+    let cell_comp = FastCellComp::from_layout(&cached_geo, &state.layout);
+    let mass_scale = rules.chassis_mass_scale[chassis_idx(state.layout.chassis)];
+    let max_events = rules.max_recent_hit_events;
     let mut remaining_e = pkt.energy_submilli;
 
     // Step 1: Surface Deflector Shield Array (active only if power priority #3 online)
     if state.shield_online && state.shield_pool_milli > 0 {
         let shield_mult_bp: i128 = match pkt.channel {
-            WeaponChannel::Thermal => {
-                i128::from(luts.rule_i64("/ship_damage/shield_channel_mult_bp/thermal", 12_000))
-            }
-            WeaponChannel::Kinetic => {
-                i128::from(luts.rule_i64("/ship_damage/shield_channel_mult_bp/kinetic", 8_500))
-            }
-            WeaponChannel::Missile => {
-                i128::from(luts.rule_i64("/ship_damage/shield_channel_mult_bp/missile", 10_000))
-            }
-        }
-        .max(1);
+            WeaponChannel::Thermal => rules.shield_mult_thermal_bp,
+            WeaponChannel::Kinetic => rules.shield_mult_kinetic_bp,
+            WeaponChannel::Missile => rules.shield_mult_missile_bp,
+        };
         let eff_vs_shield = round_div_i128(remaining_e * shield_mult_bp, 10_000);
         let shield_cap_sub = i128::from(state.shield_pool_milli) * 1_000;
         let absorbed_eff = eff_vs_shield.min(shield_cap_sub);
@@ -349,9 +959,8 @@ pub fn resolve_hit_packet_with_data(
 
     // Choose target exposed entry face deterministically weighted by `TargetRegionDoctrine`
     let Some(entry_face) = pick_weighted_entry_face(
-        data,
-        luts,
-        &geo,
+        &rules,
+        geo,
         &state.layout,
         &cell_comp,
         pkt.aim_doctrine,
@@ -368,7 +977,9 @@ pub fn resolve_hit_packet_with_data(
         .copied()
         .unwrap_or(SurfaceMountKind::BareReinforcedHull);
     let ext = state.layout.external_mounts.get(&entry_face).copied();
-    let aperture_bp = ext.map(|e| e.aperture_bp_with_data(data)).unwrap_or(0);
+    let aperture_bp = ext
+        .map(|e| rules.ext_aperture_bp[external_mount_idx(e)])
+        .unwrap_or(0);
     let roll_bp = ((pkt
         .det_seed
         .wrapping_mul(6364136223846793005)
@@ -381,24 +992,9 @@ pub fn resolve_hit_packet_with_data(
     if hit_aperture {
         if let Some(m_kind) = ext {
             let cur_m = state.mount_hp_bp.get(&entry_face).copied().unwrap_or(10_000);
-            let mount_armor_base =
-                i128::from(luts.rule_i64("/ship_damage/mount_hit/mount_armor_base", 18_000));
-            let dmg_div_mult =
-                i128::from(luts.rule_i64("/ship_damage/mount_hit/dmg_div_mult", 8)).max(1);
-            let dmg_min_bp =
-                i128::from(luts.rule_i64("/ship_damage/mount_hit/dmg_min_bp", 400));
-            let dmg_max_bp =
-                i128::from(luts.rule_i64("/ship_damage/mount_hit/dmg_max_bp", 10_000));
-            let missile_loss_den = i128::from(
-                luts.rule_i64("/ship_damage/mount_hit/missile_pod_ammo_loss_den", 20_000),
-            )
-            .max(1);
-            let residual_pct =
-                i128::from(luts.rule_i64("/ship_damage/mount_hit/residual_energy_pct", 45));
-
-            let mount_armor = mount_armor_base * mass_scale;
-            let dmg_bp = round_div_i128(remaining_e, mount_armor.max(1) * dmg_div_mult)
-                .clamp(dmg_min_bp, dmg_max_bp) as u16;
+            let mount_armor = rules.mount_armor_base * mass_scale;
+            let dmg_bp = round_div_i128(remaining_e, mount_armor.max(1) * rules.mount_dmg_div_mult)
+                .clamp(rules.mount_dmg_min_bp, rules.mount_dmg_max_bp) as u16;
             let next_m = cur_m.saturating_sub(dmg_bp);
             state.mount_hp_bp.insert(entry_face, next_m);
             state.dirty_networks = true;
@@ -410,14 +1006,14 @@ pub fn resolve_hit_packet_with_data(
                 if ci < state.cell_ordnance_milli.len() && state.cell_ordnance_milli[ci] > 0 {
                     let lost = round_div_i128(
                         i128::from(state.cell_ordnance_milli[ci]) * i128::from(dmg_bp),
-                        missile_loss_den,
+                        rules.mount_missile_loss_den,
                     ) as i64;
                     let actual = lost.min(state.cell_ordnance_milli[ci]);
                     state.cell_ordnance_milli[ci] -= actual;
                     delta.ordnance_destroyed_milli += actual;
                 }
             }
-            remaining_e = (remaining_e * residual_pct) / 100;
+            remaining_e = (remaining_e * rules.mount_residual_pct) / 100;
             push_hit_event(
                 state,
                 pkt.day,
@@ -426,7 +1022,7 @@ pub fn resolve_hit_packet_with_data(
                 entry_face.dir,
                 format!(
                     "外挂「{}」中弹 ({}%→{}%)",
-                    m_kind.short_zh_with_data(data),
+                    rules.ext_short_zh[external_mount_idx(m_kind)],
                     cur_m / 100,
                     next_m / 100
                 ),
@@ -437,68 +1033,44 @@ pub fn resolve_hit_packet_with_data(
     } else {
         // Direct hit on FULL-THICKNESS solid surface armor zone (no double reduction!)
         let cur_skin_hp = state.face_hp_bp.get(&entry_face).copied().unwrap_or(10_000);
-        let scale_armor_mult =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/scale_armor_mult", 1_200));
-        let min_skin_hp_bp =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/min_skin_hp_bp", 1_500));
-        let deflect_pen_mult =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/deflect_pen_mult", 3));
-        let deflect_min_bp =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/deflect_min_bp", 1_500));
-        let skin_mit_min_bp =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/skin_mit_min_bp", 1_000));
-        let armor_dmg_min_scale =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/armor_dmg_min_scale", 5_000));
-        let armor_dmg_div_mult =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/armor_dmg_div_mult", 14)).max(1);
-        let armor_dmg_min_bp =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/armor_dmg_min_bp", 150));
-        let armor_dmg_max_bp =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/armor_dmg_max_bp", 6_500));
-        let thick_stop_min_hp_bp =
-            luts.rule_i64("/ship_damage/armor_hit/thick_stop_min_hp_bp", 3_000) as u16;
-        let thick_stop_max_deflect_bp =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/thick_stop_max_deflect_bp", 3_500));
-        let thick_stop_residual_pct =
-            i128::from(luts.rule_i64("/ship_damage/armor_hit/thick_stop_residual_pct", 20));
-        let telemetry_min_dmg_bp =
-            luts.rule_i64("/ship_damage/armor_hit/telemetry_min_dmg_bp", 800) as u16;
-
-        let scale_armor = skin.base_armor_points_with_data(data)
+        let skin_i = surface_mount_idx(skin);
+        let scale_armor = rules.skin_base_armor_points[skin_i]
             * mass_scale
-            * scale_armor_mult
-            * i128::from(cur_skin_hp).max(min_skin_hp_bp)
+            * rules.armor_scale_mult
+            * i128::from(cur_skin_hp).max(rules.armor_min_skin_hp_bp)
             / 10_000;
         let pen = i128::from(pkt.pen_milli.max(1));
 
-        let deflect_bp = if scale_armor > pen * deflect_pen_mult {
-            round_div_i128(pen * deflect_pen_mult * 10_000, scale_armor)
-                .clamp(deflect_min_bp, 10_000)
+        let deflect_bp = if scale_armor > pen * rules.armor_deflect_pen_mult {
+            round_div_i128(pen * rules.armor_deflect_pen_mult * 10_000, scale_armor)
+                .clamp(rules.armor_deflect_min_bp, 10_000)
         } else {
             10_000
         };
-        let (kr, tr, mr) = skin.resist_profile_bp_with_data(data);
+        let (kr, tr, mr) = rules.skin_resist_bp[skin_i];
         let res_bp = match pkt.channel {
             WeaponChannel::Kinetic => kr,
             WeaponChannel::Thermal => tr,
             WeaponChannel::Missile => mr,
         };
-        let skin_mit_bp =
-            round_div_i128((10_000 - res_bp) * deflect_bp, 10_000).clamp(skin_mit_min_bp, 10_000);
+        let skin_mit_bp = round_div_i128((10_000 - res_bp) * deflect_bp, 10_000)
+            .clamp(rules.armor_skin_mit_min_bp, 10_000);
         let armor_dmg_bp = round_div_i128(
             remaining_e,
-            scale_armor.max(armor_dmg_min_scale) * armor_dmg_div_mult,
+            scale_armor.max(rules.armor_dmg_min_scale) * rules.armor_dmg_div_mult,
         )
-        .clamp(armor_dmg_min_bp, armor_dmg_max_bp) as u16;
+        .clamp(rules.armor_dmg_min_bp, rules.armor_dmg_max_bp) as u16;
         let next_skin_hp = cur_skin_hp.saturating_sub(armor_dmg_bp);
         if skin != SurfaceMountKind::BareReinforcedHull || next_skin_hp < 10_000 {
             state.face_hp_bp.insert(entry_face, next_skin_hp);
         }
         remaining_e = round_div_i128(remaining_e * skin_mit_bp, 10_000);
-        if next_skin_hp >= thick_stop_min_hp_bp && deflect_bp <= thick_stop_max_deflect_bp {
-            remaining_e = (remaining_e * thick_stop_residual_pct) / 100;
+        if next_skin_hp >= rules.armor_thick_stop_min_hp_bp
+            && deflect_bp <= rules.armor_thick_stop_max_deflect_bp
+        {
+            remaining_e = (remaining_e * rules.armor_thick_stop_residual_pct) / 100;
         }
-        if armor_dmg_bp >= telemetry_min_dmg_bp {
+        if armor_dmg_bp >= rules.armor_telemetry_min_dmg_bp {
             push_hit_event(
                 state,
                 pkt.day,
@@ -507,8 +1079,8 @@ pub fn resolve_hit_packet_with_data(
                 entry_face.dir,
                 format!(
                     "{}「{}」受创 ({}%)",
-                    entry_face.dir.label_zh_with_data(data),
-                    skin.short_zh_with_data(data),
+                    rules.dir_label_zh[dir6_idx(entry_face.dir)],
+                    rules.skin_short_zh[skin_i],
                     next_skin_hp / 100
                 ),
                 "armor",
@@ -522,37 +1094,7 @@ pub fn resolve_hit_packet_with_data(
     }
 
     // Step 4..7: Ray traversal from entry outer cell inward along `-entry_face.dir`
-    let max_depth = luts
-        .rule_i64("/ship_damage/ray_penetration/max_depth", 3)
-        .clamp(1, 16) as u8;
-    let abs_honeycomb_bp = i128::from(
-        luts.rule_i64("/ship_damage/ray_penetration/bulkhead_abs_honeycomb_bp", 4_200),
-    );
-    let abs_citadel_bp = i128::from(luts.rule_i64(
-        "/ship_damage/ray_penetration/bulkhead_abs_citadel_energy_bp",
-        3_600,
-    ));
-    let abs_open_bay_bp =
-        i128::from(luts.rule_i64("/ship_damage/ray_penetration/bulkhead_abs_open_bay_bp", 1_200));
-    let abs_default_bp =
-        i128::from(luts.rule_i64("/ship_damage/ray_penetration/bulkhead_abs_default_bp", 2_500));
-    let cell_hp_scale_base =
-        i128::from(luts.rule_i64("/ship_damage/ray_penetration/cell_hp_scale_base", 24_000));
-    let cell_dmg_div_mult =
-        i128::from(luts.rule_i64("/ship_damage/ray_penetration/cell_dmg_div_mult", 10)).max(1);
-    let cell_dmg_min_bp =
-        i128::from(luts.rule_i64("/ship_damage/ray_penetration/cell_dmg_min_bp", 120));
-    let cell_dmg_max_bp =
-        i128::from(luts.rule_i64("/ship_damage/ray_penetration/cell_dmg_max_bp", 8_500));
-    let dirty_hp_quantum = luts
-        .rule_i64("/ship_damage/ray_penetration/dirty_hp_quantum_bp", 2_000)
-        .max(1) as u16;
-    let overpen_hp_threshold_bp =
-        luts.rule_i64("/ship_damage/ray_penetration/overpen_hp_threshold_bp", 3_500) as u16;
-    let next_cell_energy_den =
-        i128::from(luts.rule_i64("/ship_damage/ray_penetration/next_cell_energy_den", 20_000))
-            .max(1);
-
+    let max_depth = rules.ray_max_depth;
     let inward = entry_face.dir.opposite().delta();
     let mut cur_cid = entry_face.cell;
 
@@ -565,8 +1107,7 @@ pub fn resolve_hit_packet_with_data(
             break;
         }
         let comp = cell_comp
-            .get(&cur_cid)
-            .copied()
+            .get(cur_cid)
             .unwrap_or(FixedCompartment::SealedLegacyVoid);
         if comp.is_sealed_legacy() {
             if let Some(&(r, c, z)) = id_to_coord.get(&cur_cid) {
@@ -587,33 +1128,39 @@ pub fn resolve_hit_packet_with_data(
             FixedCompartment::SpaceBay {
                 shell: SpaceBayShell::HoneycombCellDeck,
                 ..
-            } => abs_honeycomb_bp,
-            FixedCompartment::CitadelBridge | FixedCompartment::EnergyPool => abs_citadel_bp,
+            } => rules.ray_abs_honeycomb_bp,
+            FixedCompartment::CitadelBridge | FixedCompartment::EnergyPool => {
+                rules.ray_abs_citadel_bp
+            }
             FixedCompartment::SpaceBay {
                 shell: SpaceBayShell::OpenMegaBay,
                 ..
-            } => abs_open_bay_bp,
-            _ => abs_default_bp,
+            } => rules.ray_abs_open_bay_bp,
+            _ => rules.ray_abs_default_bp,
         };
         let deposited = round_div_i128(remaining_e * (10_000 - bulkhead_abs_bp / 2), 10_000);
-        let cell_hp_scale = cell_hp_scale_base * mass_scale;
+        let cell_hp_scale = rules.ray_cell_hp_scale_base * mass_scale;
         let prev_hp = state.cell_hp_bp[ci];
-        let dmg_bp = round_div_i128(deposited, cell_hp_scale.max(1) * cell_dmg_div_mult)
-            .clamp(cell_dmg_min_bp, cell_dmg_max_bp) as u16;
+        let dmg_bp = round_div_i128(
+            deposited,
+            cell_hp_scale.max(1) * rules.ray_cell_dmg_div_mult,
+        )
+        .clamp(rules.ray_cell_dmg_min_bp, rules.ray_cell_dmg_max_bp) as u16;
         let next_hp = prev_hp.saturating_sub(dmg_bp);
         state.cell_hp_bp[ci] = next_hp;
         delta.hull_hp_lost_milli += round_div_i128(deposited, 1_000).max(1) as i64;
 
-        if (prev_hp / dirty_hp_quantum) != (next_hp / dirty_hp_quantum) || next_hp == 0 {
+        if (prev_hp / rules.ray_dirty_hp_quantum) != (next_hp / rules.ray_dirty_hp_quantum)
+            || next_hp == 0
+        {
             state.dirty_networks = true;
         }
 
         let deck_z = id_to_coord.get(&cur_cid).map(|t| t.2).unwrap_or(0);
         apply_compartment_functional_damage(
-            data,
-            luts,
+            &rules,
             state,
-            &geo,
+            &cached_geo,
             &cell_comp,
             cur_cid,
             deck_z,
@@ -627,7 +1174,7 @@ pub fn resolve_hit_packet_with_data(
             max_events,
         );
 
-        let can_overpenetrate = next_hp < overpen_hp_threshold_bp
+        let can_overpenetrate = next_hp < rules.ray_overpen_hp_threshold_bp
             || matches!(
                 comp,
                 FixedCompartment::SpaceBay {
@@ -638,7 +1185,10 @@ pub fn resolve_hit_packet_with_data(
         if !can_overpenetrate || depth + 1 == max_depth {
             break;
         }
-        remaining_e = round_div_i128(remaining_e * (10_000 - bulkhead_abs_bp), next_cell_energy_den);
+        remaining_e = round_div_i128(
+            remaining_e * (10_000 - bulkhead_abs_bp),
+            rules.ray_next_cell_energy_den,
+        );
         if let Some(&(r, c, z)) = id_to_coord.get(&cur_cid) {
             let nr = i16::from(r) + i16::from(inward.0);
             let nc = i16::from(c) + i16::from(inward.1);
@@ -673,11 +1223,10 @@ pub fn resolve_hit_packet(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_compartment_functional_damage(
-    data: &CompiledV2Data,
-    luts: &BakedLutBank,
+    rules: &ShipDamageRuleCache,
     state: &mut ShipDeckRuntimeState,
-    geo: &DeckGeometryCanvas,
-    cell_comp: &BTreeMap<CellId, FixedCompartment>,
+    cached_geo: &CachedChassisGeometry,
+    cell_comp: &FastCellComp,
     cid: CellId,
     deck_z: i8,
     dir: Dir6,
@@ -690,6 +1239,7 @@ fn apply_compartment_functional_damage(
     max_events: usize,
 ) {
     let ci = cid as usize;
+    let geo = &cached_geo.canvas;
     match comp {
         FixedCompartment::OrdnanceMagazine => {
             if ci < state.cell_ordnance_milli.len() && state.cell_ordnance_milli[ci] > 0 {
@@ -701,8 +1251,7 @@ fn apply_compartment_functional_damage(
                 state.cell_ordnance_milli[ci] -= actual;
                 delta.ordnance_destroyed_milli += actual;
 
-                let cookoff_hp_bp =
-                    luts.rule_i64("/ship_damage/cookoff/hp_threshold_bp", 3_000) as u16;
+                let cookoff_hp_bp = rules.cookoff_hp_bp;
                 let already_cooked = state.cooked_off_cells.contains(&cid);
                 let high_heat_hit =
                     matches!(pkt.channel, WeaponChannel::Thermal | WeaponChannel::Missile);
@@ -719,32 +1268,16 @@ fn apply_compartment_functional_damage(
                     state.dirty_networks = true;
                     delta.cookoffs_triggered += 1;
 
-                    let ammo_div = luts
-                        .rule_i64("/ship_damage/cookoff/ammo_splash_div", 4_000)
-                        .max(1);
-                    let raw_min = luts.rule_i64("/ship_damage/cookoff/raw_splash_min_bp", 800);
-                    let raw_max = luts.rule_i64("/ship_damage/cookoff/raw_splash_max_bp", 3_200);
-                    let atten_honey =
-                        i128::from(luts.rule_i64("/ship_damage/cookoff/atten_honeycomb_bp", 4_000));
-                    let atten_citadel =
-                        i128::from(luts.rule_i64("/ship_damage/cookoff/atten_citadel_bp", 5_000));
-                    let atten_default =
-                        i128::from(luts.rule_i64("/ship_damage/cookoff/atten_default_bp", 10_000));
-                    let max_sec_bp = luts
-                        .rule_i64(
-                            "/ship_damage/max_cookoff_secondary_bp_per_round",
-                            i64::from(MAX_COOKOFF_SECONDARY_BP_PER_ROUND),
-                        )
-                        .clamp(0, 10_000) as u16;
-
-                    let edges = build_3d_structural_edges_with_data(
-                        data,
-                        state.layout.chassis,
-                        state.layout.legacy_topology_v1,
-                    );
-                    let raw_splash: u16 =
-                        ((detonated_ammo / ammo_div).clamp(raw_min, raw_max)) as u16;
-                    for &(u, v, _) in &edges {
+                    let max_sec_bp = rules.max_cookoff_sec_bp;
+                    let edges: &[(CellId, CellId, bool)] = if state.layout.legacy_topology_v1 {
+                        &cached_geo.edges_v1
+                    } else {
+                        &cached_geo.edges_v2
+                    };
+                    let raw_splash: u16 = ((detonated_ammo / rules.cookoff_ammo_div)
+                        .clamp(rules.cookoff_raw_min, rules.cookoff_raw_max))
+                        as u16;
+                    for &(u, v, _) in edges {
                         let nb = if u == cid {
                             v
                         } else if v == cid {
@@ -757,8 +1290,7 @@ fn apply_compartment_functional_damage(
                             continue;
                         }
                         let nb_comp = cell_comp
-                            .get(&nb)
-                            .copied()
+                            .get(nb)
                             .unwrap_or(FixedCompartment::SealedLegacyVoid);
                         if nb_comp.is_sealed_legacy() {
                             continue;
@@ -767,9 +1299,9 @@ fn apply_compartment_functional_damage(
                             FixedCompartment::SpaceBay {
                                 shell: SpaceBayShell::HoneycombCellDeck,
                                 ..
-                            } => atten_honey,
-                            FixedCompartment::CitadelBridge => atten_citadel,
-                            _ => atten_default,
+                            } => rules.cookoff_atten_honey,
+                            FixedCompartment::CitadelBridge => rules.cookoff_atten_citadel,
+                            _ => rules.cookoff_atten_default,
                         };
                         let eff_splash =
                             round_div_i128(i128::from(raw_splash) * atten_bp, 10_000) as u16;
@@ -863,10 +1395,7 @@ fn apply_compartment_functional_damage(
             );
         }
         FixedCompartment::SpaceBay { shell, .. } => {
-            let breach_hp = luts
-                .rule_i64("/ship_damage/depressurization/breach_hp_threshold_bp", 4_500)
-                as u16;
-            if next_hp < breach_hp {
+            if next_hp < rules.depress_breach_hp {
                 if let Some(cdef) = geo.cells.iter().find(|c| c.cell_id == cid) {
                     if !cdef.is_enclosed_core && !state.breached_entry_cells.contains(&cid) {
                         state.breached_entry_cells.push(cid);
@@ -880,28 +1409,13 @@ fn apply_compartment_functional_damage(
                         state.depressurized_blocks.push(blk.block_id);
                     }
                     let cas_bp: i128 = if is_open && first_depress {
-                        let pct = i128::from(
-                            luts.rule_i64("/ship_damage/depressurization/open_first_cas_pct", 45),
-                        );
-                        let lo = i128::from(
-                            luts.rule_i64("/ship_damage/depressurization/open_first_min_bp", 300),
-                        );
-                        let hi = i128::from(luts.rule_i64(
-                            "/ship_damage/depressurization/open_first_max_bp",
-                            3_500,
-                        ));
-                        (i128::from(dmg_bp) * pct / 100).clamp(lo, hi)
+                        (i128::from(dmg_bp) * rules.depress_open_first_cas_pct / 100).clamp(
+                            rules.depress_open_first_min_bp,
+                            rules.depress_open_first_max_bp,
+                        )
                     } else {
-                        let pct = i128::from(
-                            luts.rule_i64("/ship_damage/depressurization/sealed_cas_pct", 18),
-                        );
-                        let lo = i128::from(
-                            luts.rule_i64("/ship_damage/depressurization/sealed_min_bp", 80),
-                        );
-                        let hi = i128::from(
-                            luts.rule_i64("/ship_damage/depressurization/sealed_max_bp", 1_400),
-                        );
-                        (i128::from(dmg_bp) * pct / 100).clamp(lo, hi)
+                        (i128::from(dmg_bp) * rules.depress_sealed_cas_pct / 100)
+                            .clamp(rules.depress_sealed_min_bp, rules.depress_sealed_max_bp)
                     };
                     deduct_cell_cohort_casualties(state, cid, cas_bp, delta);
                 }
@@ -971,12 +1485,14 @@ pub fn recompute_end_of_round_systems_with_data(
     luts: &BakedLutBank,
     state: &mut ShipDeckRuntimeState,
 ) {
-    let geo = build_deck_geometry_with_data(data, state.layout.chassis);
-    let cell_comp = build_cell_comp_map(data, &geo, &state.layout);
+    let cached_geo = cached_chassis_geometry_with_data(data, state.layout.chassis);
+    let geo = &cached_geo.canvas;
+    let rules = cached_ship_damage_rules(data, luts);
+    let cell_comp = build_cell_comp_map(&cached_geo, &state.layout);
     let net = evaluate_ship_networks_baked(
         data,
         luts,
-        &geo,
+        geo,
         &state.layout,
         &cell_comp,
         &state.cell_hp_bp,
@@ -990,18 +1506,14 @@ pub fn recompute_end_of_round_systems_with_data(
     state.cooling_available_bp = net.cooling_available_bp;
     state.dirty_networks = false;
 
-    let main_cap = i128::from(luts.rule_i64("/ship_damage/mobility/main_engine_cap", 120));
-    let aux_cap = i128::from(luts.rule_i64("/ship_damage/mobility/aux_engine_cap", 45));
-    let aux_min_hp = i128::from(luts.rule_i64("/ship_damage/mobility/aux_online_min_hp_bp", 2_500));
-    let asym_yaw_max_bp =
-        i128::from(luts.rule_i64("/ship_damage/mobility/asym_yaw_max_bp", 2_800));
-    let min_avg_hull_bp =
-        i128::from(luts.rule_i64("/ship_damage/mobility/min_avg_hull_bp", 1_500));
-    let safe_thrust_pct = luts.rule_i64("/ship_damage/mobility/safe_thrust_pct", 115) as i32;
-    let aux_escape_floor_bp =
-        luts.rule_i64("/ship_damage/mobility/aux_escape_floor_bp", 1_500) as u16;
-    let sku_damaged_threshold_bp =
-        luts.rule_i64("/ship_damage/mobility/sku_damaged_threshold_bp", 7_000) as u16;
+    let main_cap = rules.mob_main_cap;
+    let aux_cap = rules.mob_aux_cap;
+    let aux_min_hp = rules.mob_aux_min_hp;
+    let asym_yaw_max_bp = rules.mob_asym_yaw_max_bp;
+    let min_avg_hull_bp = rules.mob_min_avg_hull_bp;
+    let safe_thrust_pct = rules.mob_safe_thrust_pct;
+    let aux_escape_floor_bp = rules.mob_aux_escape_floor_bp;
+    let sku_damaged_threshold_bp = rules.mob_sku_damaged_threshold_bp;
 
     let mut total_eng_cap = 0i128;
     let mut intact_eng_out = 0i128;
@@ -1083,24 +1595,8 @@ pub fn recompute_end_of_round_systems_with_data(
         effective_thrust_bp = aux_escape_floor_bp;
     }
 
-    let thruster_immob_bp = luts
-        .rule_i64(
-            "/regional/thresholds/thruster_immobilized_bp",
-            data.i64_at(
-                "/combat/naval_and_regional/regional_combat/thruster_immobilized_bp",
-                i64::from(THRUSTER_IMMOBILIZED_THRESHOLD_BP),
-            ),
-        )
-        .clamp(0, 10_000) as u16;
-    let limp_home_subsys_bp = luts
-        .rule_i64(
-            "/regional/thresholds/limp_home_subsystem_bp",
-            data.i64_at(
-                "/combat/naval_and_regional/regional_combat/limp_home_subsystem_bp",
-                i64::from(LIMP_HOME_SUBSYSTEM_THRESHOLD_BP),
-            ),
-        )
-        .clamp(0, 10_000) as u16;
+    let thruster_immob_bp = rules.thruster_immob_bp;
+    let limp_home_subsys_bp = rules.limp_home_subsys_bp;
 
     let immobilized = effective_thrust_bp <= thruster_immob_bp;
     let limp_home_eligible = !immobilized
@@ -1125,7 +1621,7 @@ pub fn recompute_end_of_round_systems_with_data(
         }
         let hp = state.cell_hp_bp.get(cid as usize).copied().unwrap_or(10_000);
         let e = groups
-            .entry(comp.workshop_category_with_data(data))
+            .entry(rules.comp_workshop_category(comp))
             .or_insert((0, 0, 0, 0));
         e.0 += 1;
         if hp == 0 {
@@ -1140,7 +1636,7 @@ pub fn recompute_end_of_round_systems_with_data(
     for (&face, &ext) in &state.layout.external_mounts {
         let hp = state.mount_hp_bp.get(&face).copied().unwrap_or(10_000);
         let e = groups
-            .entry(ext.workshop_category_with_data(data))
+            .entry(rules.ext_workshop_cat[external_mount_idx(ext)])
             .or_insert((0, 0, 0, 0));
         e.0 += 1;
         if hp == 0 {
@@ -1158,7 +1654,7 @@ pub fn recompute_end_of_round_systems_with_data(
         }
         let hp = state.face_hp_bp.get(&face).copied().unwrap_or(10_000);
         let e = groups
-            .entry(skin.workshop_category_with_data(data))
+            .entry(rules.skin_workshop_cat[surface_mount_idx(skin)])
             .or_insert((0, 0, 0, 0));
         e.0 += 1;
         if hp == 0 {
@@ -1201,52 +1697,94 @@ pub fn project_to_five_region_damage_with_data(
     state: &ShipDeckRuntimeState,
     dst: &mut ShipRegionalDamageState,
 ) {
-    let geo = build_deck_geometry_with_data(data, state.layout.chassis);
-    let cell_comp = build_cell_comp_map(data, &geo, &state.layout);
+    let cached_geo = cached_chassis_geometry_with_data(data, state.layout.chassis);
+    let cell_comp = FastCellComp::from_layout(&cached_geo, &state.layout);
 
-    let avg_of = |vals: &[u16]| -> u16 {
-        if vals.is_empty() {
+    let avg_of = |sum: u64, count: u64| -> u16 {
+        if count == 0 {
             return 10_000;
         }
-        let sum: u64 = vals.iter().map(|&v| u64::from(v)).sum();
-        (sum / vals.len() as u64).min(10_000) as u16
+        (sum / count).min(10_000) as u16
     };
 
-    let mut wp = Vec::new();
-    let mut pd = Vec::new();
-    let mut th = Vec::new();
-    let mut br = Vec::new();
+    let mut wp_sum = 0u64;
+    let mut wp_cnt = 0u64;
+    let mut pd_sum = 0u64;
+    let mut pd_cnt = 0u64;
+    let mut th_sum = 0u64;
+    let mut th_cnt = 0u64;
+    let mut br_sum = 0u64;
+    let mut br_cnt = 0u64;
 
-    for (&cid, &comp) in &cell_comp {
-        let hp = state.cell_hp_bp.get(cid as usize).copied().unwrap_or(10_000);
+    for (ci, slot) in cell_comp.small.iter().enumerate() {
+        let Some(comp) = *slot else {
+            continue;
+        };
+        let hp = u64::from(state.cell_hp_bp.get(ci).copied().unwrap_or(10_000));
         match comp {
-            FixedCompartment::EnergyPool | FixedCompartment::ThermalChamber => th.push(hp),
-            FixedCompartment::OrdnanceMagazine => wp.push(hp),
-            FixedCompartment::CitadelBridge => br.push(hp),
+            FixedCompartment::EnergyPool | FixedCompartment::ThermalChamber => {
+                th_sum += hp;
+                th_cnt += 1;
+            }
+            FixedCompartment::OrdnanceMagazine => {
+                wp_sum += hp;
+                wp_cnt += 1;
+            }
+            FixedCompartment::CitadelBridge => {
+                br_sum += hp;
+                br_cnt += 1;
+            }
+            _ => {}
+        }
+    }
+    for (&cid, &comp) in &cell_comp.overflow {
+        let hp = u64::from(state.cell_hp_bp.get(cid as usize).copied().unwrap_or(10_000));
+        match comp {
+            FixedCompartment::EnergyPool | FixedCompartment::ThermalChamber => {
+                th_sum += hp;
+                th_cnt += 1;
+            }
+            FixedCompartment::OrdnanceMagazine => {
+                wp_sum += hp;
+                wp_cnt += 1;
+            }
+            FixedCompartment::CitadelBridge => {
+                br_sum += hp;
+                br_cnt += 1;
+            }
             _ => {}
         }
     }
     for (&face, &ext) in &state.layout.external_mounts {
-        let hp = state.mount_hp_bp.get(&face).copied().unwrap_or(10_000);
+        let hp = u64::from(state.mount_hp_bp.get(&face).copied().unwrap_or(10_000));
         match ext {
             ExternalMountKind::PointDefenseCluster
             | ExternalMountKind::LightReconPdPod
-            | ExternalMountKind::ExternalCraftDockRack => pd.push(hp),
-            ExternalMountKind::DeployableRadiatorFin => th.push(hp),
-            _ => wp.push(hp),
+            | ExternalMountKind::ExternalCraftDockRack => {
+                pd_sum += hp;
+                pd_cnt += 1;
+            }
+            ExternalMountKind::DeployableRadiatorFin => {
+                th_sum += hp;
+                th_cnt += 1;
+            }
+            _ => {
+                wp_sum += hp;
+                wp_cnt += 1;
+            }
         }
     }
 
     dst.region_integrity_bp
         .insert(DamageRegion::ThrusterNozzles, state.mobility.effective_thrust_bp);
     dst.region_integrity_bp
-        .insert(DamageRegion::WeaponMounts, avg_of(&wp));
+        .insert(DamageRegion::WeaponMounts, avg_of(wp_sum, wp_cnt));
     dst.region_integrity_bp
-        .insert(DamageRegion::PointDefenseAirlocks, avg_of(&pd));
+        .insert(DamageRegion::PointDefenseAirlocks, avg_of(pd_sum, pd_cnt));
     dst.region_integrity_bp
-        .insert(DamageRegion::ThermalPowerTrunk, avg_of(&th));
+        .insert(DamageRegion::ThermalPowerTrunk, avg_of(th_sum, th_cnt));
     dst.region_integrity_bp
-        .insert(DamageRegion::CommandBridgeSensors, avg_of(&br));
+        .insert(DamageRegion::CommandBridgeSensors, avg_of(br_sum, br_cnt));
 }
 
 /// Project actual per-compartment & per-mount health into `ShipRegionalDamageState` 5 regions (read-only projection!).
@@ -1287,10 +1825,9 @@ pub fn apply_dockyard_deck_repair_step_with_data(
         state.shield_pool_milli = state.max_shield_pool_milli;
     }
     if any_repaired {
-        let clear_breach_hp =
-            luts.rule_i64("/ship_damage/dockyard_repair/clear_breach_hp_bp", 7_500) as u16;
-        let clear_cookoff_hp =
-            luts.rule_i64("/ship_damage/dockyard_repair/clear_cookoff_hp_bp", 9_000) as u16;
+        let rules = cached_ship_damage_rules(data, luts);
+        let clear_breach_hp = rules.clear_breach_hp;
+        let clear_cookoff_hp = rules.clear_cookoff_hp;
         state.breached_entry_cells.retain(|&c| {
             state
                 .cell_hp_bp
@@ -1327,17 +1864,15 @@ pub fn apply_dockyard_deck_repair_step(
 }
 
 fn build_cell_comp_map(
-    data: &CompiledV2Data,
-    geo: &DeckGeometryCanvas,
+    cached_geo: &CachedChassisGeometry,
     layout: &DeckLayout,
 ) -> BTreeMap<CellId, FixedCompartment> {
     let mut out = BTreeMap::new();
-    let (coord_to_id, id_to_coord) = build_coord_id_maps_with_data(data, geo.chassis);
     for blk in &layout.blocks {
-        if let Some(&(r0, c0, z0)) = id_to_coord.get(&blk.anchor_cell) {
+        if let Some(&(r0, c0, z0)) = cached_geo.id_to_coord.get(&blk.anchor_cell) {
             for dr in 0..blk.span_rows.max(1) {
                 for dc in 0..blk.span_cols.max(1) {
-                    if let Some(&cid) = coord_to_id.get(&(r0 + dr, c0 + dc, z0)) {
+                    if let Some(&cid) = cached_geo.coord_to_id.get(&(r0 + dr, c0 + dc, z0)) {
                         out.insert(cid, blk.compartment);
                     }
                 }
@@ -1348,43 +1883,22 @@ fn build_cell_comp_map(
 }
 
 fn pick_weighted_entry_face(
-    data: &CompiledV2Data,
-    luts: &BakedLutBank,
+    rules: &ShipDamageRuleCache,
     geo: &DeckGeometryCanvas,
     layout: &DeckLayout,
-    cell_comp: &BTreeMap<CellId, FixedCompartment>,
+    cell_comp: &FastCellComp,
     doctrine: TargetRegionDoctrine,
     seed: u64,
 ) -> Option<FaceId> {
-    let w_base = luts
-        .rule_i64("/ship_damage/aim_doctrine_weights/base_weight", 10)
-        .max(1) as u32;
-    let w_thruster = luts
-        .rule_i64("/ship_damage/aim_doctrine_weights/thruster_nozzles", 48)
-        .max(1) as u32;
-    let w_weapons = luts
-        .rule_i64("/ship_damage/aim_doctrine_weights/weapon_mounts", 46)
-        .max(1) as u32;
-    let w_pd = luts
-        .rule_i64(
-            "/ship_damage/aim_doctrine_weights/point_defense_airlocks",
-            42,
-        )
-        .max(1) as u32;
-    let w_thermal = luts
-        .rule_i64("/ship_damage/aim_doctrine_weights/thermal_power_trunk", 48)
-        .max(1) as u32;
-    let w_bridge = luts
-        .rule_i64(
-            "/ship_damage/aim_doctrine_weights/command_bridge_sensors",
-            50,
-        )
-        .max(1) as u32;
-    let w_bal_mount = luts
-        .rule_i64("/ship_damage/aim_doctrine_weights/balanced_with_mount", 14)
-        .max(1) as u32;
+    let w_base = rules.aim_w_base;
+    let w_thruster = rules.aim_w_thruster;
+    let w_weapons = rules.aim_w_weapons;
+    let w_pd = rules.aim_w_pd;
+    let w_thermal = rules.aim_w_thermal;
+    let w_bridge = rules.aim_w_bridge;
+    let w_bal_mount = rules.aim_w_bal_mount;
 
-    let mut candidates: Vec<(FaceId, u32)> = Vec::new();
+    let mut candidates: Vec<(FaceId, u32)> = Vec::with_capacity(geo.exposed_face_count as usize);
     let mut total_w = 0u32;
 
     for cdef in &geo.cells {
@@ -1392,8 +1906,7 @@ fn pick_weighted_entry_face(
             continue;
         }
         let comp = cell_comp
-            .get(&cdef.cell_id)
-            .copied()
+            .get(cdef.cell_id)
             .unwrap_or(FixedCompartment::SealedLegacyVoid);
         if comp.is_sealed_legacy() {
             continue;
@@ -1413,10 +1926,7 @@ fn pick_weighted_entry_face(
                 }
                 TargetRegionDoctrine::WeaponMounts => {
                     if matches!(comp, FixedCompartment::OrdnanceMagazine)
-                        || ext.is_some_and(|e| {
-                            let fp = e.firepower_profile_with_data(data);
-                            fp.0 + fp.1 + fp.2 > 0
-                        })
+                        || ext.is_some_and(|e| rules.ext_has_firepower[external_mount_idx(e)])
                     {
                         w = w_weapons;
                     }

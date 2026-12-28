@@ -8,6 +8,7 @@
 //! - Deterministic `BTreeMap` / `BTreeSet` only (ZERO `HashMap`).
 //! - Zero money creation; all in-port `FitOut` refits settle strictly via JIT procurement + `world.ledger`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -132,7 +133,7 @@ impl BlockChassisTier {
     }
 
     pub fn grid_rows_with_data(self, data: &CompiledV2Data) -> u8 {
-        data.u16_at(&self.ptr("grid_rows"), 2).max(1) as u8
+        read_chassis_static(data, self, |s| s.grid_rows)
     }
 
     pub fn rows_with_data(self, data: &CompiledV2Data) -> u8 {
@@ -144,7 +145,7 @@ impl BlockChassisTier {
     }
 
     pub fn grid_cols_with_data(self, data: &CompiledV2Data) -> u8 {
-        data.u16_at(&self.ptr("grid_cols"), 3).max(1) as u8
+        read_chassis_static(data, self, |s| s.grid_cols)
     }
 
     pub fn grid_cols(self) -> u8 {
@@ -152,7 +153,7 @@ impl BlockChassisTier {
     }
 
     pub fn has_deep_core_with_data(self, data: &CompiledV2Data) -> bool {
-        data.bool_at(&self.ptr("has_deep_core"), false)
+        read_chassis_static(data, self, |s| s.has_deep_core)
     }
 
     pub fn has_deep_core(self) -> bool {
@@ -160,7 +161,7 @@ impl BlockChassisTier {
     }
 
     pub fn cell_count_with_data(self, data: &CompiledV2Data) -> u8 {
-        data.u16_at(&self.ptr("cell_count"), 6).max(1) as u8
+        read_chassis_static(data, self, |s| s.cell_count)
     }
 
     pub fn cell_count(self) -> u8 {
@@ -168,7 +169,7 @@ impl BlockChassisTier {
     }
 
     pub fn megadock_sections_with_data(self, data: &CompiledV2Data) -> u8 {
-        data.u16_at(&self.ptr("megadock_sections"), 1).max(1) as u8
+        read_chassis_static(data, self, |s| s.megadock_sections)
     }
 
     pub fn megadock_sections(self) -> u8 {
@@ -176,7 +177,7 @@ impl BlockChassisTier {
     }
 
     pub fn yard_scale_with_data(self, data: &CompiledV2Data) -> YardScale {
-        parse_yard_scale(data.str_at(&self.ptr("yard_scale"), "capital"))
+        read_chassis_static(data, self, |s| s.yard_scale)
     }
 
     pub fn yard_scale(self) -> YardScale {
@@ -193,7 +194,7 @@ impl BlockChassisTier {
 
     /// Structural & payload mass multiplier per macro-block cell (in integer units).
     pub fn mass_scale_with_data(self, data: &CompiledV2Data) -> i128 {
-        i128::from(data.i64_at(&self.ptr("mass_scale"), 1)).max(1)
+        read_chassis_static(data, self, |s| s.mass_scale)
     }
 
     pub fn mass_scale(self) -> i128 {
@@ -202,7 +203,7 @@ impl BlockChassisTier {
 
     /// Characteristic cell center-to-center spacing in meters (`i128`).
     pub fn cell_span_meters_with_data(self, data: &CompiledV2Data) -> i128 {
-        i128::from(data.i64_at(&self.ptr("cell_span_meters"), 40)).max(1)
+        read_chassis_static(data, self, |s| s.cell_span_meters)
     }
 
     pub fn cell_span_meters(self) -> i128 {
@@ -211,7 +212,7 @@ impl BlockChassisTier {
 
     /// Natural-person capacity per `1×1` `CivilianHabitatCity` grid cell (`1k` quantum).
     pub fn habitat_persons_per_cell_with_data(self, data: &CompiledV2Data) -> i64 {
-        data.i64_at(&self.ptr("habitat_persons_per_cell"), 1_000)
+        read_chassis_static(data, self, |s| s.habitat_persons_per_cell)
     }
 
     pub fn habitat_persons_per_cell(self) -> i64 {
@@ -220,7 +221,7 @@ impl BlockChassisTier {
 
     /// Embarked marine capacity per `1×1` `HeavyMarineBarracks` grid cell (`1k` military quantum).
     pub fn marine_persons_per_cell_with_data(self, data: &CompiledV2Data) -> i64 {
-        data.i64_at(&self.ptr("marine_persons_per_cell"), 1_000)
+        read_chassis_static(data, self, |s| s.marine_persons_per_cell)
     }
 
     pub fn marine_persons_per_cell(self) -> i64 {
@@ -229,7 +230,7 @@ impl BlockChassisTier {
 
     /// Watch-crew staffing baseline per occupied `1×1` operational grid cell.
     pub fn watch_crew_per_cell_with_data(self, data: &CompiledV2Data) -> i64 {
-        data.i64_at(&self.ptr("watch_crew_per_cell"), 500)
+        read_chassis_static(data, self, |s| s.watch_crew_per_cell)
     }
 
     pub fn watch_crew_per_cell(self) -> i64 {
@@ -238,8 +239,9 @@ impl BlockChassisTier {
 
     /// Compatibility aggregate watch crew derived directly from per-cell staffing (`cell_count / 2` active cells).
     pub fn base_watch_crew_with_data(self, data: &CompiledV2Data) -> u32 {
-        let raw = self.watch_crew_per_cell_with_data(data)
-            * (i64::from(self.cell_count_with_data(data)).max(2) / 2);
+        let (watch_per_cell, cell_count) =
+            read_chassis_static(data, self, |s| (s.watch_crew_per_cell, s.cell_count));
+        let raw = watch_per_cell * (i64::from(cell_count).max(2) / 2);
         (((raw + 500) / 1_000).max(1) * 1_000) as u32
     }
 
@@ -263,78 +265,254 @@ pub struct MacroCellCoordDef {
     pub is_exterior_perimeter: bool,
 }
 
+#[inline]
+fn chassis_cache_index(chassis: BlockChassisTier) -> usize {
+    match chassis {
+        BlockChassisTier::Small => 0,
+        BlockChassisTier::Medium => 1,
+        BlockChassisTier::Capital => 2,
+        BlockChassisTier::Titan => 3,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedChassis2DStatic {
+    grid_rows: u8,
+    grid_cols: u8,
+    has_deep_core: bool,
+    cell_count: u8,
+    megadock_sections: u8,
+    yard_scale: YardScale,
+    mass_scale: i128,
+    cell_span_meters: i128,
+    habitat_persons_per_cell: i64,
+    marine_persons_per_cell: i64,
+    watch_crew_per_cell: i64,
+    deep_core_cell_id: u8,
+    cell_catalog: Vec<MacroCellCoordDef>,
+    structural_edges: Vec<(u8, u8)>,
+}
+
+impl CachedChassis2DStatic {
+    fn build(data: &CompiledV2Data, chassis: BlockChassisTier) -> Self {
+        let grid_rows = data.u16_at(&chassis.ptr("grid_rows"), 2).max(1) as u8;
+        let grid_cols = data.u16_at(&chassis.ptr("grid_cols"), 3).max(1) as u8;
+        let has_deep_core = data.bool_at(&chassis.ptr("has_deep_core"), false);
+        let cell_count = data.u16_at(&chassis.ptr("cell_count"), 6).max(1) as u8;
+        let megadock_sections = data.u16_at(&chassis.ptr("megadock_sections"), 1).max(1) as u8;
+        let yard_scale = parse_yard_scale(data.str_at(&chassis.ptr("yard_scale"), "capital"));
+        let mass_scale = i128::from(data.i64_at(&chassis.ptr("mass_scale"), 1)).max(1);
+        let cell_span_meters = i128::from(data.i64_at(&chassis.ptr("cell_span_meters"), 40)).max(1);
+        let habitat_persons_per_cell = data.i64_at(&chassis.ptr("habitat_persons_per_cell"), 1_000);
+        let marine_persons_per_cell = data.i64_at(&chassis.ptr("marine_persons_per_cell"), 1_000);
+        let watch_crew_per_cell = data.i64_at(&chassis.ptr("watch_crew_per_cell"), 500);
+        let deep_core_cell_id = data.u16_at(&chassis.ptr("deep_core_cell_id"), 15) as u8;
+
+        let spine_col = grid_cols / 2;
+        let col_labels: Vec<&str> = data
+            .section("/shipbuilding/hull_topologies/svg_canvas/col_labels_zh")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let bow_lbl = data.str_at("/shipbuilding/hull_topologies/svg_canvas/bow_label_zh", "舰首");
+        let stern_lbl =
+            data.str_at("/shipbuilding/hull_topologies/svg_canvas/stern_label_zh", "舰尾");
+        let mid_prefix =
+            data.str_at("/shipbuilding/hull_topologies/svg_canvas/mid_prefix_zh", "中段");
+
+        let mut cell_catalog = Vec::with_capacity(cell_count as usize);
+        for r in 0..grid_rows {
+            for c in 0..grid_cols {
+                let cid = r * grid_cols + c;
+                let col_lbl = col_labels
+                    .get(c as usize)
+                    .copied()
+                    .unwrap_or_else(|| col_labels.last().copied().unwrap_or(""));
+                let row_lbl = if r == 0 {
+                    bow_lbl.to_string()
+                } else if r + 1 == grid_rows {
+                    stern_lbl.to_string()
+                } else {
+                    format!("{mid_prefix}{r}")
+                };
+                cell_catalog.push(MacroCellCoordDef {
+                    cell_id: cid,
+                    row: r,
+                    col: c,
+                    z_layer: 0,
+                    label_zh: format!("{row_lbl}·{col_lbl} (#{cid})"),
+                    is_deep_core: false,
+                    is_spine: c == spine_col,
+                    is_bow_row: r == 0,
+                    is_stern_row: r + 1 == grid_rows,
+                    is_exterior_perimeter: c == 0
+                        || c + 1 == grid_cols
+                        || r == 0
+                        || r + 1 == grid_rows,
+                });
+            }
+        }
+        if has_deep_core {
+            let base_ptr = format!(
+                "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}",
+                chassis.as_str()
+            );
+            let dc_r = data.u16_at(&format!("{base_ptr}/deep_core_row"), 2) as u8;
+            let dc_c = data.u16_at(&format!("{base_ptr}/deep_core_col"), 1) as u8;
+            let dc_z = data.i64_at(&format!("{base_ptr}/deep_core_z"), -1) as i8;
+            let dc_lbl = data.str_at(
+                &format!("{base_ptr}/deep_core_label_zh"),
+                "深层主龙骨核心井 (#15)",
+            );
+            cell_catalog.push(MacroCellCoordDef {
+                cell_id: deep_core_cell_id,
+                row: dc_r,
+                col: dc_c,
+                z_layer: dc_z,
+                label_zh: dc_lbl.to_string(),
+                is_deep_core: true,
+                is_spine: dc_c == spine_col,
+                is_bow_row: false,
+                is_stern_row: false,
+                is_exterior_perimeter: false,
+            });
+        }
+
+        let mut edges = BTreeSet::new();
+        for r in 0..grid_rows {
+            for c in 0..grid_cols {
+                let u = r * grid_cols + c;
+                if c + 1 < grid_cols {
+                    edges.insert((u, u + 1));
+                }
+                if r + 1 < grid_rows {
+                    edges.insert((u, u + grid_cols));
+                }
+            }
+        }
+        if has_deep_core {
+            let base_ptr = format!(
+                "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}",
+                chassis.as_str()
+            );
+            if let Some(arr) = data
+                .section(&format!("{base_ptr}/deep_core_neighbors"))
+                .and_then(Value::as_array)
+            {
+                for item in arr {
+                    if let Some(nb_i) = item.as_i64() {
+                        let nb = nb_i as u8;
+                        if nb != deep_core_cell_id {
+                            let pair = if nb < deep_core_cell_id {
+                                (nb, deep_core_cell_id)
+                            } else {
+                                (deep_core_cell_id, nb)
+                            };
+                            edges.insert(pair);
+                        }
+                    }
+                }
+            }
+        }
+        let structural_edges: Vec<(u8, u8)> = edges.into_iter().collect();
+
+        Self {
+            grid_rows,
+            grid_cols,
+            has_deep_core,
+            cell_count,
+            megadock_sections,
+            yard_scale,
+            mass_scale,
+            cell_span_meters,
+            habitat_persons_per_cell,
+            marine_persons_per_cell,
+            watch_crew_per_cell,
+            deep_core_cell_id,
+            cell_catalog,
+            structural_edges,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedShipBlocksBundle {
+    chassis: [CachedChassis2DStatic; 4],
+}
+
+impl CachedShipBlocksBundle {
+    fn build(data: &CompiledV2Data) -> Self {
+        Self {
+            chassis: std::array::from_fn(|i| {
+                CachedChassis2DStatic::build(data, BlockChassisTier::ALL[i])
+            }),
+        }
+    }
+}
+
+thread_local! {
+    /// Deterministic per-thread 2D chassis static catalog/edges/scalars cache keyed by `data.bundle_hash` (max 4 bundles).
+    static SHIP_BLOCKS_STATIC_CACHE: RefCell<BTreeMap<String, Arc<CachedShipBlocksBundle>>> =
+        const { RefCell::new(BTreeMap::new()) };
+
+    /// Deterministic per-thread 2D preset layout cache keyed by `data.bundle_hash` -> chassis -> preset (max 4 bundles).
+    static PRESET_LAYOUT_CACHE: RefCell<
+        BTreeMap<String, [BTreeMap<String, MacroBlockLayout>; 4]>,
+    > = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn cached_ship_blocks_bundle(data: &CompiledV2Data) -> Arc<CachedShipBlocksBundle> {
+    if data.bundle_hash.is_empty() {
+        return Arc::new(CachedShipBlocksBundle::build(data));
+    }
+    if let Some(hit) = SHIP_BLOCKS_STATIC_CACHE.with(|cell| {
+        cell.borrow()
+            .get(data.bundle_hash.as_str())
+            .map(Arc::clone)
+    }) {
+        return hit;
+    }
+    let built = Arc::new(CachedShipBlocksBundle::build(data));
+    SHIP_BLOCKS_STATIC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(data.bundle_hash.as_str()) {
+            if cache.len() >= 4 {
+                if let Some(oldest) = cache.keys().next().cloned() {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(data.bundle_hash.clone(), Arc::clone(&built));
+        }
+    });
+    built
+}
+
+#[inline]
+fn read_chassis_static<R>(
+    data: &CompiledV2Data,
+    chassis: BlockChassisTier,
+    f: impl FnOnce(&CachedChassis2DStatic) -> R,
+) -> R {
+    let idx = chassis_cache_index(chassis);
+    let mut f = Some(f);
+    if !data.bundle_hash.is_empty() {
+        if let Some(res) = SHIP_BLOCKS_STATIC_CACHE.with(|cell| {
+            cell.borrow()
+                .get(data.bundle_hash.as_str())
+                .map(|b| (f.take().unwrap())(&b.chassis[idx]))
+        }) {
+            return res;
+        }
+    }
+    let bundle = cached_ship_blocks_bundle(data);
+    (f.take().unwrap())(&bundle.chassis[idx])
+}
+
 pub fn chassis_cell_catalog_with_data(
     data: &CompiledV2Data,
     chassis: BlockChassisTier,
 ) -> Vec<MacroCellCoordDef> {
-    let rows = chassis.grid_rows_with_data(data);
-    let cols = chassis.grid_cols_with_data(data);
-    let spine_col = cols / 2;
-    let col_labels: Vec<&str> = data
-        .section("/shipbuilding/hull_topologies/svg_canvas/col_labels_zh")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let bow_lbl = data.str_at("/shipbuilding/hull_topologies/svg_canvas/bow_label_zh", "舰首");
-    let stern_lbl = data.str_at("/shipbuilding/hull_topologies/svg_canvas/stern_label_zh", "舰尾");
-    let mid_prefix = data.str_at("/shipbuilding/hull_topologies/svg_canvas/mid_prefix_zh", "中段");
-
-    let mut out = Vec::with_capacity(chassis.cell_count_with_data(data) as usize);
-    for r in 0..rows {
-        for c in 0..cols {
-            let cid = r * cols + c;
-            let col_lbl = col_labels
-                .get(c as usize)
-                .copied()
-                .unwrap_or_else(|| col_labels.last().copied().unwrap_or(""));
-            let row_lbl = if r == 0 {
-                bow_lbl.to_string()
-            } else if r + 1 == rows {
-                stern_lbl.to_string()
-            } else {
-                format!("{mid_prefix}{r}")
-            };
-            out.push(MacroCellCoordDef {
-                cell_id: cid,
-                row: r,
-                col: c,
-                z_layer: 0,
-                label_zh: format!("{row_lbl}·{col_lbl} (#{cid})"),
-                is_deep_core: false,
-                is_spine: c == spine_col,
-                is_bow_row: r == 0,
-                is_stern_row: r + 1 == rows,
-                is_exterior_perimeter: c == 0 || c + 1 == cols || r == 0 || r + 1 == rows,
-            });
-        }
-    }
-    if chassis.has_deep_core_with_data(data) {
-        let base_ptr = format!(
-            "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}",
-            chassis.as_str()
-        );
-        let dc_id = data.u16_at(&format!("{base_ptr}/deep_core_cell_id"), 15) as u8;
-        let dc_r = data.u16_at(&format!("{base_ptr}/deep_core_row"), 2) as u8;
-        let dc_c = data.u16_at(&format!("{base_ptr}/deep_core_col"), 1) as u8;
-        let dc_z = data.i64_at(&format!("{base_ptr}/deep_core_z"), -1) as i8;
-        let dc_lbl = data.str_at(
-            &format!("{base_ptr}/deep_core_label_zh"),
-            "深层主龙骨核心井 (#15)",
-        );
-        out.push(MacroCellCoordDef {
-            cell_id: dc_id,
-            row: dc_r,
-            col: dc_c,
-            z_layer: dc_z,
-            label_zh: dc_lbl.to_string(),
-            is_deep_core: true,
-            is_spine: dc_c == spine_col,
-            is_bow_row: false,
-            is_stern_row: false,
-            is_exterior_perimeter: false,
-        });
-    }
-    out
+    read_chassis_static(data, chassis, |s| s.cell_catalog.clone())
 }
 
 pub fn chassis_cell_catalog(chassis: BlockChassisTier) -> Vec<MacroCellCoordDef> {
@@ -346,42 +524,7 @@ pub fn chassis_structural_edges_with_data(
     data: &CompiledV2Data,
     chassis: BlockChassisTier,
 ) -> Vec<(u8, u8)> {
-    let rows = chassis.grid_rows_with_data(data);
-    let cols = chassis.grid_cols_with_data(data);
-    let mut edges = BTreeSet::new();
-    for r in 0..rows {
-        for c in 0..cols {
-            let u = r * cols + c;
-            if c + 1 < cols {
-                edges.insert((u, u + 1));
-            }
-            if r + 1 < rows {
-                edges.insert((u, u + cols));
-            }
-        }
-    }
-    if chassis.has_deep_core_with_data(data) {
-        let base_ptr = format!(
-            "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}",
-            chassis.as_str()
-        );
-        let dc_id = data.u16_at(&format!("{base_ptr}/deep_core_cell_id"), 15) as u8;
-        if let Some(arr) = data
-            .section(&format!("{base_ptr}/deep_core_neighbors"))
-            .and_then(Value::as_array)
-        {
-            for item in arr {
-                if let Some(nb_i) = item.as_i64() {
-                    let nb = nb_i as u8;
-                    if nb != dc_id {
-                        let pair = if nb < dc_id { (nb, dc_id) } else { (dc_id, nb) };
-                        edges.insert(pair);
-                    }
-                }
-            }
-        }
-    }
-    edges.into_iter().collect()
+    read_chassis_static(data, chassis, |s| s.structural_edges.clone())
 }
 
 pub fn chassis_structural_edges(chassis: BlockChassisTier) -> Vec<(u8, u8)> {
@@ -833,30 +976,27 @@ impl MacroBlockPlacement {
                 sr, sc
             ));
         }
-        if chassis.has_deep_core_with_data(data) {
-            let dc_id = data.u16_at(
-                &format!(
-                    "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}/deep_core_cell_id",
-                    chassis.as_str()
-                ),
-                15,
-            ) as u8;
-            if self.anchor_cell == dc_id {
-                if sr != 1 || sc != 1 {
-                    return Err(format!("泰坦深层核心井 (#{dc_id}) 仅支持 1×1 独立舱段"));
-                }
-                return Ok(vec![dc_id]);
+        let (has_deep_core, dc_id, rows, cols, cell_count) =
+            read_chassis_static(data, chassis, |s| {
+                (
+                    s.has_deep_core,
+                    s.deep_core_cell_id,
+                    s.grid_rows,
+                    s.grid_cols,
+                    s.cell_count,
+                )
+            });
+        if has_deep_core && self.anchor_cell == dc_id {
+            if sr != 1 || sc != 1 {
+                return Err(format!("泰坦深层核心井 (#{dc_id}) 仅支持 1×1 独立舱段"));
             }
+            return Ok(vec![dc_id]);
         }
-        let rows = chassis.grid_rows_with_data(data);
-        let cols = chassis.grid_cols_with_data(data);
         let grid_cells = rows * cols;
         if self.anchor_cell >= grid_cells {
             return Err(format!(
                 "格子编号 #{} 超出 {:?} 底盘范围 (0..{})",
-                self.anchor_cell,
-                chassis,
-                chassis.cell_count_with_data(data)
+                self.anchor_cell, chassis, cell_count
             ));
         }
         let r0 = self.anchor_cell / cols;
@@ -1137,8 +1277,7 @@ pub struct MacroBlockEvaluation {
 
 // ============================= 4. Data-Driven 2D Preset Layout Synthesizer =============================
 
-/// Synthesize canonical starting `MacroBlockLayout` templates directly from `macro_blocks_and_presets.json`!
-pub fn synthesize_preset_layout_with_data(
+fn synthesize_preset_layout_uncached(
     data: &CompiledV2Data,
     chassis: BlockChassisTier,
     preset: &str,
@@ -1224,6 +1363,53 @@ pub fn synthesize_preset_layout_with_data(
         process_id,
         preferred_hull_class,
     }
+}
+
+/// Synthesize canonical starting `MacroBlockLayout` templates directly from `macro_blocks_and_presets.json`!
+pub fn synthesize_preset_layout_with_data(
+    data: &CompiledV2Data,
+    chassis: BlockChassisTier,
+    preset: &str,
+) -> MacroBlockLayout {
+    if data.bundle_hash.is_empty() {
+        return synthesize_preset_layout_uncached(data, chassis, preset);
+    }
+    let idx = chassis_cache_index(chassis);
+    if let Some(hit) = PRESET_LAYOUT_CACHE.with(|cell| {
+        cell.borrow()
+            .get(data.bundle_hash.as_str())
+            .and_then(|per_chassis| per_chassis[idx].get(preset))
+            .cloned()
+    }) {
+        return hit;
+    }
+    let built = synthesize_preset_layout_uncached(data, chassis, preset);
+    PRESET_LAYOUT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(data.bundle_hash.as_str()) {
+            if cache.len() >= 4 {
+                if let Some(oldest) = cache.keys().next().cloned() {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(
+                data.bundle_hash.clone(),
+                [
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                ],
+            );
+        }
+        if let Some(per_chassis) = cache.get_mut(data.bundle_hash.as_str()) {
+            let slot = &mut per_chassis[idx];
+            if slot.len() < 64 {
+                slot.insert(preset.to_string(), built.clone());
+            }
+        }
+    });
+    built
 }
 
 pub fn synthesize_preset_layout(chassis: BlockChassisTier, preset: &str) -> MacroBlockLayout {
@@ -1988,9 +2174,11 @@ pub fn evaluate_macro_block_layout_with_data(
     layout: &MacroBlockLayout,
 ) -> MacroBlockEvaluation {
     let chassis = layout.chassis;
-    let coords = chassis_cell_catalog_with_data(data, chassis);
-    let edges_topo = chassis_structural_edges_with_data(data, chassis);
-    let mass_scale = chassis.mass_scale_with_data(data);
+    let static_bundle = cached_ship_blocks_bundle(data);
+    let ch_static = &static_bundle.chassis[chassis_cache_index(chassis)];
+    let coords = ch_static.cell_catalog.as_slice();
+    let edges_topo = ch_static.structural_edges.as_slice();
+    let mass_scale = ch_static.mass_scale;
 
     let mut validation_errors = Vec::new();
     if let Some(c) = corp {
@@ -2003,7 +2191,7 @@ pub fn evaluate_macro_block_layout_with_data(
     }
 
     let cells =
-        resolve_cells_for_layout_with_data(data, layout, &coords, &mut validation_errors, corp);
+        resolve_cells_for_layout_with_data(data, layout, coords, &mut validation_errors, corp);
 
     let span_2_bp = i128::from(data.i64_at(
         "/shipbuilding/macro_blocks_and_presets/macro_eval_params/span_2_mult_bp",
@@ -2031,7 +2219,7 @@ pub fn evaluate_macro_block_layout_with_data(
             data,
             chassis,
             &cells,
-            &edges_topo,
+            edges_topo,
             layout.reinforce_steel_girders,
             layout.keel_material,
             raw_thrust_graph_units,
@@ -2064,8 +2252,8 @@ pub fn evaluate_macro_block_layout_with_data(
         fix_suggestions.push(build_workshop_constraint_fix_suggestion_with_data(
             data,
             layout,
-            &coords,
-            &edges_topo,
+            coords,
+            edges_topo,
             raw_thrust_graph_units,
             corp,
         ));
@@ -2075,7 +2263,7 @@ pub fn evaluate_macro_block_layout_with_data(
             data,
             layout,
             &cells,
-            &edges_topo,
+            edges_topo,
             raw_thrust_graph_units,
             corp,
         ));
@@ -4531,7 +4719,10 @@ fn build_three_structural_fix_suggestions_with_data(
     raw_thrust_units: i128,
     corp: Option<&CorpState>,
 ) -> Vec<StructuralFixSuggestion> {
-    let coords = chassis_cell_catalog_with_data(data, layout.chassis);
+    let static_bundle = cached_ship_blocks_bundle(data);
+    let coords = static_bundle.chassis[chassis_cache_index(layout.chassis)]
+        .cell_catalog
+        .as_slice();
     let mut dummy_errs = Vec::new();
     let red_crack_bp = data.i64_at(
         "/shipbuilding/macro_blocks_and_presets/structural_graph_params/band_red_crack_bp",
@@ -4585,7 +4776,7 @@ fn build_three_structural_fix_suggestions_with_data(
             let trial_cells = resolve_cells_for_layout_with_data(
                 data,
                 &trial_layout,
-                &coords,
+                coords,
                 &mut trial_errs,
                 corp,
             );
@@ -4653,7 +4844,7 @@ fn build_three_structural_fix_suggestions_with_data(
             let trial_cells = resolve_cells_for_layout_with_data(
                 data,
                 &trial_layout,
-                &coords,
+                coords,
                 &mut trial_errs,
                 corp,
             );
@@ -4702,7 +4893,7 @@ fn build_three_structural_fix_suggestions_with_data(
             cell_fitout_overrides: BTreeMap::new(),
         };
         let tl = apply_structural_fix_suggestion_with_data(data, layout, &s);
-        let tc = resolve_cells_for_layout_with_data(data, &tl, &coords, &mut dummy_errs, corp);
+        let tc = resolve_cells_for_layout_with_data(data, &tl, coords, &mut dummy_errs, corp);
         let (_, u_bp, _, _, _) = compute_structural_graph_raw_with_data(
             data,
             layout.chassis,
@@ -4733,7 +4924,7 @@ fn build_three_structural_fix_suggestions_with_data(
     {
         let tl = apply_structural_fix_suggestion_with_data(data, layout, &fix2);
         let mut te = Vec::new();
-        let tc = resolve_cells_for_layout_with_data(data, &tl, &coords, &mut te, corp);
+        let tc = resolve_cells_for_layout_with_data(data, &tl, coords, &mut te, corp);
         let (_, u_bp, _, _, _) = compute_structural_graph_raw_with_data(
             data,
             layout.chassis,
@@ -4771,7 +4962,7 @@ fn build_three_structural_fix_suggestions_with_data(
     {
         let tl = apply_structural_fix_suggestion_with_data(data, layout, &fix3);
         let mut te = Vec::new();
-        let tc = resolve_cells_for_layout_with_data(data, &tl, &coords, &mut te, corp);
+        let tc = resolve_cells_for_layout_with_data(data, &tl, coords, &mut te, corp);
         let (_, u_bp, _, _, _) = compute_structural_graph_raw_with_data(
             data,
             layout.chassis,
@@ -4788,7 +4979,7 @@ fn build_three_structural_fix_suggestions_with_data(
                 KeelMaterialTier::InertialGravityMesh.label_zh_with_data(data)
             );
             let tl2 = apply_structural_fix_suggestion_with_data(data, layout, &fix3);
-            let tc2 = resolve_cells_for_layout_with_data(data, &tl2, &coords, &mut te, corp);
+            let tc2 = resolve_cells_for_layout_with_data(data, &tl2, coords, &mut te, corp);
             let (_, u_bp2, _, _, _) = compute_structural_graph_raw_with_data(
                 data,
                 layout.chassis,

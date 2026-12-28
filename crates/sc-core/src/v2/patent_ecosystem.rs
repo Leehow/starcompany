@@ -17,7 +17,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -1656,6 +1655,7 @@ pub fn recompute_galactic_frontier_and_public_pool(world: &mut WorldV2) -> Vec<S
     notes
 }
 
+#[derive(Clone)]
 struct BakedFrontierUnlockProfile {
     tags: Vec<String>,
     nanocomposite_min_char_bp: u32,
@@ -1669,6 +1669,112 @@ struct BakedFrontierUnlockProfile {
     target_mature_rel_bp: u32,
     init_teething_rel_bp: u32,
     min_operating_part_months: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FrontierUnlockCacheKey {
+    thresholds: [i64; 5],
+    frontier: TechFrontier,
+    gen: u8,
+    fom_bp: i64,
+    own_empirical_samples: u32,
+    vendor_or_public_proven: bool,
+}
+
+struct ThreadFrontierUnlockCache {
+    bundle_hash: String,
+    entries: BTreeMap<FrontierUnlockCacheKey, Option<BakedFrontierUnlockProfile>>,
+}
+
+impl ThreadFrontierUnlockCache {
+    const MAX_ENTRIES: usize = 2048;
+    const fn new() -> Self {
+        Self {
+            bundle_hash: String::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static FRONTIER_UNLOCK_LUA_CACHE: std::cell::RefCell<ThreadFrontierUnlockCache> =
+        const { std::cell::RefCell::new(ThreadFrontierUnlockCache::new()) };
+}
+
+fn synthesize_frontier_unlock_profile_lua_cached(
+    data: &Arc<CompiledV2Data>,
+    thresholds: &[i64; 5],
+    frontier: TechFrontier,
+    gen: u8,
+    fom_bp: i64,
+    own_empirical_samples: u32,
+    vendor_or_public_proven: bool,
+) -> Option<BakedFrontierUnlockProfile> {
+    let key = FrontierUnlockCacheKey {
+        thresholds: *thresholds,
+        frontier,
+        gen,
+        fom_bp,
+        own_empirical_samples,
+        vendor_or_public_proven,
+    };
+    if let Some(hit) = FRONTIER_UNLOCK_LUA_CACHE.with(|c| {
+        let guard = c.borrow();
+        if guard.bundle_hash == data.bundle_hash {
+            guard.entries.get(&key).cloned()
+        } else {
+            None
+        }
+    }) {
+        return hit;
+    }
+    let p = rule(
+        data,
+        "synthesize_frontier_unlock_profile",
+        json!({
+            "thresholds": thresholds,
+            "frontier_slug": frontier.slug(),
+            "gen": gen,
+            "fom_bp": fom_bp,
+            "own_empirical_samples": own_empirical_samples,
+            "vendor_or_public_proven": vendor_or_public_proven,
+        }),
+    );
+    let profile = if !flag(&p, "active") {
+        None
+    } else {
+        Some(BakedFrontierUnlockProfile {
+            tags: p["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect(),
+            nanocomposite_min_char_bp: num(&p, "nanocomposite_min_char_bp") as u32,
+            metamaterial_min_char_bp: num(&p, "metamaterial_min_char_bp") as u32,
+            superconductor_min_char_bp: num(&p, "superconductor_min_char_bp") as u32,
+            superalloy_min_char_bp: num(&p, "superalloy_min_char_bp") as u32,
+            magnetoplasma_min_fit_bp: num(&p, "magnetoplasma_min_fit_bp") as u32,
+            sku_intensity_bp: num(&p, "sku_intensity_bp") as u16,
+            sku_tuning_bp: num(&p, "sku_tuning_bp") as u16,
+            clamped_fom_bp: num(&p, "clamped_fom_bp") as u32,
+            target_mature_rel_bp: num(&p, "target_mature_rel_bp") as u32,
+            init_teething_rel_bp: num(&p, "init_teething_rel_bp") as u32,
+            min_operating_part_months: num(&p, "min_operating_part_months") as u64,
+        })
+    };
+    FRONTIER_UNLOCK_LUA_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.bundle_hash != data.bundle_hash {
+            guard.entries.clear();
+            guard.bundle_hash.clear();
+            guard.bundle_hash.push_str(&data.bundle_hash);
+        } else if guard.entries.len() >= ThreadFrontierUnlockCache::MAX_ENTRIES {
+            guard.entries.clear();
+        }
+        guard.entries.insert(key, profile.clone());
+    });
+    profile
 }
 
 #[inline]
@@ -1808,8 +1914,9 @@ pub fn compute_component_physical_fom_bp_from_data(
     category: ComponentCategory,
 ) -> i64 {
     if !crate::v2::policy_host::is_in_daily_sim_phase() {
-        let arc = corp_science::data_arc_from_ref(data);
-        return corp_science::compute_component_physical_fom_bp_with_data(&arc, specs, category);
+        return corp_science::compute_component_physical_fom_bp_with_bundle(
+            data, None, specs, category,
+        );
     }
     compute_component_physical_fom_bp_from_section(
         data.section("/physics/subtypes_and_fitting/fom_formulas"),
@@ -2453,27 +2560,26 @@ fn sync_corp_frontier_unlocks_batch(
         .expect("WorldV2.runtime_luts must be bound");
     let now_day = world.clock.day;
     let world_law_epoch = world.law_epoch;
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
     let eco = &world.contracts.patent_ecosystem;
     let corps = &mut world.corps;
-    corps
-        .par_iter_mut()
+    let mut target_entries: Vec<(&str, &mut crate::v2::types::CorpState)> = corps
+        .iter_mut()
         .filter(|(cid, _)| target_corps.contains(cid.as_str()))
-        .for_each(|(cid, corp)| {
-            daily_tok.run(|| {
-                sync_single_corp_frontier_unlocks_in_place(
-                    corp,
-                    cid,
-                    eco,
-                    &data,
-                    &luts,
-                    &thresholds,
-                    now_day,
-                    world_law_epoch,
-                    force_baked,
-                );
-            });
-        });
+        .map(|(cid, corp)| (cid.as_str(), corp))
+        .collect();
+    crate::v2::daily_pool::daily_par_for_each_mut(&mut target_entries, |(cid, corp)| {
+        sync_single_corp_frontier_unlocks_in_place(
+            *corp,
+            *cid,
+            eco,
+            &data,
+            &luts,
+            &thresholds,
+            now_day,
+            world_law_epoch,
+            force_baked,
+        );
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2569,41 +2675,15 @@ fn sync_single_corp_frontier_unlocks_in_place(
                 vendor_or_public_proven,
             )
         } else {
-            let p = rule(
+            synthesize_frontier_unlock_profile_lua_cached(
                 data,
-                "synthesize_frontier_unlock_profile",
-                json!({
-                    "thresholds": thresholds,
-                    "frontier_slug": frontier.slug(),
-                    "gen": gen,
-                    "fom_bp": fom_bp,
-                    "own_empirical_samples": own_empirical_samples,
-                    "vendor_or_public_proven": vendor_or_public_proven,
-                }),
-            );
-            if !flag(&p, "active") {
-                None
-            } else {
-                Some(BakedFrontierUnlockProfile {
-                    tags: p["tags"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|v| v.as_str().unwrap().to_owned())
-                        .collect(),
-                    nanocomposite_min_char_bp: num(&p, "nanocomposite_min_char_bp") as u32,
-                    metamaterial_min_char_bp: num(&p, "metamaterial_min_char_bp") as u32,
-                    superconductor_min_char_bp: num(&p, "superconductor_min_char_bp") as u32,
-                    superalloy_min_char_bp: num(&p, "superalloy_min_char_bp") as u32,
-                    magnetoplasma_min_fit_bp: num(&p, "magnetoplasma_min_fit_bp") as u32,
-                    sku_intensity_bp: num(&p, "sku_intensity_bp") as u16,
-                    sku_tuning_bp: num(&p, "sku_tuning_bp") as u16,
-                    clamped_fom_bp: num(&p, "clamped_fom_bp") as u32,
-                    target_mature_rel_bp: num(&p, "target_mature_rel_bp") as u32,
-                    init_teething_rel_bp: num(&p, "init_teething_rel_bp") as u32,
-                    min_operating_part_months: num(&p, "min_operating_part_months") as u64,
-                })
-            }
+                thresholds,
+                frontier,
+                gen,
+                fom_bp,
+                own_empirical_samples,
+                vendor_or_public_proven,
+            )
         }) else {
             continue;
         };
@@ -2641,34 +2721,7 @@ fn sync_single_corp_frontier_unlocks_in_place(
         let comp_id = format!("comp_frontier_{}_gen{}", frontier.slug(), gen);
         let inten = profile.sku_intensity_bp;
         let tune = profile.sku_tuning_bp;
-        let mut specs = if force_baked {
-            evaluate_component_specs_baked(
-                data,
-                luts,
-                &corp.science,
-                cat,
-                sub,
-                mat_fam,
-                proc_id,
-                inten,
-                tune,
-            )
-        } else {
-            corp_science::evaluate_component_specs_with_outcome_and_bundle(
-                data,
-                Some(luts),
-                &corp.science,
-                cat,
-                sub,
-                mat_fam,
-                proc_id,
-                inten,
-                tune,
-                None,
-            )
-        };
         let clamped_fom = profile.clamped_fom_bp;
-        specs.innovation_score_bp = clamped_fom;
         let target_mature = profile.target_mature_rel_bp;
         let init_teething = profile.init_teething_rel_bp;
         let matured_rel = {
@@ -2700,14 +2753,7 @@ fn sync_single_corp_frontier_unlocks_in_place(
             tel.current_matured_rel_bp = m;
             m
         };
-        specs.reliability_bp = matured_rel;
 
-        let cname = format!(
-            "{}·{} (Gen.{})",
-            frontier.label_with_data(data),
-            route_zh,
-            gen
-        );
         let rev_thresh = param(data, "revision_threshold_bp") as u32;
         let (
             next_rev,
@@ -2723,7 +2769,7 @@ fn sync_single_corp_frontier_unlocks_in_place(
                     .innovation_score_bp
                     .saturating_add(rev_thresh)
                     < clamped_fom
-                || specs.reliability_bp > prev_rel.saturating_add(rev_thresh);
+                || matured_rel > prev_rel.saturating_add(rev_thresh);
             let rev = if changed {
                 c.revision.saturating_add(1)
             } else {
@@ -2741,6 +2787,40 @@ fn sync_single_corp_frontier_unlocks_in_place(
             (1, true, 1, None, 0, now_day)
         };
         if needs_upsert {
+            let mut specs = if force_baked {
+                evaluate_component_specs_baked(
+                    data,
+                    luts,
+                    &corp.science,
+                    cat,
+                    sub,
+                    mat_fam,
+                    proc_id,
+                    inten,
+                    tune,
+                )
+            } else {
+                corp_science::evaluate_component_specs_with_outcome_and_bundle(
+                    data,
+                    Some(luts),
+                    &corp.science,
+                    cat,
+                    sub,
+                    mat_fam,
+                    proc_id,
+                    inten,
+                    tune,
+                    None,
+                )
+            };
+            specs.innovation_score_bp = clamped_fom;
+            specs.reliability_bp = matured_rel;
+            let cname = format!(
+                "{}·{} (Gen.{})",
+                frontier.label_with_data(data),
+                route_zh,
+                gen
+            );
             let rev_key = format!("{comp_id}@r{next_rev}");
             corp.science.certified_snapshots.insert(
                 rev_key.clone(),
@@ -4279,22 +4359,19 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
     }
 
     let corp_evals: Vec<(String, CorpMonthlyRdPlanEval)> = if corp_ids.len() >= 2 {
-        corp_ids
-            .par_iter()
-            .map(|cid| {
-                (
-                    cid.clone(),
-                    evaluate_single_corp_rd_month(
-                        &*world,
-                        &data,
-                        &thresholds,
-                        gen_cap,
-                        spec_cap,
-                        cid,
-                    ),
-                )
-            })
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&corp_ids, |cid| {
+            (
+                cid.clone(),
+                evaluate_single_corp_rd_month(
+                    &*world,
+                    &data,
+                    &thresholds,
+                    gen_cap,
+                    spec_cap,
+                    cid,
+                ),
+            )
+        })
     } else {
         corp_ids
             .iter()
@@ -4785,10 +4862,9 @@ fn refresh_polity_private_innovation_climates_and_venture_inflow(
             Option<(AccountId, Milli)>,
         ),
     )> = if polity_inputs.len() >= 2 {
-        polity_inputs
-            .par_iter()
-            .map(|(pid, prev_cum)| (pid.clone(), innovation_plan(&*world, pid, *prev_cum)))
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&polity_inputs, |(pid, prev_cum)| {
+            (pid.clone(), innovation_plan(&*world, pid, *prev_cum))
+        })
     } else {
         polity_inputs
             .iter()
@@ -5114,7 +5190,7 @@ fn settle_civilian_demand_and_patent_royalties_month(
     };
 
     let evals: Vec<PolityCivilianMonthlyEval> = if demand_inputs.len() >= 2 {
-        demand_inputs.par_iter().map(eval_polity).collect()
+        crate::v2::daily_pool::daily_par_map(&demand_inputs, eval_polity)
     } else {
         demand_inputs.iter().map(eval_polity).collect()
     };
@@ -5737,9 +5813,8 @@ fn settle_vendors_pnl_rd_and_dividends_month(
     });
 
     if all_homes_alive && vendor_ids.len() >= 2 {
-        let evaluated: Vec<(String, String, Value)> = vendor_ids
-            .par_iter()
-            .map(|vid| {
+        let evaluated: Vec<(String, String, Value)> =
+            crate::v2::daily_pool::daily_par_map(&vendor_ids, |vid| {
                 let home_pid = world.contracts.patent_ecosystem.vendors[vid]
                     .home_polity_id
                     .clone();
@@ -5752,8 +5827,7 @@ fn settle_vendors_pnl_rd_and_dividends_month(
                     &home_pid,
                 );
                 (vid.clone(), home_pid, pnl)
-            })
-            .collect();
+            });
         for (vid, home_pid, pnl) in evaluated {
             commit_single_vendor_pnl_month(world, &data, &vid, &home_pid, &pnl, &mut notes)?;
         }
@@ -5839,22 +5913,19 @@ fn settle_imperial_anti_monopoly_levy_month(world: &mut WorldV2) -> Result<Vec<S
     }
 
     let evaluated: Vec<(String, String, i64, Milli)> = if buyout_corps.len() >= 2 {
-        buyout_corps
-            .par_iter()
-            .map(|(cid, host_pid, buyout_count)| {
-                let levy = rule(
-                    &data,
-                    "evaluate_vendor_quotes_pnl_and_antimonopoly",
-                    json!({"mode":"anti_monopoly_levy","buyout_count":*buyout_count}),
-                );
-                (
-                    cid.clone(),
-                    host_pid.clone(),
-                    *buyout_count,
-                    Milli(num(&levy, "want_levy_milli")),
-                )
-            })
-            .collect()
+        crate::v2::daily_pool::daily_par_map(&buyout_corps, |(cid, host_pid, buyout_count)| {
+            let levy = rule(
+                &data,
+                "evaluate_vendor_quotes_pnl_and_antimonopoly",
+                json!({"mode":"anti_monopoly_levy","buyout_count":*buyout_count}),
+            );
+            (
+                cid.clone(),
+                host_pid.clone(),
+                *buyout_count,
+                Milli(num(&levy, "want_levy_milli")),
+            )
+        })
     } else {
         buyout_corps
             .into_iter()

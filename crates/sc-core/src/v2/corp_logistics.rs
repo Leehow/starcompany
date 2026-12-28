@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rayon::prelude::*;
 use sc_v2_data::types::CompiledV2Data;
 
 use crate::hooks::CoreError;
@@ -2519,48 +2518,122 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
     let mut notes = Vec::new();
     let audit_on = world.charter.audit_right;
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    let data = world.data_arc();
 
-    for cid in corp_ids {
-        let (host_pid, refinery_systems, bonds, smug_heat) = {
-            let Some(c) = world.corps.get(&cid) else {
-                continue;
+    struct CorpLogisticsFinancePreEval {
+        cid: String,
+        host_pid: String,
+        smug_heat: u32,
+        refinery_smelts: Vec<(String, serde_json::Value)>,
+        fin_res: serde_json::Value,
+    }
+
+    let pre_evals: Vec<Option<CorpLogisticsFinancePreEval>> = {
+        let world_ref: &WorldV2 = &*world;
+        let eval_corp = |cid: &String| -> Result<Option<CorpLogisticsFinancePreEval>, CoreError> {
+            let Some(c) = world_ref.corps.get(cid) else {
+                return Ok(None);
             };
-            let refs: Vec<String> = c
-                .branches
-                .iter()
-                .filter(|b| b.kind == BranchFacilityKind::RegionalRefinery)
-                .map(|b| b.system_id.clone())
-                .collect();
-            (
-                c.host_polity_id.clone(),
-                refs,
-                c.corp_bonds_issued,
-                c.smuggling_heat_bp,
-            )
+            let host_pid = c.host_polity_id.clone();
+            let bonds = c.corp_bonds_issued;
+            let smug_heat = c.smuggling_heat_bp;
+            let owner = OwnerId::Corp(cid.clone());
+
+            // Track remaining local stock per system in case one corp has >1 refinery in the same system.
+            let mut local_stocks: BTreeMap<&str, (Milli, Milli)> = BTreeMap::new();
+            let mut refinery_smelts = Vec::new();
+            for b in &c.branches {
+                if b.kind != BranchFacilityKind::RegionalRefinery {
+                    continue;
+                }
+                let sys_id = b.system_id.as_str();
+                let (min_have, ene_have) = *local_stocks.entry(sys_id).or_insert_with(|| {
+                    let loc = LocationId::System(b.system_id.clone());
+                    (
+                        world_ref.assets.stock(
+                            &owner,
+                            &loc,
+                            &ItemKey::resource("minerals"),
+                            None,
+                        ),
+                        world_ref.assets.stock(
+                            &owner,
+                            &loc,
+                            &ItemKey::resource("energy"),
+                            None,
+                        ),
+                    )
+                });
+                let smelt_ctx = serde_json::json!({
+                    "minerals_have_milli": min_have.raw(),
+                    "energy_have_milli": ene_have.raw(),
+                });
+                let smelt_res = crate::v2::policy_host::eval_data_lua_policy(
+                    &data,
+                    "shipbuilding/logistics_and_overhaul.lua",
+                    "compute_refinery_smelting",
+                    &smelt_ctx,
+                )?;
+                let batches = smelt_res["batches"].as_i64().unwrap_or(0);
+                if batches > 0 {
+                    let min_use = Milli(smelt_res["minerals_use_milli"].as_i64().unwrap_or(0));
+                    let ene_use = Milli(smelt_res["energy_use_milli"].as_i64().unwrap_or(0));
+                    if let Some(entry) = local_stocks.get_mut(sys_id) {
+                        entry.0 = (entry.0 - min_use).max(Milli::ZERO);
+                        entry.1 = (entry.1 - ene_use).max(Milli::ZERO);
+                    }
+                }
+                refinery_smelts.push((b.system_id.clone(), smelt_res));
+            }
+
+            let fin_ctx = serde_json::json!({
+                "bonds_issued_milli": bonds.raw(),
+                "smuggling_heat_bp": i64::from(smug_heat),
+                "audit_on": audit_on,
+            });
+            let fin_res = crate::v2::policy_host::eval_data_lua_policy(
+                &data,
+                "shipbuilding/logistics_and_overhaul.lua",
+                "evaluate_bond_and_smuggling_month",
+                &fin_ctx,
+            )?;
+
+            Ok(Some(CorpLogisticsFinancePreEval {
+                cid: cid.clone(),
+                host_pid,
+                smug_heat,
+                refinery_smelts,
+                fin_res,
+            }))
         };
+        if corp_ids.len() >= 2 {
+            crate::v2::daily_pool::daily_par_try_map(&corp_ids, eval_corp)?
+        } else {
+            corp_ids
+                .iter()
+                .map(eval_corp)
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+
+    for opt_pre in pre_evals {
+        let Some(pre) = opt_pre else {
+            continue;
+        };
+        let CorpLogisticsFinancePreEval {
+            cid,
+            host_pid,
+            smug_heat,
+            refinery_smelts,
+            fin_res,
+        } = pre;
 
         let owner = OwnerId::Corp(cid.clone());
         // 1. Regional Refineries smelt local minerals + energy on-site into high-value alloys via Layer-2 Lua!
-        for sys_id in refinery_systems {
-            let loc = LocationId::System(sys_id.clone());
-            let min_have = world
-                .assets
-                .stock(&owner, &loc, &ItemKey::resource("minerals"), None);
-            let ene_have = world
-                .assets
-                .stock(&owner, &loc, &ItemKey::resource("energy"), None);
-            let smelt_ctx = serde_json::json!({
-                "minerals_have_milli": min_have.raw(),
-                "energy_have_milli": ene_have.raw(),
-            });
-            let smelt_res = crate::v2::policy_host::eval_world_lua_policy(
-                world,
-                "shipbuilding/logistics_and_overhaul.lua",
-                "compute_refinery_smelting",
-                &smelt_ctx,
-            )?;
+        for (sys_id, smelt_res) in refinery_smelts {
             let batches = smelt_res["batches"].as_i64().unwrap_or(0);
             if batches > 0 {
+                let loc = LocationId::System(sys_id.clone());
                 let min_use = Milli(smelt_res["minerals_use_milli"].as_i64().unwrap_or(0));
                 let ene_use = Milli(smelt_res["energy_use_milli"].as_i64().unwrap_or(0));
                 let alloy_out = Milli(smelt_res["alloys_out_milli"].as_i64().unwrap_or(0));
@@ -2589,17 +2662,6 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
         }
 
         // 2 & 3. Corporate Bond Monthly Coupon Service & Customs Smuggling Audit via Layer-2 Lua!
-        let fin_ctx = serde_json::json!({
-            "bonds_issued_milli": bonds.raw(),
-            "smuggling_heat_bp": i64::from(smug_heat),
-            "audit_on": audit_on,
-        });
-        let fin_res = crate::v2::policy_host::eval_world_lua_policy(
-            world,
-            "shipbuilding/logistics_and_overhaul.lua",
-            "evaluate_bond_and_smuggling_month",
-            &fin_ctx,
-        )?;
         let corp_acc = AccountId::Corp(cid.clone());
         let hh_acc = AccountId::Households(host_pid.clone());
         let interest_want = Milli(fin_res["bond_interest_want_milli"].as_i64().unwrap_or(0));
@@ -2717,6 +2779,35 @@ fn parse_maintenance_rationing_result(
     Some((funding_bp, effective_perf_bp, hull_bp))
 }
 
+fn try_allocate_hull_part_maintenance_rationing_with_data(
+    data: &std::sync::Arc<CompiledV2Data>,
+    parts: &[ShipInstalledPartRecord],
+    full_fees: &[Milli],
+    target_budget: Milli,
+) -> Result<(Vec<u32>, Vec<u32>, u32), CoreError> {
+    if parts.is_empty() {
+        return Ok((Vec::new(), Vec::new(), 10_000));
+    }
+    let perf_floor_bp = data
+        .maintenance_and_reliability
+        .convex_rationing
+        .perf_floor_bp
+        .min(10_000);
+    let ctx = build_maintenance_rationing_ctx(parts, full_fees, target_budget);
+    let val = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        "shipbuilding/maintenance_and_trials.lua",
+        "allocate_convex_maintenance_rationing",
+        &ctx,
+    )?;
+    parse_maintenance_rationing_result(&val, parts.len(), perf_floor_bp).ok_or_else(|| {
+        CoreError::InvalidAction(
+            "maintenance_and_trials.lua::allocate_convex_maintenance_rationing returned malformed rationing output"
+                .into(),
+        )
+    })
+}
+
 /// Authoritative Layer-2 Lua Dynamic Convex Marginal-Impact Maintenance Rationing (`MEL`),
 /// executing `scripts/v2/shipbuilding/maintenance_and_trials.lua::allocate_convex_maintenance_rationing`
 /// against the exact `CompiledV2Data` bundle bound to `world` (honoring mods & live hot-reloads!).
@@ -2728,28 +2819,12 @@ pub fn try_allocate_hull_part_maintenance_rationing_lua(
     full_fees: &[Milli],
     target_budget: Milli,
 ) -> Result<(Vec<u32>, Vec<u32>, u32), CoreError> {
-    if parts.is_empty() {
-        return Ok((Vec::new(), Vec::new(), 10_000));
-    }
-    let perf_floor_bp = world
-        .data()
-        .maintenance_and_reliability
-        .convex_rationing
-        .perf_floor_bp
-        .min(10_000);
-    let ctx = build_maintenance_rationing_ctx(parts, full_fees, target_budget);
-    let val = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "shipbuilding/maintenance_and_trials.lua",
-        "allocate_convex_maintenance_rationing",
-        &ctx,
-    )?;
-    parse_maintenance_rationing_result(&val, parts.len(), perf_floor_bp).ok_or_else(|| {
-        CoreError::InvalidAction(
-            "maintenance_and_trials.lua::allocate_convex_maintenance_rationing returned malformed rationing output"
-                .into(),
-        )
-    })
+    try_allocate_hull_part_maintenance_rationing_with_data(
+        &world.data_arc(),
+        parts,
+        full_fees,
+        target_budget,
+    )
 }
 
 pub fn allocate_hull_part_maintenance_rationing_lua(
@@ -2880,7 +2955,6 @@ pub fn compute_hull_deferred_maint_perf_bp(parts: &[ShipInstalledPartRecord]) ->
 pub fn settle_fleet_and_component_maintenance_month(
     world: &mut WorldV2,
 ) -> Result<Vec<String>, CoreError> {
-    let rules_data = world.data_arc();
     let mut notes = Vec::new();
     let data = world.data_arc();
     let luts = world
@@ -2976,21 +3050,144 @@ pub fn settle_fleet_and_component_maintenance_month(
         data.u32_at(&format!("{ms_ptr}/service_aged_part_rel_creep_bp"), 14);
     let part_rel_max_bp = data.u32_at(&format!("{ms_ptr}/part_rel_max_bp"), 9_920);
 
-    // 3. Parallel Tier-1 Lua pre-evaluation -> deterministic sorted `ship_id` ledger transfer loop
-    struct PreHullMaintStep {
-        ship_id: String,
-        rec: ShipMaintenanceLedgerRecord,
-        builder_corp_id: String,
-        host_pid: String,
-        ship_owner: OwnerId,
-        ship_location: LocationId,
-        ship_age: u32,
+    // Precompute per-corp OPEX liquidity reserve once (invariant across ship maintenance transfers).
+    let corp_opex_reserves: BTreeMap<String, Milli> = world
+        .corps
+        .iter()
+        .map(|(cid, c)| {
+            let reserve = (Milli(
+                crate::v2::vic3_economy::fixed_operating_costs_with_data(&data, c, false)
+                    .2
+                    .raw()
+                    .saturating_mul(opex_res_months.max(0)),
+            ) + c.wages_payable)
+                .max(Milli::from_int(min_opex_res_cr));
+            (cid.clone(), reserve)
+        })
+        .collect();
+
+    // Hoist Layer-1 base upkeep, base hull SLA, condition multiplier, and mothball scale tables ONCE.
+    let part_upkeep_for = {
+        let cabin = base_part_unit_monthly_upkeep_milli_with_data(&data, ComponentCategory::Cabin);
+        let hull_shell =
+            base_part_unit_monthly_upkeep_milli_with_data(&data, ComponentCategory::HullShell);
+        let weapon = base_part_unit_monthly_upkeep_milli_with_data(&data, ComponentCategory::Weapon);
+        let control =
+            base_part_unit_monthly_upkeep_milli_with_data(&data, ComponentCategory::Control);
+        let thruster =
+            base_part_unit_monthly_upkeep_milli_with_data(&data, ComponentCategory::Thruster);
+        let radiator =
+            base_part_unit_monthly_upkeep_milli_with_data(&data, ComponentCategory::Radiator);
+        let reactor =
+            base_part_unit_monthly_upkeep_milli_with_data(&data, ComponentCategory::Reactor);
+        move |cat: ComponentCategory| -> i64 {
+            match cat {
+                ComponentCategory::Cabin => cabin,
+                ComponentCategory::HullShell => hull_shell,
+                ComponentCategory::Weapon => weapon,
+                ComponentCategory::Control => control,
+                ComponentCategory::Thruster => thruster,
+                ComponentCategory::Radiator => radiator,
+                ComponentCategory::Reactor => reactor,
+            }
+        }
+    };
+    let hull_sla_for = {
+        let titan = base_hull_monthly_sla_milli_with_data(&data, HullClass::Battleship, true);
+        let battleship = base_hull_monthly_sla_milli_with_data(&data, HullClass::Battleship, false);
+        let cruiser = base_hull_monthly_sla_milli_with_data(&data, HullClass::Cruiser, false);
+        let destroyer = base_hull_monthly_sla_milli_with_data(&data, HullClass::Destroyer, false);
+        let corvette = base_hull_monthly_sla_milli_with_data(&data, HullClass::Corvette, false);
+        let colony = base_hull_monthly_sla_milli_with_data(&data, HullClass::Colony, false);
+        let freighter = base_hull_monthly_sla_milli_with_data(&data, HullClass::Freighter, false);
+        let mining = base_hull_monthly_sla_milli_with_data(&data, HullClass::Mining, false);
+        let survey = base_hull_monthly_sla_milli_with_data(&data, HullClass::Survey, false);
+        move |hull_class: HullClass, is_titan: bool| -> Milli {
+            if is_titan {
+                return titan;
+            }
+            match hull_class {
+                HullClass::Battleship => battleship,
+                HullClass::Cruiser => cruiser,
+                HullClass::Destroyer => destroyer,
+                HullClass::Corvette => corvette,
+                HullClass::Colony => colony,
+                HullClass::Freighter => freighter,
+                HullClass::Mining => mining,
+                HullClass::Survey => survey,
+            }
+        }
+    };
+    let cond_mult_for = {
+        let active = InstalledPartCondition::Active.condition_upkeep_mult_bp_with_data(&data);
+        let damaged = InstalledPartCondition::Damaged.condition_upkeep_mult_bp_with_data(&data);
+        let malfunctioning =
+            InstalledPartCondition::Malfunctioning.condition_upkeep_mult_bp_with_data(&data);
+        let destroyed = InstalledPartCondition::Destroyed.condition_upkeep_mult_bp_with_data(&data);
+        let scrapped = InstalledPartCondition::Scrapped.condition_upkeep_mult_bp_with_data(&data);
+        move |cond: InstalledPartCondition| -> i64 {
+            match cond {
+                InstalledPartCondition::Active => active,
+                InstalledPartCondition::Damaged => damaged,
+                InstalledPartCondition::Malfunctioning => malfunctioning,
+                InstalledPartCondition::Destroyed => destroyed,
+                InstalledPartCondition::Scrapped => scrapped,
+            }
+        }
+    };
+    let mothball_sla_scale_bp = {
+        let max_off = data
+            .i64_at(
+                "/economy/peacetime_and_pitch/operations/mothball_max_upkeep_offset_bp",
+                9_500,
+            )
+            .clamp(0, 10_000);
+        let off = crate::v2::peacetime_ops::PeacetimeShipMode::OrbitalMothball
+            .mode_def(&data)
+            .upkeep_offset_bp
+            .clamp(0, max_off);
+        10_000 - off
+    };
+
+    // 3. Deduplicated parallel Tier-1, post-SLA upkeep & rationing Lua pre-evaluation
+    //    -> deterministic sorted `ship_id` ledger commit -> deduplicated parallel post-step!
+    type HullStepKey = (i64, i64, i64, bool, i64);
+    #[derive(Clone, Copy)]
+    struct HullStepResult {
+        base_hull_sla_fee: Milli,
         sla_due: Milli,
         inhouse_rate_bp: i64,
         unpaid_wear_add: u16,
         unpaid_wear_cap: u16,
         paid_wear_rec: u16,
-        paid_case_part_mults: Vec<i64>,
+    }
+
+    struct StagedMaintShip {
+        ship_id: String,
+        rec: ShipMaintenanceLedgerRecord,
+        builder_corp_id: String,
+        host_pid: String,
+        ship_location: LocationId,
+        ship_age: u32,
+        buyer_acc: Option<AccountId>,
+        is_own_builder_hull: bool,
+        base_class_sla: Milli,
+        billable_parts_base_sum: i64,
+        has_degraded_part: bool,
+        peacetime_scale_bp: i64,
+        resolved_vendors: Vec<Option<String>>,
+        hull_step_key: HullStepKey,
+        sla_due: Milli,
+        inhouse_rate_bp: i64,
+        unpaid_wear_add: u16,
+        unpaid_wear_cap: u16,
+        paid_wear_rec: u16,
+        predicted_sla_paid: Milli,
+        predicted_underpaid: bool,
+        predicted_full_fees: Vec<Milli>,
+        predicted_total_cost: Milli,
+        predicted_budget_cap: Milli,
+        predicted_rationing: Option<(Vec<u32>, Vec<u32>, u32)>,
     }
 
     struct PendingPostMaintShip {
@@ -3002,206 +3199,600 @@ pub fn settle_fleet_and_component_maintenance_month(
         ship_age: u32,
     }
 
-    let ship_ids: Vec<String> = world.assets.ship_maintenance.keys().cloned().collect();
-    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-    let pre_steps: Vec<PreHullMaintStep> = {
+    let eval_upkeep_keys_batch =
+        |keys: Vec<(u32, u16)>| -> Result<Vec<((u32, u16), i64)>, CoreError> {
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let eval_chunk =
+                |chunk: &&[(u32, u16)]| -> Result<Vec<((u32, u16), i64)>, CoreError> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &(rel, wear) in *chunk {
+                        let val = crate::v2::policy_host::eval_data_lua_policy(
+                            &data,
+                            "shipbuilding/maintenance_and_trials.lua",
+                            "compute_reliability_upkeep_mult",
+                            &serde_json::json!({"reliability_bp": rel, "wear_bp": wear}),
+                        )?;
+                        let rate = val["mult_bp"].as_i64().ok_or_else(|| {
+                            CoreError::Script("missing integer upkeep mult_bp".into())
+                        })?;
+                        out.push(((rel, wear), rate));
+                    }
+                    Ok(out)
+                };
+            let chunk_size = keys.len().div_ceil(18).max(1);
+            let chunks: Vec<&[(u32, u16)]> = keys.chunks(chunk_size).collect();
+            let chunk_results: Vec<Vec<((u32, u16), i64)>> =
+                if keys.len() >= 4 && chunks.len() >= 2 {
+                    crate::v2::daily_pool::daily_par_try_map(&chunks, eval_chunk)?
+                } else {
+                    chunks
+                        .iter()
+                        .map(eval_chunk)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+            let mut flat = Vec::with_capacity(keys.len());
+            for chunk_out in chunk_results {
+                flat.extend(chunk_out);
+            }
+            Ok(flat)
+        };
+
+    // Move records out of `world.assets.ship_maintenance` to avoid deep-cloning 1000s of part records
+    // (nothing read during maintenance settlement queries `world.assets.ship_maintenance`).
+    let taken_maintenance = std::mem::take(&mut world.assets.ship_maintenance);
+    let mut staged: Vec<StagedMaintShip> = Vec::with_capacity(taken_maintenance.len());
+    let mut skipped_maintenance: Vec<(String, ShipMaintenanceLedgerRecord)> = Vec::new();
+    let mut initial_upkeep_keys: BTreeSet<(u32, u16)> = BTreeSet::new();
+    {
         let world_ref: &WorldV2 = &*world;
-        let eval_ship_chunk = |chunk: &&[String]| -> Result<
-            (Vec<Option<PreHullMaintStep>>, BTreeMap<(u32, u16), i64>),
-            CoreError,
-        > {
-            daily_tok.run(|| {
-                let mut local_rates: BTreeMap<(u32, u16), i64> = BTreeMap::new();
-                let mut out = Vec::with_capacity(chunk.len());
-                for ship_id in *chunk {
-                    let Some(mut rec) = world_ref.assets.ship_maintenance.get(ship_id).cloned()
-                    else {
-                        out.push(None);
-                        continue;
-                    };
-                    let builder_corp_id = rec.builder_corp_id.clone();
-                    let Some(host_pid) = world_ref
-                        .corps
-                        .get(&builder_corp_id)
-                        .map(|c| c.host_polity_id.clone())
-                    else {
-                        out.push(None);
-                        continue;
-                    };
-                    let Some((ship_owner, ship_location, ship_hull_class, ship_blueprint_id, ship_age)) =
-                        world_ref.assets.ships.get(ship_id).map(|s| {
-                            (
-                                s.owner.clone(),
-                                s.location.clone(),
-                                s.specs.hull_class,
-                                s.blueprint_id.clone(),
-                                s.age_months,
-                            )
-                        })
-                    else {
-                        out.push(None);
-                        continue;
-                    };
-                    let is_titan = crate::v2::ship_pitch::is_ship_titan_chassis(
-                        world_ref,
-                        ship_id,
-                        &ship_blueprint_id,
-                    );
-
-                    // Sync live Layer-1 base part upkeep & base hull SLA from active `world.data()`
-                    let mut billable_parts_base_sum: i64 = 0;
-                    for p in &mut rec.active_parts {
-                        p.base_unit_upkeep_milli =
-                            base_part_unit_monthly_upkeep_milli_with_data(&data, p.category);
-                        if p.condition.bills_monthly_upkeep() {
-                            billable_parts_base_sum = billable_parts_base_sum.saturating_add(
-                                p.base_unit_upkeep_milli
-                                    .saturating_mul(i64::from(p.quantity.max(1))),
-                            );
-                        }
-                    }
-                    let base_class_sla =
-                        base_hull_monthly_sla_milli_with_data(&data, ship_hull_class, is_titan);
-
-                    let mut mult_num: i128 = 0;
-                    let mut qty_den: i128 = 0;
-                    let mut has_degraded_part = false;
-                    for p in &rec.active_parts {
-                        if p.condition.bills_monthly_upkeep() {
-                            let q = p.quantity.max(1) as i128;
-                            mult_num += i128::from(eval_upkeep_cached(
-                                &mut local_rates,
-                                p.reliability_bp,
-                                p.wear_bp,
-                            )?) * q;
-                            qty_den += q;
-                            if matches!(
-                                p.condition,
-                                InstalledPartCondition::Damaged
-                                    | InstalledPartCondition::Malfunctioning
-                            ) {
-                                has_degraded_part = true;
-                            }
-                        }
-                    }
-                    let raw_avg_rel_mult_bp = if qty_den > 0 {
-                        (mult_num / qty_den) as i64
-                    } else {
-                        eval_upkeep_cached(&mut local_rates, rec.hull_reliability_bp, no_parts_wear_bp)?
-                    };
-                    let peacetime_scale_bp =
-                        crate::v2::peacetime_ops::ship_sla_upkeep_scale_bp(world_ref, ship_id);
-                    let hull_step_ctx = serde_json::json!({
-                        "base_class_sla_milli": base_class_sla.raw(),
-                        "billable_parts_base_sum_milli": billable_parts_base_sum,
-                        "avg_rel_mult_bp": raw_avg_rel_mult_bp,
-                        "has_degraded_part": has_degraded_part,
-                        "peacetime_scale_bp": peacetime_scale_bp,
-                    });
-                    let hull_step = crate::v2::policy_host::eval_data_lua_policy(
-                        &data,
-                        "shipbuilding/maintenance_and_trials.lua",
-                        "evaluate_monthly_hull_maintenance_step",
-                        &hull_step_ctx,
-                    )?;
-                    rec.base_hull_sla_fee = Milli(
-                        hull_step["base_hull_sla_milli"]
-                            .as_i64()
-                            .unwrap_or(base_class_sla.raw()),
-                    );
-                    let sla_due = Milli(hull_step["sla_due_milli"].as_i64().unwrap_or(0));
-                    let inhouse_rate_bp = hull_step["inhouse_part_service_rate_bp"]
-                        .as_i64()
-                        .unwrap_or(4_500);
-                    let unpaid_wear_add = hull_step["unpaid_sla_wear_add_bp"]
-                        .as_i64()
-                        .unwrap_or(1_100)
-                        .max(0) as u16;
-                    let unpaid_wear_cap = hull_step["unpaid_sla_wear_cap_bp"]
-                        .as_i64()
-                        .unwrap_or(9_500)
-                        .max(0) as u16;
-                    let paid_wear_rec = hull_step["paid_sla_active_wear_recovery_bp"]
-                        .as_i64()
-                        .unwrap_or(250)
-                        .max(0) as u16;
-
-                    let is_own_builder_hull =
-                        matches!(&ship_owner, OwnerId::Corp(cid) if cid == &builder_corp_id);
-                    let mut paid_case_part_mults = Vec::with_capacity(rec.active_parts.len());
-                    for part in &rec.active_parts {
-                        if !part.condition.bills_monthly_upkeep() || is_own_builder_hull {
-                            paid_case_part_mults.push(0);
-                        } else {
-                            let wear_if_paid = if part.condition == InstalledPartCondition::Active {
-                                part.wear_bp.saturating_sub(paid_wear_rec)
-                            } else {
-                                part.wear_bp
-                            };
-                            paid_case_part_mults.push(eval_upkeep_cached(
-                                &mut local_rates,
-                                part.reliability_bp,
-                                wear_if_paid,
-                            )?);
-                        }
-                    }
-
-                    out.push(Some(PreHullMaintStep {
-                        ship_id: ship_id.clone(),
-                        rec,
-                        builder_corp_id,
-                        host_pid,
-                        ship_owner,
-                        ship_location,
-                        ship_age,
-                        sla_due,
-                        inhouse_rate_bp,
-                        unpaid_wear_add,
-                        unpaid_wear_cap,
-                        paid_wear_rec,
-                        paid_case_part_mults,
-                    }));
-                }
-                Ok((out, local_rates))
+        let titan_blueprint_ids: BTreeSet<&str> = world_ref
+            .corps
+            .values()
+            .flat_map(|c| c.blueprints.iter())
+            .filter(|(_, bp)| {
+                bp.block_layout
+                    .as_ref()
+                    .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan)
             })
-        };
+            .map(|(bp_id, _)| bp_id.as_str())
+            .collect();
 
-        let chunk_size = ship_ids.len().div_ceil(8).max(1);
-        let chunks: Vec<&[String]> = ship_ids.chunks(chunk_size).collect();
-        let chunk_results: Vec<
-            Result<(Vec<Option<PreHullMaintStep>>, BTreeMap<(u32, u16), i64>), CoreError>,
-        > = if ship_ids.len() >= 4 && chunks.len() >= 2 {
-            chunks.par_iter().map(eval_ship_chunk).collect()
-        } else {
-            chunks.iter().map(eval_ship_chunk).collect()
-        };
-        let mut flat = Vec::with_capacity(ship_ids.len());
-        for res in chunk_results {
-            let (items, local_rates) = res?;
-            rates.extend(local_rates);
-            for item in items.into_iter().flatten() {
-                flat.push(item);
+        for (ship_id, mut rec) in taken_maintenance {
+            let Some(host_pid) = world_ref
+                .corps
+                .get(&rec.builder_corp_id)
+                .map(|c| c.host_polity_id.clone())
+            else {
+                skipped_maintenance.push((ship_id, rec));
+                continue;
+            };
+            let Some(ship) = world_ref.assets.ships.get(&ship_id) else {
+                skipped_maintenance.push((ship_id, rec));
+                continue;
+            };
+            let builder_corp_id = rec.builder_corp_id.clone();
+            let ship_owner = ship.owner.clone();
+            let ship_location = ship.location.clone();
+            let ship_hull_class = ship.specs.hull_class;
+            let ship_age = ship.age_months;
+            let is_titan = world_ref
+                .assets
+                .ship_block_layouts
+                .get(&ship_id)
+                .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan)
+                || (!titan_blueprint_ids.is_empty()
+                    && titan_blueprint_ids.contains(ship.blueprint_id.as_str()));
+
+            let mut billable_parts_base_sum: i64 = 0;
+            let mut has_degraded_part = false;
+            let mut any_billable = false;
+            for p in &mut rec.active_parts {
+                p.base_unit_upkeep_milli = part_upkeep_for(p.category);
+                if p.condition.bills_monthly_upkeep() {
+                    any_billable = true;
+                    billable_parts_base_sum = billable_parts_base_sum.saturating_add(
+                        p.base_unit_upkeep_milli
+                            .saturating_mul(i64::from(p.quantity.max(1))),
+                    );
+                    initial_upkeep_keys.insert((p.reliability_bp, p.wear_bp));
+                    if matches!(
+                        p.condition,
+                        InstalledPartCondition::Damaged | InstalledPartCondition::Malfunctioning
+                    ) {
+                        has_degraded_part = true;
+                    }
+                }
+            }
+            if !any_billable {
+                initial_upkeep_keys.insert((rec.hull_reliability_bp, no_parts_wear_bp));
+            }
+            let base_class_sla = hull_sla_for(ship_hull_class, is_titan);
+            let peacetime_scale_bp = if crate::v2::peacetime_ops::is_ship_mothballed(world_ref, &ship_id) {
+                mothball_sla_scale_bp
+            } else {
+                10_000
+            };
+
+            let buyer_acc: Option<AccountId> = match &ship_owner {
+                OwnerId::Polity(pid)
+                    if pid != "void_swarm"
+                        && !world_ref.polities.get(pid).is_none_or(|p| p.defeated) =>
+                {
+                    Some(AccountId::Polity(pid.clone()))
+                }
+                OwnerId::NobleHouse(hid) => {
+                    let is_active_house = world_ref.governance.houses.contains_key(hid);
+                    let is_active_voyager = world_ref
+                        .governance
+                        .voyager_book
+                        .charters
+                        .get(hid)
+                        .is_some_and(|ch| {
+                            !matches!(
+                                ch.state,
+                                crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
+                            )
+                        });
+                    let h_acc = AccountId::NobleHouse(hid.clone());
+                    if (is_active_house || is_active_voyager)
+                        && world_ref.ledger.balances.contains_key(&h_acc)
+                    {
+                        Some(h_acc)
+                    } else {
+                        None
+                    }
+                }
+                OwnerId::Corp(other_cid)
+                    if other_cid != &builder_corp_id && world_ref.corps.contains_key(other_cid) =>
+                {
+                    Some(AccountId::Corp(other_cid.clone()))
+                }
+                _ => None,
+            };
+            let is_own_builder_hull =
+                matches!(&ship_owner, OwnerId::Corp(cid) if cid == &builder_corp_id);
+
+            let mut resolved_vendors = Vec::with_capacity(rec.active_parts.len());
+            for part in &rec.active_parts {
+                if !part.condition.bills_monthly_upkeep() || is_own_builder_hull {
+                    resolved_vendors.push(None);
+                } else {
+                    let valid_vendor = part
+                        .source_vendor_id
+                        .as_ref()
+                        .filter(|vid| {
+                            world_ref
+                                .contracts
+                                .patent_ecosystem
+                                .vendors
+                                .contains_key(*vid)
+                        })
+                        .cloned();
+                    resolved_vendors.push(valid_vendor);
+                }
+            }
+
+            staged.push(StagedMaintShip {
+                ship_id,
+                rec,
+                builder_corp_id,
+                host_pid,
+                ship_location,
+                ship_age,
+                buyer_acc,
+                is_own_builder_hull,
+                base_class_sla,
+                billable_parts_base_sum,
+                has_degraded_part,
+                peacetime_scale_bp,
+                resolved_vendors,
+                hull_step_key: (0, 0, 0, false, 10_000),
+                sla_due: Milli::ZERO,
+                inhouse_rate_bp: 4_500,
+                unpaid_wear_add: 1_100,
+                unpaid_wear_cap: 9_500,
+                paid_wear_rec: 250,
+                predicted_sla_paid: Milli::ZERO,
+                predicted_underpaid: false,
+                predicted_full_fees: Vec::new(),
+                predicted_total_cost: Milli::ZERO,
+                predicted_budget_cap: Milli::ZERO,
+                predicted_rationing: None,
+            });
+        }
+    }
+    for (k, v) in skipped_maintenance {
+        world.assets.ship_maintenance.insert(k, v);
+    }
+
+    // Batch 1: Deduplicated parallel `compute_reliability_upkeep_mult` for pre-SLA part wears.
+    rates.extend(eval_upkeep_keys_batch(
+        initial_upkeep_keys.into_iter().collect(),
+    )?);
+
+    // Batch 2: Deduplicated parallel `evaluate_monthly_hull_maintenance_step`.
+    let mut hull_step_keys_set: BTreeSet<HullStepKey> = BTreeSet::new();
+    for s in &mut staged {
+        let mut mult_num: i128 = 0;
+        let mut qty_den: i128 = 0;
+        for p in &s.rec.active_parts {
+            if p.condition.bills_monthly_upkeep() {
+                let q = p.quantity.max(1) as i128;
+                let r_mult = *rates
+                    .get(&(p.reliability_bp, p.wear_bp))
+                    .expect("initial upkeep key evaluated");
+                mult_num += i128::from(r_mult) * q;
+                qty_den += q;
             }
         }
-        flat
+        let raw_avg_rel_mult_bp = if qty_den > 0 {
+            (mult_num / qty_den) as i64
+        } else {
+            *rates
+                .get(&(s.rec.hull_reliability_bp, no_parts_wear_bp))
+                .expect("fallback upkeep key evaluated")
+        };
+        let key: HullStepKey = (
+            s.base_class_sla.raw(),
+            s.billable_parts_base_sum,
+            raw_avg_rel_mult_bp,
+            s.has_degraded_part,
+            s.peacetime_scale_bp,
+        );
+        s.hull_step_key = key;
+        hull_step_keys_set.insert(key);
+    }
+    let hull_step_results: BTreeMap<HullStepKey, HullStepResult> = {
+        let keys: Vec<HullStepKey> = hull_step_keys_set.into_iter().collect();
+        if keys.is_empty() {
+            BTreeMap::new()
+        } else {
+            let eval_hull_chunk =
+                |chunk: &&[HullStepKey]| -> Result<Vec<(HullStepKey, HullStepResult)>, CoreError> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &key in *chunk {
+                        let (
+                            base_class_sla_raw,
+                            billable_parts_base_sum,
+                            raw_avg_rel_mult_bp,
+                            has_degraded_part,
+                            peacetime_scale_bp,
+                        ) = key;
+                        let hull_step_ctx = serde_json::json!({
+                            "base_class_sla_milli": base_class_sla_raw,
+                            "billable_parts_base_sum_milli": billable_parts_base_sum,
+                            "avg_rel_mult_bp": raw_avg_rel_mult_bp,
+                            "has_degraded_part": has_degraded_part,
+                            "peacetime_scale_bp": peacetime_scale_bp,
+                        });
+                        let hull_step = crate::v2::policy_host::eval_data_lua_policy(
+                            &data,
+                            "shipbuilding/maintenance_and_trials.lua",
+                            "evaluate_monthly_hull_maintenance_step",
+                            &hull_step_ctx,
+                        )?;
+                        out.push((
+                            key,
+                            HullStepResult {
+                                base_hull_sla_fee: Milli(
+                                    hull_step["base_hull_sla_milli"]
+                                        .as_i64()
+                                        .unwrap_or(base_class_sla_raw),
+                                ),
+                                sla_due: Milli(hull_step["sla_due_milli"].as_i64().unwrap_or(0)),
+                                inhouse_rate_bp: hull_step["inhouse_part_service_rate_bp"]
+                                    .as_i64()
+                                    .unwrap_or(4_500),
+                                unpaid_wear_add: hull_step["unpaid_sla_wear_add_bp"]
+                                    .as_i64()
+                                    .unwrap_or(1_100)
+                                    .max(0)
+                                    as u16,
+                                unpaid_wear_cap: hull_step["unpaid_sla_wear_cap_bp"]
+                                    .as_i64()
+                                    .unwrap_or(9_500)
+                                    .max(0)
+                                    as u16,
+                                paid_wear_rec: hull_step["paid_sla_active_wear_recovery_bp"]
+                                    .as_i64()
+                                    .unwrap_or(250)
+                                    .max(0)
+                                    as u16,
+                            },
+                        ));
+                    }
+                    Ok(out)
+                };
+            let chunk_size = keys.len().div_ceil(18).max(1);
+            let chunks: Vec<&[HullStepKey]> = keys.chunks(chunk_size).collect();
+            let chunk_results: Vec<Vec<(HullStepKey, HullStepResult)>> =
+                if keys.len() >= 4 && chunks.len() >= 2 {
+                    crate::v2::daily_pool::daily_par_try_map(&chunks, eval_hull_chunk)?
+                } else {
+                    chunks
+                        .iter()
+                        .map(eval_hull_chunk)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+            let mut map = BTreeMap::new();
+            for chunk_out in chunk_results {
+                map.extend(chunk_out);
+            }
+            map
+        }
     };
 
-    let mut pending_post: Vec<PendingPostMaintShip> = Vec::with_capacity(pre_steps.len());
-    for step in pre_steps {
-        let PreHullMaintStep {
+    // Exact deterministic Tier-1 virtual balance prediction for `Polity` & `NobleHouse` buyers
+    // (neither receives any credits during this loop, so predicted `sla_paid` is 100% exact,
+    // allowing BOTH paid and underpaid/zero-budget post-SLA upkeep & rationing to run in parallel!).
+    let mut virtual_buyer_bal: BTreeMap<AccountId, Milli> = BTreeMap::new();
+    let mut post_sla_upkeep_keys: BTreeSet<(u32, u16)> = BTreeSet::new();
+    for s in &mut staged {
+        let hs = *hull_step_results
+            .get(&s.hull_step_key)
+            .expect("hull step key evaluated");
+        s.rec.base_hull_sla_fee = hs.base_hull_sla_fee;
+        s.sla_due = hs.sla_due;
+        s.inhouse_rate_bp = hs.inhouse_rate_bp;
+        s.unpaid_wear_add = hs.unpaid_wear_add;
+        s.unpaid_wear_cap = hs.unpaid_wear_cap;
+        s.paid_wear_rec = hs.paid_wear_rec;
+
+        s.predicted_sla_paid = match &s.buyer_acc {
+            Some(acc @ (AccountId::Polity(_) | AccountId::NobleHouse(_))) => {
+                let bal = virtual_buyer_bal
+                    .entry(acc.clone())
+                    .or_insert_with(|| world.ledger.balance(acc).max(Milli::ZERO));
+                let paid = s.sla_due.min(*bal);
+                if paid > Milli::ZERO {
+                    *bal = (*bal - paid).max(Milli::ZERO);
+                }
+                paid
+            }
+            Some(AccountId::Corp(_)) => s.sla_due,
+            _ => Milli::ZERO,
+        };
+        s.predicted_underpaid = s.buyer_acc.is_some() && s.predicted_sla_paid < s.sla_due;
+
+        if !s.is_own_builder_hull {
+            for part in &s.rec.active_parts {
+                if !part.condition.bills_monthly_upkeep() {
+                    continue;
+                }
+                let wear_post = if s.predicted_underpaid {
+                    part.wear_bp
+                        .saturating_add(s.unpaid_wear_add)
+                        .min(s.unpaid_wear_cap)
+                } else if part.condition == InstalledPartCondition::Active {
+                    part.wear_bp.saturating_sub(s.paid_wear_rec)
+                } else {
+                    part.wear_bp
+                };
+                if !rates.contains_key(&(part.reliability_bp, wear_post)) {
+                    post_sla_upkeep_keys.insert((part.reliability_bp, wear_post));
+                }
+            }
+        }
+    }
+
+    // Batch 3: Deduplicated parallel `compute_reliability_upkeep_mult` for post-SLA part wears.
+    if !post_sla_upkeep_keys.is_empty() {
+        rates.extend(eval_upkeep_keys_batch(
+            post_sla_upkeep_keys.into_iter().collect(),
+        )?);
+    }
+
+    // Batch 4: Compute predicted post-SLA fees & parallelize `allocate_convex_maintenance_rationing`
+    // across ALL ships requiring rationing (including paid-mothballed AND underpaid/unpaid ships!).
+    let mut ration_indices: Vec<usize> = Vec::new();
+    for (idx, s) in staged.iter_mut().enumerate() {
+        let mut fees = Vec::with_capacity(s.rec.active_parts.len());
+        let mut total_cost = Milli::ZERO;
+        for (p_idx, part) in s.rec.active_parts.iter().enumerate() {
+            if !part.condition.bills_monthly_upkeep() || s.is_own_builder_hull {
+                fees.push(Milli::ZERO);
+                continue;
+            }
+            let qty = part.quantity.max(1);
+            let wear_post = if s.predicted_underpaid {
+                part.wear_bp
+                    .saturating_add(s.unpaid_wear_add)
+                    .min(s.unpaid_wear_cap)
+            } else if part.condition == InstalledPartCondition::Active {
+                part.wear_bp.saturating_sub(s.paid_wear_rec)
+            } else {
+                part.wear_bp
+            };
+            let rel_mult = *rates
+                .get(&(part.reliability_bp, wear_post))
+                .expect("post-sla upkeep key evaluated");
+            let p_mult_bp = (rel_mult * cond_mult_for(part.condition)) / 10_000;
+            let raw_fee = Milli(
+                ((part.base_unit_upkeep_milli as i128 * qty as i128 * p_mult_bp as i128) / 10_000)
+                    as i64,
+            );
+            let fee = if s.resolved_vendors[p_idx].is_some() {
+                raw_fee
+            } else {
+                raw_fee.mul_bp(s.inhouse_rate_bp)
+            };
+            total_cost += fee;
+            fees.push(fee);
+        }
+        let budget_cap = if s.is_own_builder_hull || s.buyer_acc.is_none() {
+            total_cost
+        } else {
+            total_cost.min(s.predicted_sla_paid.mul_bp(corp_part_budget_share_bp))
+        };
+        if !s.is_own_builder_hull && s.buyer_acc.is_some() && total_cost > budget_cap {
+            ration_indices.push(idx);
+        }
+        s.predicted_full_fees = fees;
+        s.predicted_total_cost = total_cost;
+        s.predicted_budget_cap = budget_cap;
+    }
+
+    if !ration_indices.is_empty() {
+        let ration_results: Vec<Vec<(usize, (Vec<u32>, Vec<u32>, u32))>> = {
+            let staged_ref: &[StagedMaintShip] = &staged;
+            let eval_ration_chunk =
+                |chunk: &&[usize]| -> Result<Vec<(usize, (Vec<u32>, Vec<u32>, u32))>, CoreError> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &idx in *chunk {
+                        let s = &staged_ref[idx];
+                        let r = try_allocate_hull_part_maintenance_rationing_with_data(
+                            &data,
+                            &s.rec.active_parts,
+                            &s.predicted_full_fees,
+                            s.predicted_budget_cap,
+                        )?;
+                        out.push((idx, r));
+                    }
+                    Ok(out)
+                };
+            let chunk_size = ration_indices.len().div_ceil(24).max(1);
+            let chunks: Vec<&[usize]> = ration_indices.chunks(chunk_size).collect();
+            if ration_indices.len() >= 2 && chunks.len() >= 2 {
+                crate::v2::daily_pool::daily_par_try_map(&chunks, eval_ration_chunk)?
+            } else {
+                chunks
+                    .iter()
+                    .map(eval_ration_chunk)
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        for chunk_out in ration_results {
+            for (idx, r) in chunk_out {
+                staged[idx].predicted_rationing = Some(r);
+            }
+        }
+    }
+
+    // Batch 5: Pre-evaluate all component Duane reliability telemetry Lua calls across ships in parallel,
+    // deduplicating identical `(init, target, bench, sea, combat, cumulative_part_months)` tuples
+    // while preserving 100% bit-exact per-ship sequential cumulative part-months and Lua hot-reload.
+    type DuaneEvalKey = (u32, u32, u32, u32, u32, u64);
+    let duane_max_rel_bp = data.maintenance_and_reliability.duane_reliability.max_rel_bp;
+    let precomputed_duane: BTreeMap<DuaneEvalKey, u32> = {
+        let mut running_pm: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+        let mut duane_queries: BTreeSet<DuaneEvalKey> = BTreeSet::new();
+        for step in &staged {
+            if step.is_own_builder_hull {
+                continue;
+            }
+            let Some(corp) = world.corps.get(&step.builder_corp_id) else {
+                continue;
+            };
+            let op_gain: u32 = if matches!(step.ship_location, LocationId::InTransit { .. }) {
+                transit_op_gain
+            } else {
+                docked_op_gain
+            };
+            for part in &step.rec.active_parts {
+                if !part.condition.bills_monthly_upkeep() {
+                    continue;
+                }
+                if !corp.science.components.contains_key(&part.component_id) {
+                    continue;
+                }
+                let Some(tel0) = corp.science.reliability_telemetry.get(&part.component_id) else {
+                    continue;
+                };
+                let qty = part.quantity.max(1);
+                let pm = (op_gain as u64) * (qty as u64);
+                let cur_pm = running_pm
+                    .entry((step.builder_corp_id.as_str(), part.component_id.as_str()))
+                    .or_insert(tel0.fleet_operating_part_months);
+                *cur_pm = cur_pm.saturating_add(pm);
+                duane_queries.insert((
+                    tel0.initial_teething_rel_bp,
+                    tel0.target_mature_rel_bp,
+                    tel0.bench_test_cycles,
+                    tel0.sea_trial_cycles,
+                    tel0.combat_stress_cycles,
+                    *cur_pm,
+                ));
+            }
+        }
+        let queries: Vec<DuaneEvalKey> = duane_queries.into_iter().collect();
+        if queries.is_empty() {
+            BTreeMap::new()
+        } else {
+            let eval_duane_chunk = |chunk: &&[DuaneEvalKey]| -> Vec<(DuaneEvalKey, u32)> {
+                let in_daily = crate::v2::policy_host::is_in_daily_sim_phase();
+                let mut out = Vec::with_capacity(chunk.len());
+                for &(init, target, bench, sea, combat, spm) in *chunk {
+                    let m = if !in_daily {
+                        crate::v2::policy_host::eval_data_lua_policy(
+                            &data,
+                            "shipbuilding/maintenance_and_trials.lua",
+                            "compute_duane_reliability",
+                            &serde_json::json!({
+                                "initial_rel_bp": i64::from(init),
+                                "target_mature_rel_bp": i64::from(target),
+                                "bench_cycles": i64::from(bench),
+                                "sea_trial_cycles": i64::from(sea),
+                                "combat_cycles": i64::from(combat),
+                                "service_part_months": spm.min(i64::MAX as u64) as i64,
+                            }),
+                        )
+                        .ok()
+                        .and_then(|v| {
+                            v.get("matured_rel_bp").and_then(serde_json::Value::as_i64)
+                        })
+                        .map(|v| v.clamp(0, duane_max_rel_bp as i64) as u32)
+                        .unwrap_or_else(|| {
+                            crate::v2::types::compute_duane_matured_reliability_bp_with_bundle(
+                                &data, &luts, init, target, bench, sea, combat, spm,
+                            )
+                        })
+                    } else {
+                        crate::v2::types::compute_duane_matured_reliability_bp_with_bundle(
+                            &data, &luts, init, target, bench, sea, combat, spm,
+                        )
+                    };
+                    out.push(((init, target, bench, sea, combat, spm), m));
+                }
+                out
+            };
+            let chunk_size = queries.len().div_ceil(18).max(1);
+            let chunks: Vec<&[DuaneEvalKey]> = queries.chunks(chunk_size).collect();
+            let chunk_results: Vec<Vec<(DuaneEvalKey, u32)>> =
+                if queries.len() >= 4 && chunks.len() >= 2 {
+                    crate::v2::daily_pool::daily_par_map(&chunks, eval_duane_chunk)
+                } else {
+                    chunks.iter().map(eval_duane_chunk).collect()
+                };
+            chunk_results.into_iter().flatten().collect()
+        }
+    };
+
+    let mut pending_post: Vec<PendingPostMaintShip> = Vec::with_capacity(staged.len());
+    for step in staged {
+        let StagedMaintShip {
             ship_id,
             mut rec,
             builder_corp_id,
             host_pid,
-            ship_owner,
             ship_location,
             ship_age,
+            buyer_acc,
+            is_own_builder_hull,
+            resolved_vendors,
             sla_due,
             inhouse_rate_bp,
             unpaid_wear_add,
             unpaid_wear_cap,
             paid_wear_rec,
-            paid_case_part_mults,
+            predicted_sla_paid,
+            predicted_underpaid,
+            predicted_full_fees,
+            predicted_total_cost,
+            predicted_budget_cap,
+            predicted_rationing,
+            ..
         } = step;
 
         if let Some(c) = world.corps.get_mut(&builder_corp_id) {
@@ -3212,43 +3803,7 @@ pub fn settle_fleet_and_component_maintenance_month(
                 .saturating_add(1);
         }
 
-        let buyer_acc: Option<AccountId> = match &ship_owner {
-            OwnerId::Polity(pid)
-                if pid != "void_swarm"
-                    && !world.polities.get(pid).is_none_or(|p| p.defeated) =>
-            {
-                Some(AccountId::Polity(pid.clone()))
-            }
-            OwnerId::NobleHouse(hid) => {
-                let is_active_house = world.governance.houses.contains_key(hid);
-                let is_active_voyager = world
-                    .governance
-                    .voyager_book
-                    .charters
-                    .get(hid)
-                    .is_some_and(|ch| {
-                        !matches!(
-                            ch.state,
-                            crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
-                        )
-                    });
-                let h_acc = AccountId::NobleHouse(hid.clone());
-                if (is_active_house || is_active_voyager)
-                    && world.ledger.balances.contains_key(&h_acc)
-                {
-                    Some(h_acc)
-                } else {
-                    None
-                }
-            }
-            OwnerId::Corp(other_cid)
-                if other_cid != &builder_corp_id && world.corps.contains_key(other_cid) =>
-            {
-                Some(AccountId::Corp(other_cid.clone()))
-            }
-            _ => None,
-        };
-
+        let corp_acc = AccountId::Corp(builder_corp_id.clone());
         let mut sla_paid = Milli::ZERO;
         if let Some(ref b_acc) = buyer_acc {
             let buyer_avail = world.ledger.balance(b_acc).max(Milli::ZERO);
@@ -3256,7 +3811,7 @@ pub fn settle_fleet_and_component_maintenance_month(
             if sla_paid > Milli::ZERO {
                 world.ledger.transfer(
                     b_acc.clone(),
-                    AccountId::Corp(builder_corp_id.clone()),
+                    corp_acc.clone(),
                     sla_paid,
                     "fleet_pbl_monthly_sla_upkeep",
                     None,
@@ -3305,50 +3860,42 @@ pub fn settle_fleet_and_component_maintenance_month(
         }
 
         // --- Tier 2: Builder MegaCorp -> ComponentVendor / Households Per-Part Upkeep & Telemetry ---
-        let is_own_builder_hull =
-            matches!(&ship_owner, OwnerId::Corp(cid) if cid == &builder_corp_id);
         let op_gain: u32 = if matches!(ship_location, LocationId::InTransit { .. }) {
             transit_op_gain
         } else {
             docked_op_gain
         };
 
-        // Precompute full-scale part maintenance demand & resolved vendor per part BEFORE convex rationing!
-        let mut full_fees: Vec<Milli> = Vec::with_capacity(rec.active_parts.len());
-        let mut resolved_vendors: Vec<Option<String>> = Vec::with_capacity(rec.active_parts.len());
-        let mut total_full_part_cost = Milli::ZERO;
-        for (p_idx, part) in rec.active_parts.iter().enumerate() {
-            if !part.condition.bills_monthly_upkeep() || is_own_builder_hull {
-                full_fees.push(Milli::ZERO);
-                resolved_vendors.push(None);
-                continue;
+        // Reuse parallel precomputed fees/rationing whenever actual `sla_paid` matches prediction
+        // (100% hit rate for all Polity & NobleHouse buyers; exact fallback for rare cross-corp shortfall!).
+        let pred_hit = sla_paid == predicted_sla_paid && sla_underpaid == predicted_underpaid;
+        let (full_fees, total_full_part_cost) = if pred_hit {
+            (predicted_full_fees, predicted_total_cost)
+        } else {
+            let mut fees: Vec<Milli> = Vec::with_capacity(rec.active_parts.len());
+            let mut total = Milli::ZERO;
+            for (p_idx, part) in rec.active_parts.iter().enumerate() {
+                if !part.condition.bills_monthly_upkeep() || is_own_builder_hull {
+                    fees.push(Milli::ZERO);
+                    continue;
+                }
+                let qty = part.quantity.max(1);
+                let rel_mult = eval_upkeep_cached(&mut rates, part.reliability_bp, part.wear_bp)?;
+                let p_mult_bp = (rel_mult * cond_mult_for(part.condition)) / 10_000;
+                let raw_fee = Milli(
+                    ((part.base_unit_upkeep_milli as i128 * qty as i128 * p_mult_bp as i128)
+                        / 10_000) as i64,
+                );
+                let fee = if resolved_vendors[p_idx].is_some() {
+                    raw_fee
+                } else {
+                    raw_fee.mul_bp(inhouse_rate_bp)
+                };
+                total += fee;
+                fees.push(fee);
             }
-            let qty = part.quantity.max(1);
-            let rel_mult = if sla_underpaid {
-                eval_upkeep_cached(&mut rates, part.reliability_bp, part.wear_bp)?
-            } else {
-                paid_case_part_mults[p_idx]
-            };
-            let p_mult_bp =
-                (rel_mult * part.condition.condition_upkeep_mult_bp_with_data(&data)) / 10_000;
-            let raw_fee = Milli(
-                ((part.base_unit_upkeep_milli as i128 * qty as i128 * p_mult_bp as i128) / 10_000)
-                    as i64,
-            );
-            let valid_vendor = part
-                .source_vendor_id
-                .as_ref()
-                .filter(|vid| world.contracts.patent_ecosystem.vendors.contains_key(*vid))
-                .cloned();
-            let fee = if valid_vendor.is_some() {
-                raw_fee
-            } else {
-                raw_fee.mul_bp(inhouse_rate_bp)
-            };
-            total_full_part_cost += fee;
-            full_fees.push(fee);
-            resolved_vendors.push(valid_vendor);
-        }
+            (fees, total)
+        };
 
         // Bound builder MegaCorp's per-hull part upkeep budget to `corp_part_budget_share_of_sla_bp`
         // (read from `world.data().maintenance_and_reliability.convex_rationing`) of actual buyer SLA received:
@@ -3363,15 +3910,29 @@ pub fn settle_fleet_and_component_maintenance_month(
         let needs_rationing =
             !is_own_builder_hull && buyer_acc.is_some() && total_full_part_cost > part_budget_cap;
         let (allocated_funding_bp, allocated_perf_bp, lua_hull_perf_bp) = if needs_rationing {
-            let (f, p, h) = try_allocate_hull_part_maintenance_rationing_lua(
-                world,
-                &rec.active_parts,
-                &full_fees,
-                part_budget_cap,
-            )?;
-            (f, Some(p), Some(h))
+            if pred_hit && part_budget_cap == predicted_budget_cap {
+                if let Some((f, p, h)) = predicted_rationing {
+                    (Some(f), Some(p), Some(h))
+                } else {
+                    let (f, p, h) = try_allocate_hull_part_maintenance_rationing_with_data(
+                        &data,
+                        &rec.active_parts,
+                        &full_fees,
+                        part_budget_cap,
+                    )?;
+                    (Some(f), Some(p), Some(h))
+                }
+            } else {
+                let (f, p, h) = try_allocate_hull_part_maintenance_rationing_with_data(
+                    &data,
+                    &rec.active_parts,
+                    &full_fees,
+                    part_budget_cap,
+                )?;
+                (Some(f), Some(p), Some(h))
+            }
         } else {
-            (vec![10_000u32; rec.active_parts.len()], None, None)
+            (None, None, None)
         };
         rec.part_maint_budget_ratio_bp = if total_full_part_cost.raw() > 0 {
             ((i128::from(part_budget_cap.raw()) * 10_000) / i128::from(total_full_part_cost.raw()))
@@ -3380,6 +3941,10 @@ pub fn settle_fleet_and_component_maintenance_month(
             10_000
         };
 
+        let opex_reserve = corp_opex_reserves
+            .get(&builder_corp_id)
+            .copied()
+            .unwrap_or_else(|| Milli::from_int(min_opex_res_cr));
         let mut remaining_hull_budget = part_budget_cap;
         let mut any_corp_liquidity_shortfall = false;
         for (idx, part) in rec.active_parts.iter_mut().enumerate() {
@@ -3413,33 +3978,19 @@ pub fn settle_fleet_and_component_maintenance_month(
                 continue;
             }
 
-            let target_funding_bp = allocated_funding_bp[idx];
+            let target_funding_bp = allocated_funding_bp.as_ref().map_or(10_000, |v| v[idx]);
             let full_fee = full_fees[idx];
             let scheduled_fee = full_fee
                 .mul_bp(i64::from(target_funding_bp))
                 .min(remaining_hull_budget);
 
-            let corp_acc = AccountId::Corp(builder_corp_id.clone());
-            let opex_reserve = world
-                .corps
-                .get(&builder_corp_id)
-                .map(|c| {
-                    (Milli(
-                        crate::v2::vic3_economy::fixed_operating_costs_with_data(&rules_data, c, false)
-                            .2
-                            .raw()
-                            .saturating_mul(opex_res_months.max(0)),
-                    ) + c.wages_payable)
-                        .max(Milli::from_int(min_opex_res_cr))
-                })
-                .unwrap_or_else(|| Milli::from_int(min_opex_res_cr));
             let corp_avail = (world.ledger.balance(&corp_acc) - opex_reserve).max(Milli::ZERO);
 
             let paid = if let Some(ref vid) = resolved_vendors[idx] {
                 let p = scheduled_fee.min(corp_avail);
                 if p > Milli::ZERO {
                     world.ledger.transfer(
-                        corp_acc,
+                        corp_acc.clone(),
                         AccountId::NpcEco(format!("vendor:{vid}")),
                         p,
                         "installed_part_vendor_sla_upkeep",
@@ -3459,7 +4010,7 @@ pub fn settle_fleet_and_component_maintenance_month(
                 let p = scheduled_fee.min(corp_avail);
                 if p > Milli::ZERO {
                     world.ledger.transfer(
-                        corp_acc,
+                        corp_acc.clone(),
                         AccountId::Households(host_pid.clone()),
                         p,
                         "installed_part_inhouse_service_payroll",
@@ -3505,14 +4056,77 @@ pub fn settle_fleet_and_component_maintenance_month(
 
             // Under-maintained parts accumulate deferred wear & pause reliability maturation!
             if actual_funding_bp < underfunded_thr_bp {
-                let wear_add =
-                    ((underfunded_thr_bp - actual_funding_bp) / underfunded_div).min(underfunded_max_add) as u16;
+                let wear_add = ((underfunded_thr_bp - actual_funding_bp) / underfunded_div)
+                    .min(underfunded_max_add) as u16;
                 part.wear_bp = part.wear_bp.saturating_add(wear_add).min(underfunded_cap);
             }
 
             let pm = (op_gain as u64) * (qty as u64);
             if let Some(c) = world.corps.get_mut(&builder_corp_id) {
-                if let Some(new_rel) =
+                let pre_matured = if c.science.components.contains_key(&part.component_id) {
+                    c.science
+                        .reliability_telemetry
+                        .get(&part.component_id)
+                        .and_then(|tel| {
+                            let next_pm = tel.fleet_operating_part_months.saturating_add(pm);
+                            let key: DuaneEvalKey = (
+                                tel.initial_teething_rel_bp,
+                                tel.target_mature_rel_bp,
+                                tel.bench_test_cycles,
+                                tel.sea_trial_cycles,
+                                tel.combat_stress_cycles,
+                                next_pm,
+                            );
+                            precomputed_duane.get(&key).copied().map(|m| (next_pm, m))
+                        })
+                } else {
+                    None
+                };
+                let new_rel_opt = if let Some((next_pm, matured)) = pre_matured {
+                    if let Some(tel) = c.science.reliability_telemetry.get_mut(&part.component_id) {
+                        tel.fleet_operating_part_months = next_pm;
+                        tel.current_matured_rel_bp = matured;
+                    }
+                    let mut rev_buf = [0u8; 128];
+                    let (out_rel, rev_len, rev_fallback) = {
+                        let comp = c
+                            .science
+                            .components
+                            .get_mut(&part.component_id)
+                            .expect("component verified above");
+                        comp.predicted_specs.reliability_bp =
+                            comp.predicted_specs.reliability_bp.max(matured);
+                        if let Some(ref mut ms) = comp.measured_specs {
+                            ms.reliability_bp = ms.reliability_bp.max(matured);
+                        }
+                        let rel = comp
+                            .measured_specs
+                            .as_ref()
+                            .unwrap_or(&comp.predicted_specs)
+                            .reliability_bp;
+                        use std::io::Write;
+                        let mut cursor = &mut rev_buf[..];
+                        if write!(cursor, "{}@r{}", comp.id, comp.revision).is_ok() {
+                            let written = 128 - cursor.len();
+                            if std::str::from_utf8(&rev_buf[..written]).is_ok() {
+                                (rel, Some(written), None)
+                            } else {
+                                (rel, None, Some(format!("{}@r{}", comp.id, comp.revision)))
+                            }
+                        } else {
+                            (rel, None, Some(format!("{}@r{}", comp.id, comp.revision)))
+                        }
+                    };
+                    let rev_key: &str = if let Some(len) = rev_len {
+                        std::str::from_utf8(&rev_buf[..len]).expect("validated utf8")
+                    } else {
+                        rev_fallback.as_deref().unwrap()
+                    };
+                    if let Some(snap) = c.science.certified_snapshots.get_mut(rev_key) {
+                        snap.specs.reliability_bp = snap.specs.reliability_bp.max(matured);
+                    }
+                    Some(out_rel)
+                } else {
                     crate::v2::corp_science::record_component_operating_telemetry_with_bundle(
                         &mut c.science,
                         &data,
@@ -3522,7 +4136,8 @@ pub fn settle_fleet_and_component_maintenance_month(
                         0,
                         pm,
                     )
-                {
+                };
+                if let Some(new_rel) = new_rel_opt {
                     if rec.deferred_months == 0
                         && actual_funding_bp >= maturation_min_fund_bp
                         && part.condition == InstalledPartCondition::Active
@@ -3548,102 +4163,359 @@ pub fn settle_fleet_and_component_maintenance_month(
         });
     }
 
-    let post_results: Vec<Result<(String, ShipMaintenanceLedgerRecord), CoreError>> = {
-        let world_ref: &WorldV2 = &*world;
-        let eval_post_ship =
-            |item: PendingPostMaintShip| -> Result<(String, ShipMaintenanceLedgerRecord), CoreError> {
-                daily_tok.run(|| {
-                    let PendingPostMaintShip {
-                        ship_id,
-                        mut rec,
-                        is_own_builder_hull,
-                        lua_hull_perf_bp,
-                        any_corp_liquidity_shortfall,
-                        ship_age,
-                    } = item;
-                    rec.deferred_maint_perf_bp =
-                        if is_own_builder_hull || rec.active_parts.is_empty() {
-                            10_000
-                        } else if let (Some(h), false) =
-                            (lua_hull_perf_bp, any_corp_liquidity_shortfall)
-                        {
-                            h
-                        } else {
-                            let realized_parts: Vec<serde_json::Value> = rec
-                                .active_parts
-                                .iter()
-                                .map(|p| {
-                                    serde_json::json!({
-                                        "category": component_category_key(p.category),
-                                        "quantity": i64::from(p.quantity.max(1)),
-                                        "billable": p.condition.bills_monthly_upkeep(),
-                                        "funding_bp": i64::from(p.maint_funding_bp),
-                                    })
-                                })
-                                .collect();
-                            let realized_out = crate::v2::policy_host::eval_data_lua_policy(
-                                &data,
-                                "shipbuilding/maintenance_and_trials.lua",
-                                "evaluate_realized_maintenance_perf",
-                                &serde_json::json!({ "parts": realized_parts }),
-                            )?;
-                            if let Some(arr) = realized_out
-                                .get("effective_perf_bp")
-                                .and_then(serde_json::Value::as_array)
-                            {
-                                for (p, val_item) in rec.active_parts.iter_mut().zip(arr.iter()) {
-                                    if let Some(v) = val_item.as_i64() {
-                                        p.effective_perf_bp =
-                                            v.clamp(i64::from(perf_floor_bp), 10_000) as u32;
-                                    }
-                                }
-                            }
-                            realized_out
-                                .get("hull_deferred_maint_perf_bp")
-                                .and_then(serde_json::Value::as_i64)
-                                .unwrap_or(10_000)
-                                .clamp(i64::from(perf_floor_bp), 10_000)
-                                as u32
-                        };
+    // Batch 6: Deduplicated parallel `evaluate_realized_maintenance_perf` &
+    // `compute_weighted_hull_reliability` -> deduplicated parallel `evaluate_post_payment_reliability_step`.
+    type RealizedPerfKey = Vec<(ComponentCategory, u32, bool, u32)>;
+    type WeightedRelKey = (u32, Vec<(bool, u32, u32, u16)>);
+    type PostStepKey = (u32, u32, u32, u32, u32);
 
-                    let weighted_rel = compute_weighted_hull_reliability_bp_with_world(
-                        world_ref,
-                        &rec.active_parts,
-                        rec.hull_reliability_bp,
-                    );
-                    let post_ctx = serde_json::json!({
-                        "weighted_rel_bp": i64::from(weighted_rel),
-                        "current_hull_rel_bp": i64::from(rec.hull_reliability_bp),
-                        "deferred_months": i64::from(rec.deferred_months),
-                        "deferred_maint_perf_bp": i64::from(rec.deferred_maint_perf_bp),
-                        "ship_age_months": i64::from(ship_age),
-                    });
-                    let post_res = crate::v2::policy_host::eval_data_lua_policy(
+    let mut realized_keys_per_ship: Vec<Option<RealizedPerfKey>> =
+        Vec::with_capacity(pending_post.len());
+    let mut realized_unique: BTreeSet<RealizedPerfKey> = BTreeSet::new();
+    let mut weighted_keys_per_ship: Vec<WeightedRelKey> = Vec::with_capacity(pending_post.len());
+    let mut weighted_unique: BTreeSet<WeightedRelKey> = BTreeSet::new();
+
+    for item in &pending_post {
+        let needs_realized_lua = !(item.is_own_builder_hull || item.rec.active_parts.is_empty())
+            && !matches!(
+                (item.lua_hull_perf_bp, item.any_corp_liquidity_shortfall),
+                (Some(_), false)
+            );
+        if needs_realized_lua {
+            let rk: RealizedPerfKey = item
+                .rec
+                .active_parts
+                .iter()
+                .map(|p| {
+                    (
+                        p.category,
+                        p.quantity.max(1),
+                        p.condition.bills_monthly_upkeep(),
+                        p.maint_funding_bp,
+                    )
+                })
+                .collect();
+            realized_unique.insert(rk.clone());
+            realized_keys_per_ship.push(Some(rk));
+        } else {
+            realized_keys_per_ship.push(None);
+        }
+
+        let wk: WeightedRelKey = (
+            item.rec.hull_reliability_bp,
+            item.rec
+                .active_parts
+                .iter()
+                .map(|p| {
+                    (
+                        p.condition.bills_monthly_upkeep(),
+                        p.quantity.max(1),
+                        p.reliability_bp,
+                        p.wear_bp,
+                    )
+                })
+                .collect(),
+        );
+        weighted_unique.insert(wk.clone());
+        weighted_keys_per_ship.push(wk);
+    }
+
+    let realized_perf_map: BTreeMap<RealizedPerfKey, (Vec<Option<u32>>, u32)> = {
+        let keys: Vec<RealizedPerfKey> = realized_unique.into_iter().collect();
+        if keys.is_empty() {
+            BTreeMap::new()
+        } else {
+            let eval_realized_chunk = |chunk: &&[RealizedPerfKey]| -> Result<
+                Vec<(RealizedPerfKey, (Vec<Option<u32>>, u32))>,
+                CoreError,
+            > {
+                let mut out = Vec::with_capacity(chunk.len());
+                for key in *chunk {
+                    let realized_parts: Vec<serde_json::Value> = key
+                        .iter()
+                        .map(|&(cat, qty, billable, funding_bp)| {
+                            serde_json::json!({
+                                "category": component_category_key(cat),
+                                "quantity": i64::from(qty),
+                                "billable": billable,
+                                "funding_bp": i64::from(funding_bp),
+                            })
+                        })
+                        .collect();
+                    let realized_out = crate::v2::policy_host::eval_data_lua_policy(
                         &data,
                         "shipbuilding/maintenance_and_trials.lua",
-                        "evaluate_post_payment_reliability_step",
-                        &post_ctx,
+                        "evaluate_realized_maintenance_perf",
+                        &serde_json::json!({ "parts": realized_parts }),
                     )?;
-                    rec.hull_reliability_bp = post_res["next_hull_reliability_bp"]
-                        .as_i64()
-                        .unwrap_or(i64::from(weighted_rel))
-                        .max(0) as u32;
-                    Ok((ship_id, rec))
-                })
+                    let per_part: Vec<Option<u32>> = realized_out
+                        .get("effective_perf_bp")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|val_item| {
+                                    val_item.as_i64().map(|v| {
+                                        v.clamp(i64::from(perf_floor_bp), 10_000) as u32
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let hull_perf = realized_out
+                        .get("hull_deferred_maint_perf_bp")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(10_000)
+                        .clamp(i64::from(perf_floor_bp), 10_000)
+                        as u32;
+                    out.push((key.clone(), (per_part, hull_perf)));
+                }
+                Ok(out)
             };
-        if pending_post.len() >= 4 {
-            pending_post.into_par_iter().map(eval_post_ship).collect()
-        } else {
-            pending_post.into_iter().map(eval_post_ship).collect()
+            let chunk_size = keys.len().div_ceil(18).max(1);
+            let chunks: Vec<&[RealizedPerfKey]> = keys.chunks(chunk_size).collect();
+            let chunk_results: Vec<Vec<(RealizedPerfKey, (Vec<Option<u32>>, u32))>> =
+                if keys.len() >= 4 && chunks.len() >= 2 {
+                    crate::v2::daily_pool::daily_par_try_map(&chunks, eval_realized_chunk)?
+                } else {
+                    chunks
+                        .iter()
+                        .map(eval_realized_chunk)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+            let mut map = BTreeMap::new();
+            for chunk_out in chunk_results {
+                map.extend(chunk_out);
+            }
+            map
         }
     };
 
-    for res in post_results {
-        let (ship_id, rec) = res?;
-        if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
+    let weighted_rel_map: BTreeMap<WeightedRelKey, u32> = {
+        let keys: Vec<WeightedRelKey> = weighted_unique.into_iter().collect();
+        if keys.is_empty() {
+            BTreeMap::new()
+        } else {
+            let luts_opt = Some(luts.as_ref());
+            let w_part_min = log_rule_i64(
+                &data,
+                luts_opt,
+                "/logistics_daily/maintenance_settlement/part_rel_min_bp",
+                "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_min_bp",
+                5_000,
+            )
+            .max(0) as u32;
+            let w_part_max = log_rule_i64(
+                &data,
+                luts_opt,
+                "/logistics_daily/maintenance_settlement/part_rel_max_bp",
+                "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_max_bp",
+                9_920,
+            )
+            .max(w_part_min as i64) as u32;
+            let w_hull_min = log_rule_i64(
+                &data,
+                luts_opt,
+                "/logistics_daily/maintenance_settlement/hull_rel_min_bp",
+                "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_min_bp",
+                6_500,
+            )
+            .max(0) as u32;
+            let w_hull_max = log_rule_i64(
+                &data,
+                luts_opt,
+                "/logistics_daily/maintenance_settlement/hull_rel_max_bp",
+                "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_max_bp",
+                9_880,
+            )
+            .max(w_hull_min as i64) as u32;
+            let w_wear_div = log_rule_i64(
+                &data,
+                luts_opt,
+                "/logistics_daily/maintenance_settlement/wear_to_rel_penalty_div",
+                "/shipbuilding/logistics_and_overhaul/maintenance_settlement/wear_to_rel_penalty_div",
+                3,
+            )
+            .max(1) as u16;
+
+            let eval_weighted_chunk =
+                |chunk: &&[WeightedRelKey]| -> Vec<(WeightedRelKey, u32)> {
+                    let in_daily = crate::v2::policy_host::is_in_daily_sim_phase();
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for key in *chunk {
+                        let (fallback_rel_bp, ref parts_vec) = *key;
+                        let mut weighted_opt: Option<u32> = None;
+                        if !in_daily {
+                            let parts_json: Vec<serde_json::Value> = parts_vec
+                                .iter()
+                                .map(|&(billable, qty, rel_bp, wear_bp)| {
+                                    serde_json::json!({
+                                        "billable": billable,
+                                        "quantity": i64::from(qty),
+                                        "reliability_bp": i64::from(rel_bp),
+                                        "wear_bp": i64::from(wear_bp),
+                                    })
+                                })
+                                .collect();
+                            let ctx = serde_json::json!({
+                                "parts": parts_json,
+                                "fallback_rel_bp": i64::from(fallback_rel_bp),
+                            });
+                            if let Ok(val) = crate::v2::policy_host::eval_data_lua_policy(
+                                &data,
+                                "shipbuilding/maintenance_and_trials.lua",
+                                "compute_weighted_hull_reliability",
+                                &ctx,
+                            ) {
+                                if let Some(r) = val
+                                    .get("weighted_rel_bp")
+                                    .and_then(serde_json::Value::as_i64)
+                                {
+                                    weighted_opt = Some(r.max(0) as u32);
+                                }
+                            }
+                        }
+                        let val = weighted_opt.unwrap_or_else(|| {
+                            let mut num: u128 = 0;
+                            let mut den: u128 = 0;
+                            for &(billable, qty, rel_bp, wear_bp) in parts_vec {
+                                if billable {
+                                    let q = qty as u128;
+                                    let eff_rel = rel_bp
+                                        .saturating_sub(u32::from(wear_bp / w_wear_div))
+                                        .clamp(w_part_min, w_part_max);
+                                    num += (eff_rel as u128) * q;
+                                    den += q;
+                                }
+                            }
+                            if den > 0 {
+                                ((num / den) as u32).clamp(w_part_min, w_part_max)
+                            } else {
+                                fallback_rel_bp.clamp(w_hull_min, w_hull_max)
+                            }
+                        });
+                        out.push((key.clone(), val));
+                    }
+                    out
+                };
+            let chunk_size = keys.len().div_ceil(18).max(1);
+            let chunks: Vec<&[WeightedRelKey]> = keys.chunks(chunk_size).collect();
+            let chunk_results: Vec<Vec<(WeightedRelKey, u32)>> =
+                if keys.len() >= 4 && chunks.len() >= 2 {
+                    crate::v2::daily_pool::daily_par_map(&chunks, eval_weighted_chunk)
+                } else {
+                    chunks.iter().map(eval_weighted_chunk).collect()
+                };
+            chunk_results.into_iter().flatten().collect()
+        }
+    };
+
+    let mut post_step_keys_per_ship: Vec<PostStepKey> = Vec::with_capacity(pending_post.len());
+    let mut post_step_unique: BTreeSet<PostStepKey> = BTreeSet::new();
+    for ((item, rk_opt), wk) in pending_post
+        .iter_mut()
+        .zip(realized_keys_per_ship.into_iter())
+        .zip(weighted_keys_per_ship.into_iter())
+    {
+        item.rec.deferred_maint_perf_bp =
+            if item.is_own_builder_hull || item.rec.active_parts.is_empty() {
+                10_000
+            } else if let (Some(h), false) =
+                (item.lua_hull_perf_bp, item.any_corp_liquidity_shortfall)
+            {
+                h
+            } else {
+                let rk = rk_opt.as_ref().expect("realized perf key present");
+                let (per_part, hull_perf) = realized_perf_map
+                    .get(rk)
+                    .expect("realized perf key evaluated");
+                for (p, opt_v) in item.rec.active_parts.iter_mut().zip(per_part.iter()) {
+                    if let Some(v) = *opt_v {
+                        p.effective_perf_bp = v;
+                    }
+                }
+                *hull_perf
+            };
+
+        let weighted_rel = *weighted_rel_map
+            .get(&wk)
+            .expect("weighted reliability key evaluated");
+        let pk: PostStepKey = (
+            weighted_rel,
+            item.rec.hull_reliability_bp,
+            u32::from(item.rec.deferred_months),
+            item.rec.deferred_maint_perf_bp,
+            item.ship_age,
+        );
+        post_step_unique.insert(pk);
+        post_step_keys_per_ship.push(pk);
+    }
+
+    let post_step_map: BTreeMap<PostStepKey, u32> = {
+        let keys: Vec<PostStepKey> = post_step_unique.into_iter().collect();
+        if keys.is_empty() {
+            BTreeMap::new()
+        } else {
+            let eval_post_chunk =
+                |chunk: &&[PostStepKey]| -> Result<Vec<(PostStepKey, u32)>, CoreError> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &key in *chunk {
+                        let (
+                            weighted_rel,
+                            current_hull_rel_bp,
+                            deferred_months,
+                            deferred_maint_perf_bp,
+                            ship_age,
+                        ) = key;
+                        let post_ctx = serde_json::json!({
+                            "weighted_rel_bp": i64::from(weighted_rel),
+                            "current_hull_rel_bp": i64::from(current_hull_rel_bp),
+                            "deferred_months": i64::from(deferred_months),
+                            "deferred_maint_perf_bp": i64::from(deferred_maint_perf_bp),
+                            "ship_age_months": i64::from(ship_age),
+                        });
+                        let post_res = crate::v2::policy_host::eval_data_lua_policy(
+                            &data,
+                            "shipbuilding/maintenance_and_trials.lua",
+                            "evaluate_post_payment_reliability_step",
+                            &post_ctx,
+                        )?;
+                        let next_rel = post_res["next_hull_reliability_bp"]
+                            .as_i64()
+                            .unwrap_or(i64::from(weighted_rel))
+                            .max(0) as u32;
+                        out.push((key, next_rel));
+                    }
+                    Ok(out)
+                };
+            let chunk_size = keys.len().div_ceil(18).max(1);
+            let chunks: Vec<&[PostStepKey]> = keys.chunks(chunk_size).collect();
+            let chunk_results: Vec<Vec<(PostStepKey, u32)>> =
+                if keys.len() >= 4 && chunks.len() >= 2 {
+                    crate::v2::daily_pool::daily_par_try_map(&chunks, eval_post_chunk)?
+                } else {
+                    chunks
+                        .iter()
+                        .map(eval_post_chunk)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+            let mut map = BTreeMap::new();
+            for chunk_out in chunk_results {
+                map.extend(chunk_out);
+            }
+            map
+        }
+    };
+
+    for (item, pk) in pending_post
+        .into_iter()
+        .zip(post_step_keys_per_ship.into_iter())
+    {
+        let mut rec = item.rec;
+        rec.hull_reliability_bp = *post_step_map.get(&pk).expect("post step key evaluated");
+        if let Some(sh) = world.assets.ships.get_mut(&item.ship_id) {
             sh.specs.reliability_bp = rec.hull_reliability_bp;
         }
-        world.assets.ship_maintenance.insert(ship_id, rec);
+        world.assets.ship_maintenance.insert(item.ship_id, rec);
     }
 
     let player_cid = world.player_corp_id.clone();

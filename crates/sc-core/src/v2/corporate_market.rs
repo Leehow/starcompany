@@ -17,7 +17,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
 
-use rayon::prelude::*;
 use sc_v2_data::ops::lut::BakedLutBank;
 use sc_v2_data::types::CompiledV2Data;
 
@@ -1488,6 +1487,9 @@ pub fn mul_div_floor(a: i64, b: i64, denom: i64) -> i64 {
     if denom <= 0 || a <= 0 || b <= 0 {
         return 0;
     }
+    if let Some(prod) = a.checked_mul(b) {
+        return ((prod as u64) / (denom as u64)) as i64;
+    }
     (((a as i128).saturating_mul(b as i128)) / (denom as i128)).clamp(0, i64::MAX as i128) as i64
 }
 
@@ -1496,6 +1498,10 @@ pub fn mul_div_floor(a: i64, b: i64, denom: i64) -> i64 {
 pub fn mul_div_ceil(a: i64, b: i64, denom: i64) -> i64 {
     if denom <= 0 || a <= 0 || b <= 0 {
         return 0;
+    }
+    if let Some(prod) = a.checked_mul(b) {
+        let d = denom as u64;
+        return (((prod as u64) + (d - 1)) / d) as i64;
     }
     let num = (a as i128).saturating_mul(b as i128);
     let d = denom as i128;
@@ -1915,6 +1921,16 @@ pub fn compute_firm_valuation(firm: &DomesticFirm, cash_bal: Milli) -> Milli {
     }
 }
 
+#[inline]
+fn firm_id_matches(fid: &str, planet_id: &str, sector: FirmSector) -> bool {
+    let key = sector.key();
+    fid.len() == 5 + planet_id.len() + 1 + key.len()
+        && fid.starts_with("firm:")
+        && fid[5..].starts_with(planet_id)
+        && fid.as_bytes()[5 + planet_id.len()] == b':'
+        && fid.ends_with(key)
+}
+
 /// Ensure all 8 independent per-planet corporate entities exist, have real SFC `AccountId::DomesticFirm`
 /// working capital funded cleanly through `world.ledger`, and hold starter input/output buffers.
 pub fn ensure_planet_firms_funded(
@@ -1924,6 +1940,25 @@ pub fn ensure_planet_firms_funded(
     is_capital: bool,
     from_genesis: bool,
 ) -> Result<(), CoreError> {
+    match world.galaxy.planets.get(planet_id) {
+        None => return Ok(()),
+        Some(pl)
+            if pl.endowment != PlanetResourceEndowment::default()
+                && pl.dev.local_wage_milli.raw() > 0
+                && pl.dev.firms.len() == FirmSector::ALL.len()
+                && FirmSector::ALL.iter().all(|&sec| {
+                    pl.dev.firms.get(&sec).is_some_and(|f| {
+                        firm_id_matches(&f.id, planet_id, sec)
+                            && f.installed_scale.raw() > 0
+                            && (!f.output_inventory.is_empty() || f.cash.raw() > 0)
+                    })
+                }) =>
+        {
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let rules_data = world.data_arc();
     let runtime_data = world.data_arc();
     let cfg = MarketBakedConfig::from_world(world);
@@ -2158,36 +2193,38 @@ pub fn base_price_of(res: &str) -> Milli {
     )
 }
 
-/// Shortest unblocked hop distance between two star systems inside/accessible to a polity (BFS).
-/// Returns `None` if either endpoint is enemy-blockaded or unreachable.
-pub fn system_hop_distance(
+/// Shortest unblocked hop distance between two star systems inside/accessible to a polity (BFS),
+/// reusing a precomputed hostile-fleet system set (`compute_hostile_systems_for_polity`).
+pub(in crate::v2) fn system_hop_distance_with_enemies(
     world: &WorldV2,
     polity_id: &str,
     from_sys: &str,
     to_sys: &str,
+    enemies: &BTreeSet<SystemId>,
 ) -> Option<u32> {
-    if from_sys == to_sys { return Some(0); }
-    let has_any_war_or_revolt = world
-        .polities
-        .get(polity_id)
-        .is_some_and(|p| p.diplomacy.values().any(|d| matches!(d, super::types::DiplomaticState::War { .. })))
-        || world
-            .governance
-            .houses
-            .values()
-            .any(|h| h.polity_id == polity_id && h.stance == super::types::HouseStance::Revolting);
-    let enemies = if has_any_war_or_revolt {
-        super::military::hostile_fleet_systems_for(world, polity_id)
-    } else {
-        BTreeSet::new()
+    if from_sys == to_sys {
+        return Some(0);
+    }
+    let passable = |id: &str| {
+        world.galaxy.systems.get(id).is_some_and(|s| {
+            s.blockaded_days == 0
+                && s.occupied_by.is_none()
+                && !enemies.contains(id)
+                && s.owner_polity.as_deref().is_none_or(|owner| {
+                    owner == polity_id
+                        || (!super::military::polities_at_war(world, polity_id, owner)
+                            && world.polities.get(polity_id).is_some_and(|p| {
+                                matches!(
+                                    p.diplomacy.get(owner),
+                                    Some(super::types::DiplomaticState::TradePact)
+                                )
+                            }))
+                })
+        })
     };
-    let passable=|id:&str| world.galaxy.systems.get(id).is_some_and(|s|{
-        s.blockaded_days==0 && s.occupied_by.is_none() && !enemies.contains(id)
-        && s.owner_polity.as_deref().is_none_or(|owner| owner==polity_id ||
-          (!super::military::polities_at_war(world,polity_id,owner) &&
-           world.polities.get(polity_id).is_some_and(|p|matches!(p.diplomacy.get(owner),Some(super::types::DiplomaticState::TradePact)))))
-    });
-    if !passable(from_sys) || !passable(to_sys) {return None;}
+    if !passable(from_sys) || !passable(to_sys) {
+        return None;
+    }
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     let mut q: VecDeque<(&str, u32)> = VecDeque::new();
     visited.insert(from_sys);
@@ -2212,7 +2249,95 @@ pub fn system_hop_distance(
     None
 }
 
-fn compute_hostile_systems_for_polity(world: &WorldV2, polity_id: &str) -> BTreeSet<SystemId> {
+/// Single-BFS shortest unblocked hop distances from `from_sys` to multiple `targets` for `polity_id`,
+/// reusing a precomputed hostile-fleet system set (bit-exact with calling
+/// `system_hop_distance_with_enemies(world, polity_id, from_sys, to_sys, enemies)` per target).
+pub(in crate::v2) fn system_hop_distances_multi_target<'a>(
+    world: &'a WorldV2,
+    polity_id: &str,
+    from_sys: &'a str,
+    targets: &[&'a str],
+    enemies: &BTreeSet<SystemId>,
+) -> BTreeMap<&'a str, u32> {
+    let mut found: BTreeMap<&'a str, u32> = BTreeMap::new();
+    if targets.is_empty() {
+        return found;
+    }
+    let passable = |id: &str| {
+        world.galaxy.systems.get(id).is_some_and(|s| {
+            s.blockaded_days == 0
+                && s.occupied_by.is_none()
+                && !enemies.contains(id)
+                && s.owner_polity.as_deref().is_none_or(|owner| {
+                    owner == polity_id
+                        || (!super::military::polities_at_war(world, polity_id, owner)
+                            && world.polities.get(polity_id).is_some_and(|p| {
+                                matches!(
+                                    p.diplomacy.get(owner),
+                                    Some(super::types::DiplomaticState::TradePact)
+                                )
+                            }))
+                })
+        })
+    };
+    let mut remaining: BTreeSet<&'a str> = BTreeSet::new();
+    for &t in targets {
+        if t == from_sys {
+            found.insert(t, 0);
+        } else if passable(t) {
+            remaining.insert(t);
+        }
+    }
+    if remaining.is_empty() || !passable(from_sys) {
+        return found;
+    }
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut q: VecDeque<(&'a str, u32)> = VecDeque::new();
+    visited.insert(from_sys);
+    q.push_back((from_sys, 0u32));
+    while let Some((cur, d)) = q.pop_front() {
+        let Some(sn) = world.galaxy.systems.get(cur) else {
+            continue;
+        };
+        for nb in &sn.neighbors {
+            let nb_s = nb.as_str();
+            if visited.contains(nb_s) {
+                continue;
+            }
+            if passable(nb_s) {
+                visited.insert(nb_s);
+                if remaining.remove(nb_s) {
+                    found.insert(nb_s, d + 1);
+                    if remaining.is_empty() {
+                        return found;
+                    }
+                }
+                q.push_back((nb_s, d + 1));
+            }
+        }
+    }
+    found
+}
+
+/// Shortest unblocked hop distance between two star systems inside/accessible to a polity (BFS).
+/// Returns `None` if either endpoint is enemy-blockaded or unreachable.
+pub fn system_hop_distance(
+    world: &WorldV2,
+    polity_id: &str,
+    from_sys: &str,
+    to_sys: &str,
+) -> Option<u32> {
+    if from_sys == to_sys {
+        return Some(0);
+    }
+    let enemies = compute_hostile_systems_for_polity(world, polity_id);
+    system_hop_distance_with_enemies(world, polity_id, from_sys, to_sys, &enemies)
+}
+
+pub(in crate::v2) fn compute_hostile_systems_for_polity(
+    world: &WorldV2,
+    polity_id: &str,
+) -> BTreeSet<SystemId> {
     let has_any_war_or_revolt = world
         .polities
         .get(polity_id)
@@ -2286,7 +2411,8 @@ struct DomesticFillCache {
     planets_by_polity: BTreeMap<PolityId, Vec<PlanetId>>,
     planet_sys_by_id: BTreeMap<PlanetId, SystemId>,
     hostile_systems_by_polity: BTreeMap<PolityId, BTreeSet<SystemId>>,
-    hop_maps_by_polity_dest: BTreeMap<(PolityId, SystemId), Option<BTreeMap<SystemId, u32>>>,
+    hop_maps_by_polity_dest:
+        BTreeMap<PolityId, BTreeMap<SystemId, Option<BTreeMap<SystemId, u32>>>>,
     cap_by_polity: BTreeMap<PolityId, Milli>,
 }
 
@@ -2309,16 +2435,12 @@ impl DomesticFillCache {
         }
         let active_polities: Vec<PolityId> = planets_by_polity.keys().cloned().collect();
         let hostile_entries: Vec<(PolityId, BTreeSet<SystemId>)> = if active_polities.len() >= 2 {
-            active_polities
-                .par_iter()
-                .with_max_len(1)
-                .map(|pol_id| {
-                    (
-                        pol_id.clone(),
-                        compute_hostile_systems_for_polity(world, pol_id),
-                    )
-                })
-                .collect()
+            crate::v2::daily_pool::daily_par_map(&active_polities, |pol_id| {
+                (
+                    pol_id.clone(),
+                    compute_hostile_systems_for_polity(world, pol_id),
+                )
+            })
         } else {
             active_polities
                 .iter()
@@ -2337,22 +2459,18 @@ impl DomesticFillCache {
         let empty_enemies: BTreeSet<SystemId> = BTreeSet::new();
         let hop_entries: Vec<((PolityId, SystemId), Option<BTreeMap<SystemId, u32>>)> =
             if dest_pairs.len() >= 2 {
-                dest_pairs
-                    .par_iter()
-                    .with_max_len(1)
-                    .map(|(pol_id, dest_sys)| {
-                        let enemies = hostile_systems_by_polity
-                            .get(pol_id)
-                            .unwrap_or(&empty_enemies);
-                        let hops = reachable_hop_map_to_dest_with_enemies(
-                            world,
-                            pol_id,
-                            dest_sys,
-                            enemies,
-                        );
-                        ((pol_id.clone(), dest_sys.clone()), hops)
-                    })
-                    .collect()
+                crate::v2::daily_pool::daily_par_map(&dest_pairs, |(pol_id, dest_sys)| {
+                    let enemies = hostile_systems_by_polity
+                        .get(pol_id)
+                        .unwrap_or(&empty_enemies);
+                    let hops = reachable_hop_map_to_dest_with_enemies(
+                        world,
+                        pol_id,
+                        dest_sys,
+                        enemies,
+                    );
+                    ((pol_id.clone(), dest_sys.clone()), hops)
+                })
             } else {
                 dest_pairs
                     .iter()
@@ -2370,8 +2488,16 @@ impl DomesticFillCache {
                     })
                     .collect()
             };
-        let hop_maps_by_polity_dest: BTreeMap<(PolityId, SystemId), Option<BTreeMap<SystemId, u32>>> =
-            hop_entries.into_iter().collect();
+        let mut hop_maps_by_polity_dest: BTreeMap<
+            PolityId,
+            BTreeMap<SystemId, Option<BTreeMap<SystemId, u32>>>,
+        > = BTreeMap::new();
+        for ((pol_id, dest_sys), hops) in hop_entries {
+            hop_maps_by_polity_dest
+                .entry(pol_id)
+                .or_default()
+                .insert(dest_sys, hops);
+        }
         let cap_by_polity = super::mobilization::all_polity_capacities(world);
 
         Self {
@@ -2398,7 +2524,33 @@ impl DomesticFillCache {
     ) -> Option<&Option<BTreeMap<SystemId, u32>>> {
         let sys = self.planet_sys_by_id.get(planet_id)?;
         self.hop_maps_by_polity_dest
-            .get(&(polity_id.to_string(), sys.clone()))
+            .get(polity_id)?
+            .get(sys.as_str())
+    }
+
+    /// Bit-exact cached counterpart of `vic3_economy::trade_hops(world, home, partner)`
+    /// reusing precomputed `hop_maps_by_polity_dest` and `hostile_systems_by_polity`.
+    fn trade_hops(&self, world: &WorldV2, home: &str, partner: &str) -> Option<u32> {
+        let from = &world.polities.get(home)?.capital_system_id;
+        let to = &world.polities.get(partner)?.capital_system_id;
+        if from == to {
+            return Some(1);
+        }
+        if let Some(opt_map) = self
+            .hop_maps_by_polity_dest
+            .get(home)
+            .and_then(|m| m.get(from.as_str()))
+        {
+            return opt_map
+                .as_ref()
+                .and_then(|m| m.get(to.as_str()).copied())
+                .map(|h| h.max(1));
+        }
+        let dist = match self.hostile_systems_by_polity.get(home) {
+            Some(enemies) => system_hop_distance_with_enemies(world, home, from, to, enemies),
+            None => system_hop_distance(world, home, from, to),
+        };
+        dist.map(|h| h.max(1))
     }
 }
 
@@ -2571,11 +2723,12 @@ pub(super) struct PolityDomesticFillSim<'a> {
 
 pub(super) struct PolityDomesticFillDelta {
     pub polity_id: String,
+    bal_overlay: BTreeMap<AccountId, Milli>,
     file_postings: Vec<(AccountId, AccountId, Milli, &'static str)>,
     firm_updates: Vec<(
         PlanetId,
         FirmSector,
-        String,
+        Milli,
         Vec<(&'static str, Milli)>,
         Milli,
         Milli,
@@ -2590,9 +2743,9 @@ pub(super) struct PolityDomesticFillDelta {
 
 impl PolityDomesticFillDelta {
     pub(super) fn commit(self, world: &mut WorldV2) -> Result<(), CoreError> {
-        for (from, to, amt, reason) in self.file_postings {
-            world.ledger.transfer(from, to, amt, reason, None)?;
-        }
+        world
+            .ledger
+            .apply_prevalidated_overlay_and_postings(self.bal_overlay, self.file_postings)?;
         if self.mkt_buffer_removed.iter().any(|m| m.raw() > 0) {
             if let Some(cap_sys) = world
                 .polities
@@ -2618,8 +2771,8 @@ impl PolityDomesticFillDelta {
                 }
             }
         }
-        for (pl_id, sector, firm_id, inv_list, sales_add, rev_add, cogs_add) in self.firm_updates {
-            let new_bal = world.ledger.balance(&AccountId::DomesticFirm(firm_id));
+        for (pl_id, sector, final_cash, inv_list, sales_add, rev_add, cogs_add) in self.firm_updates
+        {
             if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
                 if let Some(firm) = pl.dev.firms.get_mut(&sector) {
                     for (res, next_qty) in inv_list {
@@ -2630,7 +2783,7 @@ impl PolityDomesticFillDelta {
                     firm.last_sales_volume += sales_add;
                     firm.last_revenue += rev_add;
                     firm.last_input_cost += cogs_add;
-                    firm.cash = new_bal;
+                    firm.cash = final_cash;
                 }
             }
         }
@@ -2729,12 +2882,20 @@ impl<'a> PolityDomesticFillSim<'a> {
         if amount.raw() <= 0 || from == to {
             return;
         }
-        let f_cur = self.balance(&from);
-        let t_cur = self.balance(&to);
-        self.bal_overlay
-            .insert(from.clone(), Milli(f_cur.raw() - amount.raw()));
-        self.bal_overlay
-            .insert(to.clone(), Milli(t_cur.raw() + amount.raw()));
+        if let Some(slot) = self.bal_overlay.get_mut(&from) {
+            *slot = Milli(slot.raw() - amount.raw());
+        } else {
+            let f_cur = self.world.ledger.balance(&from);
+            self.bal_overlay
+                .insert(from.clone(), Milli(f_cur.raw() - amount.raw()));
+        }
+        if let Some(slot) = self.bal_overlay.get_mut(&to) {
+            *slot = Milli(slot.raw() + amount.raw());
+        } else {
+            let t_cur = self.world.ledger.balance(&to);
+            self.bal_overlay
+                .insert(to.clone(), Milli(t_cur.raw() + amount.raw()));
+        }
         self.postings.push((from, to, amount, reason));
     }
 
@@ -3101,14 +3262,32 @@ impl<'a> PolityDomesticFillSim<'a> {
     }
 
     pub(super) fn into_delta(self) -> PolityDomesticFillDelta {
+        let Self {
+            world,
+            polity_id,
+            bal_overlay,
+            firm_overlay,
+            mkt_buffer_removed,
+            newly_saturated,
+            trip_adds,
+            demand_adds,
+            polity_expense_add,
+            postings,
+            ..
+        } = self;
         let mut firm_updates = Vec::new();
-        for ((pl_id, sector), entry) in self.firm_overlay {
+        for ((pl_id, sector), entry) in firm_overlay {
             if entry.touched {
+                let firm_acc = AccountId::DomesticFirm(entry.firm_id);
+                let final_cash = bal_overlay
+                    .get(&firm_acc)
+                    .copied()
+                    .unwrap_or_else(|| world.ledger.balance(&firm_acc));
                 let inv_list: Vec<(&'static str, Milli)> = entry.inv.into_iter().collect();
                 firm_updates.push((
                     pl_id,
                     sector,
-                    entry.firm_id,
+                    final_cash,
                     inv_list,
                     entry.sales_add,
                     entry.rev_add,
@@ -3117,14 +3296,15 @@ impl<'a> PolityDomesticFillSim<'a> {
             }
         }
         PolityDomesticFillDelta {
-            polity_id: self.polity_id.to_string(),
-            file_postings: self.postings,
+            polity_id: polity_id.to_string(),
+            bal_overlay,
+            file_postings: postings,
             firm_updates,
-            newly_saturated: self.newly_saturated,
-            trip_adds: self.trip_adds,
-            mkt_buffer_removed: self.mkt_buffer_removed,
-            demand_adds: self.demand_adds,
-            polity_expense_add: self.polity_expense_add,
+            newly_saturated,
+            trip_adds,
+            mkt_buffer_removed,
+            demand_adds,
+            polity_expense_add,
         }
     }
 }
@@ -4000,16 +4180,35 @@ struct Phase3Seeds {
 /// a `PolityMarketShard` is owned exclusively by `pol_id` (guarded via `claimed_accounts`),
 /// allowing all disjoint polities to execute in parallel over immutable `&WorldV2` and commit
 /// deterministically back in strict sorted `PolityId` order with 100% bit-exactness and SFC conservation.
+#[derive(Clone, Copy)]
+struct ShardSellerCandidate {
+    round_trip: u64,
+    planet_idx: usize,
+    sector: FirmSector,
+    seller_acc_idx: usize,
+    avail: Milli,
+    ask_price: Milli,
+    delivered_price: Milli,
+    barrier_unit: Milli,
+    is_local: bool,
+}
+
 struct PolityMarketShard {
     pol_id: PolityId,
     cap_sys: SystemId,
-    cap_pid: PlanetId,
+    cap_hub_lv: i64,
     pol_cap: Milli,
-    planet_ids: Vec<PlanetId>,
-    planets: BTreeMap<PlanetId, PlanetNode>,
-    owned_accounts: BTreeSet<AccountId>,
-    balances: BTreeMap<AccountId, Milli>,
-    postings: Vec<Posting>,
+    planets: Vec<(PlanetId, Option<PlanetNode>)>,
+    planet_idx_by_id: BTreeMap<PlanetId, usize>,
+    planet_hub_levels: Vec<i64>,
+    planet_ruler_idx: Vec<usize>,
+    firm_acc_idx: Vec<[Option<usize>; 8]>,
+    balances: Vec<(AccountId, Milli, bool)>,
+    acc_idx: BTreeMap<AccountId, usize>,
+    hauler_acc_idx: usize,
+    pool_acc_idx: usize,
+    tx_count: u64,
+    recent_postings: VecDeque<Posting>,
     market_stock: BTreeMap<String, Milli>,
     market_stock_removals: Vec<(String, Milli)>,
     corp_stock_additions: Vec<(String, Milli)>,
@@ -4030,6 +4229,11 @@ struct PolityMarketShard {
     requested_by_res: BTreeMap<String, Milli>,
     deferred_withholds: Vec<Milli>,
     bank: Option<super::banking::Bank>,
+    // Reusable zero-realloc fill scratch buffers
+    scratch_candidates: Vec<ShardSellerCandidate>,
+    scratch_active: Vec<usize>,
+    scratch_weights: Vec<(usize, i128)>,
+    scratch_planned: Vec<(usize, Milli)>,
 }
 
 fn collect_polity_shard_accounts(
@@ -4061,6 +4265,22 @@ fn collect_polity_shard_accounts(
     accounts
 }
 
+#[inline]
+fn freight_per_hop_from_hubs(
+    world_ro: &WorldV2,
+    cfg: &MarketBakedConfig,
+    hub_o: i64,
+    hub_d: i64,
+) -> Milli {
+    let base = (world_ro.rules_cfg.shipping_cost_per_hop_milli as i64).clamp(
+        cfg.freight_min_per_hop_milli,
+        cfg.freight_max_per_hop_milli,
+    );
+    let disc_bp = (10_000 - (hub_o + hub_d) * cfg.freight_hub_discount_per_lv_bp)
+        .clamp(cfg.freight_min_mult_bp, 10_000);
+    Milli(mul_div_floor(base, disc_bp, 10_000))
+}
+
 impl PolityMarketShard {
     #[allow(clippy::too_many_arguments)]
     fn extract(
@@ -4074,12 +4294,24 @@ impl PolityMarketShard {
         compute_requested: bool,
         phase3_seeds: Option<Phase3Seeds>,
     ) -> Self {
-        let mut balances = BTreeMap::new();
-        for acc in &owned_accounts {
-            if let Some(&bal) = world.ledger.balances.get(acc) {
-                balances.insert(acc.clone(), bal);
-            }
+        let mut balances: Vec<(AccountId, Milli, bool)> = Vec::with_capacity(owned_accounts.len());
+        let mut acc_idx: BTreeMap<AccountId, usize> = BTreeMap::new();
+        for acc in owned_accounts {
+            let idx = balances.len();
+            let (bal, existed) = match world.ledger.balances.get(&acc) {
+                Some(&b) => (b, true),
+                None => (Milli::ZERO, false),
+            };
+            acc_idx.insert(acc.clone(), idx);
+            balances.push((acc, bal, existed));
         }
+        let hauler_acc_idx = *acc_idx
+            .get(&super::haulers::account(pol_id))
+            .expect("hauler account collected in owned_accounts");
+        let pool_acc_idx = *acc_idx
+            .get(&AccountId::DomesticCorpPool(pol_id.to_string()))
+            .expect("pool account collected in owned_accounts");
+
         let (cap_sys, cap_pid) = world
             .polities
             .get(pol_id)
@@ -4094,6 +4326,12 @@ impl PolityMarketShard {
                     .unwrap_or_default();
                 (first_sys, first_pid)
             });
+        let cap_hub_lv = world
+            .galaxy
+            .planets
+            .get(&cap_pid)
+            .map(|p| civic_project_level(&p.dev, ImperialProjectKind::OrbitalTradeHub))
+            .unwrap_or(0) as i64;
         let pol_cap = fill_cache
             .cap_for(pol_id)
             .unwrap_or_else(|| super::mobilization::capacity(world, pol_id));
@@ -4134,10 +4372,30 @@ impl PolityMarketShard {
             }
         }
 
-        let mut planets = BTreeMap::new();
+        let mut planets: Vec<(PlanetId, Option<PlanetNode>)> = Vec::with_capacity(planet_ids.len());
+        let mut planet_idx_by_id: BTreeMap<PlanetId, usize> = BTreeMap::new();
+        let mut planet_hub_levels: Vec<i64> = Vec::with_capacity(planet_ids.len());
+        let mut planet_ruler_idx: Vec<usize> = Vec::with_capacity(planet_ids.len());
+        let mut firm_acc_idx: Vec<[Option<usize>; 8]> = Vec::with_capacity(planet_ids.len());
         for pid in planet_ids {
+            let ruler_acc = local_ruler_account(world, pol_id, pid);
+            let r_idx = *acc_idx
+                .get(&ruler_acc)
+                .expect("ruler account collected in owned_accounts");
             if let Some(pl) = world.galaxy.planets.remove(pid) {
-                planets.insert(pid.clone(), pl);
+                let p_idx = planets.len();
+                let hub_lv =
+                    civic_project_level(&pl.dev, ImperialProjectKind::OrbitalTradeHub) as i64;
+                let mut f_idxs = [None; 8];
+                for (&sec, f) in &pl.dev.firms {
+                    let f_acc = AccountId::DomesticFirm(f.id.clone());
+                    f_idxs[sector_idx(sec)] = acc_idx.get(&f_acc).copied();
+                }
+                planet_idx_by_id.insert(pid.clone(), p_idx);
+                planet_hub_levels.push(hub_lv);
+                planet_ruler_idx.push(r_idx);
+                firm_acc_idx.push(f_idxs);
+                planets.push((pid.clone(), Some(pl)));
             }
         }
         let dom_market = if take_dom_market {
@@ -4168,17 +4426,24 @@ impl PolityMarketShard {
                 BTreeMap::new(),
             ),
         };
+        let n_pl = planets.len();
 
         Self {
             pol_id: pol_id.to_string(),
             cap_sys,
-            cap_pid,
+            cap_hub_lv,
             pol_cap,
-            planet_ids: planet_ids.to_vec(),
             planets,
-            owned_accounts,
+            planet_idx_by_id,
+            planet_hub_levels,
+            planet_ruler_idx,
+            firm_acc_idx,
             balances,
-            postings: Vec::new(),
+            acc_idx,
+            hauler_acc_idx,
+            pool_acc_idx,
+            tx_count: 0,
+            recent_postings: VecDeque::with_capacity(200),
             market_stock,
             market_stock_removals: Vec::new(),
             corp_stock_additions: Vec::new(),
@@ -4197,11 +4462,131 @@ impl PolityMarketShard {
             requested_by_res,
             deferred_withholds: Vec::new(),
             bank,
+            scratch_candidates: Vec::with_capacity(n_pl),
+            scratch_active: Vec::with_capacity(n_pl),
+            scratch_weights: Vec::with_capacity(n_pl),
+            scratch_planned: Vec::with_capacity(n_pl),
         }
     }
 
+    #[inline]
+    fn planet_at(&self, idx: usize) -> Option<&PlanetNode> {
+        self.planets.get(idx).and_then(|(_, p)| p.as_ref())
+    }
+
+    #[inline]
+    fn planet_at_mut(&mut self, idx: usize) -> Option<&mut PlanetNode> {
+        self.planets.get_mut(idx).and_then(|(_, p)| p.as_mut())
+    }
+
+    #[inline]
+    fn planet_ref(&self, pid: &str) -> Option<&PlanetNode> {
+        let idx = *self.planet_idx_by_id.get(pid)?;
+        self.planet_at(idx)
+    }
+
+    #[inline]
+    fn planet_mut(&mut self, pid: &str) -> Option<&mut PlanetNode> {
+        let idx = *self.planet_idx_by_id.get(pid)?;
+        self.planet_at_mut(idx)
+    }
+
+    fn restore_uncommitted(self, world: &mut WorldV2) {
+        for (pid, pl_opt) in self.planets {
+            if let Some(pl) = pl_opt {
+                world.galaxy.planets.insert(pid, pl);
+            }
+        }
+        if let Some(dm) = self.dom_market {
+            world.markets.domestic.insert(self.pol_id.clone(), dm);
+        }
+        if let Some(bank) = self.bank {
+            world.ledger.banks.insert(self.pol_id, bank);
+        }
+    }
+
+    #[inline]
+    fn balance_idx(&self, idx: usize) -> Milli {
+        self.balances[idx].1
+    }
+
+    #[inline]
     fn balance(&self, acc: &AccountId) -> Milli {
-        self.balances.get(acc).copied().unwrap_or(Milli::ZERO)
+        self.acc_idx
+            .get(acc)
+            .map(|&idx| self.balances[idx].1)
+            .unwrap_or(Milli::ZERO)
+    }
+
+    fn set_balance(&mut self, acc: &AccountId, val: Milli) {
+        if let Some(&idx) = self.acc_idx.get(acc) {
+            self.balances[idx].1 = val;
+            self.balances[idx].2 = true;
+        } else {
+            let idx = self.balances.len();
+            self.acc_idx.insert(acc.clone(), idx);
+            self.balances.push((acc.clone(), val, true));
+        }
+    }
+
+    #[inline]
+    fn push_posting(&mut self, p: Posting) {
+        self.tx_count += 1;
+        if self.recent_postings.len() >= 200 {
+            self.recent_postings.pop_front();
+        }
+        self.recent_postings.push_back(p);
+    }
+
+    fn transfer_idx(
+        &mut self,
+        from_idx: usize,
+        to_idx: usize,
+        amount: Milli,
+        reason: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        if amount.raw() == 0 {
+            return Ok(());
+        }
+        if amount.raw() < 0 {
+            return Err(CoreError::InvalidAction("账本转账金额不能为负".into()));
+        }
+        if from_idx == to_idx {
+            return Ok(());
+        }
+        let have = self.balances[from_idx].1;
+        if have.raw() < amount.raw() {
+            return Err(CoreError::InvalidAction(format!(
+                "账户余额不足: {:?} 仅有 {}，需 {}",
+                self.balances[from_idx].0,
+                fmt_milli_2dp(have),
+                fmt_milli_2dp(amount)
+            )));
+        }
+        let from_next = (have.raw() as i128)
+            .checked_sub(amount.raw() as i128)
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| CoreError::InvalidAction("账本扣款溢出".into()))?;
+        let to_next = (self.balances[to_idx].1.raw() as i128)
+            .checked_add(amount.raw() as i128)
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
+
+        self.balances[from_idx].1 = Milli(from_next);
+        self.balances[from_idx].2 = true;
+        self.balances[to_idx].1 = Milli(to_next);
+        self.balances[to_idx].2 = true;
+
+        let from = self.balances[from_idx].0.clone();
+        let to = self.balances[to_idx].0.clone();
+        self.push_posting(Posting {
+            from,
+            to,
+            amount,
+            reason: reason.into(),
+            external_kind: None,
+        });
+        Ok(())
     }
 
     fn transfer(
@@ -4220,49 +4605,14 @@ impl PolityMarketShard {
         if from == to {
             return Ok(());
         }
-        if !self.owned_accounts.contains(&from) || !self.owned_accounts.contains(&to) {
+        let (Some(&from_idx), Some(&to_idx)) = (self.acc_idx.get(&from), self.acc_idx.get(&to))
+        else {
             return Err(CoreError::InvalidAction(format!(
                 "分片账本越界转账: {} ({:?} -> {:?})",
                 self.pol_id, from, to
             )));
-        }
-        let have = self.balance(&from);
-        if have.raw() < amount.raw() {
-            return Err(CoreError::InvalidAction(format!(
-                "账户余额不足: {:?} 仅有 {}，需 {}",
-                from,
-                fmt_milli_2dp(have),
-                fmt_milli_2dp(amount)
-            )));
-        }
-        let from_next = (have.raw() as i128)
-            .checked_sub(amount.raw() as i128)
-            .and_then(|v| i64::try_from(v).ok())
-            .ok_or_else(|| CoreError::InvalidAction("账本扣款溢出".into()))?;
-        let to_next = (self.balance(&to).raw() as i128)
-            .checked_add(amount.raw() as i128)
-            .and_then(|v| i64::try_from(v).ok())
-            .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
-
-        if let Some(slot) = self.balances.get_mut(&from) {
-            *slot = Milli(from_next);
-        } else {
-            self.balances.insert(from.clone(), Milli(from_next));
-        }
-        if let Some(slot) = self.balances.get_mut(&to) {
-            *slot = Milli(to_next);
-        } else {
-            self.balances.insert(to.clone(), Milli(to_next));
-        }
-
-        self.postings.push(Posting {
-            from,
-            to,
-            amount,
-            reason: reason.into(),
-            external_kind: None,
-        });
-        Ok(())
+        };
+        self.transfer_idx(from_idx, to_idx, amount, reason)
     }
 
     fn reserve_freight(&mut self, qty: Milli, days: u64) {
@@ -4285,70 +4635,25 @@ impl PolityMarketShard {
         }
     }
 
-    fn firm_ask_price(
-        &self,
-        world_ro: &WorldV2,
-        cfg: &MarketBakedConfig,
-        firm: &DomesticFirm,
-        res: &str,
-    ) -> Milli {
-        let data = world_ro.data();
-        let base_p = base_price_of_with_data(data, res);
-        let abs_lo_bp = data.prm_and_pricing.market_vwap_damping.abs_lo_bp;
-        let p_floor = Milli(mul_div_floor(base_p.raw(), abs_lo_bp, 10_000));
-        let unit_c = firm
-            .inventory_unit_cost
-            .get(res)
-            .copied()
-            .filter(|m| m.raw() > 0)
-            .unwrap_or_else(|| {
-                self.domestic_price(world_ro, res)
-                    .mul_bp_floor(cfg.firm_ask_fallback_dom_cost_bp)
-            });
-        let factor_bp = (10_000 + firm.markup_bp as i64).clamp(
-            cfg.firm_ask_min_factor_bp,
-            cfg.firm_ask_max_factor_bp,
-        );
-        let ask = Milli(mul_div_floor(unit_c.raw(), factor_bp, 10_000));
-        Milli(ask.raw().max(p_floor.raw()))
-    }
-
-    fn inter_planet_freight_per_hop(
-        &self,
-        world_ro: &WorldV2,
-        cfg: &MarketBakedConfig,
-        origin_pid: &str,
-        dest_pid: &str,
-    ) -> Milli {
-        let base = (world_ro.rules_cfg.shipping_cost_per_hop_milli as i64).clamp(
-            cfg.freight_min_per_hop_milli,
-            cfg.freight_max_per_hop_milli,
-        );
-        let hub_o = self
-            .planets
-            .get(origin_pid)
-            .or_else(|| world_ro.galaxy.planets.get(origin_pid))
-            .map(|p| civic_project_level(&p.dev, ImperialProjectKind::OrbitalTradeHub))
-            .unwrap_or(0) as i64;
-        let hub_d = self
-            .planets
-            .get(dest_pid)
-            .or_else(|| world_ro.galaxy.planets.get(dest_pid))
-            .map(|p| civic_project_level(&p.dev, ImperialProjectKind::OrbitalTradeHub))
-            .unwrap_or(0) as i64;
-        let disc_bp = (10_000 - (hub_o + hub_d) * cfg.freight_hub_discount_per_lv_bp)
-            .clamp(cfg.freight_min_mult_bp, 10_000);
-        Milli(mul_div_floor(base, disc_bp, 10_000))
-    }
-
     fn record_fill(&mut self, res: &str, req: Milli, fill: &FillSummary) {
-        *self
-            .demand_acc
-            .entry(res.to_string())
-            .or_insert(Milli::ZERO) += req;
+        if let Some(v) = self.demand_acc.get_mut(res) {
+            *v += req;
+        } else {
+            self.demand_acc.insert(res.to_string(), req);
+        }
         if fill.qty_filled.raw() > 0 {
-            *self.vwap_num.entry(res.to_string()).or_insert(0) += fill.total_spent.raw() as i128;
-            *self.vwap_den.entry(res.to_string()).or_insert(0) += fill.qty_filled.raw() as i128;
+            if let Some(v) = self.vwap_num.get_mut(res) {
+                *v += fill.total_spent.raw() as i128;
+            } else {
+                self.vwap_num
+                    .insert(res.to_string(), fill.total_spent.raw() as i128);
+            }
+            if let Some(v) = self.vwap_den.get_mut(res) {
+                *v += fill.qty_filled.raw() as i128;
+            } else {
+                self.vwap_den
+                    .insert(res.to_string(), fill.qty_filled.raw() as i128);
+            }
         }
     }
 
@@ -4358,7 +4663,8 @@ impl PolityMarketShard {
             return market;
         };
         self.planets
-            .values()
+            .iter()
+            .filter_map(|(_, pl_opt)| pl_opt.as_ref())
             .filter(|p| {
                 p.owner_polity.as_deref() == Some(self.pol_id.as_str())
                     && p.stage == ColonizationStage::Operational
@@ -4378,6 +4684,15 @@ impl PolityMarketShard {
         }
         (target - self.available_res(cfg, res)).max(Milli::ZERO)
     }
+}
+
+#[inline]
+fn shard_cand_firm_id<'a>(shard: &'a PolityMarketShard, cand: &ShardSellerCandidate) -> &'a str {
+    shard
+        .planet_at(cand.planet_idx)
+        .and_then(|p| p.dev.firms.get(&cand.sector))
+        .map(|f| f.id.as_str())
+        .unwrap_or("")
 }
 
 /// Bit-exact shard-local mirror of `execute_domestic_fill_cached` running purely against
@@ -4400,32 +4715,105 @@ fn execute_domestic_fill_in_shard(
     if req_qty.raw() <= 0 || max_budget.raw() <= 0 {
         return Ok(FillSummary::default());
     }
+    let mut candidates = std::mem::take(&mut shard.scratch_candidates);
+    let mut active_idxs = std::mem::take(&mut shard.scratch_active);
+    let mut weights = std::mem::take(&mut shard.scratch_weights);
+    let mut planned = std::mem::take(&mut shard.scratch_planned);
+    let result = execute_domestic_fill_in_shard_inner(
+        world_ro,
+        cfg,
+        fill_cache,
+        shard,
+        dest_planet_id,
+        buyer_acc,
+        res,
+        req_qty,
+        max_budget,
+        enforce_local_pref,
+        exclude_firm_id,
+        allow_market_buffer,
+        &mut candidates,
+        &mut active_idxs,
+        &mut weights,
+        &mut planned,
+    );
+    shard.scratch_candidates = candidates;
+    shard.scratch_active = active_idxs;
+    shard.scratch_weights = weights;
+    shard.scratch_planned = planned;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_domestic_fill_in_shard_inner(
+    world_ro: &WorldV2,
+    cfg: &MarketBakedConfig,
+    fill_cache: &DomesticFillCache,
+    shard: &mut PolityMarketShard,
+    dest_planet_id: &str,
+    buyer_acc: &AccountId,
+    res: &str,
+    req_qty: Milli,
+    max_budget: Milli,
+    enforce_local_pref: bool,
+    exclude_firm_id: Option<&str>,
+    allow_market_buffer: bool,
+    candidates: &mut Vec<ShardSellerCandidate>,
+    active_idxs: &mut Vec<usize>,
+    weights: &mut Vec<(usize, i128)>,
+    planned: &mut Vec<(usize, Milli)>,
+) -> Result<FillSummary, CoreError> {
     let Some(sector) = cfg.sector_for_commodity(res) else {
         return Ok(FillSummary::default());
     };
-    let dest_sys = shard
-        .planets
-        .get(dest_planet_id)
-        .map(|p| p.system_id.clone())
-        .unwrap_or_else(|| shard.cap_sys.clone());
-    let (local_pref_bp, import_barrier_bp) = shard
-        .planets
-        .get(dest_planet_id)
-        .map(|p| {
-            (
-                p.dev.industry_policy.local_preference_bp as i64,
-                p.dev.industry_policy.import_barrier_bp as i64,
-            )
-        })
-        .unwrap_or((0, 0));
+    let Some(&buyer_idx) = shard.acc_idx.get(buyer_acc) else {
+        return Ok(FillSummary {
+            weighted_unit_price: shard.domestic_price(world_ro, res),
+            ..FillSummary::default()
+        });
+    };
+    let dest_idx_opt = shard.planet_idx_by_id.get(dest_planet_id).copied();
+    let (local_pref_bp, import_barrier_bp, dest_hub_lv) = match dest_idx_opt {
+        Some(d_idx) => {
+            let (lp, ib) = shard
+                .planet_at(d_idx)
+                .map(|p| {
+                    (
+                        p.dev.industry_policy.local_preference_bp as i64,
+                        p.dev.industry_policy.import_barrier_bp as i64,
+                    )
+                })
+                .unwrap_or((0, 0));
+            (lp, ib, shard.planet_hub_levels[d_idx])
+        }
+        None => {
+            let h = world_ro
+                .galaxy
+                .planets
+                .get(dest_planet_id)
+                .map(|p| civic_project_level(&p.dev, ImperialProjectKind::OrbitalTradeHub))
+                .unwrap_or(0) as i64;
+            (0, 0, h)
+        }
+    };
     let cached_hops = fill_cache.hops_for_planet(&shard.pol_id, dest_planet_id);
+    let data = world_ro.data();
+    let base_p = base_price_of_with_data(data, res);
+    let abs_lo_bp = data.prm_and_pricing.market_vwap_damping.abs_lo_bp;
+    let p_floor_raw = mul_div_floor(base_p.raw(), abs_lo_bp, 10_000);
+    let dom_price_cached = shard.domestic_price(world_ro, res);
+    let fallback_unit_cost = dom_price_cached.mul_bp_floor(cfg.firm_ask_fallback_dom_cost_bp);
+    let sector_i = sector_idx(sector);
 
-    let mut candidates: Vec<SellerCandidate> = Vec::new();
+    candidates.clear();
     {
-        let dest_sys_ref: &str = dest_sys.as_str();
+        let dest_sys_ref: &str = dest_idx_opt
+            .and_then(|d_idx| shard.planet_at(d_idx))
+            .map(|p| p.system_id.as_str())
+            .unwrap_or(shard.cap_sys.as_str());
         let mut hop_map_opt: Option<Option<BTreeMap<&str, u32>>> = None;
-        for pid in &shard.planet_ids {
-            let Some(pl) = shard.planets.get(pid) else {
+        for (p_idx, (pid, pl_opt)) in shard.planets.iter().enumerate() {
+            let Some(pl) = pl_opt.as_ref() else {
                 continue;
             };
             if pl.owner_polity.as_deref() != Some(shard.pol_id.as_str())
@@ -4447,6 +4835,9 @@ fn execute_domestic_fill_in_shard(
             if avail.raw() <= 0 {
                 continue;
             }
+            let Some(seller_acc_idx) = shard.firm_acc_idx[p_idx][sector_i] else {
+                continue;
+            };
             let hops = if pl.system_id == dest_sys_ref {
                 0u32
             } else if let Some(cached_opt) = cached_hops {
@@ -4470,11 +4861,26 @@ fn execute_domestic_fill_in_shard(
                 h
             };
             let is_local = pid == dest_planet_id;
-            let ask = shard.firm_ask_price(world_ro, cfg, firm, res);
-            let freight = if is_local {
+            let unit_c = firm
+                .inventory_unit_cost
+                .get(res)
+                .copied()
+                .filter(|m| m.raw() > 0)
+                .unwrap_or(fallback_unit_cost);
+            let factor_bp = (10_000 + firm.markup_bp as i64).clamp(
+                cfg.firm_ask_min_factor_bp,
+                cfg.firm_ask_max_factor_bp,
+            );
+            let ask = Milli(mul_div_floor(unit_c.raw(), factor_bp, 10_000).max(p_floor_raw));
+            let freight = if is_local || hops == 0 {
                 Milli::ZERO
             } else {
-                let f_hop = shard.inter_planet_freight_per_hop(world_ro, cfg, pid, dest_planet_id);
+                let f_hop = freight_per_hop_from_hubs(
+                    world_ro,
+                    cfg,
+                    shard.planet_hub_levels[p_idx],
+                    dest_hub_lv,
+                );
                 Milli(f_hop.raw().saturating_mul(hops as i64))
             };
             let barrier_unit = if !is_local && enforce_local_pref && import_barrier_bp > 0 {
@@ -4486,11 +4892,11 @@ fn execute_domestic_fill_in_shard(
             if delivered.raw() <= 0 {
                 continue;
             }
-            candidates.push(SellerCandidate {
+            candidates.push(ShardSellerCandidate {
                 round_trip: (hops as u64).saturating_mul(cfg.freight_roundtrip_days_per_hop),
-                planet_id: pid.clone(),
+                planet_idx: p_idx,
                 sector,
-                firm_id: firm.id.clone(),
+                seller_acc_idx,
                 avail,
                 ask_price: ask,
                 delivered_price: delivered,
@@ -4501,15 +4907,21 @@ fn execute_domestic_fill_in_shard(
     }
 
     let mut rem_qty = req_qty;
-    let mut rem_budget = max_budget.min(shard.balance(buyer_acc));
+    let mut rem_budget = max_budget.min(shard.balance_idx(buyer_idx));
     let mut total_qty = Milli::ZERO;
     let mut total_spent = Milli::ZERO;
     let mut total_barrier = Milli::ZERO;
-    let ruler_acc = local_ruler_account(world_ro, &shard.pol_id, dest_planet_id);
-    let hauler_acc = super::haulers::account(&shard.pol_id);
+    let hauler_idx = shard.hauler_acc_idx;
+    let ruler_idx = match dest_idx_opt {
+        Some(d_idx) => Some(shard.planet_ruler_idx[d_idx]),
+        None => {
+            let r_acc = local_ruler_account(world_ro, &shard.pol_id, dest_planet_id);
+            shard.acc_idx.get(&r_acc).copied()
+        }
+    };
 
     let mut commit_seller_fill = |shard: &mut PolityMarketShard,
-                                  cand: &mut SellerCandidate,
+                                  cand: &mut ShardSellerCandidate,
                                   want_qty: Milli,
                                   rem_budget: &mut Milli|
      -> Result<Milli, CoreError> {
@@ -4543,30 +4955,34 @@ fn execute_domestic_fill_in_shard(
         .min(total_cost - barrier_amt);
         let seller_rev = total_cost - barrier_amt - freight;
         if freight > Milli::ZERO {
-            shard.transfer(
-                buyer_acc.clone(),
-                hauler_acc.clone(),
-                freight,
-                format!("dom_freight:{res}:{}", cand.firm_id),
-            )?;
+            let reason = format!("dom_freight:{res}:{}", shard_cand_firm_id(shard, cand));
+            shard.transfer_idx(buyer_idx, hauler_idx, freight, reason)?;
         }
-        let seller_acc = AccountId::DomesticFirm(cand.firm_id.clone());
-
-        if seller_rev.raw() > 0 && buyer_acc != &seller_acc {
-            shard.transfer(
-                buyer_acc.clone(),
-                seller_acc.clone(),
-                seller_rev,
-                format!("dom_fill:{res}:{}", cand.firm_id),
-            )?;
+        if seller_rev.raw() > 0 && buyer_idx != cand.seller_acc_idx {
+            let reason = format!("dom_fill:{res}:{}", shard_cand_firm_id(shard, cand));
+            shard.transfer_idx(buyer_idx, cand.seller_acc_idx, seller_rev, reason)?;
         }
-        if barrier_amt.raw() > 0 && buyer_acc != &ruler_acc {
-            shard.transfer(
-                buyer_acc.clone(),
-                ruler_acc.clone(),
-                barrier_amt,
-                format!("local_import_barrier:{dest_planet_id}:{res}"),
-            )?;
+        if barrier_amt.raw() > 0 {
+            if let Some(r_idx) = ruler_idx {
+                if buyer_idx != r_idx {
+                    shard.transfer_idx(
+                        buyer_idx,
+                        r_idx,
+                        barrier_amt,
+                        format!("local_import_barrier:{dest_planet_id}:{res}"),
+                    )?;
+                }
+            } else {
+                let r_acc = local_ruler_account(world_ro, &shard.pol_id, dest_planet_id);
+                if buyer_acc != &r_acc {
+                    shard.transfer(
+                        buyer_acc.clone(),
+                        r_acc,
+                        barrier_amt,
+                        format!("local_import_barrier:{dest_planet_id}:{res}"),
+                    )?;
+                }
+            }
         }
 
         shard.reserve_freight(fill_qty, cand.round_trip);
@@ -4576,8 +4992,8 @@ fn execute_domestic_fill_in_shard(
         total_spent += total_cost;
         total_barrier += barrier_amt;
 
-        let new_bal = shard.balance(&seller_acc);
-        if let Some(pl) = shard.planets.get_mut(&cand.planet_id) {
+        let new_bal = shard.balance_idx(cand.seller_acc_idx);
+        if let Some(pl) = shard.planet_at_mut(cand.planet_idx) {
             if let Some(firm) = pl.dev.firms.get_mut(&cand.sector) {
                 if let Some(slot) = firm.output_inventory.get_mut(res) {
                     *slot = Milli((slot.raw() - fill_qty.raw()).max(0));
@@ -4609,18 +5025,17 @@ fn execute_domestic_fill_in_shard(
     }
 
     // Step B: Exact finite-step water-filling spatial competition (`rel_bp^3` smooth competitive weights)
+    let shard_luts = world_ro.try_luts();
     for _pass in 0..=candidates.len() {
         if rem_qty.raw() <= 0 || rem_budget.raw() <= 0 {
             break;
         }
-        let active_idxs: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                c.avail.raw() > 0 && milli_div_floor(rem_budget, c.delivered_price).raw() > 0
-            })
-            .map(|(i, _)| i)
-            .collect();
+        active_idxs.clear();
+        for (i, c) in candidates.iter().enumerate() {
+            if c.avail.raw() > 0 && milli_div_floor(rem_budget, c.delivered_price).raw() > 0 {
+                active_idxs.push(i);
+            }
+        }
         if active_idxs.is_empty() {
             break;
         }
@@ -4638,10 +5053,9 @@ fn execute_domestic_fill_in_shard(
             .unwrap_or(1)
             .max(1);
 
-        let mut weights: Vec<(usize, i128)> = Vec::with_capacity(active_idxs.len());
+        weights.clear();
         let mut total_w: i128 = 0;
-        let shard_luts = world_ro.try_luts();
-        for &i in &active_idxs {
+        for &i in active_idxs.iter() {
             let w = cfg.eval_rel_price_demand_weight(
                 shard_luts,
                 candidates[i].avail.raw(),
@@ -4656,9 +5070,9 @@ fn execute_domestic_fill_in_shard(
         }
 
         let mut any_capped = false;
-        let mut planned: Vec<(usize, Milli)> = Vec::with_capacity(weights.len());
+        planned.clear();
         let mut allocated_sum = 0i64;
-        for &(i, w) in &weights {
+        for &(i, w) in weights.iter() {
             let raw_share = ((rem_qty.raw() as i128).saturating_mul(w) / total_w) as i64;
             let cap = candidates[i].avail.raw();
             if raw_share >= cap {
@@ -4672,7 +5086,7 @@ fn execute_domestic_fill_in_shard(
 
         if any_capped {
             let mut progress = Milli::ZERO;
-            for (i, want) in planned {
+            for &(i, want) in planned.iter() {
                 if want.raw() >= candidates[i].avail.raw()
                     && rem_qty.raw() > 0
                     && rem_budget.raw() > 0
@@ -4689,11 +5103,14 @@ fn execute_domestic_fill_in_shard(
         } else {
             let dust = (rem_qty.raw() - allocated_sum).max(0);
             if dust > 0 {
-                if let Some((best_i, _)) = weights.iter().min_by_key(|&&(i, _)| {
-                    (candidates[i].delivered_price.raw(), &candidates[i].firm_id)
+                if let Some(&(best_i, _)) = weights.iter().min_by_key(|&&(i, _)| {
+                    (
+                        candidates[i].delivered_price.raw(),
+                        shard_cand_firm_id(shard, &candidates[i]),
+                    )
                 }) {
-                    for (i, want) in &mut planned {
-                        if *i == *best_i {
+                    for (i, want) in planned.iter_mut() {
+                        if *i == best_i {
                             *want = Milli((want.raw() + dust).min(candidates[*i].avail.raw()));
                             break;
                         }
@@ -4704,10 +5121,13 @@ fn execute_domestic_fill_in_shard(
                 candidates[a.0]
                     .delivered_price
                     .cmp(&candidates[b.0].delivered_price)
-                    .then_with(|| candidates[a.0].firm_id.cmp(&candidates[b.0].firm_id))
+                    .then_with(|| {
+                        shard_cand_firm_id(shard, &candidates[a.0])
+                            .cmp(shard_cand_firm_id(shard, &candidates[b.0]))
+                    })
             });
             let mut progress = Milli::ZERO;
-            for (i, want) in planned {
+            for &(i, want) in planned.iter() {
                 if rem_qty.raw() <= 0 || rem_budget.raw() <= 0 {
                     break;
                 }
@@ -4730,19 +5150,22 @@ fn execute_domestic_fill_in_shard(
             .copied()
             .unwrap_or(Milli::ZERO);
         if stock.raw() > 0 {
-            let route = if shard.cap_sys == dest_sys {
+            let dest_sys_ref: &str = dest_idx_opt
+                .and_then(|d_idx| shard.planet_at(d_idx))
+                .map(|p| p.system_id.as_str())
+                .unwrap_or(shard.cap_sys.as_str());
+            let route = if shard.cap_sys == dest_sys_ref {
                 Some(0)
             } else if let Some(cached_opt) = cached_hops {
                 cached_opt
                     .as_ref()
                     .and_then(|m| m.get(shard.cap_sys.as_str()).copied())
             } else {
-                system_hop_distance(world_ro, &shard.pol_id, &shard.cap_sys, &dest_sys)
+                system_hop_distance(world_ro, &shard.pol_id, &shard.cap_sys, dest_sys_ref)
             };
-            let per_hop =
-                shard.inter_planet_freight_per_hop(world_ro, cfg, &shard.cap_pid, dest_planet_id);
+            let per_hop = freight_per_hop_from_hubs(world_ro, cfg, shard.cap_hub_lv, dest_hub_lv);
             let freight_unit = Milli(per_hop.raw().saturating_mul(route.unwrap_or(0) as i64));
-            let p_dom = shard.domestic_price(world_ro, res) + freight_unit;
+            let p_dom = dom_price_cached + freight_unit;
             let afford = milli_div_floor(rem_budget, p_dom);
             let take = match route {
                 None => Milli::ZERO,
@@ -4751,20 +5174,20 @@ fn execute_domestic_fill_in_shard(
             };
             if take.raw() > 0 {
                 let cost = milli_mul_ceil(take, p_dom).min(rem_budget);
-                let pool_acc = AccountId::DomesticCorpPool(shard.pol_id.clone());
+                let pool_idx = shard.pool_acc_idx;
                 let freight = milli_mul(take, freight_unit).min(cost);
                 if freight > Milli::ZERO {
-                    shard.transfer(
-                        buyer_acc.clone(),
-                        hauler_acc.clone(),
+                    shard.transfer_idx(
+                        buyer_idx,
+                        hauler_idx,
                         freight,
                         format!("dom_buffer_freight:{res}"),
                     )?;
                 }
-                if cost > freight && buyer_acc != &pool_acc {
-                    shard.transfer(
-                        buyer_acc.clone(),
-                        pool_acc,
+                if cost > freight && buyer_idx != pool_idx {
+                    shard.transfer_idx(
+                        buyer_idx,
+                        pool_idx,
                         cost - freight,
                         format!("dom_buffer_fill:{res}"),
                     )?;
@@ -4786,7 +5209,7 @@ fn execute_domestic_fill_in_shard(
     let weighted_unit_price = if total_qty.raw() > 0 {
         milli_div_floor(total_spent, total_qty)
     } else {
-        shard.domestic_price(world_ro, res)
+        dom_price_cached
     };
 
     Ok(FillSummary {
@@ -4798,7 +5221,7 @@ fn execute_domestic_fill_in_shard(
 }
 
 /// Execute Phase 3 Tiers 1–4 + Domestic MarketBook VWAP/price update completely inside one disjoint
-/// `PolityMarketShard` (safe to run concurrently across polities via `rayon::par_iter_mut()`).
+/// `PolityMarketShard` (safe to run concurrently across polities via `daily_pool::daily_par_for_each_mut()`).
 fn run_phase3_shard(
     world_ro: &WorldV2,
     cfg: &MarketBakedConfig,
@@ -4828,7 +5251,7 @@ fn run_phase3_shard(
             return Ok(FillSummary::default());
         }
         let city_tax_bp = {
-            let Some(pl_ref) = shard.planets.get(pid) else {
+            let Some(pl_ref) = shard.planet_ref(pid) else {
                 return Ok(FillSummary::default());
             };
             effective_city_consumption_tax_bp(world_ro, &shard.pol_id, pl_ref) as i64
@@ -4859,20 +5282,29 @@ fn run_phase3_shard(
         )?;
         if fill.total_spent.raw() > 0 {
             let tax = fill.total_spent.mul_bp_floor(eff_tax_bp);
-            *shard
-                .planet_hh_spend
-                .entry(pid.to_string())
-                .or_insert(Milli::ZERO) += fill.total_spent;
-            *shard
-                .planet_city_tax
-                .entry(pid.to_string())
-                .or_insert(Milli::ZERO) += tax;
-            *shard
-                .planet_cons_delta
-                .entry(pid.to_string())
-                .or_default()
-                .entry(res.to_string())
-                .or_insert(Milli::ZERO) += fill.qty_filled;
+            if let Some(v) = shard.planet_hh_spend.get_mut(pid) {
+                *v += fill.total_spent;
+            } else {
+                shard
+                    .planet_hh_spend
+                    .insert(pid.to_string(), fill.total_spent);
+            }
+            if let Some(v) = shard.planet_city_tax.get_mut(pid) {
+                *v += tax;
+            } else {
+                shard.planet_city_tax.insert(pid.to_string(), tax);
+            }
+            if let Some(pmap) = shard.planet_cons_delta.get_mut(pid) {
+                if let Some(v) = pmap.get_mut(res) {
+                    *v += fill.qty_filled;
+                } else {
+                    pmap.insert(res.to_string(), fill.qty_filled);
+                }
+            } else {
+                let mut pmap = BTreeMap::new();
+                pmap.insert(res.to_string(), fill.qty_filled);
+                shard.planet_cons_delta.insert(pid.to_string(), pmap);
+            }
             if let Some(rem) = shard.planet_hh_rem_budget.get_mut(pid) {
                 *rem = Milli((rem.raw() - fill.total_spent.raw() - tax.raw()).max(0));
             }
@@ -4916,9 +5348,9 @@ fn run_phase3_shard(
         let corp_id = world_ro.player_corp_id.clone();
         let corp_acc = AccountId::Corp(corp_id);
         let contracted: Vec<(String, FirmSector, String)> = shard
-            .planet_ids
+            .planets
             .iter()
-            .filter_map(|pid| shard.planets.get(pid))
+            .filter_map(|(_, pl_opt)| pl_opt.as_ref())
             .flat_map(|p| {
                 p.dev.firms.values().filter_map(|f| {
                     if f.ownership.supply_contract_player_corp
@@ -4937,8 +5369,7 @@ fn run_phase3_shard(
             for (out_res_str, _) in &spec.outputs_per_scale {
                 let out_res = out_res_str.as_str();
                 let (avail, unit_c) = shard
-                    .planets
-                    .get(&f_pid)
+                    .planet_ref(&f_pid)
                     .and_then(|p| p.dev.firms.get(&f_sec))
                     .map(|f| {
                         (
@@ -4986,7 +5417,7 @@ fn run_phase3_shard(
                 )?;
                 shard.corp_stock_additions.push((out_res.to_string(), take));
                 let new_bal = shard.balance(&seller_acc);
-                if let Some(pl) = shard.planets.get_mut(&f_pid) {
+                if let Some(pl) = shard.planet_mut(&f_pid) {
                     if let Some(firm) = pl.dev.firms.get_mut(&f_sec) {
                         if let Some(slot) = firm.output_inventory.get_mut(out_res) {
                             *slot = Milli((slot.raw() - take.raw()).max(0));
@@ -5013,8 +5444,7 @@ fn run_phase3_shard(
         .iter()
         .flat_map(|(pid, _)| {
             shard
-                .planets
-                .get(pid)
+                .planet_ref(pid)
                 .map(|p| {
                     p.dev
                         .firms
@@ -5052,8 +5482,7 @@ fn run_phase3_shard(
                 1,
             ));
             let have = shard
-                .planets
-                .get(&b_pid)
+                .planet_ref(&b_pid)
                 .and_then(|p| p.dev.firms.get(&b_sec))
                 .and_then(|f| f.input_inventory.get(in_res).copied())
                 .unwrap_or(Milli::ZERO);
@@ -5083,11 +5512,14 @@ fn run_phase3_shard(
             shard.record_fill(in_res, need, &fill);
             if fill.qty_filled.raw() > 0 {
                 let new_b = shard.balance(&buyer_acc);
-                if let Some(pl) = shard.planets.get_mut(&b_pid) {
+                if let Some(pl) = shard.planet_mut(&b_pid) {
                     if let Some(f) = pl.dev.firms.get_mut(&b_sec) {
-                        *f.input_inventory
-                            .entry(in_res.to_string())
-                            .or_insert(Milli::ZERO) += fill.qty_filled;
+                        if let Some(slot) = f.input_inventory.get_mut(in_res) {
+                            *slot += fill.qty_filled;
+                        } else {
+                            f.input_inventory
+                                .insert(in_res.to_string(), fill.qty_filled);
+                        }
                         f.cash = new_b;
                     }
                 }
@@ -5180,18 +5612,29 @@ fn run_with_shard_bank_world<R>(
     let bank_acc = AccountId::Bank(shard.pol_id.clone());
     let firm_acc = AccountId::DomesticFirm(firm_id.to_string());
     let mut ledger = super::ledger::Ledger::new();
-    if let Some(&b_bal) = shard.balances.get(&bank_acc) {
-        ledger.balances.insert(bank_acc.clone(), b_bal);
+    if let Some(&b_idx) = shard.acc_idx.get(&bank_acc) {
+        if shard.balances[b_idx].2 {
+            ledger
+                .balances
+                .insert(bank_acc.clone(), shard.balances[b_idx].1);
+        }
     }
-    if let Some(&f_bal) = shard.balances.get(&firm_acc) {
-        ledger.balances.insert(firm_acc.clone(), f_bal);
+    if let Some(&f_idx) = shard.acc_idx.get(&firm_acc) {
+        if shard.balances[f_idx].2 {
+            ledger
+                .balances
+                .insert(firm_acc.clone(), shard.balances[f_idx].1);
+        }
     }
     if let Some(bank) = shard.bank.take() {
         ledger.banks.insert(shard.pol_id.clone(), bank);
     }
     let mut planets = BTreeMap::new();
-    if let Some(pl) = shard.planets.remove(pid) {
-        planets.insert(pid.clone(), pl);
+    let p_idx_opt = shard.planet_idx_by_id.get(pid).copied();
+    if let Some(p_idx) = p_idx_opt {
+        if let Some(pl) = shard.planets[p_idx].1.take() {
+            planets.insert(pid.clone(), pl);
+        }
     }
     let mut shell = WorldV2 {
         schema_version: world_ro.schema_version,
@@ -5239,18 +5682,20 @@ fn run_with_shard_bank_world<R>(
     };
     let pol_id = shard.pol_id.clone();
     let res = op(&mut shell, &pol_id);
-    if let Some(pl) = shell.galaxy.planets.remove(pid) {
-        shard.planets.insert(pid.clone(), pl);
+    if let Some(p_idx) = p_idx_opt {
+        if let Some(pl) = shell.galaxy.planets.remove(pid) {
+            shard.planets[p_idx].1 = Some(pl);
+        }
     }
     shard.bank = shell.ledger.banks.remove(&pol_id);
     if let Some(&b_bal) = shell.ledger.balances.get(&bank_acc) {
-        shard.balances.insert(bank_acc, b_bal);
+        shard.set_balance(&bank_acc, b_bal);
     }
     if let Some(&f_bal) = shell.ledger.balances.get(&firm_acc) {
-        shard.balances.insert(firm_acc, f_bal);
+        shard.set_balance(&firm_acc, f_bal);
     }
     for p in shell.ledger.recent_postings {
-        shard.postings.push(p);
+        shard.push_posting(p);
     }
     res
 }
@@ -5266,12 +5711,13 @@ fn run_capex_shard(
     firm_debt_by_id: &BTreeMap<String, Milli>,
     shard: &mut PolityMarketShard,
 ) -> Result<(), CoreError> {
-    let planet_ids = shard.planet_ids.clone();
     let hh_acc = AccountId::Households(shard.pol_id.clone());
     let pol_pipeline = pipeline.get(&shard.pol_id);
+    let n_planets = shard.planets.len();
 
-    for pid in &planet_ids {
-        let Some((firms_snap, endow_caps, emp_bp)) = shard.planets.get(pid).map(|p| {
+    for p_idx in 0..n_planets {
+        let pid = shard.planets[p_idx].0.clone();
+        let Some((firms_snap, endow_caps, emp_bp)) = shard.planet_at(p_idx).map(|p| {
             let snaps: Vec<CapexFirmSnap> = p
                 .dev
                 .firms
@@ -5303,7 +5749,7 @@ fn run_capex_shard(
         }) else {
             continue;
         };
-        let p_meta = capex_meta_by_planet.get(pid);
+        let p_meta = capex_meta_by_planet.get(&pid);
         let dev_scale_bp = p_meta.map(|m| m.dev_scale_bp).unwrap_or(10_000);
 
         for f in firms_snap {
@@ -5393,7 +5839,7 @@ fn run_capex_shard(
                         loan = run_with_shard_bank_world(
                             world_ro,
                             shard,
-                            pid,
+                            &pid,
                             &f.id,
                             |shell, pol_id| {
                                 super::banking::lend_firm(shell, pol_id, &f.id, gap, expected)
@@ -5416,7 +5862,7 @@ fn run_capex_shard(
                             cfg,
                             fill_cache,
                             shard,
-                            pid,
+                            &pid,
                             &firm_acc,
                             mat_res,
                             req_q,
@@ -5515,7 +5961,7 @@ fn run_capex_shard(
                     run_with_shard_bank_world(
                         world_ro,
                         shard,
-                        pid,
+                        &pid,
                         &f.id,
                         |shell, pol_id| {
                             super::banking::return_unused_firm_credit(shell, pol_id, &f.id, unused)
@@ -5525,7 +5971,7 @@ fn run_capex_shard(
             }
 
             let bal_now = shard.balance(&firm_acc);
-            if let Some(pl) = shard.planets.get_mut(pid) {
+            if let Some(pl) = shard.planet_at_mut(p_idx) {
                 if let Some(fm) = pl.dev.firms.get_mut(&sector) {
                     fm.capital_stock += cap_gain;
                     let next_scale_raw = if extra_run == 0
@@ -5564,8 +6010,10 @@ fn commit_shard_to_world(
     let cap_sys = shard.cap_sys;
     let pol_cap = shard.pol_cap;
 
-    for (pid, pl) in shard.planets {
-        world.galaxy.planets.insert(pid, pl);
+    for (pid, pl_opt) in shard.planets {
+        if let Some(pl) = pl_opt {
+            world.galaxy.planets.insert(pid, pl);
+        }
     }
     if let Some(dm) = shard.dom_market {
         world.markets.domestic.insert(pol_id.clone(), dm);
@@ -5573,11 +6021,13 @@ fn commit_shard_to_world(
     if let Some(bank) = shard.bank {
         world.ledger.banks.insert(pol_id.clone(), bank);
     }
-    for (acc, bal) in shard.balances {
-        world.ledger.balances.insert(acc, bal);
+    for (acc, bal, touched) in shard.balances {
+        if touched {
+            world.ledger.balances.insert(acc, bal);
+        }
     }
-    for p in shard.postings {
-        world.ledger.tx_count += 1;
+    world.ledger.tx_count += shard.tx_count;
+    for p in shard.recent_postings {
         if world.ledger.recent_postings.len() >= 200 {
             world.ledger.recent_postings.pop_front();
         }
@@ -5665,7 +6115,7 @@ struct FirmPhase12Patch {
     q_actual_total: Milli,
 }
 
-/// Per-planet read-only Phase 1+2 result computed in parallel via `rayon::par_iter()`.
+/// Per-planet read-only Phase 1+2 result computed in parallel via `daily_pool::daily_par_filter_map()`.
 struct PlanetPhase12Result {
     planet_id: PlanetId,
     owner_polity: PolityId,
@@ -5679,7 +6129,7 @@ struct PlanetPhase12Result {
     p_cons: BTreeMap<String, Milli>,
 }
 
-/// Per-planet read-only Phase 4 finalization result computed in parallel via `rayon::par_iter()`.
+/// Per-planet read-only Phase 4 finalization result computed in parallel via `daily_pool::daily_par_filter_map()`.
 struct PlanetFinalizeResult {
     planet_id: PlanetId,
     owner_polity: PolityId,
@@ -5907,11 +6357,9 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         let loads_by_polity: Vec<(PolityId, BTreeMap<FirmSector, ForwardLoad>)> = {
             let world_ref: &WorldV2 = &*world;
             if polity_ids.len() >= 2 {
-                polity_ids
-                    .par_iter()
-                    .with_max_len(1)
-                    .map(|id| (id.clone(), forward_loads(world_ref, &cfg, id)))
-                    .collect()
+                crate::v2::daily_pool::daily_par_map(&polity_ids, |id| {
+                    (id.clone(), forward_loads(world_ref, &cfg, id))
+                })
             } else {
                 polity_ids
                     .iter()
@@ -6645,11 +7093,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             })
         };
         if op_planet_ids.len() >= PAR_PLANET_PHASE12_THRESHOLD {
-            op_planet_ids
-                .par_iter()
-                .with_max_len(1)
-                .filter_map(compute_planet_phase12)
-                .collect()
+            crate::v2::daily_pool::daily_par_filter_map(&op_planet_ids, compute_planet_phase12)
         } else {
             op_planet_ids
                 .iter()
@@ -6887,43 +7331,50 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         }
 
         // 3c. Parallel per-polity Tiers 1–4 + MarketBook VWAP clearing over immutable `&WorldV2`.
-        let shard_results: Vec<Result<(), CoreError>> = {
+        //     Schedule heaviest empires first so the largest polity never straggles behind small ones,
+        //     then sort back into strict ascending `PolityId` order before deterministic commit!
+        shards.sort_by(|a, b| {
+            b.planets
+                .len()
+                .cmp(&a.planets.len())
+                .then_with(|| a.pol_id.cmp(&b.pol_id))
+        });
+        let mut completed_shards: Vec<(PolityMarketShard, Result<(), CoreError>)> =
+            shards.into_iter().map(|s| (s, Ok(()))).collect();
+        {
             let world_ro: &WorldV2 = &*world;
-            if shards.len() >= 2 {
-                shards
-                    .par_iter_mut()
-                    .with_max_len(1)
-                    .map(|shard| {
-                        run_phase3_shard(
+            if completed_shards.len() >= 2 {
+                crate::v2::daily_pool::daily_par_for_each_mut(
+                    &mut completed_shards,
+                    |(shard, res)| {
+                        *res = run_phase3_shard(
                             world_ro,
                             &cfg,
                             &fill_cache,
                             &firm_monthly_produced_sum,
                             &funded_shifts,
                             shard,
-                        )
-                    })
-                    .collect()
+                        );
+                    },
+                );
             } else {
-                shards
-                    .iter_mut()
-                    .map(|shard| {
-                        run_phase3_shard(
-                            world_ro,
-                            &cfg,
-                            &fill_cache,
-                            &firm_monthly_produced_sum,
-                            &funded_shifts,
-                            shard,
-                        )
-                    })
-                    .collect()
+                for (shard, res) in &mut completed_shards {
+                    *res = run_phase3_shard(
+                        world_ro,
+                        &cfg,
+                        &fill_cache,
+                        &firm_monthly_produced_sum,
+                        &funded_shifts,
+                        shard,
+                    );
+                }
             }
-        };
+        }
 
-        // 3d. Deterministic sorted commit back into `WorldV2` (strict `PolityId` order).
+        // 3d. Deterministic sorted commit back into `WorldV2` (strict ascending `PolityId` order).
+        completed_shards.sort_by(|a, b| a.0.pol_id.cmp(&b.0.pol_id));
         let mut first_err: Option<CoreError> = None;
-        for (shard, res) in shards.into_iter().zip(shard_results.into_iter()) {
+        for (shard, res) in completed_shards {
             match res {
                 Ok(()) if first_err.is_none() => {
                     commit_shard_to_world(
@@ -6937,23 +7388,13 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     )?;
                 }
                 Err(e) => {
-                    for (pid, pl) in shard.planets {
-                        world.galaxy.planets.insert(pid, pl);
-                    }
-                    if let Some(dm) = shard.dom_market {
-                        world.markets.domestic.insert(shard.pol_id, dm);
-                    }
+                    shard.restore_uncommitted(world);
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
                 }
                 Ok(()) => {
-                    for (pid, pl) in shard.planets {
-                        world.galaxy.planets.insert(pid, pl);
-                    }
-                    if let Some(dm) = shard.dom_market {
-                        world.markets.domestic.insert(shard.pol_id, dm);
-                    }
+                    shard.restore_uncommitted(world);
                 }
             }
         }
@@ -6991,12 +7432,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 )
             };
             if let Err(e) = res {
-                for (pid, pl) in shard.planets {
-                    world.galaxy.planets.insert(pid, pl);
-                }
-                if let Some(dm) = shard.dom_market {
-                    world.markets.domestic.insert(shard.pol_id, dm);
-                }
+                shard.restore_uncommitted(world);
                 return Err(e);
             }
             commit_shard_to_world(
@@ -7011,12 +7447,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         }
 
         // ----- Open-Market Bilateral Interstellar Residual Clearing (ONLY when treaty signed!) -----
-        settle_open_market_bilateral_spillover(
-            world,
-            &cfg,
-            &polity_ids,
-            &fill_cache.planets_by_polity,
-        )?;
+        settle_open_market_bilateral_spillover(world, &cfg, &polity_ids, &fill_cache)?;
     }
 
     // ==================== FINALIZE FIRM SHARES, GROSS PROFIT & TENTATIVE TAX FOR GOVERNANCE ====================
@@ -7287,11 +7718,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             })
         };
         if op_planet_ids.len() >= 4 {
-            op_planet_ids
-                .par_iter()
-                .with_max_len(1)
-                .filter_map(finalize_planet)
-                .collect()
+            crate::v2::daily_pool::daily_par_filter_map(&op_planet_ids, finalize_planet)
         } else {
             op_planet_ids
                 .iter()
@@ -7312,7 +7739,6 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
     }
 
     let demo_data_arc = world.data_arc();
-    let demo_daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
     let finalize_polity_entries: Vec<(PolityId, Vec<PlanetFinalizeResult>, serde_json::Value)> =
         finalize_by_polity
             .into_iter()
@@ -7349,21 +7775,18 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             demo_ctx,
         )
     };
-    let demo_results: Vec<Result<serde_json::Value, CoreError>> =
-        if finalize_polity_entries.len() >= 2 {
-            finalize_polity_entries
-                .par_iter()
-                .with_max_len(1)
-                .map(|entry| demo_daily_tok.run(|| eval_demo(entry)))
-                .collect()
-        } else {
-            finalize_polity_entries.iter().map(eval_demo).collect()
-        };
+    let demo_results: Vec<serde_json::Value> = if finalize_polity_entries.len() >= 2 {
+        crate::v2::daily_pool::daily_par_try_map(&finalize_polity_entries, eval_demo)?
+    } else {
+        finalize_polity_entries
+            .iter()
+            .map(eval_demo)
+            .collect::<Result<Vec<_>, _>>()?
+    };
 
-    for ((owner_polity, pol_planets, _), demo_res) in
+    for ((owner_polity, pol_planets, _), demo_out) in
         finalize_polity_entries.into_iter().zip(demo_results)
     {
-        let demo_out = demo_res?;
         let demo_planets = demo_out
             .get("planets")
             .and_then(serde_json::Value::as_array)
@@ -7529,18 +7952,37 @@ fn settle_open_market_bilateral_spillover(
     world: &mut WorldV2,
     cfg: &MarketBakedConfig,
     polity_ids: &[String],
-    planets_by_polity: &BTreeMap<PolityId, Vec<PlanetId>>,
+    fill_cache: &DomesticFillCache,
 ) -> Result<(), CoreError> {
-    let goods = cfg.commodity_order.clone();
     let now_month = world.clock.month_index() as usize;
+    let min_landed = vic3_economy::min_landed_price(world);
+    let mut pair_hops_cache: BTreeMap<(PolityId, PolityId), Option<u32>> = BTreeMap::new();
     for buyer_pol in polity_ids {
-        let mut partners = vic3_economy::open_market_partners(world, buyer_pol);
-        if partners.is_empty() {
-            continue;
-        }
         let buyer_surplus = super::banking::surplus(world, buyer_pol);
         let mut rem_import_budget = buyer_surplus.mul_bp_floor(cfg.om_surplus_monthly_budget_bp);
         if rem_import_budget.raw() < cfg.om_min_budget_milli {
+            continue;
+        }
+        let mut partners: Vec<(String, u32)> = match world.polities.get(buyer_pol) {
+            Some(pol) => pol
+                .diplomacy
+                .iter()
+                .filter_map(|(other, state)| {
+                    if matches!(state, super::types::DiplomaticState::TradePact)
+                        && world.polities.get(other).is_some_and(|p| !p.defeated)
+                    {
+                        let hops = *pair_hops_cache
+                            .entry((buyer_pol.clone(), other.clone()))
+                            .or_insert_with(|| fill_cache.trade_hops(world, buyer_pol, other));
+                        hops.map(|h| (other.clone(), h))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        if partners.is_empty() {
             continue;
         }
         if partners.len() > 1 {
@@ -7550,11 +7992,18 @@ fn settle_open_market_bilateral_spillover(
         }
         let grand_exch = has_completed_wonder(world, buyer_pol, EmpireWonderKind::GrandExchange);
 
-        for partner_pol in partners {
+        for (partner_pol, partner_hops) in partners {
             if rem_import_budget.raw() < cfg.om_min_budget_milli {
                 break;
             }
-            for res_str in &goods {
+            let Some(partner_planets) = fill_cache.planets_for(&partner_pol) else {
+                continue;
+            };
+            if partner_planets.is_empty() {
+                continue;
+            }
+            let shipping = vic3_economy::route_cost(world, buyer_pol, partner_hops);
+            for res_str in &cfg.commodity_order {
                 let res = res_str.as_str();
                 if rem_import_budget.raw() < cfg.om_min_budget_milli {
                     break;
@@ -7577,16 +8026,21 @@ fn settle_open_market_bilateral_spillover(
                 }
                 let p_buyer = vic3_economy::domestic_price(world, buyer_pol, res);
                 let (landed, tariff_unit, _ship) =
-                    vic3_economy::partner_import_quote(world, buyer_pol, &partner_pol, res);
+                    vic3_economy::partner_import_quote_with_shipping(
+                        world,
+                        buyer_pol,
+                        &partner_pol,
+                        res,
+                        shipping,
+                        min_landed,
+                    );
                 if landed.raw() <= 0 || landed.raw() >= p_buyer.raw() {
                     continue;
                 }
 
                 let exportable = super::mobilization::exportable(world, &partner_pol, res);
-                let seller_opt = planets_by_polity
-                    .get(&partner_pol)
-                    .into_iter()
-                    .flatten()
+                let seller_opt = partner_planets
+                    .iter()
                     .filter_map(|pid| world.galaxy.planets.get(pid))
                     .filter(|p| {
                         p.owner_polity.as_deref() == Some(partner_pol.as_str())
@@ -7703,7 +8157,39 @@ struct FirmDividendInput {
     player_corp_bp: u16,
     parent_firm_bp: u16,
     controller_id: Option<String>,
-    lua_row: serde_json::Value,
+    cash_milli: i64,
+    debt_milli: i64,
+    last_wage_milli: i64,
+    last_input_milli: i64,
+    last_tax_milli: i64,
+    last_deprec_milli: i64,
+    last_net_profit_milli: i64,
+    installed_scale_milli: i64,
+    learning_bonus_bp: u32,
+    is_leader: bool,
+    is_escort_saver: bool,
+    is_capital_planet: bool,
+    needs_lua: bool,
+}
+
+impl FirmDividendInput {
+    #[inline]
+    fn to_lua_row(&self) -> serde_json::Value {
+        serde_json::json!({
+            "cash_milli": self.cash_milli,
+            "debt_milli": self.debt_milli,
+            "last_wage_milli": self.last_wage_milli,
+            "last_input_milli": self.last_input_milli,
+            "last_tax_milli": self.last_tax_milli,
+            "last_deprec_milli": self.last_deprec_milli,
+            "last_net_profit_milli": self.last_net_profit_milli,
+            "installed_scale_milli": self.installed_scale_milli,
+            "learning_bonus_bp": self.learning_bonus_bp,
+            "is_leader": self.is_leader,
+            "is_escort_saver": self.is_escort_saver,
+            "is_capital_planet": self.is_capital_planet,
+        })
+    }
 }
 
 struct CapexFirmSnap {
@@ -8012,7 +8498,7 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
             ((y_pol.clone(), y_sys.clone()), hops)
         };
         if yard_pairs.len() >= 2 {
-            yard_pairs.par_iter().with_max_len(1).map(compute_yard).collect()
+            crate::v2::daily_pool::daily_par_map(&yard_pairs, compute_yard)
         } else {
             yard_pairs.iter().map(compute_yard).collect()
         }
@@ -8112,11 +8598,7 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                 .collect()
         };
         let nested: Vec<Vec<(String, Milli)>> = if op_planet_ids.len() >= 4 {
-            op_planet_ids
-                .par_iter()
-                .with_max_len(1)
-                .map(collect_planet_debts)
-                .collect()
+            crate::v2::daily_pool::daily_par_map(&op_planet_ids, collect_planet_debts)
         } else {
             op_planet_ids.iter().map(collect_planet_debts).collect()
         };
@@ -8144,7 +8626,21 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
     };
 
     let div_data_arc = world.data_arc();
-    const DIV_LUA_BATCH_SIZE: usize = 48;
+    let div_keep_gate: Option<(i64, i64)> =
+        if div_data_arc.script_hash == CompiledV2Data::official_base_static().script_hash {
+            let dc = &div_data_arc.merged_json_root["economy"]["macro_and_sectors"]
+                ["dividends_and_capex"];
+            match (
+                dc.get("keep_min_cr").and_then(serde_json::Value::as_i64),
+                dc.get("keep_wage_mult_bp")
+                    .and_then(serde_json::Value::as_i64),
+            ) {
+                (Some(k_min), Some(k_wage)) => Some((k_min, k_wage)),
+                _ => None,
+            }
+        } else {
+            None
+        };
     for sub_pass in [true, false] {
         if !sub_pass || !has_chained_sub {
             let nested_inputs: Vec<Vec<FirmDividendInput>> = {
@@ -8175,14 +8671,21 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                             .get(&f.id)
                             .copied()
                             .unwrap_or(Milli::ZERO);
-                        let lua_row = build_firm_dividend_lua_row(
-                            f,
-                            cash,
-                            debt,
-                            is_leader,
-                            is_escort_saver,
-                            is_capital_planet,
-                        );
+                        let needs_lua = match div_keep_gate {
+                            Some((keep_min_cr, keep_wage_mult_bp)) => {
+                                let min_keep = keep_min_cr
+                                    .saturating_mul(1_000)
+                                    .max(
+                                        f.last_wage_cost
+                                            .raw()
+                                            .saturating_mul(keep_wage_mult_bp)
+                                            .div_euclid(10_000),
+                                    )
+                                    .saturating_add(debt.raw());
+                                (cash.raw() - min_keep).max(0) > min_div_payout
+                            }
+                            None => true,
+                        };
                         out.push(FirmDividendInput {
                             planet_id: pid.clone(),
                             polity_id: pol_id.clone(),
@@ -8191,81 +8694,98 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                             player_corp_bp: f.ownership.player_corp_bp,
                             parent_firm_bp: f.ownership.parent_firm_bp,
                             controller_id: f.ownership.controller_id.clone(),
-                            lua_row,
+                            cash_milli: cash.raw(),
+                            debt_milli: debt.raw(),
+                            last_wage_milli: f.last_wage_cost.raw(),
+                            last_input_milli: f.last_input_cost.raw(),
+                            last_tax_milli: f.last_tax_paid.raw(),
+                            last_deprec_milli: f.last_depreciation.raw(),
+                            last_net_profit_milli: f.last_net_profit.raw(),
+                            installed_scale_milli: f.installed_scale.raw(),
+                            learning_bonus_bp: f.learning_bonus_bp,
+                            is_leader,
+                            is_escort_saver,
+                            is_capital_planet,
+                            needs_lua,
                         });
                     }
                     out
                 };
                 if op_planet_ids.len() >= 4 {
-                    op_planet_ids
-                        .par_iter()
-                        .with_max_len(1)
-                        .map(plan_planet_divs)
-                        .collect()
+                    crate::v2::daily_pool::daily_par_map(&op_planet_ids, plan_planet_divs)
                 } else {
                     op_planet_ids.iter().map(plan_planet_divs).collect()
                 }
             };
             let flat_inputs: Vec<FirmDividendInput> = nested_inputs.into_iter().flatten().collect();
-            let chunks: Vec<&[FirmDividendInput]> = flat_inputs.chunks(DIV_LUA_BATCH_SIZE).collect();
-            let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-            let eval_div_chunk =
-                |chunk: &&[FirmDividendInput]| -> Result<Vec<serde_json::Value>, CoreError> {
-                    daily_tok.run(|| {
-                        let rows: Vec<serde_json::Value> =
-                            chunk.iter().map(|it| it.lua_row.clone()).collect();
-                        let div_ctx = serde_json::json!({
-                            "has_listed_commercial_hull": has_listed_commercial_hull,
-                            "max_commercial_hull_price_milli": max_commercial_hull_price.raw(),
-                            "firms": rows,
-                        });
-                        let div_out = crate::v2::policy_host::eval_data_lua_policy(
-                            &div_data_arc,
-                            "economy/macro_and_market.lua",
-                            "plan_polity_firm_dividends",
-                            &div_ctx,
-                        )?;
-                        Ok(div_out
-                            .get("raw_dividends_milli")
-                            .and_then(serde_json::Value::as_array)
-                            .cloned()
-                            .unwrap_or_default())
-                    })
-                };
-            let chunk_results: Vec<Result<Vec<serde_json::Value>, CoreError>> = if chunks.len() >= 2
-            {
-                chunks.par_iter().with_max_len(1).map(eval_div_chunk).collect()
-            } else {
-                chunks.iter().map(eval_div_chunk).collect()
-            };
-            for (chunk, raw_res) in chunks.into_iter().zip(chunk_results) {
-                let raw_arr = raw_res?;
-                for (idx, plan) in chunk.iter().enumerate() {
-                    let raw_div = Milli(
-                        raw_arr
-                            .get(idx)
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or(0)
-                            .max(0),
-                    );
-                    let div_paid = pay_firm_dividend_waterfall(
-                        world,
-                        &plan.polity_id,
-                        &plan.planet_id,
-                        &plan.firm_id,
-                        plan.player_corp_bp,
-                        plan.parent_firm_bp,
-                        plan.controller_id.as_deref(),
-                        raw_div,
+            let mut raw_divs: Vec<Milli> = vec![Milli::ZERO; flat_inputs.len()];
+            let lua_indices: Vec<usize> = flat_inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.needs_lua)
+                .map(|(idx, _)| idx)
+                .collect();
+            if !lua_indices.is_empty() {
+                let batch_size = ((lua_indices.len() + 11) / 12).clamp(32, 128);
+                let chunks: Vec<&[usize]> = lua_indices.chunks(batch_size).collect();
+                let eval_div_chunk = |chunk: &&[usize]| -> Result<Vec<i64>, CoreError> {
+                    let rows: Vec<serde_json::Value> = chunk
+                        .iter()
+                        .map(|&idx| flat_inputs[idx].to_lua_row())
+                        .collect();
+                    let div_ctx = serde_json::json!({
+                        "has_listed_commercial_hull": has_listed_commercial_hull,
+                        "max_commercial_hull_price_milli": max_commercial_hull_price.raw(),
+                        "firms": rows,
+                    });
+                    let div_out = crate::v2::policy_host::eval_data_lua_policy(
+                        &div_data_arc,
+                        "economy/macro_and_market.lua",
+                        "plan_polity_firm_dividends",
+                        &div_ctx,
                     )?;
-                    let bal_now = world
-                        .ledger
-                        .balance(&AccountId::DomesticFirm(plan.firm_id.clone()));
-                    if let Some(pl) = world.galaxy.planets.get_mut(&plan.planet_id) {
-                        if let Some(fm) = pl.dev.firms.get_mut(&plan.sector) {
-                            fm.last_dividend_paid = div_paid;
-                            fm.cash = bal_now;
-                        }
+                    Ok(div_out
+                        .get("raw_dividends_milli")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|v| v.as_i64().unwrap_or(0).max(0))
+                                .collect()
+                        })
+                        .unwrap_or_default())
+                };
+                let chunk_results: Vec<Vec<i64>> = if chunks.len() >= 2 {
+                    crate::v2::daily_pool::daily_par_try_map(&chunks, eval_div_chunk)?
+                } else {
+                    chunks
+                        .iter()
+                        .map(eval_div_chunk)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                for (chunk, raw_arr) in chunks.into_iter().zip(chunk_results) {
+                    for (offset, &flat_idx) in chunk.iter().enumerate() {
+                        raw_divs[flat_idx] = Milli(raw_arr.get(offset).copied().unwrap_or(0));
+                    }
+                }
+            }
+            for (plan, raw_div) in flat_inputs.iter().zip(raw_divs) {
+                let div_paid = pay_firm_dividend_waterfall(
+                    world,
+                    &plan.polity_id,
+                    &plan.planet_id,
+                    &plan.firm_id,
+                    plan.player_corp_bp,
+                    plan.parent_firm_bp,
+                    plan.controller_id.as_deref(),
+                    raw_div,
+                )?;
+                let bal_now = world
+                    .ledger
+                    .balance(&AccountId::DomesticFirm(plan.firm_id.clone()));
+                if let Some(pl) = world.galaxy.planets.get_mut(&plan.planet_id) {
+                    if let Some(fm) = pl.dev.firms.get_mut(&plan.sector) {
+                        fm.last_dividend_paid = div_paid;
+                        fm.cash = bal_now;
                     }
                 }
             }
@@ -8415,11 +8935,9 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
     let pipeline: BTreeMap<PolityId, BTreeMap<FirmSector, ForwardLoad>> = {
         let world_ref: &WorldV2 = &*world;
         let entries: Vec<(PolityId, BTreeMap<FirmSector, ForwardLoad>)> = if polity_ids.len() >= 2 {
-            polity_ids
-                .par_iter()
-                .with_max_len(1)
-                .map(|id| (id.clone(), forward_loads(world_ref, &cfg, id)))
-                .collect()
+            crate::v2::daily_pool::daily_par_map(&polity_ids, |id| {
+                (id.clone(), forward_loads(world_ref, &cfg, id))
+            })
         } else {
             polity_ids
                 .iter()
@@ -8457,11 +8975,7 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
             ))
         };
         let entries: Vec<(PlanetId, PlanetCapexMeta)> = if op_planet_ids.len() >= 4 {
-            op_planet_ids
-                .par_iter()
-                .with_max_len(1)
-                .filter_map(compute_meta)
-                .collect()
+            crate::v2::daily_pool::daily_par_filter_map(&op_planet_ids, compute_meta)
         } else {
             op_planet_ids.iter().filter_map(compute_meta).collect()
         };
@@ -8500,75 +9014,58 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
         ));
     }
 
-    let capex_daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-    let capex_results: Vec<Result<(), CoreError>> = {
+    capex_shards.sort_by(|a, b| {
+        b.planets
+            .len()
+            .cmp(&a.planets.len())
+            .then_with(|| a.pol_id.cmp(&b.pol_id))
+    });
+    let mut completed_capex: Vec<(PolityMarketShard, Result<(), CoreError>)> =
+        capex_shards.into_iter().map(|s| (s, Ok(()))).collect();
+    {
         let world_ro: &WorldV2 = &*world;
-        if capex_shards.len() >= 2 {
-            capex_shards
-                .par_iter_mut()
-                .with_max_len(1)
-                .map(|shard| {
-                    capex_daily_tok.run(|| {
-                        run_capex_shard(
-                            world_ro,
-                            &cfg,
-                            &fill_cache,
-                            &capex_meta_by_planet,
-                            &pipeline,
-                            &firm_debt_by_id,
-                            shard,
-                        )
-                    })
-                })
-                .collect()
+        if completed_capex.len() >= 2 {
+            crate::v2::daily_pool::daily_par_for_each_mut(&mut completed_capex, |(shard, res)| {
+                *res = run_capex_shard(
+                    world_ro,
+                    &cfg,
+                    &fill_cache,
+                    &capex_meta_by_planet,
+                    &pipeline,
+                    &firm_debt_by_id,
+                    shard,
+                );
+            });
         } else {
-            capex_shards
-                .iter_mut()
-                .map(|shard| {
-                    run_capex_shard(
-                        world_ro,
-                        &cfg,
-                        &fill_cache,
-                        &capex_meta_by_planet,
-                        &pipeline,
-                        &firm_debt_by_id,
-                        shard,
-                    )
-                })
-                .collect()
+            for (shard, res) in &mut completed_capex {
+                *res = run_capex_shard(
+                    world_ro,
+                    &cfg,
+                    &fill_cache,
+                    &capex_meta_by_planet,
+                    &pipeline,
+                    &firm_debt_by_id,
+                    shard,
+                );
+            }
         }
-    };
+    }
 
+    completed_capex.sort_by(|a, b| a.0.pol_id.cmp(&b.0.pol_id));
     let mut capex_first_err: Option<CoreError> = None;
-    for (shard, res) in capex_shards.into_iter().zip(capex_results.into_iter()) {
+    for (shard, res) in completed_capex {
         match res {
             Ok(()) if capex_first_err.is_none() => {
                 commit_shard_to_world(world, shard, None)?;
             }
             Err(e) => {
-                for (pid, pl) in shard.planets {
-                    world.galaxy.planets.insert(pid, pl);
-                }
-                if let Some(dm) = shard.dom_market {
-                    world.markets.domestic.insert(shard.pol_id.clone(), dm);
-                }
-                if let Some(bank) = shard.bank {
-                    world.ledger.banks.insert(shard.pol_id, bank);
-                }
+                shard.restore_uncommitted(world);
                 if capex_first_err.is_none() {
                     capex_first_err = Some(e);
                 }
             }
             Ok(()) => {
-                for (pid, pl) in shard.planets {
-                    world.galaxy.planets.insert(pid, pl);
-                }
-                if let Some(dm) = shard.dom_market {
-                    world.markets.domestic.insert(shard.pol_id.clone(), dm);
-                }
-                if let Some(bank) = shard.bank {
-                    world.ledger.banks.insert(shard.pol_id, bank);
-                }
+                shard.restore_uncommitted(world);
             }
         }
     }
@@ -8895,7 +9392,6 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
     //    Pre-evaluate all `(pol_id, sector)` pairs with `>= 2` operational firms in parallel over `&WorldV2`,
     //    then commit winning ledger transfers & ownership updates sequentially in exact `(pol_id, sector)` order!
     let ma_data_arc = world.data_arc();
-    let ma_daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
     let mut ma_jobs: Vec<(&str, FirmSector, &[PlanetId])> = Vec::new();
     for pol_id in &polity_ids {
         let Some(pol_planets_slice) = fill_cache.planets_for(pol_id) else {
@@ -8909,7 +9405,7 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
         }
     }
 
-    let ma_plans: Vec<Result<Option<PlannedSectorMaDeal>, CoreError>> = {
+    let ma_plans: Vec<Option<PlannedSectorMaDeal>> = {
         let world_ro: &WorldV2 = &*world;
         let eval_job = |(pol_id, sector, pol_planets_slice): &(&str, FirmSector, &[PlanetId])| {
             plan_sector_ma_for_polity_with_planets(
@@ -8922,20 +9418,19 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
             )
         };
         if ma_jobs.len() >= 2 {
-            ma_jobs
-                .par_iter()
-                .with_max_len(1)
-                .map(|job| ma_daily_tok.run(|| eval_job(job)))
-                .collect()
+            crate::v2::daily_pool::daily_par_try_map(&ma_jobs, eval_job)?
         } else {
-            ma_jobs.iter().map(eval_job).collect()
+            ma_jobs
+                .iter()
+                .map(eval_job)
+                .collect::<Result<Vec<_>, _>>()?
         }
     };
 
-    for ((_pol_id, _sector, pol_planets_slice), plan_res) in
+    for ((_pol_id, _sector, pol_planets_slice), plan_opt) in
         ma_jobs.into_iter().zip(ma_plans.into_iter())
     {
-        if let Some(deal) = plan_res? {
+        if let Some(deal) = plan_opt {
             if let Some(ma_log) =
                 apply_planned_sector_ma_deal(world, deal, now_month, Some(pol_planets_slice))?
             {
@@ -9120,6 +9615,111 @@ fn plan_sector_ma_for_polity_with_planets(
     // Skip `(pol_id, sector)` pairs with `< 2` firms BEFORE building JSON, checking bank debt, or calling Lua!
     if sector_planets.len() < 2 {
         return Ok(None);
+    }
+
+    // Exact `script_hash`-guarded, Layer-1 JSON-driven eligibility gate matching
+    // `scripts/v2/economy/macro_and_market.lua::evaluate_sector_ma`:
+    // when the official unmodified Lua script is active and all thresholds exist in
+    // `data_arc.merged_json_root`, skip JSON serialization and Lua crossing whenever
+    // zero eligible targets OR zero distinct eligible buyers exist (provably `{ approved = false }`).
+    // Any Lua script hot-reload changes `script_hash` and bypasses this pre-filter automatically.
+    if data_arc.script_hash == CompiledV2Data::official_base_static().script_hash {
+        let ma = &data_arc.merged_json_root["economy"]["macro_and_sectors"]["ma_and_antitrust"];
+        if let (
+            Some(low_util_bp),
+            Some(scale_den),
+            Some(scale_num),
+            Some(min_dl),
+            Some(ctrl_thresh_bp),
+            Some(buyer_min_profit),
+            Some(buyer_min_cash),
+        ) = (
+            ma.get("ma_target_low_util_bp")
+                .and_then(serde_json::Value::as_i64),
+            ma.get("ma_target_max_leader_scale_den")
+                .and_then(serde_json::Value::as_i64),
+            ma.get("ma_target_max_leader_scale_num")
+                .and_then(serde_json::Value::as_i64),
+            ma.get("ma_target_min_distress_or_loss")
+                .and_then(serde_json::Value::as_i64),
+            ma.get("controlling_stake_threshold_bp")
+                .and_then(serde_json::Value::as_i64),
+            ma.get("ma_buyer_min_net_profit_milli")
+                .and_then(serde_json::Value::as_i64),
+            ma.get("ma_buyer_min_net_cash_milli")
+                .and_then(serde_json::Value::as_i64),
+        ) {
+            let mut leader_scale: i64 = 0;
+            for pl in &sector_planets {
+                if let Some(f) = pl.dev.firms.get(&sector) {
+                    let sc = f.installed_scale.raw();
+                    if sc > leader_scale {
+                        leader_scale = sc;
+                    }
+                }
+            }
+            let mut target_count: usize = 0;
+            let mut first_target_idx: usize = 0;
+            for (idx, pl) in sector_planets.iter().enumerate() {
+                let Some(f) = pl.dev.firms.get(&sector) else {
+                    continue;
+                };
+                if f.ownership.controller_id.is_some()
+                    || pl.dev.industry_policy.anti_takeover_until_month > now_month
+                    || f.ownership.takeover_cooldown_until_month > now_month
+                    || i64::from(f.ownership.player_corp_bp) >= ctrl_thresh_bp
+                {
+                    continue;
+                }
+                let small_under_util = i64::from(f.last_utilization_bp) < low_util_bp
+                    && (i128::from(f.installed_scale.raw()) * i128::from(scale_den))
+                        <= (i128::from(leader_scale) * i128::from(scale_num));
+                if i64::from(f.distress_months) >= min_dl
+                    || i64::from(f.loss_streak) >= min_dl
+                    || small_under_util
+                {
+                    if target_count == 0 {
+                        first_target_idx = idx;
+                    }
+                    target_count += 1;
+                }
+            }
+            if target_count == 0 {
+                return Ok(None);
+            }
+            let mut buyer_count: usize = 0;
+            let mut first_buyer_idx: usize = 0;
+            for (idx, pl) in sector_planets.iter().enumerate() {
+                let Some(f) = pl.dev.firms.get(&sector) else {
+                    continue;
+                };
+                if f.ownership.controller_id.is_some()
+                    || f.loss_streak != 0
+                    || f.last_net_profit.raw() <= buyer_min_profit
+                {
+                    continue;
+                }
+                let bal = world_ref
+                    .ledger
+                    .balance(&AccountId::DomesticFirm(f.id.clone()));
+                let debt = super::banking::firm_debt(world_ref, &f.id);
+                if (bal.raw() - debt.raw()) > buyer_min_cash {
+                    if buyer_count == 0 {
+                        first_buyer_idx = idx;
+                    }
+                    buyer_count += 1;
+                    if buyer_count >= 2 || target_count >= 2 || first_buyer_idx != first_target_idx
+                    {
+                        break;
+                    }
+                }
+            }
+            if buyer_count == 0
+                || (target_count == 1 && buyer_count == 1 && first_target_idx == first_buyer_idx)
+            {
+                return Ok(None);
+            }
+        }
     }
 
     let mut lua_firms: Vec<serde_json::Value> = Vec::with_capacity(sector_planets.len());

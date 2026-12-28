@@ -168,36 +168,171 @@ fn sync_ship_crew_assigned(world: &mut WorldV2, ship_id: &str) {
 /// Seamlessly migrate any legacy ship with `crew_assigned > 0` and missing/incomplete `ship_cohorts`
 /// by attributing `NavalCrew` cohorts to the owning polity's unattributed `assigned_ship_persons` planets.
 pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
-    // 1. Prune orphan ship IDs, alien Void Bio-Swarm organisms, and normalize ONLY dirty lists (zero-alloc steady-state!).
+    // 1. Collect civilized planets with `assigned_ship_persons > 0` into a compact sorted flat Vec
+    //    `(pl_id, max_assigned, tracked)` (L1-resident, ZERO BTreeMap allocations on steady state!),
+    //    then fuse Step 1 (lockstep two-pointer walk over `ship_cohorts` & `ships`) with the clean-state
+    //    cohort tally so steady-state ticks perform ONE linear scan with ZERO `ships.get` lookups!
     let mut dirty_remove: Vec<ShipId> = Vec::new();
     let mut dirty_norm: Vec<ShipId> = Vec::new();
-    for (sid, list) in &world.assets.ship_cohorts {
-        let remove = match world.assets.ships.get(sid) {
-            None => true,
-            Some(s) => crate::v2::wild_factions::is_non_civilized_owner(&s.owner) || list.is_empty(),
-        };
-        if remove {
-            dirty_remove.push(sid.clone());
-            continue;
-        }
-        let mut needs_norm = false;
-        for i in 0..list.len() {
-            if list[i].persons <= 0 {
-                needs_norm = true;
-                break;
+
+    // Scoped read pass: lockstep prune/norm detection + clean-state planet tally without mutating `world`.
+    let clean_early_done: bool = {
+        let mut planet_tracked: Vec<(&str, i64, i64)> = Vec::new();
+        for (pid, pol) in &world.polities {
+            if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+                continue;
             }
-            if i > 0
-                && (&list[i - 1].origin_planet, list[i - 1].role)
-                    >= (&list[i].origin_planet, list[i].role)
-            {
-                needs_norm = true;
-                break;
+            for (pl_id, pool) in &pol.pop_pools {
+                if pool.assigned_ship_persons > 0 {
+                    planet_tracked.push((pl_id.as_str(), pool.assigned_ship_persons, 0));
+                }
             }
         }
-        if needs_norm {
-            dirty_norm.push(sid.clone());
+        planet_tracked.sort_unstable_by_key(|&(pl, _, _)| pl);
+        // Deduplicate planet IDs (keeping max `assigned_ship_persons` if a synthetic test puts one
+        // planet in two polities' `pop_pools`, preserving 100% exact per-planet semantics).
+        let mut write = 0usize;
+        for read in 0..planet_tracked.len() {
+            let cur = planet_tracked[read];
+            if write > 0 && planet_tracked[write - 1].0 == cur.0 {
+                if cur.1 > planet_tracked[write - 1].1 {
+                    planet_tracked[write - 1].1 = cur.1;
+                }
+            } else {
+                planet_tracked[write] = cur;
+                write += 1;
+            }
         }
+        planet_tracked.truncate(write);
+
+        let mut last_hit: Option<(&str, usize)> = None;
+        let has_assigned_planets = !planet_tracked.is_empty();
+
+        // Lockstep two-pointer walk over ascending `ship_cohorts` and ascending `ships` (ZERO `BTreeMap::get`!).
+        let mut ships_iter = world.assets.ships.iter().peekable();
+        for (sid, list) in &world.assets.ship_cohorts {
+            let mut ship_opt: Option<&crate::v2::types::ShipInstance> = None;
+            while let Some(&(ship_key, ship)) = ships_iter.peek() {
+                match ship_key.cmp(sid) {
+                    std::cmp::Ordering::Less => {
+                        ships_iter.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        ship_opt = Some(ship);
+                        ships_iter.next();
+                        break;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        break;
+                    }
+                }
+            }
+            let remove = match ship_opt {
+                None => true,
+                Some(s) => {
+                    list.is_empty()
+                        || crate::v2::wild_factions::is_non_civilized_owner(&s.owner)
+                }
+            };
+            if remove {
+                dirty_remove.push(sid.clone());
+                continue;
+            }
+            let mut needs_norm = false;
+            for i in 0..list.len() {
+                if list[i].persons <= 0 {
+                    needs_norm = true;
+                    break;
+                }
+                if i > 0
+                    && (&list[i - 1].origin_planet, list[i - 1].role)
+                        >= (&list[i].origin_planet, list[i].role)
+                {
+                    needs_norm = true;
+                    break;
+                }
+            }
+            if needs_norm {
+                dirty_norm.push(sid.clone());
+                continue;
+            }
+            // Accumulate clean-state `ship_cohorts` totals directly in the SAME pass!
+            if has_assigned_planets && dirty_remove.is_empty() && dirty_norm.is_empty() {
+                for c in list {
+                    let pl = c.origin_planet.as_str();
+                    if let Some((lpl, lidx)) = last_hit {
+                        if lpl == pl {
+                            planet_tracked[lidx].2 += c.persons;
+                            continue;
+                        }
+                    }
+                    if let Ok(idx) = planet_tracked.binary_search_by_key(&pl, |&(k, _, _)| k) {
+                        planet_tracked[idx].2 += c.persons;
+                        last_hit = Some((planet_tracked[idx].0, idx));
+                    }
+                }
+            }
+        }
+
+        if dirty_remove.is_empty() && dirty_norm.is_empty() {
+            if !has_assigned_planets {
+                true
+            } else {
+                for camp in world.assets.active_boardings.values() {
+                    for wave in &camp.pending_waves {
+                        for sl in &wave.slices {
+                            if !sl.is_non_human && sl.heads > 0 {
+                                let pl = sl.origin_planet.as_str();
+                                if let Some((lpl, lidx)) = last_hit {
+                                    if lpl == pl {
+                                        planet_tracked[lidx].2 += sl.heads;
+                                        continue;
+                                    }
+                                }
+                                if let Ok(idx) =
+                                    planet_tracked.binary_search_by_key(&pl, |&(k, _, _)| k)
+                                {
+                                    planet_tracked[idx].2 += sl.heads;
+                                    last_hit = Some((planet_tracked[idx].0, idx));
+                                }
+                            }
+                        }
+                    }
+                    for slices in camp.attacker_by_cell.values() {
+                        for sl in slices {
+                            if !sl.is_non_human && sl.heads > 0 {
+                                let pl = sl.origin_planet.as_str();
+                                if let Some((lpl, lidx)) = last_hit {
+                                    if lpl == pl {
+                                        planet_tracked[lidx].2 += sl.heads;
+                                        continue;
+                                    }
+                                }
+                                if let Ok(idx) =
+                                    planet_tracked.binary_search_by_key(&pl, |&(k, _, _)| k)
+                                {
+                                    planet_tracked[idx].2 += sl.heads;
+                                    last_hit = Some((planet_tracked[idx].0, idx));
+                                }
+                            }
+                        }
+                    }
+                }
+                // Steady-state fast exit: if every planet has `tracked >= max_assigned`, no polity
+                // can have `assigned_ship_persons > tracked` -> return immediately!
+                planet_tracked
+                    .iter()
+                    .all(|&(_, max_assigned, tracked)| tracked >= max_assigned)
+            }
+        } else {
+            false
+        }
+    };
+
+    if clean_early_done {
+        return;
     }
+
     for sid in dirty_remove {
         world.assets.ship_cohorts.remove(&sid);
     }
@@ -210,49 +345,104 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
         }
     }
 
-    // 2. Tally already-tracked persons per origin_planet using borrowed `&str` keys (ZERO `String` clones on steady state!).
-    let mut tracked_by_planet: BTreeMap<&str, i64> = BTreeMap::new();
-    for list in world.assets.ship_cohorts.values() {
-        for c in list {
-            *tracked_by_planet.entry(c.origin_planet.as_str()).or_insert(0) += c.persons;
-        }
-    }
-    for camp in world.assets.active_boardings.values() {
-        for wave in &camp.pending_waves {
-            for sl in &wave.slices {
-                if !sl.is_non_human && sl.heads > 0 {
-                    *tracked_by_planet.entry(sl.origin_planet.as_str()).or_insert(0) += sl.heads;
+    // 2. Slow path (only when dirty entries were pruned/normalized OR unattributed persons exist):
+    //    tally tracked persons per planet and collect polities with `assigned_ship_persons > tracked`.
+    let work_polities: Vec<(PolityId, PlanetId, BTreeMap<PlanetId, i64>)> = {
+        let mut planet_tracked: Vec<(&str, i64, i64)> = Vec::new();
+        for (pid, pol) in &world.polities {
+            if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+                continue;
+            }
+            for (pl_id, pool) in &pol.pop_pools {
+                if pool.assigned_ship_persons > 0 {
+                    planet_tracked.push((pl_id.as_str(), pool.assigned_ship_persons, 0));
                 }
             }
         }
-        for slices in camp.attacker_by_cell.values() {
-            for sl in slices {
-                if !sl.is_non_human && sl.heads > 0 {
-                    *tracked_by_planet.entry(sl.origin_planet.as_str()).or_insert(0) += sl.heads;
+        if planet_tracked.is_empty() {
+            return;
+        }
+        planet_tracked.sort_unstable_by_key(|&(pl, _, _)| pl);
+        let mut write = 0usize;
+        for read in 0..planet_tracked.len() {
+            let cur = planet_tracked[read];
+            if write > 0 && planet_tracked[write - 1].0 == cur.0 {
+                if cur.1 > planet_tracked[write - 1].1 {
+                    planet_tracked[write - 1].1 = cur.1;
                 }
+            } else {
+                planet_tracked[write] = cur;
+                write += 1;
             }
         }
-    }
+        planet_tracked.truncate(write);
 
-    // Fast check: collect ONLY polities that actually have unattributed `assigned_ship_persons > tracked`!
-    let mut work_polities: Vec<(PolityId, PlanetId, BTreeMap<PlanetId, i64>)> = Vec::new();
-    for (pid, pol) in &world.polities {
-        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
-            continue;
-        }
-        let mut map: Option<BTreeMap<PlanetId, i64>> = None;
-        for (pl_id, pool) in &pol.pop_pools {
-            let tracked = tracked_by_planet.get(pl_id.as_str()).copied().unwrap_or(0);
-            let rem = pool.assigned_ship_persons.saturating_sub(tracked);
-            if rem > 0 {
-                map.get_or_insert_with(BTreeMap::new).insert(pl_id.clone(), rem);
+        let mut last_hit: Option<(&str, usize)> = None;
+        let mut add_tracked = |pl: &str, persons: i64| {
+            if let Some((lpl, lidx)) = last_hit {
+                if lpl == pl {
+                    planet_tracked[lidx].2 += persons;
+                    return;
+                }
+            }
+            if let Ok(idx) = planet_tracked.binary_search_by_key(&pl, |&(k, _, _)| k) {
+                planet_tracked[idx].2 += persons;
+                last_hit = Some((planet_tracked[idx].0, idx));
+            }
+        };
+        for list in world.assets.ship_cohorts.values() {
+            for c in list {
+                add_tracked(c.origin_planet.as_str(), c.persons);
             }
         }
-        if let Some(m) = map {
-            work_polities.push((pid.clone(), pol.capital_planet_id.clone(), m));
+        for camp in world.assets.active_boardings.values() {
+            for wave in &camp.pending_waves {
+                for sl in &wave.slices {
+                    if !sl.is_non_human && sl.heads > 0 {
+                        add_tracked(sl.origin_planet.as_str(), sl.heads);
+                    }
+                }
+            }
+            for slices in camp.attacker_by_cell.values() {
+                for sl in slices {
+                    if !sl.is_non_human && sl.heads > 0 {
+                        add_tracked(sl.origin_planet.as_str(), sl.heads);
+                    }
+                }
+            }
         }
-    }
-    drop(tracked_by_planet);
+        if planet_tracked
+            .iter()
+            .all(|&(_, max_assigned, tracked)| tracked >= max_assigned)
+        {
+            return;
+        }
+        let mut out: Vec<(PolityId, PlanetId, BTreeMap<PlanetId, i64>)> = Vec::new();
+        for (pid, pol) in &world.polities {
+            if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+                continue;
+            }
+            let mut map: Option<BTreeMap<PlanetId, i64>> = None;
+            for (pl_id, pool) in &pol.pop_pools {
+                if pool.assigned_ship_persons <= 0 {
+                    continue;
+                }
+                let tracked = planet_tracked
+                    .binary_search_by_key(&pl_id.as_str(), |&(k, _, _)| k)
+                    .map(|idx| planet_tracked[idx].2)
+                    .unwrap_or(0);
+                let rem = pool.assigned_ship_persons.saturating_sub(tracked);
+                if rem > 0 {
+                    map.get_or_insert_with(BTreeMap::new)
+                        .insert(pl_id.clone(), rem);
+                }
+            }
+            if let Some(m) = map {
+                out.push((pid.clone(), pol.capital_planet_id.clone(), m));
+            }
+        }
+        out
+    };
     if work_polities.is_empty() {
         return;
     }

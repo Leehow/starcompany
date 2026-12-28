@@ -13,7 +13,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -886,7 +885,6 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
         BTreeMap::new();
     if total_eligible_ships >= 2 {
         let world_ref: &WorldV2 = &*world;
-        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
         let eval_single_ship = |s: &PeacetimeShipStaticInput,
                                 hh_bal: i64,
                                 carrier_bal: i64,
@@ -924,12 +922,8 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
             let polity_groups: Vec<(String, Vec<PeacetimeShipStaticInput>)> =
                 by_polity.into_iter().collect();
             let group_results: Vec<Vec<(ShipId, Result<PrecomputedShipDecision, CoreError>)>> =
-                polity_groups
-                    .par_iter()
-                    .with_max_len(1)
-                    .map(|(pol_id, ships)| {
-                        daily_tok.run(|| {
-                            let mut sim_hh_bal = world_ref
+                crate::v2::daily_pool::daily_par_map(&polity_groups, |(pol_id, ships)| {
+                    let mut sim_hh_bal = world_ref
                                 .ledger
                                 .balance(&AccountId::Households(pol_id.clone()))
                                 .raw();
@@ -1037,21 +1031,16 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                                 }
                             }
                             out
-                        })
-                    })
-                    .collect();
+                });
             for group in group_results {
                 for (sid, res) in group {
                     precomputed_by_sid.insert(sid, res);
                 }
             }
         } else if let Some((_, ships)) = by_polity.into_iter().next() {
-            let ship_results: Vec<(ShipId, Result<PrecomputedShipDecision, CoreError>)> = ships
-                .par_iter()
-                .with_max_len(1)
-                .map(|s| {
-                    daily_tok.run(|| {
-                        let hh_bal = world_ref
+            let ship_results: Vec<(ShipId, Result<PrecomputedShipDecision, CoreError>)> =
+                crate::v2::daily_pool::daily_par_map(&ships, |s| {
+                    let hh_bal = world_ref
                             .ledger
                             .balance(&AccountId::Households(s.polity_id.clone()))
                             .raw();
@@ -1084,9 +1073,7 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                                 decision,
                             });
                         (s.ship_id.clone(), res)
-                    })
-                })
-                .collect();
+                });
             for (sid, res) in ship_results {
                 precomputed_by_sid.insert(sid, res);
             }

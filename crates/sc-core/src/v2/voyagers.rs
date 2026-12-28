@@ -11,9 +11,8 @@
 //!   and realized net trade losses carry forward (`loss_carry`) before Crown `voyage_due_bp` tribute.
 //! - Strictly authentic StarCompany in-universe terminology only.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -1028,6 +1027,21 @@ pub fn capital_berth_counts(world: &WorldV2, corp_id: &str) -> (u32, u32) {
     (total, total.saturating_sub(busy))
 }
 
+#[inline]
+fn corp_has_capital_blueprint(corp: &crate::v2::types::CorpState) -> bool {
+    corp.blueprints
+        .values()
+        .any(|b| b.specs.valid && b.hull_class.yard_scale() == YardScale::Capital)
+}
+
+fn clamp_ark_commission_price(world: &WorldV2, raw_quote: Option<Milli>) -> Milli {
+    let rules = voyage_rules(world.data());
+    raw_quote
+        .unwrap_or_else(|| Milli::from_int(rules["ark_price_fallback_cr"].as_i64().unwrap()))
+        .max(Milli::from_int(rules["ark_price_min_cr"].as_i64().unwrap()))
+        .min(Milli::from_int(rules["ark_price_max_cr"].as_i64().unwrap()))
+}
+
 fn estimate_capital_ark_commission_price_on_corp(
     world: &WorldV2,
     corp: &crate::v2::types::CorpState,
@@ -1071,6 +1085,132 @@ fn estimate_capital_ark_commission_price_on_corp(
     )
 }
 
+/// Monthly read-only cache of per-corp `estimate_capital_ark_commission_price_on_corp` quotes.
+/// Invalidated immediately whenever any mutation alters `world.corps`, `world.assets`,
+/// `world.markets`, `world.galaxy.planets`, `world.polities`, or `AccountId::Polity` balances.
+#[derive(Default)]
+struct ArkCommissionPriceCache {
+    by_corp: BTreeMap<CorpId, Option<Milli>>,
+}
+
+impl ArkCommissionPriceCache {
+    fn invalidate(&mut self) {
+        self.by_corp.clear();
+    }
+
+    fn ensure_corps(&mut self, world: &WorldV2, corp_ids: &BTreeSet<CorpId>) {
+        let mut missing: Vec<&crate::v2::types::CorpState> = Vec::new();
+        for cid in corp_ids {
+            if self.by_corp.contains_key(cid) {
+                continue;
+            }
+            if let Some(corp) = world.corps.get(cid) {
+                if corp_has_capital_blueprint(corp) {
+                    missing.push(corp);
+                } else {
+                    self.by_corp.insert(cid.clone(), None);
+                }
+            } else {
+                self.by_corp.insert(cid.clone(), None);
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let computed: Vec<(CorpId, Option<Milli>)> = if missing.len() >= 2 {
+            crate::v2::daily_pool::daily_par_map(&missing, |corp| {
+                let q = estimate_capital_ark_commission_price_on_corp(world, *corp);
+                (corp.id.clone(), q)
+            })
+        } else {
+            missing
+                .into_iter()
+                .map(|corp| {
+                    (
+                        corp.id.clone(),
+                        estimate_capital_ark_commission_price_on_corp(world, corp),
+                    )
+                })
+                .collect()
+        };
+        for (cid, q) in computed {
+            self.by_corp.insert(cid, q);
+        }
+    }
+
+    fn collect_needed_corps_for_polity(
+        world: &WorldV2,
+        polity_id: &str,
+        out: &mut BTreeSet<CorpId>,
+    ) {
+        if let Some(host_cid) = world.host_corp_id_for_polity(polity_id) {
+            if let Some(corp) = world.corps.get(&host_cid) {
+                if corp_has_capital_blueprint(corp) {
+                    out.insert(host_cid);
+                    return;
+                }
+            }
+        }
+        for corp in world.corps.values() {
+            if corp_can_serve_voyager_polity(world, &corp.id, polity_id)
+                && corp_has_capital_blueprint(corp)
+            {
+                out.insert(corp.id.clone());
+            }
+        }
+    }
+
+    fn estimate_for_polity(&mut self, world: &WorldV2, polity_id: &str) -> Milli {
+        if let Some(host_cid) = world.host_corp_id_for_polity(polity_id) {
+            if let Some(corp) = world.corps.get(&host_cid) {
+                if corp_has_capital_blueprint(corp) {
+                    let q = *self.by_corp.entry(host_cid).or_insert_with(|| {
+                        estimate_capital_ark_commission_price_on_corp(world, corp)
+                    });
+                    if q.is_some() {
+                        return clamp_ark_commission_price(world, q);
+                    }
+                } else {
+                    self.by_corp.entry(host_cid).or_insert(None);
+                }
+            }
+        }
+        let mut needed: BTreeSet<CorpId> = BTreeSet::new();
+        for corp in world.corps.values() {
+            if corp_can_serve_voyager_polity(world, &corp.id, polity_id)
+                && corp_has_capital_blueprint(corp)
+            {
+                needed.insert(corp.id.clone());
+            }
+        }
+        self.ensure_corps(world, &needed);
+        let accessible_quote = needed
+            .iter()
+            .filter_map(|cid| self.by_corp.get(cid).copied().flatten())
+            .min();
+        clamp_ark_commission_price(world, accessible_quote)
+    }
+
+    fn estimate_player(&mut self, world: &WorldV2) -> Milli {
+        if let Some(corp) = world.corps.get(&world.player_corp_id) {
+            if corp_has_capital_blueprint(corp) {
+                let q = *self
+                    .by_corp
+                    .entry(world.player_corp_id.clone())
+                    .or_insert_with(|| estimate_capital_ark_commission_price_on_corp(world, corp));
+                if q.is_some() {
+                    return clamp_ark_commission_price(world, q);
+                }
+            } else {
+                self.by_corp
+                    .entry(world.player_corp_id.clone())
+                    .or_insert(None);
+            }
+        }
+        self.estimate_for_polity(world, &world.player_polity_id)
+    }
+}
+
 /// Estimate the high-margin commission price for a Capital Armed Merchant-Ark (`远洋特许巨轮`) in `polity_id`.
 pub fn estimate_capital_ark_commission_price_for_polity(world: &WorldV2, polity_id: &str) -> Milli {
     let host_quote = world
@@ -1078,48 +1218,35 @@ pub fn estimate_capital_ark_commission_price_for_polity(world: &WorldV2, polity_
         .and_then(|cid| world.corps.get(&cid))
         .and_then(|corp| estimate_capital_ark_commission_price_on_corp(world, corp));
     let accessible_quote = host_quote.or_else(|| {
-        world
+        let eligible: Vec<&crate::v2::types::CorpState> = world
             .corps
             .values()
-            .filter(|corp| corp_can_serve_voyager_polity(world, &corp.id, polity_id))
-            .filter_map(|corp| estimate_capital_ark_commission_price_on_corp(world, corp))
+            .filter(|corp| {
+                corp_can_serve_voyager_polity(world, &corp.id, polity_id)
+                    && corp_has_capital_blueprint(corp)
+            })
+            .collect();
+        if eligible.len() >= 2 {
+            crate::v2::daily_pool::daily_par_filter_map(&eligible, |corp| {
+                estimate_capital_ark_commission_price_on_corp(world, *corp)
+            })
+            .into_iter()
             .min()
+        } else {
+            eligible
+                .into_iter()
+                .filter_map(|corp| estimate_capital_ark_commission_price_on_corp(world, corp))
+                .min()
+        }
     });
-    accessible_quote
-        .unwrap_or_else(|| {
-            Milli::from_int(
-                voyage_rules(world.data())["ark_price_fallback_cr"]
-                    .as_i64()
-                    .unwrap(),
-            )
-        })
-        .max(Milli::from_int(
-            voyage_rules(world.data())["ark_price_min_cr"]
-                .as_i64()
-                .unwrap(),
-        ))
-        .min(Milli::from_int(
-            voyage_rules(world.data())["ark_price_max_cr"]
-                .as_i64()
-                .unwrap(),
-        ))
+    clamp_ark_commission_price(world, accessible_quote)
 }
 
 /// Estimate the high-margin monopoly commission price for a Capital Armed Merchant-Ark (`远洋特许巨轮`).
 pub fn estimate_capital_ark_commission_price(world: &WorldV2) -> Milli {
     if let Some(corp) = world.corps.get(&world.player_corp_id) {
         if let Some(q) = estimate_capital_ark_commission_price_on_corp(world, corp) {
-            return q
-                .max(Milli::from_int(
-                    voyage_rules(world.data())["ark_price_min_cr"]
-                        .as_i64()
-                        .unwrap(),
-                ))
-                .min(Milli::from_int(
-                    voyage_rules(world.data())["ark_price_max_cr"]
-                        .as_i64()
-                        .unwrap(),
-                ));
+            return clamp_ark_commission_price(world, Some(q));
         }
     }
     estimate_capital_ark_commission_price_for_polity(world, &world.player_polity_id)
@@ -1288,6 +1415,17 @@ pub fn review_voyage_charter(
     approve: bool,
     voyage_due_bp: u16,
 ) -> Result<String, CoreError> {
+    review_voyage_charter_with_cache(world, polity_id, house_id, approve, voyage_due_bp, None)
+}
+
+fn review_voyage_charter_with_cache(
+    world: &mut WorldV2,
+    polity_id: &str,
+    house_id: &str,
+    approve: bool,
+    voyage_due_bp: u16,
+    ark_cache: Option<&mut ArkCommissionPriceCache>,
+) -> Result<String, CoreError> {
     if !world.polities.contains_key(polity_id) {
         return Err(CoreError::InvalidAction(format!("未知政权: {polity_id}")));
     }
@@ -1383,9 +1521,15 @@ pub fn review_voyage_charter(
 
     let charter_fee = compute_voyage_charter_fee_with_data(&data, voyage_due_bp);
     let target_ship_budget = if polity_id == world.player_polity_id {
-        estimate_capital_ark_commission_price(world)
+        match ark_cache {
+            Some(cache) => cache.estimate_player(world),
+            None => estimate_capital_ark_commission_price(world),
+        }
     } else {
-        estimate_capital_ark_commission_price_for_polity(world, polity_id)
+        match ark_cache {
+            Some(cache) => cache.estimate_for_polity(world, polity_id),
+            None => estimate_capital_ark_commission_price_for_polity(world, polity_id),
+        }
     };
     let house_acc = AccountId::NobleHouse(house_id.to_string());
     let cur_cash = world.ledger.balance(&house_acc);
@@ -2326,35 +2470,84 @@ fn choose_arbitrage_destination(
     home_polity_only: Option<&str>,
     cargo: &BTreeMap<String, MovingAvgCargoLot>,
 ) -> (SystemId, u32) {
+    let routes = crate::v2::ai_sovereign_game::SovereignRouteTable::build_cached(world);
+    choose_arbitrage_destination_with_routes(world, &routes, current_sys, home_polity_only, cargo)
+}
+
+fn choose_arbitrage_destination_with_routes(
+    world: &WorldV2,
+    routes: &crate::v2::ai_sovereign_game::SovereignRouteTable,
+    current_sys: &str,
+    home_polity_only: Option<&str>,
+    cargo: &BTreeMap<String, MovingAvgCargoLot>,
+) -> (SystemId, u32) {
+    if routes.idx(current_sys).is_none() {
+        return (current_sys.to_string(), travel_days(world, 1));
+    }
     let rules = world.luts();
-    let arb = &voyage_rules(world.data())["arbitrage"];
-    let specialties = arb["specialty_trade_goods"].as_array().unwrap();
-    let market = arb["destination_goods"].as_array().unwrap();
-    let mut best: Option<(i64, SystemId, u32)> = None;
+    let dest_margin_mult = rules.rule_i64("/voyager_daily/dest_margin_mult", 0);
+    let dest_firm_inv_min_milli = rules.rule_i64("/voyager_daily/dest_firm_inv_min_milli", 0);
+    let dest_firm_inv_div = rules.rule_i64("/voyager_daily/dest_firm_inv_div", 1);
+    let dest_firm_inv_cap = rules.rule_i64("/voyager_daily/dest_firm_inv_cap", 0);
+    let dest_mkt_stk_div = rules.rule_i64("/voyager_daily/dest_mkt_stk_div", 1);
+    let dest_mkt_stk_cap = rules.rule_i64("/voyager_daily/dest_mkt_stk_cap", 0);
+    let dest_base_bonus = rules.rule_i64("/voyager_daily/dest_base_bonus", 0);
+    let dest_per_hop_pen = rules.rule_i64("/voyager_daily/dest_per_hop_pen", 0);
+
+    let mut best: Option<(i64, &str, u32)> = None;
     let carried_res: Vec<(&str, Milli)> = cargo
         .iter()
         .filter(|(_, lot)| lot.qty.raw() > 0)
         .map(|(k, lot)| (k.as_str(), lot.unit_cost()))
         .collect();
 
-    // Single-source BFS from `current_sys` once (100x faster than N separate `find_system_route` calls!)
-    let mut hop_dist: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
-    if let Some((k, _)) = world.galaxy.systems.get_key_value(current_sys) {
-        hop_dist.insert(k.as_str(), 0);
-        queue.push_back(k.as_str());
-    }
-    while let Some(u) = queue.pop_front() {
-        let du = hop_dist[u];
-        if let Some(sys) = world.galaxy.systems.get(u) {
-            for nb in &sys.neighbors {
-                if !hop_dist.contains_key(nb.as_str()) {
-                    hop_dist.insert(nb.as_str(), du + 1);
-                    queue.push_back(nb.as_str());
+    let (specialty_strs, market_keys, mkt_score_by_polity_sys) = if carried_res.is_empty() {
+        let arb = &voyage_rules(world.data())["arbitrage"];
+        let specialties = arb["specialty_trade_goods"].as_array().unwrap();
+        let market = arb["destination_goods"].as_array().unwrap();
+        let s_strs: Vec<&str> = specialties.iter().filter_map(Value::as_str).collect();
+        let m_strs: Vec<&str> = market.iter().filter_map(Value::as_str).collect();
+        if dest_mkt_stk_cap >= 0 {
+            // Zero-allocation contiguous range scan over all `OwnerId::Market(_)` stock entries!
+            let mut scores: BTreeMap<(&str, &str), i64> = BTreeMap::new();
+            if !world.assets.stocks.is_empty() && !m_strs.is_empty() {
+                let start = crate::v2::ledger::StockKey {
+                    owner: OwnerId::Market(String::new()),
+                    location: LocationId::System(String::new()),
+                    item: ItemKey {
+                        item_id: String::new(),
+                        process_id: None,
+                    },
+                    lien: None,
+                };
+                for (k, &qty) in world.assets.stocks.range(start..) {
+                    let OwnerId::Market(ref pid) = k.owner else {
+                        break;
+                    };
+                    let LocationId::System(ref sid) = k.location else {
+                        continue;
+                    };
+                    if k.lien.is_none() && k.item.process_id.is_none() {
+                        for &m_res in &m_strs {
+                            if k.item.item_id.as_str() == m_res {
+                                *scores.entry((pid.as_str(), sid.as_str())).or_insert(0) +=
+                                    (qty.raw() / dest_mkt_stk_div).min(dest_mkt_stk_cap);
+                            }
+                        }
+                    }
                 }
             }
+            (s_strs, Vec::new(), Some(scores))
+        } else {
+            let m_keys: Vec<ItemKey> = m_strs.iter().copied().map(ItemKey::resource).collect();
+            (s_strs, m_keys, None)
         }
-    }
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
+    let mut polity_margin_cache: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut mkt_owner_cache: BTreeMap<&str, OwnerId> = BTreeMap::new();
+    let home_polity = home_polity_only.and_then(|hp| world.polities.get(hp));
 
     for (sys_id, sys) in &world.galaxy.systems {
         if sys_id == current_sys || sys.blockaded_days > 0 || sys.occupied_by.is_some() {
@@ -2365,9 +2558,7 @@ fn choose_arbitrage_destination(
         };
         if let Some(home_pid) = home_polity_only {
             if owner_pid != home_pid {
-                let peaceful = world
-                    .polities
-                    .get(home_pid)
+                let peaceful = home_polity
                     .and_then(|p| p.diplomacy.get(owner_pid))
                     .is_some_and(|d| !matches!(d, crate::v2::types::DiplomaticState::War { .. }));
                 if !peaceful {
@@ -2375,73 +2566,96 @@ fn choose_arbitrage_destination(
                 }
             }
         }
-        let has_op_planet = sys.planet_ids.iter().any(|pid| {
-            world
-                .galaxy
-                .planets
-                .get(pid)
-                .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
-        });
-        if !has_op_planet {
-            continue;
-        }
 
-        let hops = hop_dist.get(sys_id.as_str()).copied().unwrap_or(0);
-        if hops == 0 {
+        let Some(hops) = routes
+            .hops(current_sys, sys_id)
+            .filter(|&h| h > 0)
+            .map(|h| h as u32)
+        else {
             continue;
-        }
+        };
 
         let mut score: i64 = 0;
         if !carried_res.is_empty() {
-            for (res, avg_cost) in &carried_res {
-                let dest_p = vic3_economy::domestic_price(world, owner_pid, res);
-                score += (dest_p.raw() - avg_cost.raw()).max(0)
-                    * rules.rule_i64("/voyager_daily/dest_margin_mult", 0);
+            let has_op_planet = sys.planet_ids.iter().any(|pid| {
+                world
+                    .galaxy
+                    .planets
+                    .get(pid)
+                    .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
+            });
+            if !has_op_planet {
+                continue;
             }
+            score = *polity_margin_cache
+                .entry(owner_pid.as_str())
+                .or_insert_with(|| {
+                    let mut margin_sum: i64 = 0;
+                    for (res, avg_cost) in &carried_res {
+                        let dest_p = vic3_economy::domestic_price(world, owner_pid, res);
+                        margin_sum += (dest_p.raw() - avg_cost.raw()).max(0) * dest_margin_mult;
+                    }
+                    margin_sum
+                });
         } else {
-            // Look for cheap abundant specialty outputs on operational planets in `sys_id`.
+            // Single pass over `sys.planet_ids`: verify operational planet & sum cheap specialty outputs.
+            let mut has_op_planet = false;
+            let mut firm_score: i64 = 0;
             for pid in &sys.planet_ids {
                 if let Some(pl) = world.galaxy.planets.get(pid) {
+                    if pl.stage == ColonizationStage::Operational {
+                        has_op_planet = true;
+                    }
                     for fm in pl.dev.firms.values() {
                         for (res, qty) in &fm.output_inventory {
-                            if specialties.iter().any(|r| r.as_str() == Some(res.as_str()))
-                                && qty.raw()
-                                    > rules.rule_i64("/voyager_daily/dest_firm_inv_min_milli", 0)
+                            if qty.raw() > dest_firm_inv_min_milli
+                                && specialty_strs.contains(&res.as_str())
                             {
-                                score += (qty.raw()
-                                    / rules.rule_i64("/voyager_daily/dest_firm_inv_div", 1))
-                                .min(rules.rule_i64("/voyager_daily/dest_firm_inv_cap", 0));
+                                firm_score +=
+                                    (qty.raw() / dest_firm_inv_div).min(dest_firm_inv_cap);
                             }
                         }
                     }
                 }
             }
-            let mkt_owner = OwnerId::Market(owner_pid.clone());
-            let sys_loc = LocationId::System(sys_id.clone());
-            for res in market.iter().filter_map(Value::as_str) {
-                let stk = world
-                    .assets
-                    .stock(&mkt_owner, &sys_loc, &ItemKey::resource(res), None);
-                score += (stk.raw() / rules.rule_i64("/voyager_daily/dest_mkt_stk_div", 1))
-                    .min(rules.rule_i64("/voyager_daily/dest_mkt_stk_cap", 0));
+            if !has_op_planet {
+                continue;
+            }
+            score += firm_score;
+            if let Some(ref scores) = mkt_score_by_polity_sys {
+                score += scores
+                    .get(&(owner_pid.as_str(), sys_id.as_str()))
+                    .copied()
+                    .unwrap_or(0);
+            } else {
+                let mkt_owner = mkt_owner_cache
+                    .entry(owner_pid.as_str())
+                    .or_insert_with(|| OwnerId::Market(owner_pid.clone()));
+                let sys_loc = LocationId::System(sys_id.clone());
+                for key in &market_keys {
+                    let stk = world.assets.stock(mkt_owner, &sys_loc, key, None);
+                    score += (stk.raw() / dest_mkt_stk_div).min(dest_mkt_stk_cap);
+                }
             }
         }
         // Favor cross-empire trade hubs slightly while penalizing extreme distance.
         score = score
-            .saturating_add(rules.rule_i64("/voyager_daily/dest_base_bonus", 0))
-            .saturating_sub(i64::from(hops) * rules.rule_i64("/voyager_daily/dest_per_hop_pen", 0));
+            .saturating_add(dest_base_bonus)
+            .saturating_sub(i64::from(hops) * dest_per_hop_pen);
 
-        let replace = match &best {
+        let replace = match best {
             None => true,
-            Some((b_score, b_id, _)) => score > *b_score || (score == *b_score && sys_id < b_id),
+            Some((b_score, b_id, _)) => {
+                score > b_score || (score == b_score && sys_id.as_str() < b_id)
+            }
         };
         if replace {
-            best = Some((score, sys_id.clone(), hops));
+            best = Some((score, sys_id.as_str(), hops));
         }
     }
 
     if let Some((_, dest_id, hops)) = best {
-        (dest_id, travel_days(world, hops))
+        (dest_id.to_string(), travel_days(world, hops))
     } else {
         (current_sys.to_string(), travel_days(world, 1))
     }
@@ -3212,8 +3426,18 @@ fn execute_port_arbitrage_trades(
     let rules = bank.as_ref();
     let data = world.data_arc();
     let arb = &voyage_rules(&data)["arbitrage"];
-    let specialties = arb["specialty_trade_goods"].as_array().unwrap();
-    let market = arb["market_buy_goods"].as_array().unwrap();
+    let specialty_strs: Vec<&str> = arb["specialty_trade_goods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let market_strs: Vec<&str> = arb["market_buy_goods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     let Some(port_polity) = world
         .galaxy
         .systems
@@ -3224,6 +3448,20 @@ fn execute_port_arbitrage_trades(
     };
     let cap_sys = world.polities[&port_polity].capital_system_id.clone();
     let is_cross_border = trader_home_polity.is_none_or(|hp| hp != port_polity);
+
+    let scarcity_tier1_units = Milli::from_int(rules.rule_i64("/voyager_daily/scarcity_tier1_units", 0));
+    let scarcity_tier1_mult_bp = rules.rule_i64("/voyager_daily/scarcity_tier1_mult_bp", 0);
+    let scarcity_tier2_units = Milli::from_int(rules.rule_i64("/voyager_daily/scarcity_tier2_units", 0));
+    let scarcity_tier2_mult_bp = rules.rule_i64("/voyager_daily/scarcity_tier2_mult_bp", 0);
+    let scarcity_base_mult_bp = rules.rule_i64("/voyager_daily/scarcity_base_mult_bp", 0);
+    let min_sell_price = Milli(arb["min_sell_price_milli"].as_i64().unwrap());
+    let min_sell_margin_bp = rules.rule_i64("/voyager_daily/min_sell_margin_bp", 0);
+    let buyer_pool_reserve = Milli::from_int(rules.rule_i64("/voyager_daily/buyer_pool_reserve_cr", 0));
+    let buyer_hh_surplus_bp = rules.rule_i64("/voyager_daily/buyer_hh_surplus_bp", 0);
+    let min_sale_milli = arb["min_sale_milli"].as_i64().unwrap();
+    let tariff_fallback_bp = rules.rule_i64("/voyager_daily/tariff_fallback_bp", 0);
+    let tariff_min_bp = rules.rule_i64("/voyager_daily/tariff_min_bp", 0);
+    let tariff_max_bp = rules.rule_i64("/voyager_daily/tariff_max_bp", 0);
 
     let mut total_sales_rev = Milli::ZERO;
     let mut total_cogs_sold = Milli::ZERO;
@@ -3236,6 +3474,10 @@ fn execute_port_arbitrage_trades(
         .map(|(k, _)| k.clone())
         .collect();
 
+    let port_mkt_owner = OwnerId::Market(port_polity.clone());
+    let cap_sys_loc = LocationId::System(cap_sys.clone());
+    let ship_loc = LocationId::System(system_id.to_string());
+
     for res in held_keys {
         let (held_qty, avg_unit) = {
             let lot = &cargo_lots[&res];
@@ -3243,38 +3485,27 @@ fn execute_port_arbitrage_trades(
         };
         let base_dom = vic3_economy::domestic_price(world, &port_polity, &res);
         // Specialty scarcity premium when local market stock at `port_polity` is below 80 units!
-        let local_mkt_stk = world.assets.stock(
-            &OwnerId::Market(port_polity.clone()),
-            &LocationId::System(cap_sys.clone()),
-            &ItemKey::resource(&res),
-            None,
-        );
-        let scarcity_mult_bp: i64 = if local_mkt_stk
-            < Milli::from_int(rules.rule_i64("/voyager_daily/scarcity_tier1_units", 0))
-        {
-            rules.rule_i64("/voyager_daily/scarcity_tier1_mult_bp", 0)
-        } else if local_mkt_stk
-            < Milli::from_int(rules.rule_i64("/voyager_daily/scarcity_tier2_units", 0))
-        {
-            rules.rule_i64("/voyager_daily/scarcity_tier2_mult_bp", 0)
+        let item = ItemKey::resource(&res);
+        let local_mkt_stk = world
+            .assets
+            .stock(&port_mkt_owner, &cap_sys_loc, &item, None);
+        let scarcity_mult_bp: i64 = if local_mkt_stk < scarcity_tier1_units {
+            scarcity_tier1_mult_bp
+        } else if local_mkt_stk < scarcity_tier2_units {
+            scarcity_tier2_mult_bp
         } else {
-            rules.rule_i64("/voyager_daily/scarcity_base_mult_bp", 0)
+            scarcity_base_mult_bp
         };
         let sell_unit_price = base_dom
             .mul_bp_floor(scarcity_mult_bp)
-            .max(Milli(arb["min_sell_price_milli"].as_i64().unwrap()));
+            .max(min_sell_price);
 
-        if !force_liquidate
-            && sell_unit_price
-                <= avg_unit.mul_bp_floor(rules.rule_i64("/voyager_daily/min_sell_margin_bp", 0))
-        {
+        if !force_liquidate && sell_unit_price <= avg_unit.mul_bp_floor(min_sell_margin_bp) {
             continue;
         }
 
         // Physical stock held by `trader_owner` at `LocationId::System(system_id)` — strictly cap sales by
         // real available inventory so payment can NEVER occur without transferring physical stock (`B17`)!
-        let item = ItemKey::resource(&res);
-        let ship_loc = LocationId::System(system_id.to_string());
         let phys_avail = world.assets.stock(trader_owner, &ship_loc, &item, None);
         let sellable_qty = held_qty.min(phys_avail.max(Milli::ZERO));
         if sellable_qty <= Milli::ZERO {
@@ -3284,11 +3515,9 @@ fn execute_port_arbitrage_trades(
         // Funded buyer pool at destination: `DomesticCorpPool` + `20%` of `banking::surplus(Households)`.
         let pool_acc = AccountId::DomesticCorpPool(port_polity.clone());
         let hh_acc = AccountId::Households(port_polity.clone());
-        let pool_avail = (world.ledger.balance(&pool_acc)
-            - Milli::from_int(rules.rule_i64("/voyager_daily/buyer_pool_reserve_cr", 0)))
-        .max(Milli::ZERO);
+        let pool_avail = (world.ledger.balance(&pool_acc) - buyer_pool_reserve).max(Milli::ZERO);
         let hh_avail = super::banking::surplus(world, &port_polity)
-            .mul_bp_floor(rules.rule_i64("/voyager_daily/buyer_hh_surplus_bp", 0))
+            .mul_bp_floor(buyer_hh_surplus_bp)
             .max(Milli::ZERO);
         let max_buyer_cash = pool_avail + hh_avail;
         if max_buyer_cash.raw() <= 0 {
@@ -3299,7 +3528,7 @@ fn execute_port_arbitrage_trades(
             ((i128::from(max_buyer_cash.raw()) * 1_000) / i128::from(sell_unit_price.raw().max(1)))
                 .min(i128::from(sellable_qty.raw())) as i64,
         );
-        if affordable_qty.raw() < arb["min_sale_milli"].as_i64().unwrap()
+        if affordable_qty.raw() < min_sale_milli
             || affordable_qty <= Milli::ZERO
             || phys_avail < affordable_qty
         {
@@ -3318,8 +3547,8 @@ fn execute_port_arbitrage_trades(
             trader_owner,
             &ship_loc,
             None,
-            OwnerId::Market(port_polity.clone()),
-            LocationId::System(cap_sys.clone()),
+            port_mkt_owner.clone(),
+            cap_sys_loc.clone(),
             None,
             &item,
             affordable_qty,
@@ -3354,11 +3583,8 @@ fn execute_port_arbitrage_trades(
                 .get(&port_polity)
                 .and_then(|p| p.fiscal.tariffs.get(&res))
                 .map(|t| i64::from(t.import_bp.max(0)))
-                .unwrap_or(rules.rule_i64("/voyager_daily/tariff_fallback_bp", 0))
-                .clamp(
-                    rules.rule_i64("/voyager_daily/tariff_min_bp", 0),
-                    rules.rule_i64("/voyager_daily/tariff_max_bp", 0),
-                );
+                .unwrap_or(tariff_fallback_bp)
+                .clamp(tariff_min_bp, tariff_max_bp);
             let t_due = gross_proceeds
                 .mul_bp_floor(imp_bp)
                 .min(world.ledger.balance(trader_acc));
@@ -3405,14 +3631,25 @@ fn execute_port_arbitrage_trades(
         return Ok((total_sales_rev, total_cogs_sold, total_tariffs_paid));
     }
 
+    let min_fill_milli = arb["min_fill_milli"].as_i64().unwrap();
+    let min_fill_qty = Milli(min_fill_milli);
+    let min_fill_cash = Milli::from_int(arb["min_fill_cash_cr"].as_i64().unwrap());
+    let min_buy_price = Milli(arb["min_buy_price_milli"].as_i64().unwrap());
+    let mkt_min_surplus = Milli::from_int(arb["mkt_min_surplus_units"].as_i64().unwrap());
+    let firm_local_buffer = Milli::from_int(rules.rule_i64("/voyager_daily/firm_local_buffer_units", 0));
+    let firm_buy_discount_bp = rules.rule_i64("/voyager_daily/firm_buy_discount_bp", 0);
+    let firm_max_lot = Milli::from_int(rules.rule_i64("/voyager_daily/firm_max_lot_units", 0));
+    let mkt_local_buffer = Milli::from_int(rules.rule_i64("/voyager_daily/mkt_local_buffer_units", 0));
+    let mkt_buy_discount_bp = rules.rule_i64("/voyager_daily/mkt_buy_discount_bp", 0);
+    let mkt_max_lot = Milli::from_int(rules.rule_i64("/voyager_daily/mkt_max_lot_units", 0));
+
     let current_cargo_units: i64 = cargo_lots.values().map(|l| l.qty.raw()).sum();
     let mut remaining_hold_milli =
         (rules.rule_i64("/voyager_daily/cargo_hold_cap_milli", 0) - current_cargo_units).max(0);
-    if remaining_hold_milli < arb["min_fill_milli"].as_i64().unwrap() {
+    if remaining_hold_milli < min_fill_milli {
         return Ok((total_sales_rev, total_cogs_sold, total_tariffs_paid));
     }
 
-    let ship_loc = LocationId::System(system_id.to_string());
     let sys_planets: Vec<PlanetId> = world
         .galaxy
         .systems
@@ -3422,9 +3659,7 @@ fn execute_port_arbitrage_trades(
 
     // 2a. First buy directly from local `DomesticFirm` surplus `output_inventory` (keeps civilian food untouched!).
     for pid in &sys_planets {
-        if spendable < Milli::from_int(arb["min_fill_cash_cr"].as_i64().unwrap())
-            || remaining_hold_milli < arb["min_fill_milli"].as_i64().unwrap()
-        {
+        if spendable < min_fill_cash || remaining_hold_milli < min_fill_milli {
             break;
         }
         let firm_offers: Vec<(FirmSector, String, String, Milli, Milli)> = world
@@ -3437,18 +3672,14 @@ fn execute_port_arbitrage_trades(
                     if fm.suspended {
                         continue;
                     }
-                    for res in specialties.iter().filter_map(Value::as_str) {
+                    for &res in &specialty_strs {
                         if res == "consumer_goods" {
                             continue;
                         }
                         let avail = fm.output_inventory.get(res).copied().unwrap_or(Milli::ZERO);
                         // Leave >= 8 units for local domestic clearing.
-                        let surplus = (avail
-                            - Milli::from_int(
-                                rules.rule_i64("/voyager_daily/firm_local_buffer_units", 0),
-                            ))
-                        .max(Milli::ZERO);
-                        if surplus >= Milli(arb["min_fill_milli"].as_i64().unwrap()) {
+                        let surplus = (avail - firm_local_buffer).max(Milli::ZERO);
+                        if surplus >= min_fill_qty {
                             let unit_p = fm
                                 .inventory_unit_cost
                                 .get(res)
@@ -3456,10 +3687,8 @@ fn execute_port_arbitrage_trades(
                                 .unwrap_or_else(|| {
                                     vic3_economy::domestic_price(world, &port_polity, res)
                                 })
-                                .mul_bp_floor(
-                                    rules.rule_i64("/voyager_daily/firm_buy_discount_bp", 0),
-                                )
-                                .max(Milli(arb["min_buy_price_milli"].as_i64().unwrap()));
+                                .mul_bp_floor(firm_buy_discount_bp)
+                                .max(min_buy_price);
                             v.push((fm.sector, fm.id.clone(), res.to_string(), surplus, unit_p));
                         }
                     }
@@ -3469,9 +3698,7 @@ fn execute_port_arbitrage_trades(
             .unwrap_or_default();
 
         for (sec, fid, res, surplus, unit_p) in firm_offers {
-            if spendable < Milli::from_int(arb["min_fill_cash_cr"].as_i64().unwrap())
-                || remaining_hold_milli < arb["min_fill_milli"].as_i64().unwrap()
-            {
+            if spendable < min_fill_cash || remaining_hold_milli < min_fill_milli {
                 break;
             }
             let max_by_cash = Milli(
@@ -3480,10 +3707,8 @@ fn execute_port_arbitrage_trades(
             let buy_qty = surplus
                 .min(max_by_cash)
                 .min(Milli(remaining_hold_milli))
-                .min(Milli::from_int(
-                    rules.rule_i64("/voyager_daily/firm_max_lot_units", 0),
-                ));
-            if buy_qty < Milli(arb["min_fill_milli"].as_i64().unwrap()) {
+                .min(firm_max_lot);
+            if buy_qty < min_fill_qty {
                 continue;
             }
             let cost =
@@ -3524,34 +3749,28 @@ fn execute_port_arbitrage_trades(
     }
 
     // 2b. Also buy surplus specialty stocks from `OwnerId::Market(port_polity)` above 30-unit domestic buffer.
-    for res in market.iter().filter_map(Value::as_str) {
-        if spendable < Milli::from_int(arb["min_fill_cash_cr"].as_i64().unwrap())
-            || remaining_hold_milli < arb["min_fill_milli"].as_i64().unwrap()
-        {
+    for &res in &market_strs {
+        if spendable < min_fill_cash || remaining_hold_milli < min_fill_milli {
             break;
         }
-        let mkt_owner = OwnerId::Market(port_polity.clone());
-        let mkt_loc = LocationId::System(cap_sys.clone());
         let item = ItemKey::resource(res);
-        let mkt_stk = world.assets.stock(&mkt_owner, &mkt_loc, &item, None);
-        let surplus = (mkt_stk
-            - Milli::from_int(rules.rule_i64("/voyager_daily/mkt_local_buffer_units", 0)))
-        .max(Milli::ZERO);
-        if surplus < Milli::from_int(arb["mkt_min_surplus_units"].as_i64().unwrap()) {
+        let mkt_stk = world
+            .assets
+            .stock(&port_mkt_owner, &cap_sys_loc, &item, None);
+        let surplus = (mkt_stk - mkt_local_buffer).max(Milli::ZERO);
+        if surplus < mkt_min_surplus {
             continue;
         }
         let unit_p = vic3_economy::domestic_price(world, &port_polity, res)
-            .mul_bp_floor(rules.rule_i64("/voyager_daily/mkt_buy_discount_bp", 0))
-            .max(Milli(arb["min_buy_price_milli"].as_i64().unwrap()));
+            .mul_bp_floor(mkt_buy_discount_bp)
+            .max(min_buy_price);
         let max_by_cash =
             Milli(((i128::from(spendable.raw()) * 1_000) / i128::from(unit_p.raw().max(1))) as i64);
         let buy_qty = surplus
             .min(max_by_cash)
             .min(Milli(remaining_hold_milli))
-            .min(Milli::from_int(
-                rules.rule_i64("/voyager_daily/mkt_max_lot_units", 0),
-            ));
-        if buy_qty < Milli(arb["min_fill_milli"].as_i64().unwrap()) {
+            .min(mkt_max_lot);
+        if buy_qty < min_fill_qty {
             continue;
         }
         let cost = Milli(((i128::from(buy_qty.raw()) * i128::from(unit_p.raw())) / 1_000) as i64);
@@ -3568,6 +3787,8 @@ fn execute_port_arbitrage_trades(
                 None,
             )?;
         }
+        let mkt_owner = port_mkt_owner.clone();
+        let mkt_loc = cap_sys_loc.clone();
         world.assets.transfer_stock(
             &mkt_owner,
             &mkt_loc,
@@ -5150,63 +5371,70 @@ fn procure_voyager_workshop_inputs_at_port(
 pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let notes = Vec::new();
 
-    // 1. Advance Voyager Houses in `Operating` / `Distressed`.
-    let house_ids: Vec<HouseId> = world
-        .governance
-        .voyager_book
-        .charters
-        .keys()
-        .cloned()
-        .collect();
-    for hid in house_ids {
-        let arrival = {
-            let Some(rec) = world.governance.voyager_book.charters.get_mut(&hid) else {
-                continue;
-            };
-            if !matches!(
-                rec.state,
-                VoyageCharterStage::Operating { .. } | VoyageCharterStage::Distressed { .. }
-            ) {
-                continue;
-            }
-            if rec.travel_days_left > 1 {
-                rec.travel_days_left -= 1;
-                None
-            } else if rec.travel_days_left == 1 {
-                rec.travel_days_left = 0;
-                match &mut rec.state {
-                    VoyageCharterStage::Operating {
-                        flagship_id,
-                        current_system_id,
-                        dest_system_id,
-                        ..
-                    } => {
-                        *current_system_id = dest_system_id.clone();
-                        Some((
-                            rec.polity_id.clone(),
-                            rec.house_name.clone(),
-                            flagship_id.clone(),
-                            current_system_id.clone(),
-                        ))
-                    }
-                    VoyageCharterStage::Distressed {
-                        flagship_id,
-                        current_system_id,
-                        ..
-                    } => Some((
+    // 1. Advance Voyager Houses in `Operating` / `Distressed` in-place (zero Vec/String allocations on non-arrival days).
+    let mut charter_arrivals: Vec<(HouseId, PolityId, String, ShipId, SystemId)> = Vec::new();
+    for (hid, rec) in &mut world.governance.voyager_book.charters {
+        if !matches!(
+            rec.state,
+            VoyageCharterStage::Operating { .. } | VoyageCharterStage::Distressed { .. }
+        ) {
+            continue;
+        }
+        if rec.travel_days_left > 1 {
+            rec.travel_days_left -= 1;
+        } else if rec.travel_days_left == 1 {
+            rec.travel_days_left = 0;
+            match &mut rec.state {
+                VoyageCharterStage::Operating {
+                    flagship_id,
+                    current_system_id,
+                    dest_system_id,
+                    ..
+                } => {
+                    *current_system_id = dest_system_id.clone();
+                    charter_arrivals.push((
+                        hid.clone(),
                         rec.polity_id.clone(),
                         rec.house_name.clone(),
                         flagship_id.clone(),
                         current_system_id.clone(),
-                    )),
-                    _ => None,
+                    ));
                 }
-            } else {
-                None
+                VoyageCharterStage::Distressed {
+                    flagship_id,
+                    current_system_id,
+                    ..
+                } => {
+                    charter_arrivals.push((
+                        hid.clone(),
+                        rec.polity_id.clone(),
+                        rec.house_name.clone(),
+                        flagship_id.clone(),
+                        current_system_id.clone(),
+                    ));
+                }
+                _ => {}
             }
+        }
+    }
+
+    let mut day_routes: Option<Arc<crate::v2::ai_sovereign_game::SovereignRouteTable>> = None;
+    if !charter_arrivals.is_empty() {
+        let routes = Arc::clone(day_routes.get_or_insert_with(|| {
+            crate::v2::ai_sovereign_game::SovereignRouteTable::build_cached(world)
+        }));
+        let (reserve, trade_base_rd_pts, trade_rev_div_milli, trade_rev_max_pts, ws_cash_floor) = {
+            let rules = world.luts();
+            (
+                Milli::from_int(rules.rule_i64("/voyager_daily/voyager_port_reserve_cr", 0)),
+                rules.rule_i64("/voyager_daily/trade_base_rd_pts", 0) as u32,
+                rules.rule_i64("/voyager_daily/trade_rev_div_milli", 1),
+                rules.rule_i64("/voyager_daily/trade_rev_max_pts", 0),
+                Milli::from_int(rules.rule_i64("/voyager_daily/ws_cash_floor_cr", 0)),
+            )
         };
 
-        if let Some((polity_id, house_name, flagship_id, arrived_sys)) = arrival {
+        for (hid, polity_id, house_name, flagship_id, arrived_sys) in charter_arrivals {
             if let Some(sh) = world.assets.ships.get_mut(&flagship_id) {
                 sh.location = LocationId::System(arrived_sys.clone());
             }
@@ -5225,11 +5453,6 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 } => cargo_lots_avg_cost.clone(),
                 _ => BTreeMap::new(),
             };
-            let reserve = Milli::from_int(
-                world
-                    .luts()
-                    .rule_i64("/voyager_daily/voyager_port_reserve_cr", 0),
-            );
             let (rev, cogs, _) = execute_port_arbitrage_trades(
                 world,
                 &acc,
@@ -5249,11 +5472,8 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
             );
             if is_operating {
                 let mult_bp = compute_voyager_flagship_rd_mult_bp(world, &flagship_id);
-                let rules = world.luts();
-                let base_trade_rd = rules.rule_i64("/voyager_daily/trade_base_rd_pts", 0) as u32
-                    + (rev.raw() / rules.rule_i64("/voyager_daily/trade_rev_div_milli", 1))
-                        .clamp(0, rules.rule_i64("/voyager_daily/trade_rev_max_pts", 0))
-                        as u32;
+                let base_trade_rd = trade_base_rd_pts
+                    + (rev.raw() / trade_rev_div_milli).clamp(0, trade_rev_max_pts) as u32;
                 let gained_rd =
                     ((u64::from(base_trade_rd) * u64::from(mult_bp)) / 10_000).max(1) as u32;
                 if let Some(rec) = world.governance.voyager_book.charters.get_mut(&hid) {
@@ -5261,8 +5481,13 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 }
             }
 
-            let (mut next_dest, mut next_days) =
-                choose_arbitrage_destination(world, &arrived_sys, Some(&polity_id), &lots);
+            let (mut next_dest, mut next_days) = choose_arbitrage_destination_with_routes(
+                world,
+                &routes,
+                &arrived_sys,
+                Some(&polity_id),
+                &lots,
+            );
             if let Some(rec) = world.governance.voyager_book.charters.get_mut(&hid) {
                 rec.month_sales_revenue += rev;
                 rec.month_cogs_sold += cogs;
@@ -5311,10 +5536,7 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                                         >= need
                                 })
                             });
-                        let enough_ws_cash = world.ledger.balance(&acc)
-                            >= Milli::from_int(
-                                world.luts().rule_i64("/voyager_daily/ws_cash_floor_cr", 0),
-                            );
+                        let enough_ws_cash = world.ledger.balance(&acc) >= ws_cash_floor;
                         (!has_ws && enough_ws_cash) || all_parts_ready
                     })
                     && find_friendly_shipyard_berth_at_system(world, &polity_id, &arrived_sys)
@@ -5345,39 +5567,23 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                                 .is_some()
                     });
                     if !candidate_yard_systems.is_empty() {
-                        // Single-source BFS from `arrived_sys` once instead of K separate `find_system_route` scans!
-                        let mut dist: BTreeMap<&str, u32> = BTreeMap::new();
-                        let mut q: VecDeque<&str> = VecDeque::new();
-                        if let Some((k, _)) = world.galaxy.systems.get_key_value(&arrived_sys) {
-                            dist.insert(k.as_str(), 0);
-                            q.push_back(k.as_str());
-                        }
-                        let mut best_target: Option<(u32, String)> = None;
-                        while let Some(u) = q.pop_front() {
-                            let du = dist[u];
-                            if best_target.as_ref().is_some_and(|(bh, _)| du > *bh) {
-                                break;
-                            }
-                            if du > 0 && candidate_yard_systems.contains(u) {
-                                if best_target
-                                    .as_ref()
-                                    .is_none_or(|(bh, bs)| (du, u) < (*bh, bs.as_str()))
-                                {
-                                    best_target = Some((du, u.to_string()));
-                                }
+                        let mut best_target: Option<(u32, &str)> = None;
+                        for cand_sys in &candidate_yard_systems {
+                            let Some(hops) = routes
+                                .hops(&arrived_sys, cand_sys)
+                                .filter(|&h| h > 0)
+                                .map(|h| h as u32)
+                            else {
                                 continue;
-                            }
-                            if let Some(sys) = world.galaxy.systems.get(u) {
-                                for nb in &sys.neighbors {
-                                    if !dist.contains_key(nb.as_str()) {
-                                        dist.insert(nb.as_str(), du + 1);
-                                        q.push_back(nb.as_str());
-                                    }
-                                }
+                            };
+                            if best_target
+                                .is_none_or(|(bh, bs)| (hops, cand_sys.as_str()) < (bh, bs))
+                            {
+                                best_target = Some((hops, cand_sys.as_str()));
                             }
                         }
                         if let Some((hops, target_sys)) = best_target {
-                            next_dest = target_sys;
+                            next_dest = target_sys.to_string();
                             next_days = travel_days(world, hops);
                         }
                     }
@@ -5393,35 +5599,44 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
         }
     }
 
-    // 2. Advance Neutral Armed `NomadGuild` fleets across all empires!
-    let guild_ids: Vec<String> = world
-        .governance
-        .voyager_book
-        .nomad_guilds
-        .keys()
-        .cloned()
-        .collect();
-    for gid in guild_ids {
-        let arrival = {
-            let Some(g) = world.governance.voyager_book.nomad_guilds.get_mut(&gid) else {
-                continue;
-            };
-            if g.travel_days_left > 1 {
-                g.travel_days_left -= 1;
-                None
-            } else {
-                g.travel_days_left = 0;
-                g.current_system_id = g.dest_system_id.clone();
-                Some((
-                    g.name.clone(),
-                    g.ship_ids.clone(),
-                    g.current_system_id.clone(),
-                    g.cargo_lots_avg_cost.clone(),
-                ))
-            }
+    // 2. Advance Neutral Armed `NomadGuild` fleets across all empires in-place!
+    let mut guild_arrivals: Vec<(
+        String,
+        String,
+        Vec<ShipId>,
+        SystemId,
+        BTreeMap<String, MovingAvgCargoLot>,
+    )> = Vec::new();
+    for (gid, g) in &mut world.governance.voyager_book.nomad_guilds {
+        if g.travel_days_left > 1 {
+            g.travel_days_left -= 1;
+        } else {
+            g.travel_days_left = 0;
+            g.current_system_id = g.dest_system_id.clone();
+            guild_arrivals.push((
+                gid.clone(),
+                g.name.clone(),
+                g.ship_ids.clone(),
+                g.current_system_id.clone(),
+                g.cargo_lots_avg_cost.clone(),
+            ));
+        }
+    }
+
+    if !guild_arrivals.is_empty() {
+        let routes = Arc::clone(day_routes.get_or_insert_with(|| {
+            crate::v2::ai_sovereign_game::SovereignRouteTable::build_cached(world)
+        }));
+        let (nomad_opex, nomad_dues, nomad_working_reserve) = {
+            let rules = world.luts();
+            (
+                rules.rule_i64("/voyager_daily/nomad_opex_per_ship_cr", 0),
+                rules.rule_i64("/voyager_daily/nomad_dues_per_ship_cr", 0),
+                Milli::from_int(rules.rule_i64("/voyager_daily/nomad_working_reserve_cr", 0)),
+            )
         };
 
-        if let Some((g_name, ship_ids, arrived_sys, mut lots)) = arrival {
+        for (gid, g_name, ship_ids, arrived_sys, mut lots) in guild_arrivals {
             for sid in &ship_ids {
                 if let Some(sh) = world.assets.ships.get_mut(sid) {
                     sh.location = LocationId::System(arrived_sys.clone());
@@ -5432,12 +5647,6 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
             relocate_owner_stocks(world, &owner, &arrived_sys)?;
 
             // Port resupply & harbour dues on arrival.
-            let nomad_opex = world
-                .luts()
-                .rule_i64("/voyager_daily/nomad_opex_per_ship_cr", 0);
-            let nomad_dues = world
-                .luts()
-                .rule_i64("/voyager_daily/nomad_dues_per_ship_cr", 0);
             let ship_cnt = (ship_ids.len() as i64).max(1);
             let (_, dues_paid, _) = pay_real_port_resupply_and_dues(
                 world,
@@ -5448,9 +5657,6 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 &format!("自由游商「{g_name}」"),
             )?;
 
-            let nomad_working_reserve_cr = world
-                .luts()
-                .rule_i64("/voyager_daily/nomad_working_reserve_cr", 0);
             let (rev, cogs, tariffs) = execute_port_arbitrage_trades(
                 world,
                 &acc,
@@ -5458,12 +5664,12 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 None,
                 &arrived_sys,
                 &mut lots,
-                Milli::from_int(nomad_working_reserve_cr),
+                nomad_working_reserve,
                 false,
                 &format!("自由游商「{g_name}」"),
             )?;
             let (next_dest, next_days) =
-                choose_arbitrage_destination(world, &arrived_sys, None, &lots);
+                choose_arbitrage_destination_with_routes(world, &routes, &arrived_sys, None, &lots);
             if let Some(g) = world.governance.voyager_book.nomad_guilds.get_mut(&gid) {
                 g.cargo_lots_avg_cost = lots;
                 g.dest_system_id = next_dest.clone();
@@ -5559,6 +5765,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
 
     // 2. Eligibility & Automatic Petition (`Eligible -> Petitioned`) for wealthy unlanded capital families!
     let mut cached_default_charter_fee: Option<Milli> = None;
+    let mut ark_cache = ArkCommissionPriceCache::default();
     if has_capital_ark_capability(world) {
         let player_pid = world.player_polity_id.clone();
         let cap_planet = world.polities[&player_pid].capital_planet_id.clone();
@@ -5609,7 +5816,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
         }
 
         if !eligible_families.is_empty() {
-            let ark_price = estimate_capital_ark_commission_price(world);
+            let ark_price = ark_cache.estimate_player(world);
             let proposed_due_bp = vcfg.default_voyage_due_bp;
             let charter_fee_proposed = *cached_default_charter_fee
                 .get_or_insert_with(|| compute_voyage_charter_fee_with_data(&data, proposed_due_bp));
@@ -5721,7 +5928,16 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 })
                 .collect();
             for (hid, due_bp) in pet_ids {
-                if let Ok(msg) = review_voyage_charter(world, &player_pid, &hid, true, due_bp) {
+                let res = review_voyage_charter_with_cache(
+                    world,
+                    &player_pid,
+                    &hid,
+                    true,
+                    due_bp,
+                    Some(&mut ark_cache),
+                );
+                ark_cache.invalidate();
+                if let Ok(msg) = res {
                     notes.push(msg);
                 }
             }
@@ -5759,10 +5975,8 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
             let min_possible_hh_bal =
                 Milli(min_possible_threshold.raw().saturating_mul(surplus_mult));
 
+            let mut candidate_pids: Vec<String> = Vec::new();
             for pid in ai_polity_ids {
-                if total_galaxy_active >= max_active {
-                    break;
-                }
                 if active_by_polity.get(&pid).copied().unwrap_or(0) >= 1 {
                     continue;
                 }
@@ -5780,8 +5994,30 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 if !polity_has_capital_ark_capability(world, &pid) {
                     continue;
                 }
+                candidate_pids.push(pid);
+            }
 
-                let ark_price = estimate_capital_ark_commission_price_for_polity(world, &pid);
+            if !candidate_pids.is_empty() {
+                let mut needed_corps: BTreeSet<CorpId> = BTreeSet::new();
+                for pid in &candidate_pids {
+                    ArkCommissionPriceCache::collect_needed_corps_for_polity(
+                        world,
+                        pid,
+                        &mut needed_corps,
+                    );
+                }
+                ark_cache.ensure_corps(world, &needed_corps);
+            }
+
+            for pid in candidate_pids {
+                if total_galaxy_active >= max_active {
+                    break;
+                }
+                let hid = format!("voy_estate_{pid}_0");
+                let hh_acc = AccountId::Households(pid.clone());
+                let hh_bal = world.ledger.balance(&hh_acc);
+
+                let ark_price = ark_cache.estimate_for_polity(world, &pid);
                 let petition_threshold =
                     proposed_fee + ark_price + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
                 if hh_bal < Milli(petition_threshold.raw().saturating_mul(surplus_mult)) {
@@ -5829,7 +6065,16 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     fmt_milli_int(endow_amount)
                 ));
 
-                if let Ok(msg) = review_voyage_charter(world, &pid, &hid, true, proposed_due_bp) {
+                let res = review_voyage_charter_with_cache(
+                    world,
+                    &pid,
+                    &hid,
+                    true,
+                    proposed_due_bp,
+                    Some(&mut ark_cache),
+                );
+                ark_cache.invalidate();
+                if let Ok(msg) = res {
                     notes.push(msg);
                 }
             }
@@ -5870,11 +6115,8 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
     let pre_voyager_evals: BTreeMap<HouseId, PreVoyagerMonthlyEval> =
         if active_eval_hids.len() >= 2 {
             let world_ref: &WorldV2 = &*world;
-            active_eval_hids
-                .par_iter()
-                .with_max_len(1)
-                .map(|hid| {
-                    let mut ev = PreVoyagerMonthlyEval::default();
+            crate::v2::daily_pool::daily_par_map(&active_eval_hids, |hid| {
+                let mut ev = PreVoyagerMonthlyEval::default();
                     let rec = &world_ref.governance.voyager_book.charters[hid];
                     let (due_bp, prev_lc, cur_sys, is_op, flagship_opt) = match &rec.state {
                         VoyageCharterStage::Operating {
@@ -5983,12 +6225,14 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                         }
                     }
                     (hid.clone(), ev)
-                })
-                .collect()
+            })
+            .into_iter()
+            .collect()
         } else {
             BTreeMap::new()
         };
 
+    let mut section3_mutated_economy = false;
     for hid in charter_ids {
         let Some(rec_snap) = world.governance.voyager_book.charters.get(&hid).cloned() else {
             continue;
@@ -6001,6 +6245,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 target_ship_budget,
                 months_liquidating,
             } => {
+                section3_mutated_economy = true;
                 let plan = plan_voyager_capital_liquidation(world, &rec_snap.polity_id, &hid);
                 let round_sold =
                     apply_voyager_capital_liquidation(world, &rec_snap.polity_id, &hid, &plan)?;
@@ -6070,6 +6315,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 ref dest_system_id,
                 ..
             } => {
+                section3_mutated_economy = true;
                 // Monthly self-financed operating & port resupply cost (ZERO Crown subsidy!).
                 let house_acc = AccountId::NobleHouse(hid.clone());
                 let (paid_opex, _, covered) = pay_real_port_resupply_and_dues(
@@ -6244,6 +6490,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 months_distressed,
                 ..
             } => {
+                section3_mutated_economy = true;
                 let house_acc = AccountId::NobleHouse(hid.clone());
                 let (paid_opex, _, covered) = pay_real_port_resupply_and_dues(
                     world,
@@ -6328,10 +6575,12 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
             _ => {}
         }
     }
+    if section3_mutated_economy {
+        ark_cache.invalidate();
+    }
 
     // 4. Neutral `NomadGuild` Bespoke Capital Armed Merchant-Ark Commission Issuance (`cash >= 8,500 Cr`)!
     let nomad_threshold = Milli::from_int(vcfg.nomad_commission_threshold_cr);
-    let mut cached_nomad_ark_quote: Option<Milli> = None;
     let guild_ids: Vec<String> = world
         .governance
         .voyager_book
@@ -6352,8 +6601,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
         if !can_issue {
             continue;
         }
-        let ark_quote = *cached_nomad_ark_quote
-            .get_or_insert_with(|| estimate_capital_ark_commission_price(world));
+        let ark_quote = ark_cache.estimate_player(world);
         let bal = world.ledger.balance(&AccountId::NpcEco(gid.clone()));
         let max_offer = (bal - Milli::from_int(vcfg.nomad_working_reserve_cr)).max(Milli::ZERO);
         // Premium monopoly offer from wealthy Nomad Guild!
