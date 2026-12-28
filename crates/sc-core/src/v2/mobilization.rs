@@ -487,8 +487,10 @@ pub fn all_polity_capacities(w: &WorldV2) -> BTreeMap<String, Milli> {
 pub fn free_with_cap(w: &WorldV2, id: &str, cap: Milli) -> Milli {
     w.ledger.mobilization.get(id).map_or(cap, |b| {
         b.trips
-            .iter()
-            .filter(|(d, _)| **d > w.clock.day)
+            .range((
+                std::ops::Bound::Excluded(w.clock.day),
+                std::ops::Bound::Unbounded,
+            ))
             .fold(cap, |a, (_, q)| a - *q)
             .max(Milli::ZERO)
     })
@@ -527,12 +529,40 @@ pub fn reserve_with_cap(
     let book = ensure_book(w, id);
     book.carrier.saturated |= full;
     let trips = &mut book.trips;
-    trips.retain(|day, _| *day > now_day);
+    while trips
+        .first_key_value()
+        .is_some_and(|(&day, _)| day <= now_day)
+    {
+        trips.pop_first();
+    }
     *trips.entry(now_day + days).or_default() += qty;
 }
 
 pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
     reserve_with_cap(w, id, qty, days, None);
+}
+
+pub(super) fn reserve_from_prechecked(
+    w: &mut WorldV2,
+    id: &str,
+    qty: Milli,
+    days: u64,
+    newly_saturated: bool,
+) {
+    if qty.raw() <= 0 || days == 0 {
+        return;
+    }
+    let now_day = w.clock.day;
+    let book = ensure_book(w, id);
+    book.carrier.saturated |= newly_saturated;
+    let trips = &mut book.trips;
+    while trips
+        .first_key_value()
+        .is_some_and(|(&day, _)| day <= now_day)
+    {
+        trips.pop_first();
+    }
+    *trips.entry(now_day + days).or_default() += qty;
 }
 
 // Paid batches move to the yard. Only the outstanding balance signals unmet demand.

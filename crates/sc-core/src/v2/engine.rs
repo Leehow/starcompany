@@ -3018,10 +3018,11 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
             }
         }
     }
-    for (pid, pl_id, cur_pop) in operational_planets {
+    let dem_outcomes = super::policy::advance_planet_demographics_batch(world, &operational_planets);
+    for ((pid, pl_id, _), (actual_births, maturing_workforce)) in
+        operational_planets.into_iter().zip(dem_outcomes)
+    {
         // Natural birth cohorts age through `policy_birth_workforce_lag_months` before hitting workforce.
-        let (actual_births, maturing_workforce) =
-            super::policy::advance_planet_demographics(world, &pid, &pl_id, cur_pop);
         if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
             pl.population = (pl.population + actual_births).min(planet_pop_cap);
         }

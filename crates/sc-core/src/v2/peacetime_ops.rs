@@ -11,8 +11,9 @@
 //!   upkeep offset, port conversion fee, and academic/industrial grant transfers strictly between
 //!   real funded accounts (`Households`, `carrier:{pid}`, `Corp`, `Polity`) with ZERO money creation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -782,10 +783,315 @@ pub fn step_peacetime_ship_ops_day(world: &mut WorldV2) -> Vec<String> {
 
 /// Monthly settlement (100% SFC conserved) delegated to `scripts/v2/economy/peacetime_policy.lua::settle_peacetime_ship_month`.
 pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    struct PeacetimeShipStaticInput {
+        ship_id: ShipId,
+        polity_id: String,
+        mode_str: &'static str,
+        hull_tier: &'static str,
+        is_titan: bool,
+        rolling_refit: bool,
+        est_sla_milli: i64,
+        host_corp_id: Option<String>,
+        assigned_planet_id: Option<PlanetId>,
+        assigned_planet_owned_by_polity: bool,
+        has_trade_pact: bool,
+    }
+
+    struct PrecomputedShipDecision {
+        expected_hh_bal: i64,
+        expected_carrier_bal: i64,
+        expected_corp_bal: i64,
+        expected_host_infra_bp: i64,
+        decision: serde_json::Value,
+    }
+
     let rules_data = world.data_arc();
     let rules_luts = world.runtime_luts.clone().expect("bound simulation LUTs");
     let mut notes = Vec::new();
     let sids: Vec<ShipId> = world.assets.peacetime_ship_ops.keys().cloned().collect();
+
+    // 1. Collect read-only static inputs per active tracked ship and pre-evaluate Lua decisions
+    //    in parallel via `eval_data_lua_policy` (`>= 2` tracked ships), verifying live balances
+    //    during deterministic sorted `ShipId` commit for 100% bit-exactness.
+    let mut by_polity: BTreeMap<String, Vec<PeacetimeShipStaticInput>> = BTreeMap::new();
+    let mut total_eligible_ships = 0usize;
+    for sid in &sids {
+        let Some(rec_snap) = world.assets.peacetime_ship_ops.get(sid) else {
+            continue;
+        };
+        if rec_snap.conversion_days_left > 0 {
+            continue;
+        }
+        let Some(sh_snap) = world.assets.ships.get(sid) else {
+            continue;
+        };
+        if sh_snap.hp_milli <= 0 {
+            continue;
+        }
+        let OwnerId::Polity(ref polity_id) = sh_snap.owner else {
+            continue;
+        };
+        if world.polities.get(polity_id).is_none_or(|p| p.defeated) {
+            continue;
+        }
+        if crate::v2::ship_pitch::is_ship_in_full_drydock_refit(world, sid) {
+            continue;
+        }
+        let rolling_refit = is_ship_in_rolling_zone_refit(world, sid);
+        let is_titan = is_ship_titan_chassis(world, sid, &sh_snap.blueprint_id);
+        let est_sla = world
+            .assets
+            .ship_maintenance
+            .get(sid)
+            .map(|m| m.last_month_sla_due.max(m.base_hull_sla_fee))
+            .unwrap_or_else(|| {
+                crate::v2::types::base_hull_monthly_sla_milli_with_data(
+                    &rules_data,
+                    sh_snap.specs.hull_class,
+                    is_titan,
+                )
+            });
+        let host_corp_id = world.host_corp_id_for_polity(polity_id);
+        let assigned_planet_owned_by_polity = rec_snap
+            .assigned_planet_id
+            .as_deref()
+            .and_then(|pid| world.galaxy.planets.get(pid))
+            .is_some_and(|pl| pl.owner_polity.as_deref() == Some(polity_id.as_str()));
+        let has_trade_pact = world.polities.get(polity_id).is_some_and(|p| {
+            p.diplomacy
+                .values()
+                .any(|d| matches!(d, DiplomaticState::TradePact))
+        });
+
+        total_eligible_ships += 1;
+        by_polity
+            .entry(polity_id.clone())
+            .or_default()
+            .push(PeacetimeShipStaticInput {
+                ship_id: sid.clone(),
+                polity_id: polity_id.clone(),
+                mode_str: rec_snap.mode.as_str(),
+                hull_tier: hull_tier_key(sh_snap, is_titan),
+                is_titan,
+                rolling_refit,
+                est_sla_milli: est_sla.raw(),
+                host_corp_id,
+                assigned_planet_id: rec_snap.assigned_planet_id.clone(),
+                assigned_planet_owned_by_polity,
+                has_trade_pact,
+            });
+    }
+
+    let mut precomputed_by_sid: BTreeMap<ShipId, Result<PrecomputedShipDecision, CoreError>> =
+        BTreeMap::new();
+    if total_eligible_ships >= 2 {
+        let world_ref: &WorldV2 = &*world;
+        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+        let eval_single_ship = |s: &PeacetimeShipStaticInput,
+                                hh_bal: i64,
+                                carrier_bal: i64,
+                                corp_bal: i64,
+                                host_infra_bp: i64|
+         -> Result<serde_json::Value, CoreError> {
+            let ship_ctx = serde_json::json!({
+                "ship_id": s.ship_id,
+                "mode": s.mode_str,
+                "hull_tier": s.hull_tier,
+                "is_titan": s.is_titan,
+                "rolling_refit": s.rolling_refit,
+                "est_sla_milli": s.est_sla_milli,
+                "hh_balance_milli": hh_bal,
+                "carrier_balance_milli": carrier_bal,
+                "corp_balance_milli": corp_bal,
+                "has_host_corp": s.host_corp_id.is_some(),
+                "host_infra_bp": host_infra_bp,
+                "has_trade_pact": s.has_trade_pact,
+            });
+            let batch = crate::v2::policy_host::eval_data_lua_policy(
+                &rules_data,
+                "economy/peacetime_policy.lua",
+                "settle_peacetime_ships_month_batch",
+                &serde_json::json!({"ships": [ship_ctx]}),
+            )?;
+            batch["results"]
+                .get(0)
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| CoreError::Script("missing peacetime settlement decision".into()))
+        };
+
+        if by_polity.len() >= 2 {
+            let polity_groups: Vec<(String, Vec<PeacetimeShipStaticInput>)> =
+                by_polity.into_iter().collect();
+            let group_results: Vec<Vec<(ShipId, Result<PrecomputedShipDecision, CoreError>)>> =
+                polity_groups
+                    .par_iter()
+                    .with_max_len(1)
+                    .map(|(pol_id, ships)| {
+                        daily_tok.run(|| {
+                            let mut sim_hh_bal = world_ref
+                                .ledger
+                                .balance(&AccountId::Households(pol_id.clone()))
+                                .raw();
+                            let mut sim_carrier_bal = world_ref
+                                .ledger
+                                .balance(&super::haulers::account(pol_id))
+                                .raw();
+                            let host_corp_id =
+                                ships.first().and_then(|s| s.host_corp_id.as_ref());
+                            let mut sim_corp_bal = host_corp_id
+                                .map(|cid| {
+                                    world_ref
+                                        .ledger
+                                        .balance(&AccountId::Corp(cid.clone()))
+                                        .raw()
+                                })
+                                .unwrap_or(0);
+                            let mut sim_planet_infra: BTreeMap<PlanetId, u32> = BTreeMap::new();
+                            let mut out = Vec::with_capacity(ships.len());
+
+                            for s in ships {
+                                let cur_infra_bp = match s.assigned_planet_id.as_ref() {
+                                    Some(pid) => {
+                                        if let Some(&cached) = sim_planet_infra.get(pid) {
+                                            i64::from(cached)
+                                        } else if let Some(pl) = world_ref.galaxy.planets.get(pid) {
+                                            sim_planet_infra.insert(pid.clone(), pl.infra_score_bp);
+                                            i64::from(pl.infra_score_bp)
+                                        } else {
+                                            10_000
+                                        }
+                                    }
+                                    None => 10_000,
+                                };
+                                let expected_hh = sim_hh_bal;
+                                let expected_carrier = sim_carrier_bal;
+                                let expected_corp = sim_corp_bal;
+                                match eval_single_ship(
+                                    s,
+                                    expected_hh,
+                                    expected_carrier,
+                                    expected_corp,
+                                    cur_infra_bp,
+                                ) {
+                                    Ok(decision) => {
+                                        let from_carrier = decision
+                                            .get("from_carrier_milli")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(0)
+                                            .max(0);
+                                        let from_corp = decision
+                                            .get("from_corp_milli")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(0)
+                                            .max(0);
+                                        let from_hh = decision
+                                            .get("from_hh_milli")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(0)
+                                            .max(0);
+                                        sim_carrier_bal -= from_carrier;
+                                        if s.host_corp_id.is_some() {
+                                            sim_corp_bal -= from_corp;
+                                        }
+                                        sim_hh_bal -= from_hh;
+
+                                        let planet_infra_add = decision
+                                            .get("planet_infra_add_bp")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(0)
+                                            .max(0)
+                                            as u32;
+                                        let max_planet_infra = decision
+                                            .get("max_planet_infra_bp")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(22_000)
+                                            .max(0)
+                                            as u32;
+                                        if planet_infra_add > 0 && s.assigned_planet_owned_by_polity
+                                        {
+                                            if let Some(ref pid) = s.assigned_planet_id {
+                                                if let Some(inf) = sim_planet_infra.get_mut(pid) {
+                                                    *inf = inf
+                                                        .saturating_add(planet_infra_add)
+                                                        .min(max_planet_infra);
+                                                }
+                                            }
+                                        }
+
+                                        out.push((
+                                            s.ship_id.clone(),
+                                            Ok(PrecomputedShipDecision {
+                                                expected_hh_bal: expected_hh,
+                                                expected_carrier_bal: expected_carrier,
+                                                expected_corp_bal: expected_corp,
+                                                expected_host_infra_bp: cur_infra_bp,
+                                                decision,
+                                            }),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        out.push((s.ship_id.clone(), Err(e)));
+                                        break;
+                                    }
+                                }
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+            for group in group_results {
+                for (sid, res) in group {
+                    precomputed_by_sid.insert(sid, res);
+                }
+            }
+        } else if let Some((_, ships)) = by_polity.into_iter().next() {
+            let ship_results: Vec<(ShipId, Result<PrecomputedShipDecision, CoreError>)> = ships
+                .par_iter()
+                .with_max_len(1)
+                .map(|s| {
+                    daily_tok.run(|| {
+                        let hh_bal = world_ref
+                            .ledger
+                            .balance(&AccountId::Households(s.polity_id.clone()))
+                            .raw();
+                        let carrier_bal = world_ref
+                            .ledger
+                            .balance(&super::haulers::account(&s.polity_id))
+                            .raw();
+                        let corp_bal = s
+                            .host_corp_id
+                            .as_ref()
+                            .map(|cid| {
+                                world_ref
+                                    .ledger
+                                    .balance(&AccountId::Corp(cid.clone()))
+                                    .raw()
+                            })
+                            .unwrap_or(0);
+                        let host_infra_bp = s
+                            .assigned_planet_id
+                            .as_deref()
+                            .and_then(|pid| world_ref.galaxy.planets.get(pid))
+                            .map(|p| i64::from(p.infra_score_bp))
+                            .unwrap_or(10_000);
+                        let res = eval_single_ship(s, hh_bal, carrier_bal, corp_bal, host_infra_bp)
+                            .map(|decision| PrecomputedShipDecision {
+                                expected_hh_bal: hh_bal,
+                                expected_carrier_bal: carrier_bal,
+                                expected_corp_bal: corp_bal,
+                                expected_host_infra_bp: host_infra_bp,
+                                decision,
+                            });
+                        (s.ship_id.clone(), res)
+                    })
+                })
+                .collect();
+            for (sid, res) in ship_results {
+                precomputed_by_sid.insert(sid, res);
+            }
+        }
+    }
 
     for sid in sids {
         let Some(rec_snap) = world.assets.peacetime_ship_ops.get(&sid).cloned() else {
@@ -796,7 +1102,7 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
         };
         if sh_snap.hp_milli <= 0 {
             continue;
-        }
+        };
         let OwnerId::Polity(polity_id) = sh_snap.owner.clone() else {
             continue;
         };
@@ -823,7 +1129,7 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
             .map(|m| m.last_month_sla_due.max(m.base_hull_sla_fee))
             .unwrap_or_else(|| {
                 crate::v2::types::base_hull_monthly_sla_milli_with_data(
-                    world.data(),
+                    &rules_data,
                     sh_snap.specs.hull_class,
                     is_titan,
                 )
@@ -833,6 +1139,8 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
         let hh_acc = AccountId::Households(polity_id.clone());
         let carrier_acc = super::haulers::account(&polity_id);
         let host_corp_id = world.host_corp_id_for_polity(&polity_id);
+        let hh_bal = world.ledger.balance(&hh_acc).raw();
+        let carrier_bal = world.ledger.balance(&carrier_acc).raw();
         let corp_bal = host_corp_id
             .as_ref()
             .map(|cid| world.ledger.balance(&AccountId::Corp(cid.clone())).raw())
@@ -849,30 +1157,53 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                 .any(|d| matches!(d, DiplomaticState::TradePact))
         });
 
-        let ship_ctx = serde_json::json!({
-            "ship_id": sid,
-            "mode": rec_snap.mode.as_str(),
-            "hull_tier": hull_tier_key(&sh_snap, is_titan),
-            "is_titan": is_titan,
-            "rolling_refit": rolling_refit,
-            "est_sla_milli": est_sla.raw(),
-            "hh_balance_milli": world.ledger.balance(&hh_acc).raw(),
-            "carrier_balance_milli": world.ledger.balance(&carrier_acc).raw(),
-            "corp_balance_milli": corp_bal,
-            "has_host_corp": host_corp_id.is_some(),
-            "host_infra_bp": host_infra_bp,
-            "has_trade_pact": has_trade_pact,
-        });
-        // Prior hulls may have consumed the same household, carrier or corporate balance.
-        // Settle each ledger-dependent batch before sampling the next set of balances.
-        let batch = crate::v2::policy_host::eval_world_lua_policy(
-            world,
-            "economy/peacetime_policy.lua",
-            "settle_peacetime_ships_month_batch",
-            &serde_json::json!({"ships": [ship_ctx]}),
-        )?;
-        let decision = batch["results"].get(0).filter(|v| v.is_object())
-            .ok_or_else(|| CoreError::Script("missing peacetime settlement decision".into()))?;
+        let decision_val = match precomputed_by_sid.remove(&sid) {
+            Some(pre_res) => {
+                let pre = pre_res?;
+                if hh_bal == pre.expected_hh_bal
+                    && carrier_bal == pre.expected_carrier_bal
+                    && corp_bal == pre.expected_corp_bal
+                    && host_infra_bp == pre.expected_host_infra_bp
+                {
+                    Some(pre.decision)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let decision = match decision_val {
+            Some(d) => d,
+            None => {
+                let ship_ctx = serde_json::json!({
+                    "ship_id": sid,
+                    "mode": rec_snap.mode.as_str(),
+                    "hull_tier": hull_tier_key(&sh_snap, is_titan),
+                    "is_titan": is_titan,
+                    "rolling_refit": rolling_refit,
+                    "est_sla_milli": est_sla.raw(),
+                    "hh_balance_milli": hh_bal,
+                    "carrier_balance_milli": carrier_bal,
+                    "corp_balance_milli": corp_bal,
+                    "has_host_corp": host_corp_id.is_some(),
+                    "host_infra_bp": host_infra_bp,
+                    "has_trade_pact": has_trade_pact,
+                });
+                let batch = crate::v2::policy_host::eval_data_lua_policy(
+                    &rules_data,
+                    "economy/peacetime_policy.lua",
+                    "settle_peacetime_ships_month_batch",
+                    &serde_json::json!({"ships": [ship_ctx]}),
+                )?;
+                batch["results"]
+                    .get(0)
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .ok_or_else(|| {
+                        CoreError::Script("missing peacetime settlement decision".into())
+                    })?
+            }
+        };
 
         if decision
             .get("expose_civilian_intel")

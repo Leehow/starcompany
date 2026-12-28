@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use sc_core::v2::ai::V2AiWeights;
 use sc_core::v2::ai_corp_game::{
     classify_layout_doctrine, evaluate_corp_prm_plus_from_world, AiShipDoctrine,
@@ -290,9 +292,13 @@ fn main() {
                 }
             }
 
-            for corp in world.corps.values() {
-                let (_, prm) = evaluate_corp_prm_plus_from_world(&world, corp);
-                let didx = prm.chosen_doctrine.index();
+            let corps_vec: Vec<_> = world.corps.values().collect();
+            let prm_doctrines: Vec<usize> = corps_vec
+                .par_iter()
+                .with_max_len(1)
+                .map(|corp| evaluate_corp_prm_plus_from_world(&world, corp).1.chosen_doctrine.index())
+                .collect();
+            for (corp, didx) in corps_vec.into_iter().zip(prm_doctrines) {
                 match sw_stage {
                     VoidSwarmStage::Dormant => doctrine_choice_counts_pre[didx] += 1,
                     VoidSwarmStage::SubspaceTremors | VoidSwarmStage::BroodInvasion => {

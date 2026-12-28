@@ -2,8 +2,12 @@
 //! The initial common capacity is unchanged. Only delivered assets add slots.
 use super::{buyers, corporate_market, mobilization, types::*};
 use crate::{hooks::CoreError, milli::Milli};
+use rayon::prelude::*;
+use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,6 +91,52 @@ pub fn owner(id: &str) -> OwnerId {
 // Commit payment and the exact build together. A failed JIT reservation must
 // leave neither a debit nor a partially funded job behind.
 fn commission(w: &mut WorldV2, id: &str, cid: &str, bp_id: &str, price: Milli) -> Option<String> {
+    if price.raw() < 0 || w.ledger.balance(&account(id)) < price {
+        return None;
+    }
+    {
+        let yard = w.corps.get(cid)?;
+        let bp = yard.blueprints.get(bp_id)?;
+        if !bp.specs.valid {
+            return None;
+        }
+        let scale = bp.hull_class.yard_scale();
+        if !yard.assembly_yards.is_empty() {
+            let berths = yard.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
+            let busy_on_scale = yard
+                .shipyard_jobs
+                .iter()
+                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
+                .count() as u32;
+            if berths == 0 || busy_on_scale >= berths {
+                return None;
+            }
+        }
+        if yard.shipyard_jobs.iter().any(|j| {
+            j.contract_id.is_none()
+                && j.house_deal_id.is_none()
+                && j.blueprint_id == bp_id
+                && !j.materials_due.is_empty()
+        }) || super::buyers::unsold(w, cid, bp.hull_class)
+        {
+            return None;
+        }
+        if !yard.workshops.is_empty() && !yard.assembly_yards.is_empty() {
+            let pre_q = super::corp_industry::quote_with_advance(
+                w,
+                cid,
+                bp_id,
+                None,
+                Some("export"),
+                JitProcurementChannel::AutoCheapest,
+                price,
+            );
+            if (!pre_q.valid && !pre_q.can_stage) || pre_q.grand_total_cash_due > price {
+                return None;
+            }
+        }
+    }
+
     let mut next = w.clone();
     let jobs_before = next.corps.get(cid)?.shipyard_jobs.len();
     next.ledger
@@ -126,11 +176,144 @@ fn commission(w: &mut WorldV2, id: &str, cid: &str, bp_id: &str, price: Milli) -
     Some(key)
 }
 
-fn resolve_player_freighter_quote(
+#[derive(Clone, Debug)]
+pub(super) struct PrecomputedHaulerMonthInput {
+    opening: Milli,
+    closing: Milli,
+    prior_profit: Milli,
+    ind_tax_bp: u16,
+    specs: FrozenShipSpecs,
+    yard_quote: Option<(String, String, i64, Milli, bool)>,
+    raw_contractor_cost: Milli,
+    initial_waterfall_wf: Option<serde_json::Value>,
+}
+
+thread_local! {
+    static PRECOMPUTED_HAULER_MONTH_INPUTS: RefCell<Option<BTreeMap<String, PrecomputedHaulerMonthInput>>> =
+        const { RefCell::new(None) };
+}
+
+pub(super) struct PrecomputedHaulerScopeGuard {
+    prev: Option<BTreeMap<String, PrecomputedHaulerMonthInput>>,
+}
+
+impl Drop for PrecomputedHaulerScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        PRECOMPUTED_HAULER_MONTH_INPUTS.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(super) fn install_precomputed_hauler_month_inputs(
+    inputs: BTreeMap<String, PrecomputedHaulerMonthInput>,
+) -> PrecomputedHaulerScopeGuard {
+    let prev = PRECOMPUTED_HAULER_MONTH_INPUTS.with(|cell| cell.borrow_mut().replace(inputs));
+    PrecomputedHaulerScopeGuard { prev }
+}
+
+pub(super) fn invalidate_precomputed_hauler_month_inputs() {
+    PRECOMPUTED_HAULER_MONTH_INPUTS.with(|cell| {
+        if let Some(map) = cell.borrow_mut().as_mut() {
+            map.clear();
+        }
+    });
+}
+
+fn take_precomputed_hauler_month_input(id: &str) -> Option<PrecomputedHaulerMonthInput> {
+    PRECOMPUTED_HAULER_MONTH_INPUTS.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|map| map.remove(id))
+    })
+}
+
+pub(super) fn precompute_hauler_month_inputs(
     w: &WorldV2,
+    polity_ids: &[String],
+) -> BTreeMap<String, PrecomputedHaulerMonthInput> {
+    if polity_ids.is_empty() {
+        return BTreeMap::new();
+    }
+    let rules_data = w.data_arc();
+    let wage_per_hr = rules_data.i64_at(
+        "/economy/finance_contracts_supply/haulers/labor_wage_per_hour_milli",
+        16,
+    );
+    let std_specs = crate::v2::military::compute_frozen_blueprint_specs_for_data(
+        &rules_data,
+        HullClass::Freighter,
+        1,
+        1,
+        1,
+        0,
+        "proc_standard",
+    );
+    let std_labor = Milli(std_specs.labor_hours as i64 * wage_per_hr);
+    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+
+    let compute_one = |id: &String| -> Option<(String, PrecomputedHaulerMonthInput)> {
+        daily_tok.run(|| {
+            let pol = w.polities.get(id)?;
+            let cap_pl = w.galaxy.planets.get(&pol.capital_planet_id)?;
+            let ind_tax_bp = cap_pl.tax.industry_tax_bp;
+            let opening = w.ledger.balance(&account(id));
+            let (closing, prior_profit) = w
+                .ledger
+                .mobilization
+                .get(id)
+                .map(|b| (b.carrier.closing, b.carrier.prior_profit))
+                .unwrap_or((Milli::ZERO, Milli::ZERO));
+            let yard_quote = resolve_player_freighter_quote_with_data(w, &rules_data, id);
+            let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
+            let raw_contractor_cost =
+                quote_assembly_raw_cost(w, id, &std_specs.material_bom, std_labor);
+            let initial_waterfall_wf = crate::v2::policy_host::eval_data_lua_policy(
+                &rules_data,
+                "economy/finance_and_contracts.lua",
+                "evaluate_hauler_economics",
+                &serde_json::json!({
+                    "mode": "monthly_waterfall",
+                    "opening_milli": opening.raw(),
+                    "closing_milli": closing.raw(),
+                    "capital_industry_tax_bp": ind_tax_bp,
+                    "prior_profit_milli": prior_profit.raw(),
+                    "player_quote_milli": quote.raw(),
+                    "contractor_cost_raw_milli": raw_contractor_cost.raw(),
+                    "std_estimated_cost_milli": std_specs.estimated_cost.raw(),
+                }),
+            )
+            .ok();
+            Some((
+                id.clone(),
+                PrecomputedHaulerMonthInput {
+                    opening,
+                    closing,
+                    prior_profit,
+                    ind_tax_bp,
+                    specs: std_specs.clone(),
+                    yard_quote,
+                    raw_contractor_cost,
+                    initial_waterfall_wf,
+                },
+            ))
+        })
+    };
+
+    let entries: Vec<(String, PrecomputedHaulerMonthInput)> = if polity_ids.len() >= 2 {
+        polity_ids.par_iter().filter_map(compute_one).collect()
+    } else {
+        polity_ids.iter().filter_map(compute_one).collect()
+    };
+    entries.into_iter().collect()
+}
+
+fn resolve_player_freighter_quote_with_data(
+    w: &WorldV2,
+    data: &Arc<CompiledV2Data>,
     id: &str,
 ) -> Option<(String, String, i64, Milli, bool)> {
-    let data = w.data();
     let default_bp_id = data.str_at(
         "/economy/finance_contracts_supply/haulers/default_freighter_blueprint_id",
         "bp_freighter_mk1",
@@ -175,8 +358,8 @@ fn resolve_player_freighter_quote(
         advance_probe,
     );
     let jit_due = q_auto.grand_total_cash_due.max(q_dom.grand_total_cash_due);
-    let quote_val = crate::v2::policy_host::eval_world_lua_policy(
-        w,
+    let quote_val = crate::v2::policy_host::eval_data_lua_policy(
+        data,
         "economy/finance_and_contracts.lua",
         "evaluate_hauler_economics",
         &serde_json::json!({
@@ -198,6 +381,15 @@ fn resolve_player_freighter_quote(
         quote,
         yard_can_accept,
     ))
+}
+
+#[cfg(test)]
+fn resolve_player_freighter_quote(
+    w: &WorldV2,
+    id: &str,
+) -> Option<(String, String, i64, Milli, bool)> {
+    let data = w.data_arc();
+    resolve_player_freighter_quote_with_data(w, &data, id)
 }
 
 // A marginal ship competes with the current return on domestic bonds. Estimate
@@ -223,15 +415,29 @@ fn pays_back(w: &WorldV2, id: &str, profit: Milli, cargo: i64, price: Milli) -> 
 }
 
 pub(super) fn settle(w: &mut WorldV2, id: &str) -> Result<(), CoreError> {
+    let pre = take_precomputed_hauler_month_input(id);
+    settle_with_precomputed(w, id, pre)
+}
+
+pub(super) fn settle_with_precomputed(
+    w: &mut WorldV2,
+    id: &str,
+    precomputed: Option<PrecomputedHaulerMonthInput>,
+) -> Result<(), CoreError> {
     let mut c = std::mem::take(&mut w.ledger.mobilization.entry(id.into()).or_default().carrier);
-    let result = settle_inner(w, id, &mut c);
+    let result = settle_inner(w, id, &mut c, precomputed);
     c.closing = w.ledger.balance(&account(id));
     let book = w.ledger.mobilization.get_mut(id).unwrap();
     c.saturated |= book.carrier.saturated;
     book.carrier = c;
     result
 }
-fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreError> {
+fn settle_inner(
+    w: &mut WorldV2,
+    id: &str,
+    c: &mut Carrier,
+    precomputed: Option<PrecomputedHaulerMonthInput>,
+) -> Result<(), CoreError> {
     let rules_data = w.data_arc();
     let acc = account(id);
     let opening = w.ledger.balance(&acc);
@@ -249,28 +455,70 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
     let ind_tax_bp = w.galaxy.planets[&w.polities[id].capital_planet_id]
         .tax
         .industry_tax_bp;
-    let specs =
-        crate::v2::military::compute_frozen_blueprint_specs_for_data(&rules_data, HullClass::Freighter, 1, 1, 1, 0, "proc_standard");
-    let yard_quote = resolve_player_freighter_quote(w, id);
-    let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
-    let labor = Milli(specs.labor_hours as i64 * wage_per_hr);
-    let raw_contractor_cost = quote_assembly_raw_cost(w, id, &specs.material_bom, labor);
-
-    let wf = crate::v2::policy_host::eval_world_lua_policy(
-        w,
-        "economy/finance_and_contracts.lua",
-        "evaluate_hauler_economics",
-        &serde_json::json!({
-            "mode": "monthly_waterfall",
-            "opening_milli": opening.raw(),
-            "closing_milli": c.closing.raw(),
-            "capital_industry_tax_bp": ind_tax_bp,
-            "prior_profit_milli": c.prior_profit.raw(),
-            "player_quote_milli": quote.raw(),
-            "contractor_cost_raw_milli": raw_contractor_cost.raw(),
-            "std_estimated_cost_milli": specs.estimated_cost.raw(),
-        }),
-    )?;
+    let usable_pre = precomputed.filter(|p| {
+        p.opening == opening
+            && p.closing == c.closing
+            && p.prior_profit == c.prior_profit
+            && p.ind_tax_bp == ind_tax_bp
+    });
+    let (specs, yard_quote, quote, raw_contractor_cost, wf) = if let Some(pre) = usable_pre {
+        let q = pre.yard_quote.as_ref().map_or(Milli::ZERO, |yq| yq.3);
+        let wf = match pre.initial_waterfall_wf {
+            Some(v) => v,
+            None => crate::v2::policy_host::eval_data_lua_policy(
+                &rules_data,
+                "economy/finance_and_contracts.lua",
+                "evaluate_hauler_economics",
+                &serde_json::json!({
+                    "mode": "monthly_waterfall",
+                    "opening_milli": opening.raw(),
+                    "closing_milli": c.closing.raw(),
+                    "capital_industry_tax_bp": ind_tax_bp,
+                    "prior_profit_milli": c.prior_profit.raw(),
+                    "player_quote_milli": q.raw(),
+                    "contractor_cost_raw_milli": pre.raw_contractor_cost.raw(),
+                    "std_estimated_cost_milli": pre.specs.estimated_cost.raw(),
+                }),
+            )?,
+        };
+        (
+            pre.specs,
+            pre.yard_quote,
+            q,
+            pre.raw_contractor_cost,
+            wf,
+        )
+    } else {
+        let specs = crate::v2::military::compute_frozen_blueprint_specs_for_data(
+            &rules_data,
+            HullClass::Freighter,
+            1,
+            1,
+            1,
+            0,
+            "proc_standard",
+        );
+        let yard_quote = resolve_player_freighter_quote_with_data(w, &rules_data, id);
+        let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
+        let labor = Milli(specs.labor_hours as i64 * wage_per_hr);
+        let raw_contractor_cost = quote_assembly_raw_cost(w, id, &specs.material_bom, labor);
+        let wf = crate::v2::policy_host::eval_data_lua_policy(
+            &rules_data,
+            "economy/finance_and_contracts.lua",
+            "evaluate_hauler_economics",
+            &serde_json::json!({
+                "mode": "monthly_waterfall",
+                "opening_milli": opening.raw(),
+                "closing_milli": c.closing.raw(),
+                "capital_industry_tax_bp": ind_tax_bp,
+                "prior_profit_milli": c.prior_profit.raw(),
+                "player_quote_milli": quote.raw(),
+                "contractor_cost_raw_milli": raw_contractor_cost.raw(),
+                "std_estimated_cost_milli": specs.estimated_cost.raw(),
+            }),
+        )?;
+        (specs, yard_quote, quote, raw_contractor_cost, wf)
+    };
 
     c.revenue = Milli(wf["revenue_milli"].as_i64().unwrap_or(0));
     c.earning_months = if c.revenue > Milli::ZERO {
@@ -407,6 +655,7 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
         .min();
     if let Some((price, sid)) = offer {
         buyers::deliver(w, &sid, acc, owner(id), &sys, price)?;
+        invalidate_precomputed_hauler_month_inputs();
         c.purchased += 1;
         c.from_player += 1;
         c.peak_months = 0;
@@ -418,6 +667,7 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
                 if cash >= quote {
                     c.prepaid_job = commission(w, id, &cid, &bp_id, quote);
                     if c.prepaid_job.is_some() {
+                        invalidate_precomputed_hauler_month_inputs();
                         c.peak_months = 0;
                         return Ok(());
                     }

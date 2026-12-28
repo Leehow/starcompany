@@ -940,62 +940,113 @@ fn any_civilized_ships_in_system(world: &WorldV2, sys_id: &str) -> bool {
         .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0))
 }
 
-fn any_civilized_combat_warships_in_system(world: &WorldV2, sys_id: &str) -> bool {
-    world
-        .polities
-        .values()
-        .filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(&p.id) && !p.defeated)
-        .flat_map(|p| p.fleets.values())
-        .filter(|f| f.system_id == sys_id && f.travel_days_left == 0)
-        .flat_map(|f| f.ship_ids.iter())
-        .any(|sid| {
-            world.assets.ships.get(sid).is_some_and(|s| {
-                s.hp_milli > 0
-                    && military::is_warship(s.specs.hull_class)
-                    && s.crew_assigned >= s.specs.crew_min
-            })
-        })
+fn collect_stationary_swarm_ships_by_system<'a>(world: &'a WorldV2) -> BTreeMap<&'a str, usize> {
+    let mut map: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) else {
+        return map;
+    };
+    for f in sw.fleets.values() {
+        if f.travel_days_left != 0 || f.ship_ids.is_empty() {
+            continue;
+        }
+        let alive = f
+            .ship_ids
+            .iter()
+            .filter(|sid| world.assets.ships.get(*sid).is_some_and(|s| s.hp_milli > 0))
+            .count();
+        if alive > 0 {
+            *map.entry(f.system_id.as_str()).or_insert(0) += alive;
+        }
+    }
+    map
+}
+
+fn collect_civilized_fleet_system_sets<'a>(
+    world: &'a WorldV2,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    let mut civ_ship_systems: BTreeSet<&'a str> = BTreeSet::new();
+    let mut civ_warship_systems: BTreeSet<&'a str> = BTreeSet::new();
+    for p in world.polities.values() {
+        if crate::v2::wild_factions::is_non_civilized_polity(&p.id) || p.defeated {
+            continue;
+        }
+        for f in p.fleets.values() {
+            if f.travel_days_left != 0 || f.ship_ids.is_empty() {
+                continue;
+            }
+            let sys_id = f.system_id.as_str();
+            let already_has_ship = civ_ship_systems.contains(sys_id);
+            let already_has_warship = civ_warship_systems.contains(sys_id);
+            if already_has_ship && already_has_warship {
+                continue;
+            }
+            for sid in &f.ship_ids {
+                let Some(s) = world.assets.ships.get(sid) else {
+                    continue;
+                };
+                if s.hp_milli <= 0 {
+                    continue;
+                }
+                civ_ship_systems.insert(sys_id);
+                if military::is_warship(s.specs.hull_class) && s.crew_assigned >= s.specs.crew_min {
+                    civ_warship_systems.insert(sys_id);
+                    break;
+                }
+                if already_has_warship {
+                    break;
+                }
+            }
+        }
+    }
+    (civ_ship_systems, civ_warship_systems)
 }
 
 /// Immediately flip undefended zero-HP human systems holding stationary active Swarm brood fleets
 /// to `occupied_by = Some(VOID_SWARM_POLITY_ID)` so Cycle-2+ swarms never stall on `sb_hp == 0, occ == None`.
 fn claim_undefended_zero_hp_swarm_systems(world: &mut WorldV2) {
-    let active_battle_sys: BTreeSet<String> =
-        world.battles.iter().map(|b| b.system_id.clone()).collect();
-    let swarm_sys_ids: BTreeSet<String> = world
-        .polities
-        .get(VOID_SWARM_POLITY_ID)
-        .map(|sw| {
-            sw.fleets
-                .values()
-                .filter(|f| {
-                    f.travel_days_left == 0
-                        && !active_battle_sys.contains(&f.system_id)
-                        && f.ship_ids
-                            .iter()
-                            .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0))
-                })
-                .map(|f| f.system_id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let to_claim: Vec<SystemId> = {
+        let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) else {
+            return;
+        };
+        let active_battle_sys: BTreeSet<&str> =
+            world.battles.iter().map(|b| b.system_id.as_str()).collect();
+        let swarm_sys_ids: BTreeSet<&str> = sw
+            .fleets
+            .values()
+            .filter(|f| {
+                f.travel_days_left == 0
+                    && !active_battle_sys.contains(f.system_id.as_str())
+                    && f.ship_ids
+                        .iter()
+                        .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0))
+            })
+            .map(|f| f.system_id.as_str())
+            .collect();
+        if swarm_sys_ids.is_empty() {
+            return;
+        }
+        let (_, civ_warship_systems) = collect_civilized_fleet_system_sets(world);
+        swarm_sys_ids
+            .into_iter()
+            .filter(|&sid| {
+                world.galaxy.systems.get(sid).is_some_and(|sys| {
+                    sys.starbase_hp == 0
+                        && sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
+                        && sys.owner_polity.as_deref().is_some_and(|o| {
+                            !crate::v2::wild_factions::is_non_civilized_polity(o)
+                                && world.polities.get(o).is_some_and(|p| !p.defeated)
+                                && military::polities_at_war(world, VOID_SWARM_POLITY_ID, o)
+                        })
+                }) && !civ_warship_systems.contains(sid)
+            })
+            .map(str::to_string)
+            .collect()
+    };
 
-    for sid in swarm_sys_ids {
-        let should_claim = world.galaxy.systems.get(&sid).is_some_and(|sys| {
-            sys.starbase_hp == 0
-                && sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
-                && sys.owner_polity.as_deref().is_some_and(|o| {
-                    !crate::v2::wild_factions::is_non_civilized_polity(o)
-                        && world.polities.get(o).is_some_and(|p| !p.defeated)
-                        && military::polities_at_war(world, VOID_SWARM_POLITY_ID, o)
-                })
-        }) && !any_civilized_combat_warships_in_system(world, &sid);
-
-        if should_claim {
-            if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
-                sys.occupied_by = Some(VOID_SWARM_POLITY_ID.to_string());
-                sys.orbital_control_by = Some(VOID_SWARM_POLITY_ID.to_string());
-            }
+    for sid in to_claim {
+        if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
+            sys.occupied_by = Some(VOID_SWARM_POLITY_ID.to_string());
+            sys.orbital_control_by = Some(VOID_SWARM_POLITY_ID.to_string());
         }
     }
 }
@@ -1004,11 +1055,90 @@ fn claim_undefended_zero_hp_swarm_systems(world: &mut WorldV2) {
 /// lockstep) on swarm-occupied systems, converting harvested matter into `hive_biomass_units`.
 fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
-    let system_ids: Vec<SystemId> = world.galaxy.systems.keys().cloned().collect();
+    let candidate_systems: Vec<(SystemId, usize, bool)> = {
+        let swarm_stationary_ships_by_sys = collect_stationary_swarm_ships_by_system(world);
+        let (civ_ship_systems, _) = collect_civilized_fleet_system_sets(world);
+        world
+            .galaxy
+            .systems
+            .iter()
+            .filter(|(sid, s)| {
+                s.occupied_by.as_deref() == Some(VOID_SWARM_POLITY_ID)
+                    || s.owner_polity.as_deref() == Some(VOID_SWARM_POLITY_ID)
+                    || world.governance.void_swarm.hive_system_ids.contains(*sid)
+            })
+            .map(|(sid, _)| {
+                let s_key = sid.as_str();
+                (
+                    sid.clone(),
+                    swarm_stationary_ships_by_sys.get(s_key).copied().unwrap_or(0),
+                    civ_ship_systems.contains(s_key),
+                )
+            })
+            .collect()
+    };
+    if candidate_systems.is_empty() {
+        return Ok(notes);
+    }
 
-    for sid in system_ids {
-        let swarm_ships_here = count_active_swarm_ships_in_system(world, &sid);
-        let human_ships_here = any_civilized_ships_in_system(world, &sid);
+    let stock_take_milli = swarm_rule_i64(
+        world,
+        "/swarm_daily/harvest/stock_daily_take_milli",
+        "/crises/void_swarm/harvest_and_metabolism/stock_daily_take_milli",
+        15_000,
+    )
+    .max(1_000);
+    let bio_per_stock = swarm_rule_i64(
+        world,
+        "/swarm_daily/harvest/biomass_per_stock_unit",
+        "/crises/void_swarm/harvest_and_metabolism/biomass_per_stock_unit",
+        2,
+    )
+    .max(1) as i128;
+    let pop_bite_base = swarm_rule_i64(
+        world,
+        "/swarm_daily/harvest/pop_bite_base",
+        "/crises/void_swarm/harvest_and_metabolism/pop_bite_base",
+        4,
+    )
+    .max(1);
+    let pop_bite_div = swarm_rule_i64(
+        world,
+        "/swarm_daily/harvest/pop_bite_ships_div",
+        "/crises/void_swarm/harvest_and_metabolism/pop_bite_ships_div",
+        3,
+    )
+    .max(1);
+    let pop_bite_max = swarm_rule_i64(
+        world,
+        "/swarm_daily/harvest/pop_bite_max",
+        "/crises/void_swarm/harvest_and_metabolism/pop_bite_max",
+        24,
+    )
+    .max(pop_bite_base);
+    let pop_pct_div = swarm_rule_i64(
+        world,
+        "/swarm_daily/harvest/pop_pct_div",
+        "/crises/void_swarm/harvest_and_metabolism/pop_pct_div",
+        180,
+    )
+    .max(1);
+    let stab_hit_bp = swarm_rule_i64(
+        world,
+        "/swarm_daily/harvest/stability_hit_bp",
+        "/crises/void_swarm/harvest_and_metabolism/stability_hit_bp",
+        150,
+    )
+    .max(0) as i32;
+    let bio_per_pop = swarm_rule_i64(
+        world,
+        "/swarm_daily/harvest/biomass_per_pop",
+        "/crises/void_swarm/harvest_and_metabolism/biomass_per_pop",
+        3,
+    )
+    .max(1);
+
+    for (sid, swarm_ships_here, human_ships_here) in candidate_systems {
         let (owner_opt, occ_opt, planet_ids, sys_name) = {
             let s = &world.galaxy.systems[&sid];
             (
@@ -1061,63 +1191,6 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
         if swarm_ships_here == 0 {
             continue;
         }
-
-        let stock_take_milli = swarm_rule_i64(
-            world,
-            "/swarm_daily/harvest/stock_daily_take_milli",
-            "/crises/void_swarm/harvest_and_metabolism/stock_daily_take_milli",
-            15_000,
-        )
-        .max(1_000);
-        let bio_per_stock = swarm_rule_i64(
-            world,
-            "/swarm_daily/harvest/biomass_per_stock_unit",
-            "/crises/void_swarm/harvest_and_metabolism/biomass_per_stock_unit",
-            2,
-        )
-        .max(1) as i128;
-        let pop_bite_base = swarm_rule_i64(
-            world,
-            "/swarm_daily/harvest/pop_bite_base",
-            "/crises/void_swarm/harvest_and_metabolism/pop_bite_base",
-            4,
-        )
-        .max(1);
-        let pop_bite_div = swarm_rule_i64(
-            world,
-            "/swarm_daily/harvest/pop_bite_ships_div",
-            "/crises/void_swarm/harvest_and_metabolism/pop_bite_ships_div",
-            3,
-        )
-        .max(1);
-        let pop_bite_max = swarm_rule_i64(
-            world,
-            "/swarm_daily/harvest/pop_bite_max",
-            "/crises/void_swarm/harvest_and_metabolism/pop_bite_max",
-            24,
-        )
-        .max(pop_bite_base);
-        let pop_pct_div = swarm_rule_i64(
-            world,
-            "/swarm_daily/harvest/pop_pct_div",
-            "/crises/void_swarm/harvest_and_metabolism/pop_pct_div",
-            180,
-        )
-        .max(1);
-        let stab_hit_bp = swarm_rule_i64(
-            world,
-            "/swarm_daily/harvest/stability_hit_bp",
-            "/crises/void_swarm/harvest_and_metabolism/stability_hit_bp",
-            150,
-        )
-        .max(0) as i32;
-        let bio_per_pop = swarm_rule_i64(
-            world,
-            "/swarm_daily/harvest/biomass_per_pop",
-            "/crises/void_swarm/harvest_and_metabolism/biomass_per_pop",
-            3,
-        )
-        .max(1);
 
         // 1. Harvest real `food` and `minerals` stocks from local market / depot (0 mCr SFC mutation!).
         if let Some(ref human_pid) =
@@ -1258,78 +1331,96 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
     Ok(notes)
 }
 
+fn build_swarm_prey_and_owned_system_sets<'a>(
+    world: &'a WorldV2,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    let alive_civ_polities: BTreeSet<&'a str> = world
+        .polities
+        .values()
+        .filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(&p.id) && !p.defeated)
+        .map(|p| p.id.as_str())
+        .collect();
+    let mut prey_planet_systems: BTreeSet<&'a str> = BTreeSet::new();
+    let mut fallback_owned_systems: BTreeSet<&'a str> = BTreeSet::new();
+    for (sid, sys) in &world.galaxy.systems {
+        let not_swarm_occupied = sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
+            && sys.owner_polity.as_deref() != Some(VOID_SWARM_POLITY_ID);
+        let owner_alive = sys
+            .owner_polity
+            .as_deref()
+            .is_some_and(|o| alive_civ_polities.contains(o));
+        if not_swarm_occupied && owner_alive {
+            fallback_owned_systems.insert(sid.as_str());
+            let has_prey = sys.planet_ids.iter().any(|pl_id| {
+                world.galaxy.planets.get(pl_id).is_some_and(|pl| {
+                    pl.owner_polity
+                        .as_deref()
+                        .is_some_and(|o| alive_civ_polities.contains(o))
+                        && matches!(
+                            pl.stage,
+                            ColonizationStage::Operational | ColonizationStage::Colony { .. }
+                        )
+                        && pl.population > 0
+                })
+            });
+            if has_prey {
+                prey_planet_systems.insert(sid.as_str());
+            }
+        }
+    }
+    (prey_planet_systems, fallback_owned_systems)
+}
+
 /// Shortest BFS hyperlane path from `start_sys` to the nearest non-infested civilized target system,
 /// fanning brood waves across distinct targets (`assigned_per_target < 2`) before stacking.
-fn find_nearest_swarm_target_system(
-    world: &WorldV2,
-    start_sys: &str,
-    assigned_per_target: &BTreeMap<String, usize>,
-) -> Option<SystemId> {
+fn find_nearest_swarm_target_system<'a>(
+    world: &'a WorldV2,
+    start_sys: &'a str,
+    assigned_per_target: &BTreeMap<&'a str, usize>,
+    civ_ship_systems: &BTreeSet<&'a str>,
+    prey_planet_systems: &BTreeSet<&'a str>,
+    fallback_owned_systems: &BTreeSet<&'a str>,
+) -> Option<&'a str> {
     if !world.galaxy.systems.contains_key(start_sys) {
         return None;
     }
 
     // Priority 1: Systems with operational/colonizing non-swarm planets NOT yet occupied by Void Swarm,
     //             or systems currently holding civilized warships.
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    visited.insert(start_sys.to_string());
-    queue.push_back(start_sys.to_string());
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: VecDeque<&'a str> = VecDeque::new();
+    let mut nbrs_buf: Vec<&'a str> = Vec::with_capacity(8);
+    visited.insert(start_sys);
+    queue.push_back(start_sys);
 
-    let mut saturated_prey_fallback: Option<String> = None;
-    let mut fallback_owned: Option<String> = None;
+    let mut saturated_prey_fallback: Option<&'a str> = None;
+    let mut fallback_owned: Option<&'a str> = None;
 
     while let Some(cur) = queue.pop_front() {
+        let Some(sys) = world.galaxy.systems.get(cur) else {
+            continue;
+        };
         if cur != start_sys {
-            if let Some(sys) = world.galaxy.systems.get(&cur) {
-                let not_swarm_occupied = sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
-                    && sys.owner_polity.as_deref() != Some(VOID_SWARM_POLITY_ID);
-                let owner_alive = sys
-                    .owner_polity
-                    .as_deref()
-                    .is_some_and(|o| {
-                        !crate::v2::wild_factions::is_non_civilized_polity(o)
-                            && world.polities.get(o).is_some_and(|p| !p.defeated)
-                    });
-                let has_prey_planet = not_swarm_occupied
-                    && owner_alive
-                    && sys.planet_ids.iter().any(|pl_id| {
-                        world.galaxy.planets.get(pl_id).is_some_and(|pl| {
-                            pl.owner_polity
-                                .as_deref()
-                                .is_some_and(|o| {
-                                    !crate::v2::wild_factions::is_non_civilized_polity(o)
-                                        && world.polities.get(o).is_some_and(|p| !p.defeated)
-                                })
-                                && matches!(
-                                    pl.stage,
-                                    ColonizationStage::Operational
-                                        | ColonizationStage::Colony { .. }
-                                )
-                                && pl.population > 0
-                        })
-                    });
-                let has_enemy_fleet = any_civilized_ships_in_system(world, &cur);
-                if has_prey_planet || has_enemy_fleet {
-                    let assigned = assigned_per_target.get(&cur).copied().unwrap_or(0);
-                    if assigned < 2 {
-                        return Some(cur);
-                    } else if saturated_prey_fallback.is_none() {
-                        saturated_prey_fallback = Some(cur.clone());
-                    }
-                }
-                if fallback_owned.is_none() && not_swarm_occupied && owner_alive {
-                    fallback_owned = Some(cur.clone());
+            let has_prey_planet = prey_planet_systems.contains(cur);
+            let has_enemy_fleet = civ_ship_systems.contains(cur);
+            if has_prey_planet || has_enemy_fleet {
+                let assigned = assigned_per_target.get(cur).copied().unwrap_or(0);
+                if assigned < 2 {
+                    return Some(cur);
+                } else if saturated_prey_fallback.is_none() {
+                    saturated_prey_fallback = Some(cur);
                 }
             }
+            if fallback_owned.is_none() && fallback_owned_systems.contains(cur) {
+                fallback_owned = Some(cur);
+            }
         }
-        if let Some(sys) = world.galaxy.systems.get(&cur) {
-            let mut nbrs = sys.neighbors.clone();
-            nbrs.sort();
-            for nb in nbrs {
-                if visited.insert(nb.clone()) {
-                    queue.push_back(nb);
-                }
+        nbrs_buf.clear();
+        nbrs_buf.extend(sys.neighbors.iter().map(String::as_str));
+        nbrs_buf.sort_unstable();
+        for &nb in &nbrs_buf {
+            if visited.insert(nb) {
+                queue.push_back(nb);
             }
         }
     }
@@ -1337,67 +1428,81 @@ fn find_nearest_swarm_target_system(
     saturated_prey_fallback.or(fallback_owned)
 }
 
+fn can_swarm_fleet_launch(world: &WorldV2, fleet: &FleetV2, dest: &str) -> bool {
+    if fleet.ship_ids.is_empty() || !world.galaxy.systems.contains_key(dest) {
+        return false;
+    }
+    let dest_is_friendly_port = world.galaxy.systems.get(dest).is_some_and(|s| {
+        s.occupied_by.is_none()
+            && s.orbital_control_by
+                .as_deref()
+                .is_none_or(|orb| orb == VOID_SWARM_POLITY_ID)
+            && s.owner_polity.as_deref().is_some_and(|op| {
+                op == VOID_SWARM_POLITY_ID
+                    || (!crate::v2::wild_factions::is_non_civilized_polity(op)
+                        && world
+                            .polities
+                            .get(VOID_SWARM_POLITY_ID)
+                            .and_then(|p| p.diplomacy.get(op))
+                            .is_some_and(|d| matches!(d, DiplomaticState::TradePact)))
+            })
+    });
+    let mut ready_count = 0usize;
+    for sid in &fleet.ship_ids {
+        let Some(ship) = world.assets.ships.get(sid) else {
+            return false;
+        };
+        if military::is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min {
+            continue;
+        }
+        if ship.fuel_ratio_bp == 0 && !dest_is_friendly_port {
+            return false;
+        }
+        ready_count += 1;
+    }
+    ready_count > 0
+}
+
 /// Dispatch idle `"void_swarm"` brood fleets toward adjacent/nearest civilized systems.
 fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
-    let active_battle_sys: BTreeSet<String> =
-        world.battles.iter().map(|b| b.system_id.clone()).collect();
+    let planned_moves: Vec<(String, String)> = {
+        let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) else {
+            return;
+        };
+        let active_battle_sys: BTreeSet<&str> =
+            world.battles.iter().map(|b| b.system_id.as_str()).collect();
+        let idle_fleets: Vec<&FleetV2> = sw
+            .fleets
+            .values()
+            .filter(|f| {
+                f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && !f.ship_ids.is_empty()
+                    && !active_battle_sys.contains(f.system_id.as_str())
+            })
+            .collect();
+        if idle_fleets.is_empty() {
+            return;
+        }
 
-    let mut assigned_per_target: BTreeMap<String, usize> = BTreeMap::new();
-    if let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) {
+        let mut assigned_per_target: BTreeMap<&str, usize> = BTreeMap::new();
         for f in sw.fleets.values() {
             if !f.ship_ids.is_empty() {
                 if let Some(dest) = f.route.last() {
-                    *assigned_per_target.entry(dest.clone()).or_insert(0) += 1;
+                    *assigned_per_target.entry(dest.as_str()).or_insert(0) += 1;
                 }
             }
         }
-    }
 
-    let fleet_snapshots: Vec<(String, String)> = world
-        .polities
-        .get(VOID_SWARM_POLITY_ID)
-        .map(|sw| {
-            sw.fleets
-                .values()
-                .filter(|f| {
-                    f.route.is_empty()
-                        && f.travel_days_left == 0
-                        && !f.ship_ids.is_empty()
-                        && !active_battle_sys.contains(&f.system_id)
-                })
-                .map(|f| (f.id.clone(), f.system_id.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Count stationary swarm fleets per system so 1 feeder fleet can finish sieging/harvesting
-    // an active planet while extra replicated brood fleets immediately push outward!
-    let mut stationary_per_sys: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, sid) in &fleet_snapshots {
-        *stationary_per_sys.entry(sid.clone()).or_insert(0) += 1;
-    }
-
-    for (fid, cur_sys) in fleet_snapshots {
-        let Some(sys) = world.galaxy.systems.get(&cur_sys) else {
-            continue;
-        };
-        // If sieging an active (non-defeated!) hostile human starbase not yet occupied, stay until
-        // starbase falls to 0 HP (or remaining defenders are cleared); never deadlock on `sb_hp == 0`!
-        let needs_siege = sys
-            .owner_polity
-            .as_deref()
-            .is_some_and(|o| {
-                !crate::v2::wild_factions::is_non_civilized_polity(o)
-                    && world.polities.get(o).is_some_and(|p| !p.defeated)
-                    && military::polities_at_war(world, VOID_SWARM_POLITY_ID, o)
-            })
-            && (sys.starbase_hp > 0
-                || (sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
-                    && any_civilized_combat_warships_in_system(world, &cur_sys)));
-        if needs_siege {
-            continue;
+        // Count stationary swarm fleets per system so 1 feeder fleet can finish sieging/harvesting
+        // an active planet while extra replicated brood fleets immediately push outward!
+        let mut stationary_per_sys: BTreeMap<&str, usize> = BTreeMap::new();
+        for f in &idle_fleets {
+            *stationary_per_sys.entry(f.system_id.as_str()).or_insert(0) += 1;
         }
 
+        let (civ_ship_systems, civ_warship_systems) = collect_civilized_fleet_system_sets(world);
+        let mut prey_and_owned_cache: Option<(BTreeSet<&str>, BTreeSet<&str>)> = None;
         let feeder_min_pops = swarm_rule_i64(
             world,
             "/swarm_daily/harvest/feeder_stay_min_pops",
@@ -1405,39 +1510,80 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
             150,
         )
         .max(1);
-        let rich_biomass_here = sys.planet_ids.iter().any(|pl_id| {
-            world.galaxy.planets.get(pl_id).is_some_and(|pl| {
-                let Some(ref own) = pl.owner_polity else {
-                    return false;
-                };
-                if crate::v2::wild_factions::is_non_civilized_polity(own)
-                    || world.polities.get(own).is_none_or(|p| p.defeated)
-                {
-                    return false;
-                }
-                world
-                    .polities
-                    .get(own)
-                    .and_then(|p| p.pop_pools.get(pl_id))
-                    .is_some_and(|pool| pool.civilian_persons >= feeder_min_pops * PERSONS_PER_POP)
-            })
-        });
-        let count_here = stationary_per_sys.get(&cur_sys).copied().unwrap_or(1);
-        if rich_biomass_here && count_here <= 1 {
-            continue;
-        }
-        if rich_biomass_here {
-            if let Some(c) = stationary_per_sys.get_mut(&cur_sys) {
-                *c = c.saturating_sub(1);
-            }
-        }
 
-        if let Some(dest) = find_nearest_swarm_target_system(world, &cur_sys, &assigned_per_target)
-        {
-            if military::move_fleet(world, VOID_SWARM_POLITY_ID, &fid, &dest).is_ok() {
-                *assigned_per_target.entry(dest).or_insert(0) += 1;
+        let mut moves: Vec<(String, String)> = Vec::new();
+        for fleet in idle_fleets {
+            let cur_sys = fleet.system_id.as_str();
+            let Some(sys) = world.galaxy.systems.get(cur_sys) else {
+                continue;
+            };
+            // If sieging an active (non-defeated!) hostile human starbase not yet occupied, stay until
+            // starbase falls to 0 HP (or remaining defenders are cleared); never deadlock on `sb_hp == 0`!
+            let needs_siege = sys
+                .owner_polity
+                .as_deref()
+                .is_some_and(|o| {
+                    !crate::v2::wild_factions::is_non_civilized_polity(o)
+                        && world.polities.get(o).is_some_and(|p| !p.defeated)
+                        && military::polities_at_war(world, VOID_SWARM_POLITY_ID, o)
+                })
+                && (sys.starbase_hp > 0
+                    || (sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
+                        && civ_warship_systems.contains(cur_sys)));
+            if needs_siege {
+                continue;
+            }
+
+            let rich_biomass_here = sys.planet_ids.iter().any(|pl_id| {
+                world.galaxy.planets.get(pl_id).is_some_and(|pl| {
+                    let Some(ref own) = pl.owner_polity else {
+                        return false;
+                    };
+                    if crate::v2::wild_factions::is_non_civilized_polity(own)
+                        || world.polities.get(own).is_none_or(|p| p.defeated)
+                    {
+                        return false;
+                    }
+                    world
+                        .polities
+                        .get(own)
+                        .and_then(|p| p.pop_pools.get(pl_id))
+                        .is_some_and(|pool| {
+                            pool.civilian_persons >= feeder_min_pops * PERSONS_PER_POP
+                        })
+                })
+            });
+            let count_here = stationary_per_sys.get(cur_sys).copied().unwrap_or(1);
+            if rich_biomass_here && count_here <= 1 {
+                continue;
+            }
+            if rich_biomass_here {
+                if let Some(c) = stationary_per_sys.get_mut(cur_sys) {
+                    *c = c.saturating_sub(1);
+                }
+            }
+
+            let (prey_planet_systems, fallback_owned_systems) = prey_and_owned_cache
+                .get_or_insert_with(|| build_swarm_prey_and_owned_system_sets(world));
+            if let Some(dest) = find_nearest_swarm_target_system(
+                world,
+                cur_sys,
+                &assigned_per_target,
+                &civ_ship_systems,
+                prey_planet_systems,
+                fallback_owned_systems,
+            ) {
+                if can_swarm_fleet_launch(world, fleet, dest) {
+                    *assigned_per_target.entry(dest).or_insert(0) += 1;
+                    moves.push((fleet.id.clone(), dest.to_string()));
+                }
             }
         }
+        moves
+    };
+
+    for (fid, dest) in planned_moves {
+        let _ = military::move_fleet(world, VOID_SWARM_POLITY_ID, &fid, &dest);
     }
 }
 
@@ -1507,7 +1653,7 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     let (r_cnt, s_cnt, l_cnt) =
         brood_fleet_caste_counts_for_data(world.data(), world.governance.void_swarm.intensity_bp);
     let wave_ships = (r_cnt + s_cnt + l_cnt) as usize;
-    let active_ships = count_total_active_swarm_ships(world);
+    let mut active_ships = count_total_active_swarm_ships(world);
     if active_ships + wave_ships > max_active_ships
         || world.governance.void_swarm.brood_waves_spawned >= max_total_waves
     {
@@ -1526,7 +1672,7 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     };
     let mut spawned = 0usize;
     while world.governance.void_swarm.hive_biomass_units >= wave_bio_cost
-        && count_total_active_swarm_ships(world) + wave_ships <= max_active_ships
+        && active_ships + wave_ships <= max_active_ships
         && world.governance.void_swarm.brood_waves_spawned < max_total_waves
         && spawned < max_per_cycle
     {
@@ -1540,6 +1686,7 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
         }
         world.governance.void_swarm.hive_biomass_units -= wave_bio_cost;
         spawn_homogeneous_brood_fleet(world, spawn_sys, scale_bp)?;
+        active_ships += wave_ships;
         spawned += 1;
         let sname = world
             .galaxy
@@ -1982,23 +2129,23 @@ fn apply_swarm_director_decision(
 /// Shortest hyperlane hop distance from any star system owned by `polity_id` (or its capital)
 /// to any active Void Swarm fleet or hive node.
 fn min_hops_from_polity_to_swarm(world: &WorldV2, polity_id: &str) -> u32 {
-    let mut swarm_sources: BTreeSet<String> = world
+    let mut swarm_sources: BTreeSet<&str> = world
         .governance
         .void_swarm
         .hive_system_ids
         .iter()
-        .cloned()
+        .map(String::as_str)
         .collect();
     if let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) {
         for f in sw.fleets.values() {
             if !f.ship_ids.is_empty() {
-                swarm_sources.insert(f.system_id.clone());
+                swarm_sources.insert(f.system_id.as_str());
             }
         }
     }
     if swarm_sources.is_empty() {
         for sid in &world.governance.void_swarm.tremor_system_ids {
-            swarm_sources.insert(sid.clone());
+            swarm_sources.insert(sid.as_str());
         }
     }
     if swarm_sources.is_empty() {
@@ -2019,26 +2166,27 @@ fn min_hops_from_polity_to_swarm(world: &WorldV2, polity_id: &str) -> u32 {
         return 99;
     }
 
-    let mut dist: BTreeMap<String, u32> = BTreeMap::new();
-    let mut q: VecDeque<String> = VecDeque::new();
+    let mut dist: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut q: VecDeque<&str> = VecDeque::new();
     for src in swarm_sources {
-        if target_systems.contains(src.as_str()) {
+        if target_systems.contains(src) {
             return 0;
         }
-        dist.insert(src.clone(), 0);
+        dist.insert(src, 0);
         q.push_back(src);
     }
     while let Some(cur) = q.pop_front() {
-        let d = dist[&cur];
-        if let Some(sys) = world.galaxy.systems.get(&cur) {
+        let d = dist[cur];
+        if let Some(sys) = world.galaxy.systems.get(cur) {
             for nb in &sys.neighbors {
-                if !dist.contains_key(nb) {
+                let nb_s = nb.as_str();
+                if !dist.contains_key(nb_s) {
                     let nd = d + 1;
-                    if target_systems.contains(nb.as_str()) {
+                    if target_systems.contains(nb_s) {
                         return nd;
                     }
-                    dist.insert(nb.clone(), nd);
-                    q.push_back(nb.clone());
+                    dist.insert(nb_s, nd);
+                    q.push_back(nb_s);
                 }
             }
         }
@@ -2069,27 +2217,170 @@ pub fn void_swarm_threat_bp_for_polity(world: &WorldV2, polity_id: &str) -> u32 
     out["threat_bp"].as_u64().unwrap() as u32
 }
 
-pub(super) fn daily_swarm_threat(world: &WorldV2, polity_id: &str) -> u32 {
-    let book = &world.governance.void_swarm;
-    if !book.enabled || polity_id == VOID_SWARM_POLITY_ID { return 0; }
-    let daily = world.luts().rule_at("/swarm_daily").unwrap();
-    let tm = |key: &str| i128::from(daily["threat"][key].as_i64().unwrap());
-    match book.stage {
-        VoidSwarmStage::Dormant | VoidSwarmStage::Purged => 0,
-        VoidSwarmStage::SubspaceTremors => tm("tremors_threat_bp") as u32,
-        VoidSwarmStage::BroodInvasion => {
-            let base = tm("invasion_base_bp");
-            let power = (i128::from(current_void_swarm_fleet_power(world)) * tm("power_weight_bp")
-                / i128::from(current_civilized_galaxy_fleet_power(world).max(1)))
+/// Precomputed daily Void Bio-Swarm threat table (`DailyLuaCalls == 0`) scanning galaxy ships
+/// and computing the multi-source hyperlane BFS distance map `dist_from_swarm` ONCE per daily tick
+/// instead of once per polity.
+pub(crate) enum DailySwarmThreatPrecomp<'a> {
+    Inactive,
+    Tremors {
+        threat_bp: u32,
+    },
+    Invasion {
+        base: i128,
+        power: i128,
+        hives: i128,
+        pressure_offset_bp: i128,
+        hop_far_bonus_bp: i128,
+        proximity_by_hop: Vec<i128>,
+        dist_from_swarm: BTreeMap<&'a str, u32>,
+        min_owned_hops: BTreeMap<&'a str, u32>,
+    },
+}
+
+impl<'a> DailySwarmThreatPrecomp<'a> {
+    pub(crate) fn build(world: &'a WorldV2) -> Self {
+        let book = &world.governance.void_swarm;
+        if !book.enabled {
+            return Self::Inactive;
+        }
+        match book.stage {
+            VoidSwarmStage::Dormant | VoidSwarmStage::Purged => Self::Inactive,
+            VoidSwarmStage::SubspaceTremors => {
+                let daily = world.luts().rule_at("/swarm_daily").unwrap();
+                let threat_bp = daily["threat"]["tremors_threat_bp"].as_i64().unwrap() as u32;
+                Self::Tremors { threat_bp }
+            }
+            VoidSwarmStage::BroodInvasion => {
+                let daily = world.luts().rule_at("/swarm_daily").unwrap();
+                let tm = |key: &str| i128::from(daily["threat"][key].as_i64().unwrap());
+                let base = tm("invasion_base_bp");
+                let swarm_power = current_void_swarm_fleet_power(world);
+                let civ_power = current_civilized_galaxy_fleet_power(world);
+                let power = (i128::from(swarm_power) * tm("power_weight_bp")
+                    / i128::from(civ_power.max(1)))
                 .clamp(tm("power_floor_bp"), tm("power_cap_bp"));
-            let hops = min_hops_from_polity_to_swarm(world, polity_id) as usize;
-            let proximity = daily["proximity"][hops].as_i64().map(i128::from)
-                .unwrap_or_else(|| tm("hop_far_bonus_bp"));
-            let hives = (book.hive_system_ids.len() as i128 * tm("per_hive_pressure_bp"))
-                .min(tm("max_hive_pressure_bp"));
-            (base + power + proximity + hives - tm("pressure_offset_bp")).clamp(base, 10_000) as u32
+                let hives = (book.hive_system_ids.len() as i128 * tm("per_hive_pressure_bp"))
+                    .min(tm("max_hive_pressure_bp"));
+                let pressure_offset_bp = tm("pressure_offset_bp");
+                let hop_far_bonus_bp = tm("hop_far_bonus_bp");
+                let proximity_by_hop: Vec<i128> = daily["proximity"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| v.as_i64().map(i128::from).unwrap_or(hop_far_bonus_bp))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut swarm_sources: BTreeSet<&'a str> =
+                    book.hive_system_ids.iter().map(String::as_str).collect();
+                if let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) {
+                    for f in sw.fleets.values() {
+                        if !f.ship_ids.is_empty() {
+                            swarm_sources.insert(f.system_id.as_str());
+                        }
+                    }
+                }
+                if swarm_sources.is_empty() {
+                    for sid in &book.tremor_system_ids {
+                        swarm_sources.insert(sid.as_str());
+                    }
+                }
+
+                let mut dist_from_swarm: BTreeMap<&'a str, u32> = BTreeMap::new();
+                if !swarm_sources.is_empty() {
+                    let mut q: VecDeque<&'a str> = VecDeque::with_capacity(
+                        world.galaxy.systems.len().max(swarm_sources.len()),
+                    );
+                    for src in swarm_sources {
+                        dist_from_swarm.insert(src, 0);
+                        q.push_back(src);
+                    }
+                    while let Some(cur) = q.pop_front() {
+                        let d = dist_from_swarm[cur];
+                        if let Some(sys) = world.galaxy.systems.get(cur) {
+                            let nd = d + 1;
+                            for nb in &sys.neighbors {
+                                let nb_s = nb.as_str();
+                                if !dist_from_swarm.contains_key(nb_s) {
+                                    dist_from_swarm.insert(nb_s, nd);
+                                    q.push_back(nb_s);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut min_owned_hops: BTreeMap<&'a str, u32> = BTreeMap::new();
+                if !dist_from_swarm.is_empty() {
+                    for sys in world.galaxy.systems.values() {
+                        if let Some(owner) = sys.owner_polity.as_deref() {
+                            if let Some(&d) = dist_from_swarm.get(sys.id.as_str()) {
+                                min_owned_hops
+                                    .entry(owner)
+                                    .and_modify(|cur| *cur = (*cur).min(d))
+                                    .or_insert(d);
+                            }
+                        }
+                    }
+                }
+
+                Self::Invasion {
+                    base,
+                    power,
+                    hives,
+                    pressure_offset_bp,
+                    hop_far_bonus_bp,
+                    proximity_by_hop,
+                    dist_from_swarm,
+                    min_owned_hops,
+                }
+            }
         }
     }
+
+    #[inline]
+    pub(crate) fn threat_bp_for_polity(&self, world: &WorldV2, polity_id: &str) -> u32 {
+        if polity_id == VOID_SWARM_POLITY_ID {
+            return 0;
+        }
+        match self {
+            Self::Inactive => 0,
+            Self::Tremors { threat_bp } => *threat_bp,
+            Self::Invasion {
+                base,
+                power,
+                hives,
+                pressure_offset_bp,
+                hop_far_bonus_bp,
+                proximity_by_hop,
+                dist_from_swarm,
+                min_owned_hops,
+            } => {
+                let owned_d = min_owned_hops.get(polity_id).copied();
+                let cap_d = world
+                    .polities
+                    .get(polity_id)
+                    .and_then(|pol| dist_from_swarm.get(pol.capital_system_id.as_str()).copied());
+                let hops = match (owned_d, cap_d) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => 99,
+                } as usize;
+                let proximity = proximity_by_hop
+                    .get(hops)
+                    .copied()
+                    .unwrap_or(*hop_far_bonus_bp);
+                (*base + *power + proximity + *hives - *pressure_offset_bp)
+                    .clamp(*base, 10_000) as u32
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn daily_swarm_threat(world: &WorldV2, polity_id: &str) -> u32 {
+    DailySwarmThreatPrecomp::build(world).threat_bp_for_polity(world, polity_id)
 }
 
 // ============================= SeatView Projection =============================

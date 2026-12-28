@@ -3,9 +3,21 @@
 use super::{quote_ship_build_jit_daily, start_ship_build_v2_daily};
 use crate::v2::{locked_supply, types::*, vic3_economy as market};
 use crate::{hooks::CoreError, milli::Milli};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DOMESTIC: JitProcurementChannel = JitProcurementChannel::DomesticOnly;
+
+#[inline]
+pub(super) fn material_order_is_active(po: &MaterialPurchaseOrder) -> bool {
+    po.receivable_balance > Milli::ZERO
+        || (!po.cancellation_processed && po.pending_qty > Milli::ZERO)
+        || po.in_transit_batches.iter().any(|b| {
+            matches!(
+                b.status,
+                TransitBatchStatus::InTransit | TransitBatchStatus::DelayedBlockade
+            )
+        })
+}
 
 fn compute_protected_cash(w: &WorldV2, c: &CorpState, opex_months_ptr: &str, data_ptr: &str, default_months: i64) -> Milli {
     let opex_months = w
@@ -92,7 +104,11 @@ struct Order {
     quote: ShipBuildQuoteV2,
 }
 
-fn backlog(w: &WorldV2, c: &CorpState) -> Vec<Order> {
+fn backlog(
+    w: &WorldV2,
+    c: &CorpState,
+    free_berths_filter: Option<&BTreeMap<YardScale, u32>>,
+) -> Vec<Order> {
     if c.receivership_active {
         return vec![];
     }
@@ -111,6 +127,12 @@ fn backlog(w: &WorldV2, c: &CorpState) -> Vec<Order> {
     contracts
         .into_iter()
         .filter_map(|p| {
+            let scale = p.hull_class.yard_scale();
+            if let Some(fb_map) = free_berths_filter {
+                if fb_map.get(&scale).copied().unwrap_or(0) == 0 {
+                    return None;
+                }
+            }
             let lots: Vec<_> = p
                 .lots
                 .iter()
@@ -124,7 +146,7 @@ fn backlog(w: &WorldV2, c: &CorpState) -> Vec<Order> {
                 .collect();
             let count = lots.len() as i64;
             let bp = c.blueprints.get(p.blueprint_id.as_ref()?)?;
-            let berths = c.assembly_yards.get(&p.hull_class.yard_scale())?.berths as i64;
+            let berths = c.assembly_yards.get(&scale)?.berths as i64;
             if count == 0 || bp.hull_class != p.hull_class || !bp.specs.valid || berths == 0 {
                 return None;
             }
@@ -209,7 +231,7 @@ pub(in crate::v2) fn contract_demand(
         let mut available = BTreeMap::new();
         let owner = OwnerId::Corp(c.id.clone());
         let hq = LocationId::System(c.hq_system_id.clone());
-        for order in backlog(w, c) {
+        for order in backlog(w, c, None) {
             cash = (cash - order.quote.components_oem_surcharge).max(Milli::ZERO);
             for line in order.quote.material_lines {
                 let res = line.resource_id;
@@ -286,7 +308,17 @@ pub(in crate::v2) fn stage_prepaid_phase3(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Result<(), CoreError> {
+    stage_with_active_pos(w, cid, None, notes)
+}
+
+pub(super) fn stage_with_active_pos(
+    w: &mut WorldV2,
+    cid: &str,
+    active_po_corps: Option<&BTreeSet<String>>,
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
     let host_polity = w.corps[cid].host_polity_id.clone();
 
     // 1. Ensure every waiting job (including legacy saves) has separated MaterialPurchaseOrders.
@@ -297,17 +329,14 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
         .map(|j| j.id.clone())
         .collect();
     let has_active_po_work = !waiting_jobs.is_empty()
-        || w.ledger.material_orders.values().any(|po| {
-            po.corp_id == cid
-                && (po.receivable_balance > Milli::ZERO
-                    || (!po.cancellation_processed && po.pending_qty > Milli::ZERO)
-                    || po.in_transit_batches.iter().any(|b| {
-                        matches!(
-                            b.status,
-                            TransitBatchStatus::InTransit | TransitBatchStatus::DelayedBlockade
-                        )
-                    }))
-        });
+        || match active_po_corps {
+            Some(set) => set.contains(cid),
+            None => w
+                .ledger
+                .material_orders
+                .values()
+                .any(|po| po.corp_id == cid && material_order_is_active(po)),
+        };
 
     if has_active_po_work {
         for job_id in &waiting_jobs {
@@ -483,7 +512,7 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
 
     let buyer = AccountId::Corp(cid.into());
     let mut any_keel_laid = false;
-    for order in backlog(w, &w.corps[cid]) {
+    for order in backlog(w, &w.corps[cid], Some(&free_berths_by_scale)) {
         let scale = order.quote.yard_scale;
         if free_berths_by_scale.get(&scale).copied().unwrap_or(0) == 0 {
             continue;

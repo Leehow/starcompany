@@ -2,8 +2,12 @@
 //! save keeps its legacy tax schedule until its lord adopts a bundle.
 use super::types::*;
 use crate::{hooks::CoreError, milli::Milli};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+const PAR_POLICY_PLANET_THRESHOLD: usize = 3;
+const PAR_POLICY_SETTLE_THRESHOLD: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
@@ -249,12 +253,21 @@ pub fn report(w: &WorldV2, id: &str) -> Report {
         .all(|p| p.mode != state.active.mode || p.rates != state.active.rates);
     let (defense_limit, defense_credit_reason) = super::banking::defense_credit_status(w, id);
     let (defense_credit_drawn, defense_credit_draws) = super::banking::defense_credit_stats(w, id);
+    let mut batch_plans: Vec<Plan> = all_presets.to_vec();
+    if let Some(pl) = state.pending.as_ref() {
+        batch_plans.push(pl.clone());
+    }
+    let mut batch_previews = preview_plans_batch(w, id, &batch_plans);
+    let pending_preview = if state.pending.is_some() {
+        batch_previews.pop()
+    } else {
+        None
+    };
     let previews = [
-        preview_plan(w, id, &all_presets[0]),
-        preview_plan(w, id, &all_presets[1]),
-        preview_plan(w, id, &all_presets[2]),
+        batch_previews.remove(0),
+        batch_previews.remove(0),
+        batch_previews.remove(0),
     ];
-    let pending_preview = state.pending.as_ref().map(|pl| preview_plan(w, id, pl));
     Report {
         state,
         presets: all_presets,
@@ -925,11 +938,29 @@ fn compute_real_pp(w: &WorldV2, polity_id: &str, pl: &PlanetNode, payroll_tax_bp
 /// Pure-Rust preview of adopting `plan` next month (treasury net, corp profit, ship cost,
 /// living prices, pressure, and security need — strictly ZERO JS gameplay math!).
 pub fn preview_plan(w: &WorldV2, id: &str, plan: &Plan) -> PolicyPreview {
-    let Some(pol) = w.polities.get(id) else {
-        return PolicyPreview {
+    preview_plans_batch(w, id, std::slice::from_ref(plan))
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PolicyPreview {
             mode: plan.mode.clone(),
             ..Default::default()
-        };
+        })
+}
+
+/// Evaluate one or more candidate `Plan`s for polity `id`, computing each planet's current
+/// baseline evaluation once and parallelizing planet × plan Lua evaluations across Rayon workers.
+pub fn preview_plans_batch(w: &WorldV2, id: &str, plans: &[Plan]) -> Vec<PolicyPreview> {
+    if plans.is_empty() {
+        return Vec::new();
+    }
+    let Some(pol) = w.polities.get(id) else {
+        return plans
+            .iter()
+            .map(|plan| PolicyPreview {
+                mode: plan.mode.clone(),
+                ..Default::default()
+            })
+            .collect();
     };
     let book_opt = w.ledger.mobilization.get(id);
     let cur_payroll_bp = book_opt.map_or(0, |b| b.tax_bp as i64);
@@ -961,23 +992,29 @@ pub fn preview_plan(w: &WorldV2, id: &str, plan: &Plan) -> PolicyPreview {
         .map_or(2000, |t| t.import_bp as i64);
     let cur_security = book_opt.map_or(Milli::ZERO, |b| b.policy.active.security);
 
-    let mut total_wages = Milli::ZERO;
-    let mut total_corp_profit = Milli::ZERO;
-    let mut max_fatigue_delta_bp = 0i64;
-    let mut projected_security_need = Milli::ZERO;
-
     let war = pol
         .diplomacy
         .values()
         .any(|d| matches!(d, DiplomaticState::War { .. }));
     let cur_mode = book_opt.map_or("peace", |b| b.policy.active.mode.as_str());
 
-    for pl in w.galaxy.planets.values().filter(|pl| {
-        pl.owner_polity.as_deref() == Some(id) && pl.stage == ColonizationStage::Operational
-    }) {
+    let op_planets: Vec<&PlanetNode> = w
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| {
+            pl.owner_polity.as_deref() == Some(id) && pl.stage == ColonizationStage::Operational
+        })
+        .collect();
+
+    let mut total_wages = Milli::ZERO;
+    let mut total_corp_profit = Milli::ZERO;
+    for pl in &op_planets {
         total_wages += pl.dev.economy.household_wage_income;
         total_corp_profit += pl.dev.economy.corporate_profit_total.max(Milli::ZERO);
+    }
 
+    let eval_planet = |pl: &&PlanetNode| -> Vec<(i64, Milli)> {
         let cur_p = book_opt
             .and_then(|b| b.policy.planets.get(&pl.id))
             .cloned()
@@ -998,75 +1035,116 @@ pub fn preview_plan(w: &WorldV2, id: &str, plan: &Plan) -> PolicyPreview {
             war,
             cur_mode,
         );
-        let new_payroll_bp = i64::from(plan.rates[1]);
-        let new_eval = evaluate_planet_burden_and_step(
-            w,
-            id,
-            pl,
-            new_payroll_bp,
-            baseline_pp,
-            cur_p.monthly_casualties,
-            cur_p.fatigue_bp,
-            war,
-            &plan.mode,
-        );
-        let delta = new_eval.next_fatigue_bp - cur_eval.next_fatigue_bp;
-        if delta.abs() > max_fatigue_delta_bp.abs() {
-            max_fatigue_delta_bp = delta;
-        }
-        projected_security_need += new_eval.need;
-    }
+        plans
+            .iter()
+            .map(|plan| {
+                let new_payroll_bp = i64::from(plan.rates[1]);
+                let new_eval = evaluate_planet_burden_and_step(
+                    w,
+                    id,
+                    pl,
+                    new_payroll_bp,
+                    baseline_pp,
+                    cur_p.monthly_casualties,
+                    cur_p.fatigue_bp,
+                    war,
+                    &plan.mode,
+                );
+                (
+                    new_eval.next_fatigue_bp - cur_eval.next_fatigue_bp,
+                    new_eval.need,
+                )
+            })
+            .collect()
+    };
 
-    let corp_tax_delta = total_corp_profit.mul_bp_floor(i64::from(plan.rates[0]) - cur_corp_bp);
-    let payroll_tax_delta = total_wages.mul_bp_floor(i64::from(plan.rates[1]) - cur_payroll_bp);
-    let security_delta =
-        plan.security.min(projected_security_need) - cur_security.min(projected_security_need);
+    let allow_par = true;
+    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+    let per_planet_results: Vec<Vec<(i64, Milli)>> =
+        if allow_par && op_planets.len() >= PAR_POLICY_PLANET_THRESHOLD {
+            op_planets
+                .par_iter()
+                .with_max_len(1)
+                .map(|pl| daily_tok.run(|| eval_planet(pl)))
+                .collect()
+        } else {
+            op_planets.iter().map(eval_planet).collect()
+        };
 
     let cur_recurring = super::public_finance::recurring_expense(w, pol);
     let cur_treasury_net = pol.last_monthly_tax_revenue - cur_recurring;
-    let treasury_net_delta = corp_tax_delta + payroll_tax_delta - security_delta;
-    let projected_treasury_net = cur_treasury_net + treasury_net_delta;
-
     let cur_after_tax_profit = total_corp_profit.mul_bp_floor((10_000 - cur_corp_bp).max(0));
-    let corp_profit_delta = -corp_tax_delta;
-    let projected_corp_profit = (cur_after_tax_profit + corp_profit_delta).max(Milli::ZERO);
 
-    let idx_eval = crate::v2::policy_host::eval_world_lua_policy(
-        w,
-        "governance/court_and_policy.lua",
-        "evaluate_policy_planet",
-        &serde_json::json!({
-            "op": "preview_indices",
-            "cur_raw_bp": cur_raw_bp,
-            "new_raw_bp": i64::from(plan.rates[2]),
-            "cur_alloy_bp": cur_alloy_bp,
-            "new_alloy_bp": i64::from(plan.rates[3]),
-            "cur_goods_bp": cur_goods_bp,
-            "new_goods_bp": i64::from(plan.rates[4]),
-            "cur_parts_bp": cur_parts_bp,
-            "new_parts_bp": i64::from(plan.rates[5]),
-        }),
-    )
-    .unwrap_or_default();
-    let ship_cost_delta_bp = idx_eval
-        .get("ship_cost_delta_bp")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let living_price_delta_bp = idx_eval
-        .get("living_price_delta_bp")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let eval_plan_summary = |(plan_idx, plan): (usize, &Plan)| -> PolicyPreview {
+        let mut max_fatigue_delta_bp = 0i64;
+        let mut projected_security_need = Milli::ZERO;
+        for pl_vec in &per_planet_results {
+            let (delta, need) = pl_vec[plan_idx];
+            if delta.abs() > max_fatigue_delta_bp.abs() {
+                max_fatigue_delta_bp = delta;
+            }
+            projected_security_need += need;
+        }
 
-    PolicyPreview {
-        mode: plan.mode.clone(),
-        projected_treasury_net,
-        treasury_net_delta,
-        projected_corp_profit,
-        corp_profit_delta,
-        ship_cost_delta_bp,
-        living_price_delta_bp,
-        projected_max_fatigue_delta_bp: max_fatigue_delta_bp,
-        projected_security_need,
+        let corp_tax_delta = total_corp_profit.mul_bp_floor(i64::from(plan.rates[0]) - cur_corp_bp);
+        let payroll_tax_delta = total_wages.mul_bp_floor(i64::from(plan.rates[1]) - cur_payroll_bp);
+        let security_delta =
+            plan.security.min(projected_security_need) - cur_security.min(projected_security_need);
+
+        let treasury_net_delta = corp_tax_delta + payroll_tax_delta - security_delta;
+        let projected_treasury_net = cur_treasury_net + treasury_net_delta;
+
+        let corp_profit_delta = -corp_tax_delta;
+        let projected_corp_profit = (cur_after_tax_profit + corp_profit_delta).max(Milli::ZERO);
+
+        let idx_eval = crate::v2::policy_host::eval_world_lua_policy(
+            w,
+            "governance/court_and_policy.lua",
+            "evaluate_policy_planet",
+            &serde_json::json!({
+                "op": "preview_indices",
+                "cur_raw_bp": cur_raw_bp,
+                "new_raw_bp": i64::from(plan.rates[2]),
+                "cur_alloy_bp": cur_alloy_bp,
+                "new_alloy_bp": i64::from(plan.rates[3]),
+                "cur_goods_bp": cur_goods_bp,
+                "new_goods_bp": i64::from(plan.rates[4]),
+                "cur_parts_bp": cur_parts_bp,
+                "new_parts_bp": i64::from(plan.rates[5]),
+            }),
+        )
+        .unwrap_or_default();
+        let ship_cost_delta_bp = idx_eval
+            .get("ship_cost_delta_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let living_price_delta_bp = idx_eval
+            .get("living_price_delta_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+
+        PolicyPreview {
+            mode: plan.mode.clone(),
+            projected_treasury_net,
+            treasury_net_delta,
+            projected_corp_profit,
+            corp_profit_delta,
+            ship_cost_delta_bp,
+            living_price_delta_bp,
+            projected_max_fatigue_delta_bp: max_fatigue_delta_bp,
+            projected_security_need,
+        }
+    };
+
+    if allow_par && plans.len() >= PAR_POLICY_PLANET_THRESHOLD {
+        plans
+            .par_iter()
+            .enumerate()
+            .with_max_len(1)
+            .map(|item| daily_tok.run(|| eval_plan_summary(item)))
+            .collect()
+    } else {
+        plans.iter().enumerate().map(eval_plan_summary).collect()
     }
 }
 
@@ -1138,6 +1216,89 @@ pub(super) fn advance_planet_demographics(
     (actual_births, maturing)
 }
 
+pub(super) fn advance_planet_demographics_batch(
+    w: &mut WorldV2,
+    operational_planets: &[(String, String, i64)],
+) -> Vec<(i64, i64)> {
+    if operational_planets.len() < PAR_POLICY_SETTLE_THRESHOLD || w.runtime_data.is_none() {
+        return operational_planets
+            .iter()
+            .map(|(pid, pl_id, cur_pop)| advance_planet_demographics(w, pid, pl_id, *cur_pop))
+            .collect();
+    }
+
+    let lag = w.rules_cfg.policy_birth_workforce_lag_months.max(1) as usize;
+    let birth_pen_bp = w.rules_cfg.policy_fatigue_birth_penalty_bp.clamp(0, 10_000);
+    let data_arc = w.data_arc();
+    let inputs: Vec<(i64, i64)> = operational_planets
+        .iter()
+        .map(|(pid, pl_id, cur_pop)| {
+            let cur_fatigue = w
+                .ledger
+                .mobilization
+                .get(pid)
+                .and_then(|b| b.policy.planets.get(pl_id))
+                .map_or(0, |p| p.fatigue_bp);
+            (*cur_pop, cur_fatigue)
+        })
+        .collect();
+
+    let evals: Vec<(i64, i64, i64)> = inputs
+        .par_iter()
+        .with_max_len(1)
+        .map(|&(current_pop, cur_fatigue)| {
+            let dem_eval = crate::v2::policy_host::eval_data_lua_policy(
+                &data_arc,
+                "governance/court_and_policy.lua",
+                "evaluate_policy_planet",
+                &serde_json::json!({
+                    "op": "demographics",
+                    "current_pop": current_pop,
+                    "fatigue_bp": cur_fatigue,
+                    "birth_penalty_bp": birth_pen_bp,
+                }),
+            )
+            .unwrap_or_default();
+            let baseline_births = dem_eval
+                .get("baseline_births")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| ((current_pop * 4) / 1_000).max(2));
+            let actual_births = dem_eval
+                .get("actual_births")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(baseline_births);
+            let trend_bp = dem_eval
+                .get("birth_trend_bp")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(10_000);
+            (baseline_births, actual_births, trend_bp)
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(operational_planets.len());
+    for ((pid, pl_id, _), (baseline_births, actual_births, trend_bp)) in
+        operational_planets.iter().zip(evals)
+    {
+        let policy = &mut ensure_mob_book(w, pid).policy;
+        let pressure = policy.planets.entry(pl_id.clone()).or_default();
+        pressure.youth_cohorts.push(actual_births);
+        let maturing = if pressure.youth_cohorts.len() > lag {
+            pressure.youth_cohorts.remove(0)
+        } else {
+            baseline_births
+        };
+        pressure.baseline_births = baseline_births;
+        pressure.last_births = actual_births;
+        pressure.last_maturing_workforce = maturing;
+        pressure.birth_trend_bp = trend_bp;
+        pressure.cumulative_birth_deficit = pressure
+            .cumulative_birth_deficit
+            .saturating_add((baseline_births - actual_births).max(0));
+        out.push((actual_births, maturing));
+    }
+    out
+}
+
 fn apply(w: &mut WorldV2, id: &str, plan: &Plan) {
     let protect_cutoff = policy_rate_cap_u16(w, "protect_tariff_cutoff_bp", 2_200);
     let r = plan.rates;
@@ -1198,6 +1359,28 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
         .pointer("/governance/court_dynasty_policy/policy/fatigue_and_pp/mobilized_payroll_cutoff_bp")
         .and_then(|v| v.as_i64())
         .unwrap_or(1_500);
+    let month_idx = w.clock.month_index();
+
+    struct PolitySettleWork {
+        id: String,
+        tax: i64,
+        support: i64,
+        war: bool,
+        state: State,
+        op_planet_ids: Vec<String>,
+    }
+
+    struct BurdenTaskInput {
+        polity_idx: usize,
+        planet_id: String,
+        prev_baseline_real_pp: i64,
+        applied_month: u32,
+        monthly_cas: i64,
+        fatigue_bp: i64,
+    }
+
+    let mut polity_works: Vec<PolitySettleWork> = Vec::new();
+    let mut burden_inputs: Vec<BurdenTaskInput> = Vec::new();
 
     for id in w.ledger.mobilization.keys().cloned().collect::<Vec<_>>() {
         if crate::v2::wild_factions::is_non_civilized_polity(&id) || !w.polities.contains_key(&id)
@@ -1218,39 +1401,95 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
                 .get(key)
                 .is_some_and(|p| p.owner_polity.as_deref() == Some(id.as_str()))
         });
-        let mut total = Milli::ZERO;
+        let mut op_planet_ids: Vec<String> = Vec::new();
+        let polity_idx = polity_works.len();
         for p in w.galaxy.planets.values().filter(|p| {
             p.owner_polity.as_deref() == Some(id.as_str())
                 && p.stage == ColonizationStage::Operational
         }) {
             let v = state.planets.entry(p.id.clone()).or_default();
-            let cur_real_pp = compute_real_pp(w, &id, p, tax);
-            if v.baseline_real_pp <= 0
-                || (state.applied_month == 0 && !war && w.clock.month_index() <= 2 && cur_real_pp > 0)
-            {
-                v.baseline_real_pp = compute_real_pp(w, &id, p, tax.min(mobilized_cutoff_bp)).max(1);
-            }
             let monthly_cas = std::mem::take(&mut v.monthly_casualties);
             v.last_monthly_casualties = monthly_cas;
-
-            let ev = evaluate_planet_burden_and_step(
-                w,
-                &id,
-                p,
-                tax,
-                v.baseline_real_pp,
+            burden_inputs.push(BurdenTaskInput {
+                polity_idx,
+                planet_id: p.id.clone(),
+                prev_baseline_real_pp: v.baseline_real_pp,
+                applied_month: state.applied_month,
                 monthly_cas,
-                v.fatigue_bp,
-                war,
-                &state.active.mode,
-            );
+                fatigue_bp: v.fatigue_bp,
+            });
+            op_planet_ids.push(p.id.clone());
+        }
+        polity_works.push(PolitySettleWork {
+            id,
+            tax,
+            support,
+            war,
+            state,
+            op_planet_ids,
+        });
+    }
+
+    let eval_burden_task = |inp: &BurdenTaskInput| -> (i64, PlanetBurdenEval) {
+        let pw = &polity_works[inp.polity_idx];
+        let p = &w.galaxy.planets[&inp.planet_id];
+        let mut baseline_pp = inp.prev_baseline_real_pp;
+        let need_early_refresh = inp.applied_month == 0 && !pw.war && month_idx <= 2;
+        if baseline_pp <= 0 || need_early_refresh {
+            let cur_real_pp = if baseline_pp <= 0 {
+                1
+            } else {
+                compute_real_pp(w, &pw.id, p, pw.tax)
+            };
+            if baseline_pp <= 0 || cur_real_pp > 0 {
+                baseline_pp = compute_real_pp(w, &pw.id, p, pw.tax.min(mobilized_cutoff_bp)).max(1);
+            }
+        }
+        let ev = evaluate_planet_burden_and_step(
+            w,
+            &pw.id,
+            p,
+            pw.tax,
+            baseline_pp,
+            inp.monthly_cas,
+            inp.fatigue_bp,
+            pw.war,
+            &pw.state.active.mode,
+        );
+        (baseline_pp, ev)
+    };
+
+    let burden_outputs: Vec<(i64, PlanetBurdenEval)> =
+        if burden_inputs.len() >= PAR_POLICY_SETTLE_THRESHOLD {
+            burden_inputs.par_iter().map(eval_burden_task).collect()
+        } else {
+            burden_inputs.iter().map(eval_burden_task).collect()
+        };
+
+    let mut burden_cursor = 0usize;
+    struct UnrestTaskInput {
+        polity_idx: usize,
+        planet_id: String,
+        ctx: serde_json::Value,
+    }
+    let mut unrest_inputs: Vec<UnrestTaskInput> = Vec::new();
+    let map_seed = w.galaxy.report.map_seed.clone();
+    let now_day = w.clock.day;
+
+    for (polity_idx, pw) in polity_works.iter_mut().enumerate() {
+        let mut total = Milli::ZERO;
+        for pid in &pw.op_planet_ids {
+            let (init_baseline, ref ev) = burden_outputs[burden_cursor];
+            burden_cursor += 1;
+            let v = pw.state.planets.get_mut(pid).unwrap();
+            v.baseline_real_pp = init_baseline;
             let _ = ev.local;
             if ev.next_baseline_pp > 0 {
                 v.baseline_real_pp = ev.next_baseline_pp;
             }
             v.purchasing_power_loss_bp = ev.pp_loss_bp;
-            v.top_drivers = ev.drivers;
-            v.support_bp = support;
+            v.top_drivers = ev.drivers.clone();
+            v.support_bp = pw.support;
 
             if ev.net_delta > 0 {
                 v.months = v.months.saturating_add(1);
@@ -1262,8 +1501,9 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
             v.need = ev.need;
             total += v.need;
         }
-        let from = AccountId::Polity(id.clone());
-        let paid = state
+        let from = AccountId::Polity(pw.id.clone());
+        let paid = pw
+            .state
             .active
             .security
             .min(total)
@@ -1272,18 +1512,16 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
         if paid > Milli::ZERO {
             w.ledger.transfer(
                 from,
-                AccountId::Households(id.clone()),
+                AccountId::Households(pw.id.clone()),
                 paid,
                 "星球治安人员薪资",
                 None,
             )?;
-            w.polities.get_mut(&id).unwrap().last_monthly_expense += paid;
+            w.polities.get_mut(&pw.id).unwrap().last_monthly_expense += paid;
         }
         let mut running = 0i128;
         let mut assigned = Milli::ZERO;
-        let map_seed = w.galaxy.report.map_seed.clone();
-        let now_day = w.clock.day;
-        for (pid, v) in &mut state.planets {
+        for (pid, v) in &mut pw.state.planets {
             running += v.need.raw() as i128;
             let cumulative =
                 Milli((running * i128::from(paid.raw()) / i128::from(total.raw().max(1))) as i64);
@@ -1302,15 +1540,14 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
             } else {
                 99_999
             };
-            let unr_eval = crate::v2::policy_host::eval_world_lua_policy(
-                w,
-                "governance/court_and_policy.lua",
-                "evaluate_policy_planet",
-                &serde_json::json!({
+            unrest_inputs.push(UnrestTaskInput {
+                polity_idx,
+                planet_id: pid.clone(),
+                ctx: serde_json::json!({
                     "op": "unrest",
                     "fatigue_bp": v.fatigue_bp,
                     "unrest_threshold_bp": unrest_thresh,
-                    "support_bp": support,
+                    "support_bp": pw.support,
                     "need_milli": v.need.raw(),
                     "paid_milli": v.paid.raw(),
                     "stage": stage_str,
@@ -1320,120 +1557,147 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
                     "unrest_cooldown_months": unrest_cooldown,
                     "roll_bp": roll,
                 }),
-            )?;
-            let parse_stage = |s: &str| match s {
-                "warning" => UnrestStage::Warning,
-                "strike" => UnrestStage::Strike,
-                "sabotage" => UnrestStage::Sabotage,
-                "rebellion" => UnrestStage::Rebellion,
-                _ => UnrestStage::Calm,
+            });
+        }
+    }
+
+    let eval_unrest_task = |inp: &UnrestTaskInput| -> Result<serde_json::Value, CoreError> {
+        crate::v2::policy_host::eval_world_lua_policy(
+            w,
+            "governance/court_and_policy.lua",
+            "evaluate_policy_planet",
+            &inp.ctx,
+        )
+    };
+
+    let unrest_results: Vec<Result<serde_json::Value, CoreError>> =
+        if unrest_inputs.len() >= PAR_POLICY_SETTLE_THRESHOLD {
+            unrest_inputs.par_iter().map(eval_unrest_task).collect()
+        } else {
+            unrest_inputs.iter().map(eval_unrest_task).collect()
+        };
+
+    let parse_stage = |s: &str| match s {
+        "warning" => UnrestStage::Warning,
+        "strike" => UnrestStage::Strike,
+        "sabotage" => UnrestStage::Sabotage,
+        "rebellion" => UnrestStage::Rebellion,
+        _ => UnrestStage::Calm,
+    };
+
+    for (inp, res) in unrest_inputs.into_iter().zip(unrest_results) {
+        let unr_eval = res?;
+        let pw = &mut polity_works[inp.polity_idx];
+        let pid = &inp.planet_id;
+        let v = pw.state.planets.get_mut(pid).unwrap();
+        v.risk_bp = unr_eval
+            .get("risk_bp")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        v.unrest = unr_eval
+            .get("unrest")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        v.stage = unr_eval
+            .get("next_stage")
+            .and_then(|x| x.as_str())
+            .map(parse_stage)
+            .unwrap_or(UnrestStage::Calm);
+        v.cooldown = unr_eval
+            .get("next_cooldown")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+            .max(0) as u32;
+        v.warning_months = unr_eval
+            .get("next_warning_months")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+            .max(0) as u32;
+        v.last_incident = None;
+
+        if unr_eval
+            .get("entered_warning")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+        {
+            let pname = w
+                .galaxy
+                .planets
+                .get(pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| pid.clone());
+            v.last_incident = Some("骚乱预警".into());
+            notes.push(format!("{pname} 社会疲劳持续偏高，进入骚乱预警状态"));
+            continue;
+        }
+
+        if v.unrest {
+            let ui64 = |k: &str, d: i64| {
+                unr_eval
+                    .get(k)
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(d)
             };
-            v.risk_bp = unr_eval
-                .get("risk_bp")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0);
-            v.unrest = unr_eval
-                .get("unrest")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-            v.stage = unr_eval
-                .get("next_stage")
-                .and_then(|x| x.as_str())
-                .map(parse_stage)
-                .unwrap_or(UnrestStage::Calm);
-            v.cooldown = unr_eval
-                .get("next_cooldown")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0)
-                .max(0) as u32;
-            v.warning_months = unr_eval
-                .get("next_warning_months")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0)
-                .max(0) as u32;
-            v.last_incident = None;
-
-            if unr_eval
-                .get("entered_warning")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false)
-            {
-                let pname = w
-                    .galaxy
-                    .planets
-                    .get(pid)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| pid.clone());
-                v.last_incident = Some("骚乱预警".into());
-                notes.push(format!("{pname} 社会疲劳持续偏高，进入骚乱预警状态"));
-                continue;
-            }
-
-            if v.unrest {
-                let ui64 = |k: &str, d: i64| {
-                    unr_eval
-                        .get(k)
-                        .and_then(serde_json::Value::as_i64)
-                        .unwrap_or(d)
-                };
-                match v.stage {
-                    UnrestStage::Strike => {
-                        v.strike_count = v.strike_count.saturating_add(1);
-                        v.last_incident = Some("大罢工".into());
-                        let stab_hit = ui64("strike_stability_hit_bp", 450) as i32;
-                        let hap_hit = ui64("strike_happiness_hit_bp", 350) as i32;
-                        let eff_hit = ui64("strike_firm_eff_hit_bp", 250) as u32;
-                        let eff_floor = ui64("strike_firm_eff_floor_bp", 4_000) as u32;
-                        if let Some(p) = w.galaxy.planets.get_mut(pid) {
-                            p.stability_bp = (p.stability_bp - stab_hit).max(0);
-                            p.happiness_bp = (p.happiness_bp - hap_hit).max(0);
-                            for firm in p.dev.firms.values_mut() {
-                                firm.efficiency_bp =
-                                    firm.efficiency_bp.saturating_sub(eff_hit).max(eff_floor);
-                            }
-                            notes.push(format!("{} 爆发大罢工，稳定度与工业效率受损", p.name));
+            match v.stage {
+                UnrestStage::Strike => {
+                    v.strike_count = v.strike_count.saturating_add(1);
+                    v.last_incident = Some("大罢工".into());
+                    let stab_hit = ui64("strike_stability_hit_bp", 450) as i32;
+                    let hap_hit = ui64("strike_happiness_hit_bp", 350) as i32;
+                    let eff_hit = ui64("strike_firm_eff_hit_bp", 250) as u32;
+                    let eff_floor = ui64("strike_firm_eff_floor_bp", 4_000) as u32;
+                    if let Some(p) = w.galaxy.planets.get_mut(pid) {
+                        p.stability_bp = (p.stability_bp - stab_hit).max(0);
+                        p.happiness_bp = (p.happiness_bp - hap_hit).max(0);
+                        for firm in p.dev.firms.values_mut() {
+                            firm.efficiency_bp =
+                                firm.efficiency_bp.saturating_sub(eff_hit).max(eff_floor);
                         }
+                        notes.push(format!("{} 爆发大罢工，稳定度与工业效率受损", p.name));
                     }
-                    UnrestStage::Sabotage => {
-                        v.sabotage_count = v.sabotage_count.saturating_add(1);
-                        v.last_incident = Some("蓄意破坏".into());
-                        let stab_hit = ui64("sabotage_stability_hit_bp", 750) as i32;
-                        let inf_hit = ui64("sabotage_infra_hit_bp", 400) as u32;
-                        let keep_bp = ui64("sabotage_inventory_keep_bp", 8_500);
-                        if let Some(p) = w.galaxy.planets.get_mut(pid) {
-                            p.stability_bp = (p.stability_bp - stab_hit).max(0);
-                            p.infra_score_bp = p.infra_score_bp.saturating_sub(inf_hit);
-                            for firm in p.dev.firms.values_mut() {
-                                for qty in firm.output_inventory.values_mut() {
-                                    *qty = qty.mul_bp_floor(keep_bp);
-                                }
-                            }
-                            notes.push(format!("{} 发生蓄意破坏，基础设施与成品库存受损", p.name));
-                        }
-                    }
-                    UnrestStage::Rebellion => {
-                        v.rebellion_count = v.rebellion_count.saturating_add(1);
-                        v.last_incident = Some("武装叛乱".into());
-                        let stab_hit = ui64("rebellion_stability_hit_bp", 1_200) as i32;
-                        let hap_hit = ui64("rebellion_happiness_hit_bp", 800) as i32;
-                        let keep_pct = ui64("rebellion_starbase_keep_pct", 75).clamp(1, 100);
-                        let sys_id_opt = w.galaxy.planets.get(pid).map(|p| p.system_id.clone());
-                        if let Some(p) = w.galaxy.planets.get_mut(pid) {
-                            p.stability_bp = (p.stability_bp - stab_hit).max(0);
-                            p.happiness_bp = (p.happiness_bp - hap_hit).max(0);
-                            notes.push(format!("{} 爆发武装叛乱，稳定度重创、防务受损！", p.name));
-                        }
-                        if let Some(sid) = sys_id_opt {
-                            if let Some(sys) = w.galaxy.systems.get_mut(&sid) {
-                                sys.starbase_hp = (sys.starbase_hp.max(0) * keep_pct) / 100;
-                            }
-                        }
-                    }
-                    UnrestStage::Calm | UnrestStage::Warning => {}
                 }
+                UnrestStage::Sabotage => {
+                    v.sabotage_count = v.sabotage_count.saturating_add(1);
+                    v.last_incident = Some("蓄意破坏".into());
+                    let stab_hit = ui64("sabotage_stability_hit_bp", 750) as i32;
+                    let inf_hit = ui64("sabotage_infra_hit_bp", 400) as u32;
+                    let keep_bp = ui64("sabotage_inventory_keep_bp", 8_500);
+                    if let Some(p) = w.galaxy.planets.get_mut(pid) {
+                        p.stability_bp = (p.stability_bp - stab_hit).max(0);
+                        p.infra_score_bp = p.infra_score_bp.saturating_sub(inf_hit);
+                        for firm in p.dev.firms.values_mut() {
+                            for qty in firm.output_inventory.values_mut() {
+                                *qty = qty.mul_bp_floor(keep_bp);
+                            }
+                        }
+                        notes.push(format!("{} 发生蓄意破坏，基础设施与成品库存受损", p.name));
+                    }
+                }
+                UnrestStage::Rebellion => {
+                    v.rebellion_count = v.rebellion_count.saturating_add(1);
+                    v.last_incident = Some("武装叛乱".into());
+                    let stab_hit = ui64("rebellion_stability_hit_bp", 1_200) as i32;
+                    let hap_hit = ui64("rebellion_happiness_hit_bp", 800) as i32;
+                    let keep_pct = ui64("rebellion_starbase_keep_pct", 75).clamp(1, 100);
+                    let sys_id_opt = w.galaxy.planets.get(pid).map(|p| p.system_id.clone());
+                    if let Some(p) = w.galaxy.planets.get_mut(pid) {
+                        p.stability_bp = (p.stability_bp - stab_hit).max(0);
+                        p.happiness_bp = (p.happiness_bp - hap_hit).max(0);
+                        notes.push(format!("{} 爆发武装叛乱，稳定度重创、防务受损！", p.name));
+                    }
+                    if let Some(sid) = sys_id_opt {
+                        if let Some(sys) = w.galaxy.systems.get_mut(&sid) {
+                            sys.starbase_hp = (sys.starbase_hp.max(0) * keep_pct) / 100;
+                        }
+                    }
+                }
+                UnrestStage::Calm | UnrestStage::Warning => {}
             }
         }
-        w.ledger.mobilization.get_mut(&id).unwrap().policy = state;
+    }
+
+    for pw in polity_works {
+        w.ledger.mobilization.get_mut(&pw.id).unwrap().policy = pw.state;
     }
 
     // Settle monthly tributary vassal payments (pure zero-sum ledger transfers).

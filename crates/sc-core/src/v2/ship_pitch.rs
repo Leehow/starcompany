@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -2476,6 +2477,36 @@ pub(crate) fn ship_capability_score_baked(
 #[inline]
 pub fn ship_capability_score(specs: &FrozenShipSpecs) -> i128 {
     ship_capability_score_with_data(&sc_v2_data::types::CompiledV2Data::official_base(), specs)
+}
+
+type SpecsCapKey = (i64, i64, i64, i64, i64, i64, u32);
+
+#[inline]
+fn specs_capability_key(s: &FrozenShipSpecs) -> SpecsCapKey {
+    (
+        s.firepower_milli,
+        s.armor_milli,
+        s.max_hp_milli,
+        s.delta_v_milli,
+        s.penetration_milli,
+        s.pd_intercept_milli,
+        s.ew_power_bp,
+    )
+}
+
+#[inline]
+fn cached_ship_capability_score(
+    data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    cache: &mut BTreeMap<SpecsCapKey, i128>,
+    specs: &FrozenShipSpecs,
+) -> i128 {
+    let key = specs_capability_key(specs);
+    if let Some(&sc) = cache.get(&key) {
+        return sc;
+    }
+    let sc = ship_capability_score_with_data(data, specs);
+    cache.insert(key, sc);
+    sc
 }
 
 /// Strictly firewalled public input to Admiralty AI — contains ZERO `rng_secret` or hidden bias!
@@ -6589,18 +6620,29 @@ fn sell_bare_hull_to_voyager_or_market(
     Ok(note)
 }
 
-/// Prefer component-diff modernization refits on reachable veteran hulls (cheaper, faster, and higher
-/// service-proven reliability than green new builds!), while balancing spatial fleet coverage across star systems:
-/// detaining a hull in drydock removes it from active patrol duty, so Admiralty enforces a rotational drydock quota
-/// and supplements with new Block I hulls whenever spatial coverage is too thin!
-pub fn dispatch_block_i_modernization_and_follow_on(
-    world: &mut WorldV2,
-    pitch_id: &str,
-    corp_id: &str,
-    polity_id: &str,
+struct PreEvaluatedModernization {
+    veteran_candidates: Vec<(u32, u32, String, String)>,
+    class_total: u32,
+    total_warships: u32,
+    active_warships_on_station: u32,
+    active_class_on_station: u32,
+    yard_hq_sys: String,
+    daily_labor: u32,
+    plan_ctx: serde_json::Value,
+    plan_res: serde_json::Value,
+    core_ctx: serde_json::Value,
+    core_res: serde_json::Value,
+    quotes: BTreeMap<String, RefitQuoteBreakdown>,
+    sustain: EmergentNavalSustainability,
+}
+
+fn pre_evaluate_modernization_for_pitch(
+    world: &WorldV2,
+    prop: &BlueprintPitchProposal,
     certified_bp: &BlueprintV2,
-    schedule: &ProgramBuildSchedule,
-) -> Result<(Milli, u32), CoreError> {
+) -> Result<PreEvaluatedModernization, CoreError> {
+    let corp_id = prop.corp_id.as_str();
+    let polity_id = prop.target_polity_id.as_str();
     let rules_data = world.data_arc();
     let rules_luts = world.runtime_luts.clone();
     let owner = OwnerId::Polity(polity_id.to_string());
@@ -6611,31 +6653,31 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         .values()
         .map(|r| r.ship_id.clone())
         .collect();
-    let battle_systems: BTreeSet<String> = world
-        .battles
-        .iter()
-        .map(|b| b.system_id.clone())
-        .collect();
+    let battle_systems: BTreeSet<String> =
+        world.battles.iter().map(|b| b.system_id.clone()).collect();
     let yard_hq_sys = world
         .corps
         .get(corp_id)
         .map(|c| c.hq_system_id.clone())
         .filter(|s| !s.is_empty())
-        .or_else(|| world.polities.get(polity_id).map(|p| p.capital_system_id.clone()))
+        .or_else(|| {
+            world
+                .polities
+                .get(polity_id)
+                .map(|p| p.capital_system_id.clone())
+        })
         .unwrap_or_default();
-
-    let at_war = world
-        .polities
-        .get(polity_id)
-        .is_some_and(|p| p.diplomacy.values().any(|d| matches!(d, DiplomaticState::War { .. })));
+    let at_war = world.polities.get(polity_id).is_some_and(|p| {
+        p.diplomacy
+            .values()
+            .any(|d| matches!(d, DiplomaticState::War { .. }))
+    });
     let owned_systems_count = world
         .galaxy
         .systems
         .values()
         .filter(|s| s.owner_polity.as_deref() == Some(polity_id) && s.occupied_by.is_none())
         .count() as u32;
-
-    let data_arc = world.data_arc();
     let min_upgrade_gain_bp = world.data().i64_at(
         "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_upgrade_gain_bp",
         800,
@@ -6644,8 +6686,9 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/wartime_max_frontier_hops",
         4,
     );
-    let cert_score = ship_capability_score_with_data(&data_arc, &certified_bp.specs);
-    // Tuple: (hops_to_yard, reverse_age, ship_id, ship_name)
+
+    let mut score_cache: BTreeMap<SpecsCapKey, i128> = BTreeMap::new();
+    let cert_score = cached_ship_capability_score(&rules_data, &mut score_cache, &certified_bp.specs);
     let mut veteran_candidates: Vec<(u32, u32, String, String)> = Vec::new();
     let mut class_total = 0u32;
     let mut total_warships = 0u32;
@@ -6667,16 +6710,16 @@ pub fn dispatch_block_i_modernization_and_follow_on(
                 if sh.blueprint_id != certified_bp.id
                     && !in_refit
                     && !world.assets.active_boardings.contains_key(&sh.id)
-                    && ship_capability_score_with_data(&data_arc, &sh.specs)
+                    && cached_ship_capability_score(&rules_data, &mut score_cache, &sh.specs)
                         * (10_000 + min_upgrade_gain_bp)
                         < cert_score * 10_000
                 {
                     let ship_sys = match &sh.location {
-                        LocationId::System(s) | LocationId::Depot(s) => Some(s.clone()),
+                        LocationId::System(s) | LocationId::Depot(s) => Some(s.as_str()),
                         _ => None,
                     };
                     if let Some(sys_id) = ship_sys {
-                        if battle_systems.contains(&sys_id) {
+                        if battle_systems.contains(sys_id) {
                             continue;
                         }
                         let hops_opt = if sys_id == yard_hq_sys {
@@ -6684,7 +6727,7 @@ pub fn dispatch_block_i_modernization_and_follow_on(
                         } else {
                             crate::v2::military::find_system_route(
                                 world,
-                                &sys_id,
+                                sys_id,
                                 &yard_hq_sys,
                                 Some(polity_id),
                             )
@@ -6715,7 +6758,310 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         "active_class_on_station": i64::from(active_class_on_station),
         "any_in_refit": !already_in_refit.is_empty(),
     });
-    let plan_res = if crate::v2::policy_host::is_in_daily_sim_phase() {
+    let plan_res = crate::v2::policy_host::eval_data_lua_policy(
+        &rules_data,
+        "shipbuilding/admiralty_pitch.lua",
+        "evaluate_modernization_dispatch_plan",
+        &plan_ctx,
+    )?;
+    let rotational_drydock_slots = plan_res
+        .get("rotational_drydock_slots")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let scale = certified_bp.hull_class.yard_scale();
+    let is_titan = certified_bp
+        .block_layout
+        .as_ref()
+        .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
+    let min_daily_refit_rate = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_daily_refit_rate",
+            16,
+        )
+        .max(1);
+    let fallback_daily_refit_rate = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/fallback_daily_refit_rate",
+            20,
+        )
+        .max(1);
+    let daily_labor = world
+        .corps
+        .get(corp_id)
+        .map(|c| {
+            let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
+            crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(
+                &rules_data,
+                rules_luts.as_deref(),
+                c,
+                scale,
+                wf,
+            )
+            .max(min_daily_refit_rate)
+        })
+        .unwrap_or(fallback_daily_refit_rate);
+
+    let baseline_specs = crate::v2::military::compute_frozen_blueprint_specs_for_data(
+        &rules_data,
+        certified_bp.hull_class,
+        1,
+        1,
+        1,
+        0,
+        "proc_standard",
+    );
+    let base_score =
+        cached_ship_capability_score(&rules_data, &mut score_cache, &baseline_specs).max(1) as i64;
+    let core_ctx = serde_json::json!({
+        "ship_build_time_scale_bp": i64::from(world.rules_cfg.ship_build_time_scale_bp),
+        "daily_labor": i64::from(daily_labor),
+        "bp_labor_hours": i64::from(certified_bp.specs.labor_hours),
+        "scale_key": pitch_scale_profile_key(scale, is_titan),
+        "bom_cost_milli": certified_bp.specs.estimated_cost.raw(),
+        "estimated_cost_milli": certified_bp.specs.estimated_cost.raw(),
+        "daily_berth_opex_milli": 0,
+        "cap_score": cert_score as i64,
+        "base_score": base_score,
+    });
+    let core_res = crate::v2::policy_host::eval_data_lua_policy(
+        &rules_data,
+        "shipbuilding/admiralty_pitch.lua",
+        "compute_program_build_schedule_core",
+        &core_ctx,
+    )?;
+    let tech_premium_bp = core_res
+        .get("tech_premium_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let monopoly_markup_bp = core_res
+        .get("monopoly_markup_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(11_600);
+
+    let mut quotes = BTreeMap::new();
+    for (_, _, vet_ship_id, _) in veteran_candidates.iter().take(rotational_drydock_slots) {
+        if let Some(ship_snap) = world.assets.ships.get(vet_ship_id) {
+            let q = compute_component_diff_refit_quote(
+                world,
+                corp_id,
+                polity_id,
+                Some(ship_snap),
+                certified_bp,
+                monopoly_markup_bp,
+                tech_premium_bp,
+                daily_labor,
+            );
+            quotes.insert(vet_ship_id.clone(), q);
+        }
+    }
+    let pol = &world.polities[polity_id];
+    let sustain = evaluate_emergent_naval_sustainability(world, pol, scale, is_titan);
+
+    Ok(PreEvaluatedModernization {
+        veteran_candidates,
+        class_total,
+        total_warships,
+        active_warships_on_station,
+        active_class_on_station,
+        yard_hq_sys,
+        daily_labor,
+        plan_ctx,
+        plan_res,
+        core_ctx,
+        core_res,
+        quotes,
+        sustain,
+    })
+}
+
+/// Prefer component-diff modernization refits on reachable veteran hulls (cheaper, faster, and higher
+/// service-proven reliability than green new builds!), while balancing spatial fleet coverage across star systems:
+/// detaining a hull in drydock removes it from active patrol duty, so Admiralty enforces a rotational drydock quota
+/// and supplements with new Block I hulls whenever spatial coverage is too thin!
+pub fn dispatch_block_i_modernization_and_follow_on(
+    world: &mut WorldV2,
+    pitch_id: &str,
+    corp_id: &str,
+    polity_id: &str,
+    certified_bp: &BlueprintV2,
+    schedule: &ProgramBuildSchedule,
+) -> Result<(Milli, u32), CoreError> {
+    dispatch_block_i_modernization_and_follow_on_inner(
+        world,
+        pitch_id,
+        corp_id,
+        polity_id,
+        certified_bp,
+        schedule,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_block_i_modernization_and_follow_on_inner(
+    world: &mut WorldV2,
+    pitch_id: &str,
+    corp_id: &str,
+    polity_id: &str,
+    certified_bp: &BlueprintV2,
+    schedule: &ProgramBuildSchedule,
+    pre_opt: Option<(&PreEvaluatedModernization, bool, bool)>,
+) -> Result<(Milli, u32), CoreError> {
+    let rules_data = world.data_arc();
+    let rules_luts = world.runtime_luts.clone();
+    let any_in_refit_now = !world.contracts.pitch_book.refit_jobs.is_empty();
+    let at_war = world
+        .polities
+        .get(polity_id)
+        .is_some_and(|p| p.diplomacy.values().any(|d| matches!(d, DiplomaticState::War { .. })));
+    let owned_systems_count = world
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| s.owner_polity.as_deref() == Some(polity_id) && s.occupied_by.is_none())
+        .count() as u32;
+
+    let mut score_cache: BTreeMap<SpecsCapKey, i128> = BTreeMap::new();
+    let (
+        veteran_candidates,
+        class_total,
+        total_warships,
+        active_warships_on_station,
+        active_class_on_station,
+        yard_hq_sys,
+        cert_score_opt,
+    ) = if let Some((pre, true, _)) = pre_opt {
+        (
+            pre.veteran_candidates.clone(),
+            pre.class_total,
+            pre.total_warships,
+            pre.active_warships_on_station,
+            pre.active_class_on_station,
+            pre.yard_hq_sys.clone(),
+            None,
+        )
+    } else {
+        let owner = OwnerId::Polity(polity_id.to_string());
+        let already_in_refit: BTreeSet<String> = world
+            .contracts
+            .pitch_book
+            .refit_jobs
+            .values()
+            .map(|r| r.ship_id.clone())
+            .collect();
+        let battle_systems: BTreeSet<String> = world
+            .battles
+            .iter()
+            .map(|b| b.system_id.clone())
+            .collect();
+        let yard_hq_sys = world
+            .corps
+            .get(corp_id)
+            .map(|c| c.hq_system_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                world
+                    .polities
+                    .get(polity_id)
+                    .map(|p| p.capital_system_id.clone())
+            })
+            .unwrap_or_default();
+        let min_upgrade_gain_bp = world.data().i64_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_upgrade_gain_bp",
+            800,
+        ) as i128;
+        let wartime_max_hops = world.data().u32_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/wartime_max_frontier_hops",
+            4,
+        );
+        let cert_score =
+            cached_ship_capability_score(&rules_data, &mut score_cache, &certified_bp.specs);
+        let mut veteran_candidates: Vec<(u32, u32, String, String)> = Vec::new();
+        let mut class_total = 0u32;
+        let mut total_warships = 0u32;
+        let mut active_warships_on_station = 0u32;
+        let mut active_class_on_station = 0u32;
+
+        for sh in world.assets.ships.values() {
+            if sh.owner == owner && sh.hp_milli > 0 && is_warship(sh.specs.hull_class) {
+                total_warships += 1;
+                let in_refit = already_in_refit.contains(&sh.id);
+                if !in_refit {
+                    active_warships_on_station += 1;
+                }
+                if sh.specs.hull_class == certified_bp.hull_class {
+                    class_total += 1;
+                    if !in_refit {
+                        active_class_on_station += 1;
+                    }
+                    if sh.blueprint_id != certified_bp.id
+                        && !in_refit
+                        && !world.assets.active_boardings.contains_key(&sh.id)
+                        && cached_ship_capability_score(&rules_data, &mut score_cache, &sh.specs)
+                            * (10_000 + min_upgrade_gain_bp)
+                            < cert_score * 10_000
+                    {
+                        let ship_sys = match &sh.location {
+                            LocationId::System(s) | LocationId::Depot(s) => Some(s.clone()),
+                            _ => None,
+                        };
+                        if let Some(sys_id) = ship_sys {
+                            if battle_systems.contains(&sys_id) {
+                                continue;
+                            }
+                            let hops_opt = if sys_id == yard_hq_sys {
+                                Some(0u32)
+                            } else {
+                                crate::v2::military::find_system_route(
+                                    world,
+                                    &sys_id,
+                                    &yard_hq_sys,
+                                    Some(polity_id),
+                                )
+                                .map(|r| r.len().saturating_sub(1) as u32)
+                            };
+                            if let Some(hops) = hops_opt {
+                                if hops <= wartime_max_hops || !at_war {
+                                    veteran_candidates.push((
+                                        hops,
+                                        u32::MAX.saturating_sub(sh.age_months),
+                                        sh.id.clone(),
+                                        sh.name.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        veteran_candidates.sort();
+        (
+            veteran_candidates,
+            class_total,
+            total_warships,
+            active_warships_on_station,
+            active_class_on_station,
+            yard_hq_sys,
+            Some(cert_score),
+        )
+    };
+
+    let plan_ctx = serde_json::json!({
+        "at_war": at_war,
+        "total_warships": i64::from(total_warships),
+        "owned_systems_count": i64::from(owned_systems_count),
+        "active_warships_on_station": i64::from(active_warships_on_station),
+        "active_class_on_station": i64::from(active_class_on_station),
+        "any_in_refit": any_in_refit_now,
+    });
+    let plan_res = if let Some((pre, _, _)) = pre_opt.filter(|(p, _, _)| p.plan_ctx == plan_ctx) {
+        pre.plan_res.clone()
+    } else if crate::v2::policy_host::is_in_daily_sim_phase() {
         evaluate_modernization_dispatch_plan_baked(
             world.data(),
             active_pitch_luts(world),
@@ -6757,58 +7103,83 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         .block_layout
         .as_ref()
         .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
-    let min_daily_refit_rate = world
-        .data()
-        .u32_at(
-            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_daily_refit_rate",
-            16,
-        )
-        .max(1);
-    let fallback_daily_refit_rate = world
-        .data()
-        .u32_at(
-            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/fallback_daily_refit_rate",
-            20,
-        )
-        .max(1);
-    let daily_labor = world
-        .corps
-        .get(corp_id)
-        .map(|c| {
-            let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
-            crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(&rules_data, rules_luts.as_deref(), c, scale, wf).max(min_daily_refit_rate)
-        })
-        .unwrap_or(fallback_daily_refit_rate);
-
-    let cap_score = cert_score as i64;
-    let baseline_specs =
-        crate::v2::military::compute_frozen_blueprint_specs_for_data(&rules_data, certified_bp.hull_class, 1, 1, 1, 0, "proc_standard");
-    let base_score =
-        ship_capability_score_with_data(&data_arc, &baseline_specs).max(1) as i64;
-    let core_ctx = serde_json::json!({
-        "ship_build_time_scale_bp": i64::from(world.rules_cfg.ship_build_time_scale_bp),
-        "daily_labor": i64::from(daily_labor),
-        "bp_labor_hours": i64::from(certified_bp.specs.labor_hours),
-        "scale_key": pitch_scale_profile_key(scale, is_titan),
-        "bom_cost_milli": certified_bp.specs.estimated_cost.raw(),
-        "estimated_cost_milli": certified_bp.specs.estimated_cost.raw(),
-        "daily_berth_opex_milli": 0,
-        "cap_score": cap_score,
-        "base_score": base_score,
-    });
-    let core_res = if crate::v2::policy_host::is_in_daily_sim_phase() {
-        compute_program_build_schedule_core_baked(
-            world.data(),
-            active_pitch_luts(world),
-            &core_ctx,
-        )
+    let (daily_labor, core_res) = if let Some((pre, true, _)) = pre_opt {
+        (pre.daily_labor, pre.core_res.clone())
     } else {
-        crate::v2::policy_host::eval_world_lua_policy(
-            world,
-            "shipbuilding/admiralty_pitch.lua",
-            "compute_program_build_schedule_core",
-            &core_ctx,
-        )?
+        let min_daily_refit_rate = world
+            .data()
+            .u32_at(
+                "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_daily_refit_rate",
+                16,
+            )
+            .max(1);
+        let fallback_daily_refit_rate = world
+            .data()
+            .u32_at(
+                "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/fallback_daily_refit_rate",
+                20,
+            )
+            .max(1);
+        let daily_labor = world
+            .corps
+            .get(corp_id)
+            .map(|c| {
+                let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
+                crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(
+                    &rules_data,
+                    rules_luts.as_deref(),
+                    c,
+                    scale,
+                    wf,
+                )
+                .max(min_daily_refit_rate)
+            })
+            .unwrap_or(fallback_daily_refit_rate);
+
+        let cert_score = cert_score_opt.unwrap_or_else(|| {
+            cached_ship_capability_score(&rules_data, &mut score_cache, &certified_bp.specs)
+        });
+        let baseline_specs = crate::v2::military::compute_frozen_blueprint_specs_for_data(
+            &rules_data,
+            certified_bp.hull_class,
+            1,
+            1,
+            1,
+            0,
+            "proc_standard",
+        );
+        let base_score =
+            cached_ship_capability_score(&rules_data, &mut score_cache, &baseline_specs).max(1)
+                as i64;
+        let core_ctx = serde_json::json!({
+            "ship_build_time_scale_bp": i64::from(world.rules_cfg.ship_build_time_scale_bp),
+            "daily_labor": i64::from(daily_labor),
+            "bp_labor_hours": i64::from(certified_bp.specs.labor_hours),
+            "scale_key": pitch_scale_profile_key(scale, is_titan),
+            "bom_cost_milli": certified_bp.specs.estimated_cost.raw(),
+            "estimated_cost_milli": certified_bp.specs.estimated_cost.raw(),
+            "daily_berth_opex_milli": 0,
+            "cap_score": cert_score as i64,
+            "base_score": base_score,
+        });
+        let core_res = if let Some((pre, _, _)) = pre_opt.filter(|(p, _, _)| p.core_ctx == core_ctx)
+        {
+            pre.core_res.clone()
+        } else if crate::v2::policy_host::is_in_daily_sim_phase() {
+            compute_program_build_schedule_core_baked(
+                world.data(),
+                active_pitch_luts(world),
+                &core_ctx,
+            )
+        } else {
+            crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "shipbuilding/admiralty_pitch.lua",
+                "compute_program_build_schedule_core",
+                &core_ctx,
+            )?
+        };
+        (daily_labor, core_res)
     };
     let tech_premium_bp = core_res
         .get("tech_premium_bp")
@@ -6825,25 +7196,45 @@ pub fn dispatch_block_i_modernization_and_follow_on(
     );
     let mut total_budget_committed = Milli::ZERO;
     let mut refits_launched = 0u32;
+    let mut local_market_clean = pre_opt.is_some_and(|(_, _, mc)| mc);
 
     // 1. Launch up to `rotational_drydock_slots` funded component-diff Modernization Refits!
     for (hops_to_yard, _, vet_ship_id, vet_ship_name) in
         veteran_candidates.into_iter().take(rotational_drydock_slots)
     {
-        let ship_snap = match world.assets.ships.get(&vet_ship_id) {
-            Some(s) => s.clone(),
-            None => continue,
+        let quote = if local_market_clean {
+            if let Some(q) = pre_opt.and_then(|(pre, _, _)| pre.quotes.get(&vet_ship_id).cloned()) {
+                q
+            } else {
+                let Some(ship_snap) = world.assets.ships.get(&vet_ship_id).cloned() else {
+                    continue;
+                };
+                compute_component_diff_refit_quote(
+                    world,
+                    corp_id,
+                    polity_id,
+                    Some(&ship_snap),
+                    certified_bp,
+                    monopoly_markup_bp,
+                    tech_premium_bp,
+                    daily_labor,
+                )
+            }
+        } else {
+            let Some(ship_snap) = world.assets.ships.get(&vet_ship_id).cloned() else {
+                continue;
+            };
+            compute_component_diff_refit_quote(
+                world,
+                corp_id,
+                polity_id,
+                Some(&ship_snap),
+                certified_bp,
+                monopoly_markup_bp,
+                tech_premium_bp,
+                daily_labor,
+            )
         };
-        let quote = compute_component_diff_refit_quote(
-            world,
-            corp_id,
-            polity_id,
-            Some(&ship_snap),
-            certified_bp,
-            monopoly_markup_bp,
-            tech_premium_bp,
-            daily_labor,
-        );
         let refit_price = quote
             .net_contract_price
             .max(Milli::from_int(min_refit_price_cr));
@@ -6865,6 +7256,7 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         spendable -= refit_price;
         total_budget_committed += refit_price;
         refits_launched += 1;
+        local_market_clean = false;
     }
 
     let spatial_quantity_shortage =
@@ -6874,7 +7266,15 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         12,
     );
     let can_sustain_follow_on = world.polities.get(polity_id).is_some_and(|pol| {
-        let s = evaluate_emergent_naval_sustainability(world, pol, scale, is_titan);
+        let s = if local_market_clean {
+            pre_opt
+                .map(|(pre, _, _)| pre.sustain.clone())
+                .unwrap_or_else(|| {
+                    evaluate_emergent_naval_sustainability(world, pol, scale, is_titan)
+                })
+        } else {
+            evaluate_emergent_naval_sustainability(world, pol, scale, is_titan)
+        };
         match scale {
             YardScale::Small => s.can_sustain_additional_hull && class_total < small_max_class_total,
             YardScale::Medium | YardScale::Capital => s.can_sustain_additional_hull,
@@ -8710,119 +9110,258 @@ pub fn plan_corp_pitch_monthly_commands(
         return cmds;
     }
 
+    let eligible_bps: Vec<&BlueprintV2> = corp
+        .blueprints
+        .values()
+        .filter(|bp| {
+            !bp.prototype_tested
+                && bp.specs.valid
+                && is_warship(bp.hull_class)
+                && corp
+                    .assembly_yards
+                    .get(&bp.hull_class.yard_scale())
+                    .map(|y| y.berths)
+                    .unwrap_or(0)
+                    > 0
+        })
+        .collect();
+    if eligible_bps.is_empty() {
+        return cmds;
+    }
+
     let data_arc = world.data_arc();
     let extra_reserve_cr = world.data().i64_at(
         "/shipbuilding/pitch_and_admiralty/admiralty_eval/treasury_extra_reserve_cr",
         800,
     );
-    let mut best_candidate: Option<(&BlueprintV2, &PolityState, PitchKind, i64, Milli)> = None;
-    for bp in corp.blueprints.values() {
-        if bp.prototype_tested || !bp.specs.valid || !is_warship(bp.hull_class) {
-            continue;
+    let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
+    let pol_spendables: Vec<Milli> = target_polities
+        .iter()
+        .map(|tp| {
+            let pol_reserve =
+                super::public_finance::reserve(world, tp) + Milli::from_int(extra_reserve_cr);
+            (world.ledger.balance(&AccountId::Polity(tp.id.clone())) - pol_reserve).max(Milli::ZERO)
+        })
+        .collect();
+
+    // Deduplicate all unique FrozenShipSpecs capability score lookups across candidate blueprints,
+    // baseline hull classes, and active ships of target polities, evaluating in parallel if >= 2.
+    let mut needed_hull_classes: BTreeSet<HullClass> = BTreeSet::new();
+    let mut unique_specs_map: BTreeMap<SpecsCapKey, FrozenShipSpecs> = BTreeMap::new();
+    for bp in &eligible_bps {
+        needed_hull_classes.insert(bp.hull_class);
+        unique_specs_map
+            .entry(specs_capability_key(&bp.specs))
+            .or_insert_with(|| bp.specs.clone());
+    }
+    let mut baseline_by_hull: BTreeMap<HullClass, FrozenShipSpecs> = BTreeMap::new();
+    for &hc in &needed_hull_classes {
+        let base_sp = crate::v2::military::compute_frozen_blueprint_specs_for_data(
+            world.data(),
+            hc,
+            1,
+            1,
+            1,
+            0,
+            "proc_standard",
+        );
+        unique_specs_map
+            .entry(specs_capability_key(&base_sp))
+            .or_insert_with(|| base_sp.clone());
+        baseline_by_hull.insert(hc, base_sp);
+    }
+    let target_owners: BTreeSet<OwnerId> = target_polities
+        .iter()
+        .map(|tp| OwnerId::Polity(tp.id.clone()))
+        .collect();
+    for sh in world.assets.ships.values() {
+        if sh.hp_milli > 0
+            && needed_hull_classes.contains(&sh.specs.hull_class)
+            && target_owners.contains(&sh.owner)
+        {
+            unique_specs_map
+                .entry(specs_capability_key(&sh.specs))
+                .or_insert_with(|| sh.specs.clone());
         }
-        let scale = bp.hull_class.yard_scale();
-        let berths = corp
-            .assembly_yards
-            .get(&scale)
-            .map(|y| y.berths)
-            .unwrap_or(0);
-        if berths == 0 {
-            continue;
-        }
+    }
+    let unique_specs_vec: Vec<(SpecsCapKey, FrozenShipSpecs)> =
+        unique_specs_map.into_iter().collect();
+    let score_lookup: BTreeMap<SpecsCapKey, i128> = if unique_specs_vec.len() >= 2 {
+        unique_specs_vec
+            .par_iter()
+            .with_max_len(1)
+            .map(|(k, sp)| (*k, ship_capability_score_with_data(&data_arc, sp)))
+            .collect()
+    } else {
+        unique_specs_vec
+            .into_iter()
+            .map(|(k, sp)| (k, ship_capability_score_with_data(&data_arc, &sp)))
+            .collect()
+    };
+
+    // Precompute `(active_same_count, ref_score)` per `(pol_idx, hull_class, is_titan)` in one pass,
+    // and deduplicate `evaluate_emergent_naval_sustainability` per `(pol_idx, scale, is_titan)`.
+    let mut needed_class_keys: BTreeSet<(usize, HullClass, bool)> = BTreeSet::new();
+    let mut needed_sustain_keys: BTreeSet<(usize, YardScale, bool)> = BTreeSet::new();
+    let mut cand_pairs: Vec<(usize, usize, bool)> = Vec::new();
+    for (bp_idx, bp) in eligible_bps.iter().enumerate() {
         let is_titan = bp
             .block_layout
             .as_ref()
             .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
+        let scale = bp.hull_class.yard_scale();
+        for pol_idx in 0..target_polities.len() {
+            needed_class_keys.insert((pol_idx, bp.hull_class, is_titan));
+            needed_sustain_keys.insert((pol_idx, scale, is_titan));
+            cand_pairs.push((bp_idx, pol_idx, is_titan));
+        }
+    }
 
-        for target_pol in &target_polities {
-            let owner = OwnerId::Polity(target_pol.id.clone());
-            let mut active_same = 0u32;
-            let mut best_active: Option<FrozenShipSpecs> = None;
-            for sh in world.assets.ships.values() {
-                if sh.owner == owner && sh.hp_milli > 0 && sh.specs.hull_class == bp.hull_class {
-                    if is_titan && !is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id) {
-                        continue;
-                    }
-                    active_same += 1;
-                    let rep = best_active.as_ref().is_none_or(|prev| {
-                        ship_capability_score_with_data(&data_arc, &sh.specs)
-                            > ship_capability_score_with_data(&data_arc, prev)
-                    });
-                    if rep {
-                        best_active = Some(sh.specs.clone());
-                    }
+    let mut active_best_by_key: BTreeMap<(usize, HullClass, bool), (u32, Option<i128>)> =
+        needed_class_keys.iter().map(|&k| (k, (0u32, None))).collect();
+    for sh in world.assets.ships.values() {
+        if sh.hp_milli <= 0 || !needed_hull_classes.contains(&sh.specs.hull_class) {
+            continue;
+        }
+        let Some(pol_idx) = target_polities
+            .iter()
+            .position(|tp| sh.owner == OwnerId::Polity(tp.id.clone()))
+        else {
+            continue;
+        };
+        let sh_score = score_lookup[&specs_capability_key(&sh.specs)];
+        if let Some(entry) = active_best_by_key.get_mut(&(pol_idx, sh.specs.hull_class, false)) {
+            entry.0 += 1;
+            if entry.1.is_none_or(|prev| sh_score > prev) {
+                entry.1 = Some(sh_score);
+            }
+        }
+        if needed_class_keys.contains(&(pol_idx, sh.specs.hull_class, true))
+            && is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id)
+        {
+            if let Some(entry) = active_best_by_key.get_mut(&(pol_idx, sh.specs.hull_class, true)) {
+                entry.0 += 1;
+                if entry.1.is_none_or(|prev| sh_score > prev) {
+                    entry.1 = Some(sh_score);
                 }
             }
-            let ref_specs = best_active.unwrap_or_else(|| {
-                crate::v2::military::compute_frozen_blueprint_specs_for_data(world.data(), bp.hull_class, 1, 1, 1, 0, "proc_standard")
-            });
-            let ref_score = ship_capability_score_with_data(&data_arc, &ref_specs).max(1);
-            let gain_bp = (((ship_capability_score_with_data(&data_arc, &bp.specs) - ref_score)
-                * 10_000)
-                / ref_score) as i64;
-            let sustain = evaluate_emergent_naval_sustainability(world, target_pol, scale, is_titan);
-            let sched = compute_program_build_schedule(
-                world,
-                &corp.id,
-                &target_pol.id,
-                bp,
-                PitchKind::NewHullProgram,
-            );
-            let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
-            let pol_reserve =
-                super::public_finance::reserve(world, target_pol) + Milli::from_int(extra_reserve_cr);
-            let pol_spendable = (world.ledger.balance(&AccountId::Polity(target_pol.id.clone()))
-                - pol_reserve)
-                .max(Milli::ZERO);
+        }
+    }
 
-            let Ok(cand_res) = crate::v2::policy_host::eval_world_lua_policy(
-                world,
-                "shipbuilding/admiralty_pitch.lua",
-                "evaluate_monthly_corp_pitch_candidate",
-                &serde_json::json!({
-                    "gain_bp": gain_bp,
-                    "is_titan": is_titan,
-                    "can_sustain_additional_hull": sustain.can_sustain_additional_hull,
-                    "active_same_count": i64::from(active_same),
-                    "monopoly_series_unit_price_milli": sched.monopoly_series_unit_price.raw(),
-                    "estimated_direct_cost_milli": sched.estimated_direct_cost.raw(),
-                    "corp_cash_milli": corp_cash.raw(),
-                    "polity_spendable_milli": pol_spendable.raw(),
-                }),
-            ) else {
-                continue;
-            };
-            if !cand_res
-                .get("eligible")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let p_kind = match cand_res
-                .get("pitch_kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("new_hull_program")
-            {
-                "fleet_modernization_refit" => PitchKind::FleetModernizationRefit,
-                _ => PitchKind::NewHullProgram,
-            };
-            let score = cand_res
-                .get("score")
+    let sustain_keys_vec: Vec<(usize, YardScale, bool)> = needed_sustain_keys.into_iter().collect();
+    let sustain_lookup: BTreeMap<(usize, YardScale, bool), bool> = if sustain_keys_vec.len() >= 2 {
+        sustain_keys_vec
+            .par_iter()
+            .with_max_len(1)
+            .map(|&(pol_idx, sc, is_t)| {
+                let s = evaluate_emergent_naval_sustainability(
+                    world,
+                    target_polities[pol_idx],
+                    sc,
+                    is_t,
+                );
+                ((pol_idx, sc, is_t), s.can_sustain_additional_hull)
+            })
+            .collect()
+    } else {
+        sustain_keys_vec
+            .into_iter()
+            .map(|(pol_idx, sc, is_t)| {
+                let s = evaluate_emergent_naval_sustainability(
+                    world,
+                    target_polities[pol_idx],
+                    sc,
+                    is_t,
+                );
+                ((pol_idx, sc, is_t), s.can_sustain_additional_hull)
+            })
+            .collect()
+    };
+
+    let eval_cand = |&(bp_idx, pol_idx, is_titan): &(usize, usize, bool)|
+        -> Option<(usize, usize, PitchKind, i64, Milli)>
+    {
+        let bp = eligible_bps[bp_idx];
+        let target_pol = target_polities[pol_idx];
+        let scale = bp.hull_class.yard_scale();
+        let (active_same, best_opt) = active_best_by_key[&(pol_idx, bp.hull_class, is_titan)];
+        let ref_score = best_opt
+            .unwrap_or_else(|| score_lookup[&specs_capability_key(&baseline_by_hull[&bp.hull_class])])
+            .max(1);
+        let bp_score = score_lookup[&specs_capability_key(&bp.specs)];
+        let gain_bp = (((bp_score - ref_score) * 10_000) / ref_score) as i64;
+        let can_sustain = sustain_lookup[&(pol_idx, scale, is_titan)];
+        let sched = compute_program_build_schedule(
+            world,
+            &corp.id,
+            &target_pol.id,
+            bp,
+            PitchKind::NewHullProgram,
+        );
+        let cand_res = crate::v2::policy_host::eval_data_lua_policy(
+            &data_arc,
+            "shipbuilding/admiralty_pitch.lua",
+            "evaluate_monthly_corp_pitch_candidate",
+            &serde_json::json!({
+                "gain_bp": gain_bp,
+                "is_titan": is_titan,
+                "can_sustain_additional_hull": can_sustain,
+                "active_same_count": i64::from(active_same),
+                "monopoly_series_unit_price_milli": sched.monopoly_series_unit_price.raw(),
+                "estimated_direct_cost_milli": sched.estimated_direct_cost.raw(),
+                "corp_cash_milli": corp_cash.raw(),
+                "polity_spendable_milli": pol_spendables[pol_idx].raw(),
+            }),
+        )
+        .ok()?;
+        if !cand_res
+            .get("eligible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let p_kind = match cand_res
+            .get("pitch_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("new_hull_program")
+        {
+            "fleet_modernization_refit" => PitchKind::FleetModernizationRefit,
+            _ => PitchKind::NewHullProgram,
+        };
+        let score = cand_res
+            .get("score")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(gain_bp);
+        let ask_price = Milli(
+            cand_res
+                .get("ask_prototype_price_milli")
                 .and_then(|v| v.as_i64())
-                .unwrap_or(gain_bp);
-            let ask_price = Milli(
-                cand_res
-                    .get("ask_prototype_price_milli")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(sched.monopoly_series_unit_price.raw()),
-            );
-            let replace = best_candidate
-                .as_ref()
-                .is_none_or(|(_, _, _, prev_s, _)| score > *prev_s);
-            if replace {
-                best_candidate = Some((bp, target_pol, p_kind, score, ask_price));
-            }
+                .unwrap_or(sched.monopoly_series_unit_price.raw()),
+        );
+        Some((bp_idx, pol_idx, p_kind, score, ask_price))
+    };
+
+    let cand_outs: Vec<Option<(usize, usize, PitchKind, i64, Milli)>> = if cand_pairs.len() >= 2 {
+        cand_pairs.par_iter().with_max_len(1).map(eval_cand).collect()
+    } else {
+        cand_pairs.iter().map(eval_cand).collect()
+    };
+
+    let mut best_candidate: Option<(&BlueprintV2, &PolityState, PitchKind, i64, Milli)> = None;
+    for item in cand_outs.into_iter().flatten() {
+        let (bp_idx, pol_idx, p_kind, score, ask_price) = item;
+        let replace = best_candidate
+            .as_ref()
+            .is_none_or(|(_, _, _, prev_s, _)| score > *prev_s);
+        if replace {
+            best_candidate = Some((
+                eligible_bps[bp_idx],
+                target_polities[pol_idx],
+                p_kind,
+                score,
+                ask_price,
+            ));
         }
     }
 
@@ -8998,25 +9537,50 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
         }
     }
 
-    let certified_pitches: Vec<BlueprintPitchProposal> = world
+    let eligible_pitches: Vec<(BlueprintPitchProposal, BlueprintV2)> = world
         .contracts
         .pitch_book
         .proposals
         .values()
         .filter(|p| {
-            matches!(p.stage, PitchStage::CertifiedBlockI { .. }) && !p.follow_on_truncated
+            matches!(p.stage, PitchStage::CertifiedBlockI { .. })
+                && !p.follow_on_truncated
+                && p.sea_trial_report.is_some()
+                && world.polities.get(&p.target_polity_id).is_some_and(|pol| {
+                    !pol.defeated && matches!(pol.controller, ControllerKind::Ai { .. })
+                })
+                && world
+                    .contracts
+                    .pitch_book
+                    .refit_jobs
+                    .values()
+                    .filter(|r| r.polity_id == p.target_polity_id)
+                    .count()
+                    < ai_max_active_refits
         })
-        .cloned()
+        .map(|p| {
+            let mut cert_bp = p.frozen_blueprint.clone();
+            cert_bp.specs = p.sea_trial_report.as_ref().unwrap().measured_specs.clone();
+            (p.clone(), cert_bp)
+        })
         .collect();
 
-    for prop in certified_pitches {
-        let is_ai_lord = world
-            .polities
-            .get(&prop.target_polity_id)
-            .is_some_and(|pol| !pol.defeated && matches!(pol.controller, ControllerKind::Ai { .. }));
-        if !is_ai_lord {
-            continue;
-        }
+    let pre_evals: Vec<Option<PreEvaluatedModernization>> = if eligible_pitches.len() >= 2 {
+        let world_ref: &WorldV2 = &*world;
+        eligible_pitches
+            .par_iter()
+            .with_max_len(1)
+            .map(|(prop, cert_bp)| pre_evaluate_modernization_for_pitch(world_ref, prop, cert_bp).ok())
+            .collect()
+    } else {
+        (0..eligible_pitches.len()).map(|_| None).collect()
+    };
+
+    let mut dirty_polities: BTreeSet<PolityId> = BTreeSet::new();
+    let mut dirty_corps: BTreeSet<CorpId> = BTreeSet::new();
+    let mut any_market_or_order_mutated = false;
+
+    for ((prop, cert_bp), pre_item) in eligible_pitches.into_iter().zip(pre_evals) {
         let active_refits_for_polity = world
             .contracts
             .pitch_book
@@ -9027,19 +9591,23 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
         if active_refits_for_polity >= ai_max_active_refits {
             continue;
         }
-        let Some(ref rep) = prop.sea_trial_report else {
-            continue;
-        };
-        let mut cert_bp = prop.frozen_blueprint.clone();
-        cert_bp.specs = rep.measured_specs.clone();
-        let (budget, launched) = dispatch_block_i_modernization_and_follow_on(
+        let fleet_clean = !dirty_polities.contains(&prop.target_polity_id)
+            && !dirty_corps.contains(&prop.corp_id);
+        let market_clean = fleet_clean && !any_market_or_order_mutated;
+        let (budget, launched) = dispatch_block_i_modernization_and_follow_on_inner(
             world,
             &prop.id,
             &prop.corp_id,
             &prop.target_polity_id,
             &cert_bp,
             &prop.schedule,
+            pre_item.as_ref().map(|p| (p, fleet_clean, market_clean)),
         )?;
+        if budget > Milli::ZERO || launched > 0 {
+            any_market_or_order_mutated = true;
+            dirty_polities.insert(prop.target_polity_id.clone());
+            dirty_corps.insert(prop.corp_id.clone());
+        }
         if launched > 0 {
             if let Some(p) = world.contracts.pitch_book.proposals.get_mut(&prop.id) {
                 if let PitchStage::CertifiedBlockI {

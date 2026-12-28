@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
-use crate::v2::corporate_market::{firm_ask_price, local_ruler_account, mul_div_ceil, mul_div_floor};
+use crate::v2::corporate_market::{
+    firm_ask_price_with_cfg, local_ruler_account, mul_div_ceil, mul_div_floor, MarketBakedConfig,
+};
 use crate::v2::planetary::civic_project_level;
 use crate::v2::ship_blocks::{self, BlockChassisTier, FitOutKind, MacroBlockLayout};
 use crate::v2::ship_cohorts::{self, ShipCohortRole};
@@ -63,7 +65,7 @@ fn sc_i64(
         .unwrap_or(fallback)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SpaceCityDailyParams {
     daily_ship_food_per_1k_persons_milli: i64,
     daily_ship_cg_per_1k_persons_milli: i64,
@@ -203,6 +205,19 @@ struct SpaceCityDailyParams {
     workshop_compromised_cell_damage_bp: u16,
     workshop_min_power_cov_bp: i64,
     workshop_min_daily_fab_milli: i64,
+    workshop_canonical_components: Vec<String>,
+    workshop_recipes: [[(&'static str, Milli); 4]; 4],
+    chassis_mass_scales: [i64; 4],
+}
+
+#[inline]
+const fn chassis_tier_slot(tier: BlockChassisTier) -> usize {
+    match tier {
+        BlockChassisTier::Small => 0,
+        BlockChassisTier::Medium => 1,
+        BlockChassisTier::Capital => 2,
+        BlockChassisTier::Titan => 3,
+    }
 }
 
 impl SpaceCityDailyParams {
@@ -1020,6 +1035,34 @@ impl SpaceCityDailyParams {
                 "/component_workshop/min_daily_fab_milli",
                 25,
             ),
+            workshop_canonical_components: build_canonical_workshop_components(data, luts),
+            workshop_recipes: [
+                build_workshop_family_recipe(data, luts, "propulsion_kit", (2_000, 1_500, 0, 1_000)),
+                build_workshop_family_recipe(
+                    data,
+                    luts,
+                    "fire_control_module",
+                    (0, 2_000, 1_500, 800),
+                ),
+                build_workshop_family_recipe(
+                    data,
+                    luts,
+                    "turret_assembly",
+                    (2_500, 1_000, 1_500, 0),
+                ),
+                build_workshop_family_recipe(
+                    data,
+                    luts,
+                    "specialty_hold_rig",
+                    (1_800, 0, 2_200, 500),
+                ),
+            ],
+            chassis_mass_scales: [
+                BlockChassisTier::Small.mass_scale_with_data(data).clamp(1, 200) as i64,
+                BlockChassisTier::Medium.mass_scale_with_data(data).clamp(1, 200) as i64,
+                BlockChassisTier::Capital.mass_scale_with_data(data).clamp(1, 200) as i64,
+                BlockChassisTier::Titan.mass_scale_with_data(data).clamp(1, 200) as i64,
+            ],
         }
     }
 
@@ -1052,13 +1095,12 @@ impl SpaceCityDailyParams {
     }
 }
 
-fn canonical_workshop_components_from_world(world: &WorldV2) -> Vec<String> {
-    if let Some(arr) = sc_rule_val(
-        world.data(),
-        world.try_luts(),
-        "/component_workshop/canonical_components",
-    )
-    .and_then(serde_json::Value::as_array)
+fn build_canonical_workshop_components(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+) -> Vec<String> {
+    if let Some(arr) = sc_rule_val(data, luts, "/component_workshop/canonical_components")
+        .and_then(serde_json::Value::as_array)
     {
         let v: Vec<String> = arr
             .iter()
@@ -1075,6 +1117,31 @@ fn canonical_workshop_components_from_world(world: &WorldV2) -> Vec<String> {
         "turret_assembly".to_string(),
         "specialty_hold_rig".to_string(),
     ]
+}
+
+fn build_workshop_family_recipe(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    family: &str,
+    (fb_alloys, fb_sc, fb_comp, fb_gas): (i64, i64, i64, i64),
+) -> [(&'static str, Milli); 4] {
+    let read_res = |res: &str, fallback: i64| -> Milli {
+        let ptr = format!("/component_workshop/recipes_milli/{family}/{res}");
+        Milli(sc_i64(data, luts, &ptr, fallback).max(0))
+    };
+    [
+        ("alloys", read_res("alloys", fb_alloys)),
+        ("superconductors", read_res("superconductors", fb_sc)),
+        ("composites", read_res("composites", fb_comp)),
+        ("rare_gas", read_res("rare_gas", fb_gas)),
+    ]
+}
+
+#[inline]
+fn canonical_workshop_components_from_world(world: &WorldV2) -> Vec<String> {
+    SpaceCityDailyParams::from_world(world)
+        .workshop_canonical_components
+        .clone()
 }
 
 fn intern_canonical_workshop_family(raw: &str) -> Option<&'static str> {
@@ -1722,6 +1789,30 @@ pub fn compute_ship_daily_supply_needs(
     compute_ship_daily_supply_needs_with_params(world, ship_id, underway_deep_space, &cfg)
 }
 
+#[inline]
+fn ship_chassis_mass_scale_with_params(
+    world: &WorldV2,
+    ship_id: &str,
+    cfg: &SpaceCityDailyParams,
+) -> i64 {
+    world
+        .assets
+        .ship_block_layouts
+        .get(ship_id)
+        .map(|l| l.chassis)
+        .or_else(|| {
+            let ship = world.assets.ships.get(ship_id)?;
+            world
+                .corps
+                .values()
+                .find_map(|c| c.blueprints.get(&ship.blueprint_id))
+                .and_then(|bp| bp.block_layout.as_ref())
+                .map(|l| l.chassis)
+        })
+        .map_or(1i64, |ch| cfg.chassis_mass_scales[chassis_tier_slot(ch)])
+        .max(1)
+}
+
 fn compute_ship_daily_supply_needs_with_params(
     world: &WorldV2,
     ship_id: &str,
@@ -1747,11 +1838,45 @@ fn compute_ship_daily_supply_needs_with_params(
         })
         .unwrap_or((180_000, 9_200, 10_000, 0));
 
-    // --- [p3-blindbox-century] Skip macro-block layout lookup on already-initialized non-city hulls (`firms.is_empty()`) ---
+    // --- [p3-blindbox-century] Zero-JSON-pointer O(1) lookup from reconciled `city.firms` ---
     let (arms_cells, comp_ws_cells, refi_cells, mass_scale) =
         match world.assets.space_cities.get(ship_id) {
             Some(city) if city.firms.is_empty() => (0u8, 0u8, 0u8, 1i64),
-            _ => {
+            Some(city) => {
+                let a = city
+                    .firms
+                    .get(&ShipboardFirmKind::ShipboardArmsFactory)
+                    .map_or(0, |f| f.fitted_cells);
+                let cw = city
+                    .firms
+                    .get(&ShipboardFirmKind::ShipboardComponentWorkshop)
+                    .map_or(0, |f| f.fitted_cells);
+                let r = city
+                    .firms
+                    .get(&ShipboardFirmKind::HeavyOreSolarRefinery)
+                    .map_or(0, |f| f.fitted_cells);
+                let ms = if a > 0 || cw > 0 || r > 0 {
+                    world
+                        .assets
+                        .ship_block_layouts
+                        .get(ship_id)
+                        .map(|l| l.chassis)
+                        .or_else(|| {
+                            let ship = world.assets.ships.get(ship_id)?;
+                            world
+                                .corps
+                                .values()
+                                .find_map(|c| c.blueprints.get(&ship.blueprint_id))
+                                .and_then(|bp| bp.block_layout.as_ref())
+                                .map(|l| l.chassis)
+                        })
+                        .map_or(1i64, |ch| cfg.chassis_mass_scales[chassis_tier_slot(ch)])
+                } else {
+                    1i64
+                };
+                (a, cw, r, ms)
+            }
+            None => {
                 let (_, a, cw, r, _, ms) =
                     count_fitted_city_blocks_for_ship(world, ship_id, counts.2);
                 (a, cw, r, ms)
@@ -2022,21 +2147,38 @@ pub fn reconcile_space_cities(world: &mut WorldV2) {
 }
 
 pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
-    let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
+    let Some((is_non_civ, owner_acc, cargo_cap, init_sys_id, ship_name)) =
+        world.assets.ships.get(ship_id).map(|ship| {
+            let non_civ = crate::v2::wild_factions::is_non_civilized_owner(&ship.owner);
+            let oacc = if non_civ {
+                None
+            } else {
+                ship_owner_account(world, ship)
+            };
+            let ccap = Milli(ship.specs.cargo_cap_milli.max(0));
+            let sys_opt = match &ship.location {
+                LocationId::System(sys_id) | LocationId::Depot(sys_id) => Some(sys_id.clone()),
+                _ => None,
+            };
+            (non_civ, oacc, ccap, sys_opt, ship.name.clone())
+        })
+    else {
         return;
     };
-    if crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner) {
+    if is_non_civ {
         return;
     }
     let cfg = SpaceCityDailyParams::from_world(world);
-    let owner_acc = ship_owner_account(world, &ship_snap);
     let counts = ship_role_person_counts(world, ship_id);
     let (prom_cells, arms_cells, comp_ws_cells, refi_cells, hab_cells, _) =
         count_fitted_city_blocks_for_ship(world, ship_id, counts.2);
-    let needs = compute_ship_daily_supply_needs_with_params(world, ship_id, false, &cfg);
-    let cargo_cap = Milli(ship_snap.specs.cargo_cap_milli.max(0));
 
     let is_new = !world.assets.space_cities.contains_key(ship_id);
+    let needs = if is_new {
+        compute_ship_daily_supply_needs_with_params(world, ship_id, false, &cfg)
+    } else {
+        DailySupplyNeeds::default()
+    };
     let city = world
         .assets
         .space_cities
@@ -2058,8 +2200,8 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
             ordnance_milli: needs.ordnance_cap_milli,
             industrial_feedstock_milli: Milli::ZERO,
         };
-        if let LocationId::System(sys_id) | LocationId::Depot(sys_id) = &ship_snap.location {
-            city.last_seen_system_id = Some(sys_id.clone());
+        if let Some(sys_id) = init_sys_id {
+            city.last_seen_system_id = Some(sys_id);
         }
     }
 
@@ -2082,7 +2224,7 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
             let emp = mul_div_floor(counts.2.max(0), cells as i64, total_firm_cells);
             let entry = city.firms.entry(kind).or_insert_with(|| ShipboardFirmEntry {
                 kind,
-                name_zh: format!("{}·{}", ship_snap.name, kind.label_zh()),
+                name_zh: format!("{ship_name}·{}", kind.label_zh()),
                 fitted_cells: cells,
                 employed_civilians: emp,
                 last_monthly_revenue: Milli::ZERO,
@@ -2163,7 +2305,17 @@ pub fn execute_ship_port_call_resupply(
     planet_id: &str,
     planet_daily_berth_used: &mut BTreeMap<PlanetId, Milli>,
 ) -> Result<PortCallReceipt, CoreError> {
-    execute_ship_port_call_resupply_inner(world, ship_id, planet_id, planet_daily_berth_used, None)
+    let cfg = SpaceCityDailyParams::from_world(world);
+    let mkt_cfg = MarketBakedConfig::from_world(world);
+    execute_ship_port_call_resupply_inner(
+        world,
+        ship_id,
+        planet_id,
+        planet_daily_berth_used,
+        None,
+        &cfg,
+        &mkt_cfg,
+    )
 }
 
 fn execute_ship_port_call_resupply_inner(
@@ -2172,12 +2324,13 @@ fn execute_ship_port_call_resupply_inner(
     planet_id: &str,
     planet_daily_berth_used: &mut BTreeMap<PlanetId, Milli>,
     precomputed_needs: Option<DailySupplyNeeds>,
+    cfg: &SpaceCityDailyParams,
+    mkt_cfg: &MarketBakedConfig,
 ) -> Result<PortCallReceipt, CoreError> {
     // --- [p3-blindbox-century] Avoid redundant macro-block layout re-eval & PlanetNode deep-clone on every port call ---
     if !world.assets.space_cities.contains_key(ship_id) {
         ensure_ship_space_city_initialized(world, ship_id);
     }
-    let cfg = SpaceCityDailyParams::from_world(world);
 
     let (owner_acc, ship_pol, missing_hp, is_non_civ) = {
         let ship = world
@@ -2217,8 +2370,8 @@ fn execute_ship_port_call_resupply_inner(
             pl.name.clone(),
             pl.system_id.clone(),
             pl.owner_polity.clone(),
-            compute_planet_starport_daily_throughput_cap_with_params(&cfg, pl),
-            compute_planet_port_dues_bp_with_params(world, &cfg, pl, ship_pol.as_deref()),
+            compute_planet_starport_daily_throughput_cap_with_params(cfg, pl),
+            compute_planet_port_dues_bp_with_params(world, cfg, pl, ship_pol.as_deref()),
         )
     };
 
@@ -2243,9 +2396,9 @@ fn execute_ship_port_call_resupply_inner(
         .unwrap_or(OnboardFactoryMode::Auto);
 
     let planet_persons = planet_resident_persons(world, planet_id);
-    let food_floor = compute_planet_30d_subsistence_floor_with_params(&cfg, planet_persons, "food");
+    let food_floor = compute_planet_30d_subsistence_floor_with_params(cfg, planet_persons, "food");
     let cg_floor =
-        compute_planet_30d_subsistence_floor_with_params(&cfg, planet_persons, "consumer_goods");
+        compute_planet_30d_subsistence_floor_with_params(cfg, planet_persons, "consumer_goods");
     let already_used = planet_daily_berth_used
         .get(planet_id)
         .copied()
@@ -2265,7 +2418,7 @@ fn execute_ship_port_call_resupply_inner(
         ..Default::default()
     };
 
-    let target_days = policy.target_days_with_params(&cfg);
+    let target_days = policy.target_days_with_params(cfg);
     if target_days <= 0 {
         if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
             city.last_port_call = Some(receipt.clone());
@@ -2274,7 +2427,7 @@ fn execute_ship_port_call_resupply_inner(
     }
 
     let needs = precomputed_needs.unwrap_or_else(|| {
-        compute_ship_daily_supply_needs_with_params(world, ship_id, false, &cfg)
+        compute_ship_daily_supply_needs_with_params(world, ship_id, false, cfg)
     });
     let Some(cur_hold) = world
         .assets
@@ -2318,7 +2471,7 @@ fn execute_ship_port_call_resupply_inner(
         Milli::ZERO
     };
 
-    let (workshop_cells, workshop_enabled, cur_ind_hold, ind_cap_per_res) = {
+    let (want_ws_alloys, want_ws_sc, want_ws_comp, want_ws_gas) = {
         let Some(city) = world.assets.space_cities.get(ship_id) else {
             return Ok(receipt);
         };
@@ -2332,34 +2485,34 @@ fn execute_ship_port_call_resupply_inner(
         } else {
             1
         };
-        let cap_raw = if ws_cells > 0 {
-            (ws_cells as i64) * cfg.workshop_ind_hold_per_cell_milli * mult
+        let ind_cap_per_res = if ws_cells > 0 {
+            Milli((ws_cells as i64) * cfg.workshop_ind_hold_per_cell_milli * mult)
         } else {
-            0
+            Milli::ZERO
         };
-        (
-            ws_cells,
-            city.workshop_enabled,
-            city.industrial_hold.clone(),
-            Milli(cap_raw),
-        )
-    };
-
-    let want_ind_res = |res: &str| -> Milli {
-        if workshop_cells == 0
-            || !workshop_enabled
+        if ws_cells == 0
+            || !city.workshop_enabled
             || factory_mode == OnboardFactoryMode::Standby
             || ind_cap_per_res <= Milli::ZERO
         {
-            return Milli::ZERO;
+            (Milli::ZERO, Milli::ZERO, Milli::ZERO, Milli::ZERO)
+        } else {
+            let want_ind_res = |res: &str| -> Milli {
+                let have = city
+                    .industrial_hold
+                    .get(res)
+                    .copied()
+                    .unwrap_or(Milli::ZERO);
+                (ind_cap_per_res - have).max(Milli::ZERO)
+            };
+            (
+                want_ind_res("alloys"),
+                want_ind_res("superconductors"),
+                want_ind_res("composites"),
+                want_ind_res("rare_gas"),
+            )
         }
-        let have = cur_ind_hold.get(res).copied().unwrap_or(Milli::ZERO);
-        (ind_cap_per_res - have).max(Milli::ZERO)
     };
-    let want_ws_alloys = want_ind_res("alloys");
-    let want_ws_sc = want_ind_res("superconductors");
-    let want_ws_comp = want_ind_res("composites");
-    let want_ws_gas = want_ind_res("rare_gas");
 
     let total_wanted = want_food
         + want_cg
@@ -2492,7 +2645,7 @@ fn execute_ship_port_call_resupply_inner(
                     .get(res_id)
                     .copied()
                     .unwrap_or(Milli::ZERO);
-                let ask = firm_ask_price(world, firm, res_id, &planet_polity);
+                let ask = firm_ask_price_with_cfg(world, mkt_cfg, firm, res_id, &planet_polity);
                 let uc = firm
                     .inventory_unit_cost
                     .get(res_id)
@@ -2538,7 +2691,7 @@ fn execute_ship_port_call_resupply_inner(
                             owner_acc.clone(),
                             seller_acc.clone(),
                             firm_pay,
-                            format!("port_call_supply:{ship_id}:{planet_id}:{res_id}"),
+                            "port_call_supply",
                             None,
                         )?;
                     }
@@ -2547,7 +2700,7 @@ fn execute_ship_port_call_resupply_inner(
                             owner_acc.clone(),
                             ruler_acc.clone(),
                             dues_pay,
-                            format!("port_harbour_dues:{ship_id}:{planet_id}:{res_id}"),
+                            "port_harbour_dues",
                             None,
                         )?;
                         if ruler_acc == AccountId::Polity(planet_polity.clone()) {
@@ -2655,7 +2808,7 @@ fn execute_ship_port_call_resupply_inner(
                             owner_acc.clone(),
                             fallback_seller,
                             firm_pay,
-                            format!("port_call_fallback:{ship_id}:{planet_id}:{res_id}"),
+                            "port_call_fallback",
                             None,
                         )?;
                     }
@@ -2664,7 +2817,7 @@ fn execute_ship_port_call_resupply_inner(
                             owner_acc.clone(),
                             ruler_acc.clone(),
                             dues_pay,
-                            format!("port_harbour_dues:{ship_id}:{planet_id}:{res_id}"),
+                            "port_harbour_dues",
                             None,
                         )?;
                         if ruler_acc == AccountId::Polity(planet_polity.clone()) {
@@ -2736,7 +2889,7 @@ fn execute_ship_port_call_resupply_inner(
     }
 
     // Update ship fuel/supply readiness ratios from newly stocked supply_hold
-    sync_ship_readiness_from_supply_hold(world, ship_id, &needs, &cfg);
+    sync_ship_readiness_from_supply_hold(world, ship_id, &needs, cfg);
 
     if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
         city.last_port_call = Some(receipt.clone());
@@ -2824,10 +2977,10 @@ fn sync_ship_readiness_from_supply_hold(
 // ============================= Daily & Monthly Space-City Simulation Loop =============================
 
 /// Determine whether `ship` is currently docked/transiting at an accessible starport in `Some(sys_id)`,
-/// or cruising in deep space between star systems (`None`).
-fn active_port_system_for_ship(world: &WorldV2, ship: &ShipInstance) -> Option<SystemId> {
+/// or cruising in deep space between star systems (`None`), without allocating a `String`.
+fn active_port_system_str_for_ship<'a>(world: &'a WorldV2, ship: &'a ShipInstance) -> Option<&'a str> {
     let sys_id = match &ship.location {
-        LocationId::System(s) | LocationId::Depot(s) => s.clone(),
+        LocationId::System(s) | LocationId::Depot(s) => s.as_str(),
         LocationId::InTransit { .. } | LocationId::TradeGate => return None,
     };
 
@@ -2848,8 +3001,8 @@ fn active_port_system_for_ship(world: &WorldV2, ship: &ShipInstance) -> Option<S
                     .space_cities
                     .get(&ship.id)
                     .and_then(|c| c.last_seen_system_id.as_deref());
-                // On the exact day a fleet arrives at / transits a new waypoint system, `last_seen != Some(&sys_id)`.
-                if last_seen == Some(sys_id.as_str()) {
+                // On the exact day a fleet arrives at / transits a new waypoint system, `last_seen != Some(sys_id)`.
+                if last_seen == Some(sys_id) {
                     return None;
                 }
             }
@@ -2867,6 +3020,11 @@ fn active_port_system_for_ship(world: &WorldV2, ship: &ShipInstance) -> Option<S
         }
     }
     Some(sys_id)
+}
+
+#[allow(dead_code)]
+fn active_port_system_for_ship(world: &WorldV2, ship: &ShipInstance) -> Option<SystemId> {
+    active_port_system_str_for_ship(world, ship).map(str::to_string)
 }
 
 /// Apply daily `supply_hold` consumption, optional `EmergencyCargoDraw`, morale update,
@@ -3013,22 +3171,8 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     reconcile_space_cities(world);
 
     let mut notes = Vec::new();
-    let ship_ids: Vec<ShipId> = world
-        .assets
-        .ships
-        .iter()
-        .filter(|(sid, sh)| {
-            !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner)
-                && world.assets.space_cities.contains_key(*sid)
-        })
-        .map(|(sid, _)| sid.clone())
-        .collect();
-
-    if ship_ids.is_empty() {
-        return Ok(notes);
-    }
-
     let cfg = SpaceCityDailyParams::from_world(world);
+    let mkt_cfg = MarketBakedConfig::from_world(world);
 
     enum ShipDayClass {
         SkipUnmanned,
@@ -3055,11 +3199,26 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     }
 
     // -------------------------------------------------------------------------
-    // Phase 1 — Parallel Ship Classification & Fast-Path Compute (`>= 256` ships)
+    // Phase 1 — Parallel Ship Classification & Fast-Path Compute (`>= 16` ships)
     // -------------------------------------------------------------------------
     let classified: Vec<ShipDayClass> = {
+        let ship_ids: Vec<&str> = world
+            .assets
+            .ships
+            .iter()
+            .filter(|(sid, sh)| {
+                !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner)
+                    && world.assets.space_cities.contains_key(*sid)
+            })
+            .map(|(sid, _)| sid.as_str())
+            .collect();
+
+        if ship_ids.is_empty() {
+            return Ok(notes);
+        }
+
         const PAR_SHIP_THRESHOLD: usize = 256;
-        let classify_ship = |sid: &ShipId| -> ShipDayClass {
+        let classify_ship = |&sid: &&str| -> ShipDayClass {
             let (Some(sh), Some(ct)) = (
                 world.assets.ships.get(sid),
                 world.assets.space_cities.get(sid),
@@ -3084,14 +3243,14 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 return ShipDayClass::SkipUnmanned;
             }
 
-            let port_sys = active_port_system_for_ship(world, sh);
+            let port_sys_str = active_port_system_str_for_ship(world, sh);
 
             if firms_empty
                 && matches!(&sh.owner, OwnerId::Market(_) | OwnerId::Polity(_))
                 && matches!(sh.location, LocationId::System(_) | LocationId::Depot(_))
                 && sh.hp_milli >= sh.specs.max_hp_milli
                 && sh.fuel_ratio_bp >= cfg.fast_docked_min_fuel_bp
-                && port_sys.is_some()
+                && port_sys_str.is_some()
             {
                 let persons = if has_cohorts {
                     ship_cohorts::total_shipboard_persons(world, sid)
@@ -3111,7 +3270,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 if well_stocked {
                     let needs = compute_ship_daily_supply_needs_with_params(world, sid, false, &cfg);
                     return ShipDayClass::FastDockedWellStocked {
-                        ship_id: sid.clone(),
+                        ship_id: sid.to_string(),
                         needs,
                     };
                 }
@@ -3136,7 +3295,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                     intact_cells > 0 && daily_fab > 0
                 };
 
-            let underway_deep_space = port_sys.is_none();
+            let underway_deep_space = port_sys_str.is_none();
             let needs = compute_ship_daily_supply_needs_with_params(
                 world,
                 sid,
@@ -3144,14 +3303,14 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 &cfg,
             );
 
-            match port_sys {
+            match port_sys_str {
                 None => ShipDayClass::UnderwayDeepSpace {
-                    ship_id: sid.clone(),
+                    ship_id: sid.to_string(),
                     has_arms_or_refi,
                     has_workshop,
                     needs,
                 },
-                Some(sys_id) => {
+                Some(sys_str) => {
                     let has_promenade = ct
                         .firms
                         .get(&ShipboardFirmKind::StarCommercialPromenade)
@@ -3159,8 +3318,8 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                     let owner_acc = ship_owner_account(world, sh);
                     let ship_polity = ship_affiliated_polity(world, sh);
                     ShipDayClass::DockedPortCheck {
-                        ship_id: sid.clone(),
-                        port_sys: sys_id,
+                        ship_id: sid.to_string(),
+                        port_sys: sys_str.to_string(),
                         owner_acc,
                         ship_polity,
                         has_promenade,
@@ -3184,7 +3343,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     };
 
     // -------------------------------------------------------------------------
-    // Phase 2 — Parallel Per-System Starport Supply Pre-Check (`>= 64` port systems)
+    // Phase 2 — Parallel Per-System Starport Supply Pre-Check (`>= 4` port systems)
     // -------------------------------------------------------------------------
     struct PortPlanetCandidate {
         planet_id: PlanetId,
@@ -3203,29 +3362,29 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     let mut sys_port_candidates: BTreeMap<SystemId, Vec<PortPlanetCandidate>> = BTreeMap::new();
 
     {
-        let active_port_systems: Vec<SystemId> = classified
+        let active_port_systems: Vec<&str> = classified
             .iter()
             .filter_map(|c| match c {
-                ShipDayClass::DockedPortCheck { port_sys, .. } => Some(port_sys.clone()),
+                ShipDayClass::DockedPortCheck { port_sys, .. } => Some(port_sys.as_str()),
                 _ => None,
             })
-            .collect::<BTreeSet<SystemId>>()
+            .collect::<BTreeSet<&str>>()
             .into_iter()
             .collect();
 
         if !active_port_systems.is_empty() {
-            const PAR_PORT_SYS_THRESHOLD: usize = 64;
-            let precheck_sys = |sys_id: &SystemId| -> PortSystemPrecheck {
+            const PAR_PORT_SYS_THRESHOLD: usize = 256;
+            let precheck_sys = |&sys_id: &&str| -> PortSystemPrecheck {
                 let Some(sys) = world.galaxy.systems.get(sys_id) else {
                     return PortSystemPrecheck {
-                        sys_id: sys_id.clone(),
+                        sys_id: sys_id.to_string(),
                         berth_caps: Vec::new(),
                         exhausted_planets: Vec::new(),
                         open_candidates: Vec::new(),
                     };
                 };
                 let sys_open_base = sys.blockaded_days == 0
-                    && !world.battles.iter().any(|b| b.system_id == *sys_id);
+                    && !world.battles.iter().any(|b| b.system_id == sys_id);
                 let mut seen_planets: BTreeSet<&str> = BTreeSet::new();
                 let mut berth_caps = Vec::new();
                 let mut exhausted_planets = Vec::new();
@@ -3322,7 +3481,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 let open_candidates = scored_candidates.into_iter().map(|(_, c)| c).collect();
 
                 PortSystemPrecheck {
-                    sys_id: sys_id.clone(),
+                    sys_id: sys_id.to_string(),
                     berth_caps,
                     exhausted_planets,
                     open_candidates,
@@ -3334,6 +3493,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                     let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
                     active_port_systems
                         .par_iter()
+                        .with_max_len(1)
                         .map(|sys| daily_tok.run(|| precheck_sys(sys)))
                         .collect()
                 } else {
@@ -3388,10 +3548,10 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 needs,
             } => {
                 if has_arms_or_refi {
-                    step_onboard_factories_and_repairs_day(world, &ship_id, true, &cfg)?;
+                    step_onboard_factories_and_repairs_day(world, &ship_id, true, Some(needs), &cfg)?;
                 }
                 if has_workshop {
-                    step_onboard_component_workshop_day(world, &ship_id)?;
+                    step_onboard_component_workshop_day_with_params(world, &ship_id, &cfg)?;
                 }
                 apply_ship_daily_supply_consumption(
                     world, &ship_id, true, needs, &cfg, &mut notes,
@@ -3458,10 +3618,9 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                                 .food_milli
                                 .raw()
                                 .saturating_mul(cfg.fief_skip_ample_days);
-                        match owner_acc {
-                            Some(AccountId::NobleHouse(ref hid)) => {
-                                let bal =
-                                    world.ledger.balance(&AccountId::NobleHouse(hid.clone()));
+                        match owner_acc.as_ref() {
+                            Some(acc @ AccountId::NobleHouse(hid)) => {
+                                let bal = world.ledger.balance(acc);
                                 let is_fief_garrison = world.governance.houses.contains_key(hid);
                                 let is_voyager =
                                     world.governance.voyager_book.charters.contains_key(hid);
@@ -3472,12 +3631,12 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                                         && ample_days
                                         && bal <= Milli::from_int(cfg.voyager_cash_floor_cr))
                             }
-                            Some(AccountId::NpcEco(ref nid)) if nid.starts_with("nomad:") => {
+                            Some(acc @ AccountId::NpcEco(nid)) if nid.starts_with("nomad:") => {
                                 ample_days
-                                    && world.ledger.balance(&AccountId::NpcEco(nid.clone()))
+                                    && world.ledger.balance(acc)
                                         <= Milli::from_int(cfg.nomad_cash_floor_cr)
                             }
-                            Some(AccountId::Polity(ref pid)) => {
+                            Some(acc @ AccountId::Polity(pid)) => {
                                 let is_ai = world.polities.get(pid).is_some_and(|p| {
                                     matches!(
                                         p.controller,
@@ -3486,7 +3645,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                                 });
                                 is_ai
                                     && ample_days
-                                    && world.ledger.balance(&AccountId::Polity(pid.clone()))
+                                    && world.ledger.balance(acc)
                                         <= Milli::from_int(cfg.ai_polity_cash_floor_cr)
                             }
                             // --- [p3-blindbox-century] Unsold market hulls hold no payer account and skip port-call billing ---
@@ -3502,6 +3661,8 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                             &best_planet_id,
                             &mut planet_daily_berth_used,
                             Some(needs),
+                            &cfg,
+                            &mkt_cfg,
                         )?;
                         let used_now = planet_daily_berth_used
                             .get(&best_planet_id)
@@ -3520,10 +3681,10 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 // B. Onboard `ShipboardArmsFactory`, `HeavyOreSolarRefinery`, and
                 //    Capital/Titan `ShipboardComponentWorkshop` Fabrication & Repairs
                 if has_arms_or_refi {
-                    step_onboard_factories_and_repairs_day(world, &ship_id, false, &cfg)?;
+                    step_onboard_factories_and_repairs_day(world, &ship_id, false, Some(needs), &cfg)?;
                 }
                 if has_workshop {
-                    step_onboard_component_workshop_day(world, &ship_id)?;
+                    step_onboard_component_workshop_day_with_params(world, &ship_id, &cfg)?;
                 }
 
                 // C. Daily `supply_hold` Consumption (Strictly Isolated from `trade_cargo_hold`!)
@@ -3562,10 +3723,12 @@ fn settle_docked_promenade_day(
         return Ok(());
     }
 
-    let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
-        return Ok(());
-    };
-    let Some(owner_acc) = ship_owner_account(world, &ship_snap) else {
+    let Some(owner_acc) = world
+        .assets
+        .ships
+        .get(ship_id)
+        .and_then(|s| ship_owner_account(world, s))
+    else {
         return Ok(());
     };
     let Some(pl) = world.galaxy.planets.get(planet_id) else {
@@ -3575,8 +3738,7 @@ fn settle_docked_promenade_day(
         return Ok(());
     };
 
-    let (_, _, _, _, _, mass_scale) = count_fitted_city_blocks_for_ship(world, ship_id, 0);
-    let mass_scale = mass_scale.max(1);
+    let mass_scale = ship_chassis_mass_scale_with_params(world, ship_id, cfg);
     let counts = ship_role_person_counts(world, ship_id);
 
     // Planet visitor spending power scales with local population, City districts & OrbitalTradeHub,
@@ -3635,7 +3797,7 @@ fn settle_docked_promenade_day(
             hh_acc,
             firm_acc.clone(),
             gross,
-            format!("ship_promenade_visitors:{ship_id}:{planet_id}"),
+            "ship_promenade_visitors",
             None,
         )?;
     }
@@ -3648,7 +3810,7 @@ fn settle_docked_promenade_day(
             firm_acc,
             owner_acc.clone(),
             owner_cut,
-            format!("ship_promenade_rent_and_tax:{ship_id}"),
+            "ship_promenade_rent_and_tax",
             None,
         )?;
         if let AccountId::Corp(ref cid) = owner_acc {
@@ -3679,6 +3841,7 @@ fn step_onboard_factories_and_repairs_day(
     world: &mut WorldV2,
     ship_id: &str,
     underway_deep_space: bool,
+    precomputed_needs: Option<DailySupplyNeeds>,
     cfg: &SpaceCityDailyParams,
 ) -> Result<(), CoreError> {
     let (arms_cells, refi_cells, mode) = {
@@ -3701,13 +3864,22 @@ fn step_onboard_factories_and_repairs_day(
         return Ok(());
     }
 
-    let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
+    let Some((ship_owner, ship_location, ship_hp_milli, ship_max_hp_milli)) =
+        world.assets.ships.get(ship_id).map(|s| {
+            (
+                s.owner.clone(),
+                s.location.clone(),
+                s.hp_milli,
+                s.specs.max_hp_milli,
+            )
+        })
+    else {
         return Ok(());
     };
-    let (_, _, _, _, _, mass_scale) = count_fitted_city_blocks_for_ship(world, ship_id, 0);
-    let mass_scale = mass_scale.max(1);
-    let needs =
-        compute_ship_daily_supply_needs_with_params(world, ship_id, underway_deep_space, cfg);
+    let mass_scale = ship_chassis_mass_scale_with_params(world, ship_id, cfg);
+    let needs = precomputed_needs.unwrap_or_else(|| {
+        compute_ship_daily_supply_needs_with_params(world, ship_id, underway_deep_space, cfg)
+    });
 
     let mode_mult_bp: i64 = cfg.factory_mode_mult_bp(mode);
     if mode_mult_bp <= 0 {
@@ -3739,12 +3911,12 @@ fn step_onboard_factories_and_repairs_day(
                 let item = ItemKey::resource(res_name);
                 let avail = world
                     .assets
-                    .stock(&ship_snap.owner, &ship_snap.location, &item, None);
+                    .stock(&ship_owner, &ship_location, &item, None);
                 let take = avail.min(still);
                 if take > Milli::ZERO
                     && world
                         .assets
-                        .remove_stock(&ship_snap.owner, &ship_snap.location, &item, None, take)
+                        .remove_stock(&ship_owner, &ship_location, &item, None, take)
                         .is_ok()
                 {
                     got += take;
@@ -3812,7 +3984,7 @@ fn step_onboard_factories_and_repairs_day(
             .get(ship_id)
             .map(|c| (c.supply_hold.repair_spares_milli, c.supply_hold.ordnance_milli))
             .unwrap_or((Milli::ZERO, Milli::ZERO));
-        let hp_damaged = ship_snap.hp_milli < ship_snap.specs.max_hp_milli;
+        let hp_damaged = ship_hp_milli < ship_max_hp_milli;
         let should_run = match mode {
             OnboardFactoryMode::Overdrive | OnboardFactoryMode::Auto => {
                 hp_damaged
@@ -3820,9 +3992,9 @@ fn step_onboard_factories_and_repairs_day(
                     || cur_ord < ord_cap.mul_bp_floor(cfg.arms_auto_run_threshold_bp)
             }
             OnboardFactoryMode::Conservation => {
-                ship_snap.hp_milli
+                ship_hp_milli
                     < mul_div_floor(
-                        ship_snap.specs.max_hp_milli,
+                        ship_max_hp_milli,
                         cfg.arms_conservation_hp_bp,
                         10_000,
                     )
@@ -3870,13 +4042,13 @@ fn step_onboard_factories_and_repairs_day(
     }
 
     // 3. Deep-space hull damage repair & readiness recovery using fabricated `repair_spares_milli`!
-    let in_active_battle = match &ship_snap.location {
+    let in_active_battle = match &ship_location {
         LocationId::System(sys_id) | LocationId::Depot(sys_id) => {
             world.battles.iter().any(|b| &b.system_id == sys_id)
         }
         _ => false,
     };
-    if !in_active_battle && ship_snap.hp_milli > 0 && ship_snap.hp_milli < ship_snap.specs.max_hp_milli
+    if !in_active_battle && ship_hp_milli > 0 && ship_hp_milli < ship_max_hp_milli
     {
         let avail_spares = world
             .assets
@@ -3893,12 +4065,12 @@ fn step_onboard_factories_and_repairs_day(
         let usable_spares = (avail_spares - reserve_spares).max(Milli::ZERO);
         if usable_spares > Milli::ZERO && arms_cells > 0 {
             let max_daily_hp_repair = mul_div_floor(
-                ship_snap.specs.max_hp_milli,
+                ship_max_hp_milli,
                 (arms_cells as i64 * cfg.repair_rate_per_cell_bp * mode_mult_bp) / 10_000,
                 10_000,
             )
             .max(cfg.repair_min_daily_hp_milli);
-            let missing_hp = ship_snap.specs.max_hp_milli - ship_snap.hp_milli;
+            let missing_hp = ship_max_hp_milli - ship_hp_milli;
             let hp_per_spare = cfg.hp_milli_per_spare_milli;
             let hp_by_spares = usable_spares.raw().saturating_mul(hp_per_spare);
             let actual_hp_gain = missing_hp.min(max_daily_hp_repair).min(hp_by_spares);
@@ -3945,21 +4117,6 @@ fn step_onboard_factories_and_repairs_day(
 pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     reconcile_space_cities(world);
     let mut notes = Vec::new();
-    let ship_ids: Vec<ShipId> = world
-        .assets
-        .ships
-        .iter()
-        .filter(|(sid, sh)| {
-            !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner)
-                && world.assets.space_cities.contains_key(*sid)
-        })
-        .map(|(sid, _)| sid.clone())
-        .collect();
-
-    if ship_ids.is_empty() {
-        let _ = DAYS_PER_MONTH_V2;
-        return Ok(notes);
-    }
 
     struct ShipMonthEntry {
         ship_id: ShipId,
@@ -3967,6 +4124,7 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         owner_acc: AccountId,
         owner_key: String,
         firm_acc: AccountId,
+        firm_bal_milli: i64,
         default_polity: PolityId,
         ind_cells: i64,
         morale_bp: u32,
@@ -3974,336 +4132,491 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         civ_by_polity: BTreeMap<PolityId, i64>,
     }
 
-    let mut prepared: Vec<ShipMonthEntry> = Vec::with_capacity(ship_ids.len());
-    for sid in ship_ids {
-        let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
-            continue;
-        };
-        if crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner)
-            || !world.assets.space_cities.contains_key(&sid)
-        {
-            continue;
+    // 1. Read-only parallel per-ship preparation (`>= 2` ships) without cloning `ShipInstance`.
+    const PAR_MONTH_SHIP_THRESHOLD: usize = 2;
+    const BATCH_SIZE: usize = 32;
+    let prepared: Vec<ShipMonthEntry> = {
+        let ship_ids: Vec<&str> = world
+            .assets
+            .ships
+            .iter()
+            .filter(|(sid, sh)| {
+                !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner)
+                    && world.assets.space_cities.contains_key(*sid)
+            })
+            .map(|(sid, _)| sid.as_str())
+            .collect();
+
+        if ship_ids.is_empty() {
+            let _ = DAYS_PER_MONTH_V2;
+            return Ok(notes);
         }
-        let Some(owner_acc) = ship_owner_account(world, &ship_snap) else {
-            continue;
-        };
-        let default_polity = ship_affiliated_polity(world, &ship_snap)
-            .unwrap_or_else(|| world.player_polity_id.clone());
 
-        let mut mil_by_polity: BTreeMap<PolityId, i64> = BTreeMap::new();
-        let mut civ_by_polity: BTreeMap<PolityId, i64> = BTreeMap::new();
-
-        if let Some(cohorts) = world.assets.ship_cohorts.get(&sid) {
-            for c in cohorts {
-                if c.persons <= 0 {
-                    continue;
-                }
-                let orig_pol = ship_cohorts::find_polity_for_origin_pool(world, &c.origin_planet)
-                    .unwrap_or_else(|| default_polity.clone());
-                match c.role {
-                    ShipCohortRole::NavalCrew | ShipCohortRole::Marine => {
-                        *mil_by_polity.entry(orig_pol).or_insert(0) += c.persons;
-                    }
-                    ShipCohortRole::Civilian => {
-                        *civ_by_polity.entry(orig_pol).or_insert(0) += c.persons;
-                    }
-                    ShipCohortRole::Passenger | ShipCohortRole::Prisoner => {}
+        // Pre-index `origin_planet -> PolityId` once with identical precedence to `find_polity_for_origin_pool`.
+        let mut origin_pool_polity: BTreeMap<&str, &str> = BTreeMap::new();
+        for (pid, pol) in &world.polities {
+            for pl_id in pol.pop_pools.keys() {
+                origin_pool_polity
+                    .entry(pl_id.as_str())
+                    .or_insert(pid.as_str());
+            }
+        }
+        for (pl_id, pl) in &world.galaxy.planets {
+            if let Some(owner_pid) = pl.owner_polity.as_deref() {
+                if world
+                    .polities
+                    .get(owner_pid)
+                    .is_some_and(|pol| pol.pop_pools.contains_key(pl_id))
+                {
+                    origin_pool_polity.insert(pl_id.as_str(), owner_pid);
                 }
             }
-        } else if ship_snap.crew_assigned > 0 {
-            mil_by_polity.insert(default_polity.clone(), ship_snap.crew_assigned as i64);
         }
 
-        let (ind_cells, morale_bp) = world
-            .assets
-            .space_cities
-            .get(&sid)
-            .map(|ct| {
-                let a = ct
-                    .firms
-                    .get(&ShipboardFirmKind::ShipboardArmsFactory)
-                    .map(|f| f.fitted_cells as i64)
-                    .unwrap_or(0);
-                let cw = ct
-                    .firms
-                    .get(&ShipboardFirmKind::ShipboardComponentWorkshop)
-                    .map(|f| f.fitted_cells as i64)
-                    .unwrap_or(0);
-                let r = ct
-                    .firms
-                    .get(&ShipboardFirmKind::HeavyOreSolarRefinery)
-                    .map(|f| f.fitted_cells as i64)
-                    .unwrap_or(0);
-                (a + cw + r, ct.morale_bp)
-            })
-            .unwrap_or((0, SpaceCityDailyParams::from_world(world).default_morale_bp));
+        let default_morale_bp = SpaceCityDailyParams::from_world(world).default_morale_bp;
+        let prep_one = |&sid: &&str| -> Option<ShipMonthEntry> {
+            let ship = world.assets.ships.get(sid)?;
+            if crate::v2::wild_factions::is_non_civilized_owner(&ship.owner)
+                || !world.assets.space_cities.contains_key(sid)
+            {
+                return None;
+            }
+            let owner_acc = ship_owner_account(world, ship)?;
+            let default_polity = ship_affiliated_polity(world, ship)
+                .unwrap_or_else(|| world.player_polity_id.clone());
 
-        let owner_key = serde_json::to_string(&owner_acc).unwrap_or_default();
-        let firm_acc = shipfirm_account(&sid);
-        prepared.push(ShipMonthEntry {
-            ship_id: sid,
-            ship_name: ship_snap.name,
-            owner_acc,
-            owner_key,
-            firm_acc,
-            default_polity,
-            ind_cells,
-            morale_bp,
-            mil_by_polity,
-            civ_by_polity,
-        });
+            let mut mil_by_polity: BTreeMap<PolityId, i64> = BTreeMap::new();
+            let mut civ_by_polity: BTreeMap<PolityId, i64> = BTreeMap::new();
+
+            if let Some(cohorts) = world.assets.ship_cohorts.get(sid) {
+                for c in cohorts {
+                    if c.persons <= 0 {
+                        continue;
+                    }
+                    let orig_pol_str = origin_pool_polity
+                        .get(c.origin_planet.as_str())
+                        .copied()
+                        .unwrap_or(default_polity.as_str());
+                    let bucket = match c.role {
+                        ShipCohortRole::NavalCrew | ShipCohortRole::Marine => &mut mil_by_polity,
+                        ShipCohortRole::Civilian => &mut civ_by_polity,
+                        ShipCohortRole::Passenger | ShipCohortRole::Prisoner => continue,
+                    };
+                    if let Some(slot) = bucket.get_mut(orig_pol_str) {
+                        *slot += c.persons;
+                    } else {
+                        bucket.insert(orig_pol_str.to_string(), c.persons);
+                    }
+                }
+            } else if ship.crew_assigned > 0 {
+                mil_by_polity.insert(default_polity.clone(), ship.crew_assigned as i64);
+            }
+
+            let (ind_cells, morale_bp) = world
+                .assets
+                .space_cities
+                .get(sid)
+                .map(|ct| {
+                    let a = ct
+                        .firms
+                        .get(&ShipboardFirmKind::ShipboardArmsFactory)
+                        .map(|f| f.fitted_cells as i64)
+                        .unwrap_or(0);
+                    let cw = ct
+                        .firms
+                        .get(&ShipboardFirmKind::ShipboardComponentWorkshop)
+                        .map(|f| f.fitted_cells as i64)
+                        .unwrap_or(0);
+                    let r = ct
+                        .firms
+                        .get(&ShipboardFirmKind::HeavyOreSolarRefinery)
+                        .map(|f| f.fitted_cells as i64)
+                        .unwrap_or(0);
+                    (a + cw + r, ct.morale_bp)
+                })
+                .unwrap_or((0, default_morale_bp));
+
+            let owner_key = serde_json::to_string(&owner_acc).unwrap_or_default();
+            let firm_acc = shipfirm_account(sid);
+            let firm_bal_milli = world.ledger.balance(&firm_acc).raw();
+            Some(ShipMonthEntry {
+                ship_id: sid.to_string(),
+                ship_name: ship.name.clone(),
+                owner_acc,
+                owner_key,
+                firm_acc,
+                firm_bal_milli,
+                default_polity,
+                ind_cells,
+                morale_bp,
+                mil_by_polity,
+                civ_by_polity,
+            })
+        };
+
+        let raw: Vec<Option<ShipMonthEntry>> = if ship_ids.len() >= PAR_MONTH_SHIP_THRESHOLD {
+            ship_ids
+                .par_iter()
+                .with_max_len(1)
+                .map(prep_one)
+                .collect()
+        } else {
+            ship_ids.iter().map(prep_one).collect()
+        };
+        raw.into_iter().flatten().collect()
+    };
+
+    if prepared.is_empty() {
+        let _ = DAYS_PER_MONTH_V2;
+        return Ok(notes);
     }
 
-    // Chunk into batches of 32 ships so every Lua policy evaluation stays far below the 250k VM gas cap.
-    const BATCH_SIZE: usize = 32;
-    for chunk in prepared.chunks(BATCH_SIZE) {
-        let mut owner_balances = serde_json::Map::new();
-        let mut batch_ships = Vec::with_capacity(chunk.len());
-        for ent in chunk {
-            let owner_bal = world.ledger.balance(&ent.owner_acc).raw();
-            owner_balances
-                .entry(ent.owner_key.clone())
-                .or_insert_with(|| serde_json::json!(owner_bal));
-            let firm_bal = world.ledger.balance(&ent.firm_acc).raw();
-
-            let mil_rows: Vec<serde_json::Value> = ent
-                .mil_by_polity
-                .iter()
-                .map(|(pol_id, &persons)| {
-                    let hh_acc = AccountId::Households(pol_id.clone());
-                    serde_json::json!({
-                        "polity_id": pol_id,
-                        "persons": persons,
-                        "owner_equals_hh": ent.owner_acc == hh_acc,
-                    })
+    let build_ship_json = |ent: &ShipMonthEntry, owner_bal: i64| -> serde_json::Value {
+        let mil_rows: Vec<serde_json::Value> = ent
+            .mil_by_polity
+            .iter()
+            .map(|(pol_id, &persons)| {
+                let hh_acc = AccountId::Households(pol_id.clone());
+                serde_json::json!({
+                    "polity_id": pol_id,
+                    "persons": persons,
+                    "owner_equals_hh": ent.owner_acc == hh_acc,
                 })
-                .collect();
-            let civ_rows: Vec<serde_json::Value> = ent
-                .civ_by_polity
-                .iter()
-                .map(|(pol_id, &persons)| {
-                    let hh_acc = AccountId::Households(pol_id.clone());
-                    serde_json::json!({
-                        "polity_id": pol_id,
-                        "persons": persons,
-                        "firm_equals_hh": ent.firm_acc == hh_acc,
-                    })
+            })
+            .collect();
+        let civ_rows: Vec<serde_json::Value> = ent
+            .civ_by_polity
+            .iter()
+            .map(|(pol_id, &persons)| {
+                let hh_acc = AccountId::Households(pol_id.clone());
+                serde_json::json!({
+                    "polity_id": pol_id,
+                    "persons": persons,
+                    "firm_equals_hh": ent.firm_acc == hh_acc,
                 })
-                .collect();
-            let default_hh = AccountId::Households(ent.default_polity.clone());
+            })
+            .collect();
+        let default_hh = AccountId::Households(ent.default_polity.clone());
 
-            batch_ships.push(serde_json::json!({
-                "ship_id": ent.ship_id,
-                "owner_key": ent.owner_key,
-                "owner_balance_milli": owner_bal,
-                "shipfirm_balance_milli": firm_bal,
-                "owner_equals_shipfirm": ent.owner_acc == ent.firm_acc,
-                "ind_cells": ent.ind_cells,
-                "mil_by_polity": mil_rows,
-                "civ_by_polity": civ_rows,
-                "firm_equals_default_hh": ent.firm_acc == default_hh,
-                "morale_bp": ent.morale_bp,
-            }));
+        serde_json::json!({
+            "ship_id": ent.ship_id,
+            "owner_key": ent.owner_key,
+            "owner_balance_milli": owner_bal,
+            "shipfirm_balance_milli": ent.firm_bal_milli,
+            "owner_equals_shipfirm": ent.owner_acc == ent.firm_acc,
+            "ind_cells": ent.ind_cells,
+            "mil_by_polity": mil_rows,
+            "civ_by_polity": civ_rows,
+            "firm_equals_default_hh": ent.firm_acc == default_hh,
+            "morale_bp": ent.morale_bp,
+        })
+    };
+
+    // 2. Group ships by disjoint `owner_key` (retaining each ship's sorted `ShipId` index in `prepared`)
+    //    so thread-local `eval_data_lua_policy` calls execute concurrently across P-cores (`>= 2` owners)
+    //    while tracking exact within-owner balance deductions across 32-ship VM gas chunks!
+    let mut owner_map: BTreeMap<String, (i64, Vec<usize>)> = BTreeMap::new();
+    let mut all_owners_isolated = true;
+    for (idx, ent) in prepared.iter().enumerate() {
+        if ent.owner_key.is_empty()
+            || matches!(&ent.owner_acc, AccountId::Households(_))
+            || matches!(&ent.owner_acc, AccountId::NpcEco(s) if s.starts_with("shipfirm:"))
+        {
+            all_owners_isolated = false;
+        }
+        if let Some(group) = owner_map.get_mut(&ent.owner_key) {
+            group.1.push(idx);
+        } else {
+            let init_bal = world.ledger.balance(&ent.owner_acc).raw();
+            if init_bal < 0 {
+                all_owners_isolated = false;
+            }
+            owner_map.insert(ent.owner_key.clone(), (init_bal, vec![idx]));
+        }
+    }
+
+    let commit_one_ship = |world: &mut WorldV2,
+                           notes: &mut Vec<String>,
+                           ent: &ShipMonthEntry,
+                           res: &serde_json::Value|
+     -> Result<(), CoreError> {
+        let sid = &ent.ship_id;
+
+        // 1. Commit Military Stipend transfers
+        let mut total_mil_paid = Milli::ZERO;
+        if let Some(mil_arr) = res.get("mil_payments").and_then(serde_json::Value::as_array) {
+            for row in mil_arr {
+                let Some(orig_pol) = row.get("polity_id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let amt = Milli(
+                    row.get("amount_milli")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
+                )
+                .min(world.ledger.balance(&ent.owner_acc));
+                let hh_acc = AccountId::Households(orig_pol.to_string());
+                if amt > Milli::ZERO && ent.owner_acc != hh_acc {
+                    world.ledger.transfer(
+                        ent.owner_acc.clone(),
+                        hh_acc,
+                        amt,
+                        format!("ship_military_stipend:{sid}:{orig_pol}"),
+                        None,
+                    )?;
+                    total_mil_paid += amt;
+                }
+            }
+        }
+        if total_mil_paid > Milli::ZERO {
+            if let AccountId::Polity(ref pid) = ent.owner_acc {
+                if let Some(pol) = world.polities.get_mut(pid) {
+                    pol.last_monthly_expense += total_mil_paid;
+                }
+            } else if let AccountId::Corp(ref cid) = ent.owner_acc {
+                if let Some(c) = world.corps.get_mut(cid) {
+                    c.monthly_cogs_acc += total_mil_paid;
+                }
+            }
         }
 
-        let batch_ctx = serde_json::json!({
-            "owner_balances": owner_balances,
-            "ships": batch_ships,
-        });
-        let lua_out = crate::v2::policy_host::eval_world_lua_policy(
-            world,
-            "economy/space_city_rules.lua",
-            "settle_space_city_ships_batch",
-            &batch_ctx,
-        )?;
-        let results = lua_out
-            .get("results")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        // 2. Commit Workshop Technician Retainer Top-up & Civilian Wages
+        let topup = Milli(
+            res.get("retainer_topup_milli")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+        )
+        .min(world.ledger.balance(&ent.owner_acc));
+        if topup > Milli::ZERO && ent.owner_acc != ent.firm_acc {
+            world.ledger.transfer(
+                ent.owner_acc.clone(),
+                ent.firm_acc.clone(),
+                topup,
+                format!("shipboard_factory_retainer:{sid}"),
+                None,
+            )?;
+        }
 
-        for (idx, ent) in chunk.iter().enumerate() {
-            let Some(res) = results.get(idx) else {
-                continue;
-            };
-            let sid = &ent.ship_id;
-
-            // 1. Commit Military Stipend transfers
-            let mut total_mil_paid = Milli::ZERO;
-            if let Some(mil_arr) = res.get("mil_payments").and_then(serde_json::Value::as_array) {
-                for row in mil_arr {
-                    let Some(orig_pol) = row.get("polity_id").and_then(serde_json::Value::as_str)
-                    else {
-                        continue;
-                    };
-                    let amt = Milli(
-                        row.get("amount_milli")
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or(0),
-                    )
-                    .min(world.ledger.balance(&ent.owner_acc));
-                    let hh_acc = AccountId::Households(orig_pol.to_string());
-                    if amt > Milli::ZERO && ent.owner_acc != hh_acc {
-                        world.ledger.transfer(
-                            ent.owner_acc.clone(),
-                            hh_acc,
-                            amt,
-                            format!("ship_military_stipend:{sid}:{orig_pol}"),
-                            None,
-                        )?;
-                        total_mil_paid += amt;
-                    }
-                }
-            }
-            if total_mil_paid > Milli::ZERO {
-                if let AccountId::Polity(ref pid) = ent.owner_acc {
-                    if let Some(pol) = world.polities.get_mut(pid) {
-                        pol.last_monthly_expense += total_mil_paid;
-                    }
-                } else if let AccountId::Corp(ref cid) = ent.owner_acc {
-                    if let Some(c) = world.corps.get_mut(cid) {
-                        c.monthly_cogs_acc += total_mil_paid;
-                    }
-                }
-            }
-
-            // 2. Commit Workshop Technician Retainer Top-up & Civilian Wages
-            let topup = Milli(
-                res.get("retainer_topup_milli")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0),
-            )
-            .min(world.ledger.balance(&ent.owner_acc));
-            if topup > Milli::ZERO && ent.owner_acc != ent.firm_acc {
-                world.ledger.transfer(
-                    ent.owner_acc.clone(),
-                    ent.firm_acc.clone(),
-                    topup,
-                    format!("shipboard_factory_retainer:{sid}"),
-                    None,
-                )?;
-            }
-
-            let mut total_civ_wages_paid = Milli::ZERO;
-            if let Some(civ_arr) = res.get("civ_payments").and_then(serde_json::Value::as_array) {
-                for row in civ_arr {
-                    let Some(orig_pol) = row.get("polity_id").and_then(serde_json::Value::as_str)
-                    else {
-                        continue;
-                    };
-                    let share = Milli(
-                        row.get("amount_milli")
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or(0),
-                    )
-                    .min(world.ledger.balance(&ent.firm_acc));
-                    let hh_acc = AccountId::Households(orig_pol.to_string());
-                    if share > Milli::ZERO && ent.firm_acc != hh_acc {
-                        world.ledger.transfer(
-                            ent.firm_acc.clone(),
-                            hh_acc,
-                            share,
-                            format!("shipfirm_civilian_wages:{sid}:{orig_pol}"),
-                            None,
-                        )?;
-                        total_civ_wages_paid += share;
-                    }
-                }
-            }
-
-            // 3. Commit Excess Retail Surplus Dividend Sweep back to Households
-            let dividend = Milli(
-                res.get("retail_dividend_milli")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0),
-            )
-            .min(world.ledger.balance(&ent.firm_acc));
-            if dividend > Milli::ZERO {
-                let hh_acc = AccountId::Households(ent.default_polity.clone());
-                if ent.firm_acc != hh_acc {
+        let mut total_civ_wages_paid = Milli::ZERO;
+        if let Some(civ_arr) = res.get("civ_payments").and_then(serde_json::Value::as_array) {
+            for row in civ_arr {
+                let Some(orig_pol) = row.get("polity_id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let share = Milli(
+                    row.get("amount_milli")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
+                )
+                .min(world.ledger.balance(&ent.firm_acc));
+                let hh_acc = AccountId::Households(orig_pol.to_string());
+                if share > Milli::ZERO && ent.firm_acc != hh_acc {
                     world.ledger.transfer(
                         ent.firm_acc.clone(),
                         hh_acc,
-                        dividend,
-                        format!("shipfirm_retail_dividend:{sid}:{}", ent.default_polity),
+                        share,
+                        format!("shipfirm_civilian_wages:{sid}:{orig_pol}"),
                         None,
                     )?;
+                    total_civ_wages_paid += share;
+                }
+            }
+        }
+
+        // 3. Commit Excess Retail Surplus Dividend Sweep back to Households
+        let dividend = Milli(
+            res.get("retail_dividend_milli")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+        )
+        .min(world.ledger.balance(&ent.firm_acc));
+        if dividend > Milli::ZERO {
+            let hh_acc = AccountId::Households(ent.default_polity.clone());
+            if ent.firm_acc != hh_acc {
+                world.ledger.transfer(
+                    ent.firm_acc.clone(),
+                    hh_acc,
+                    dividend,
+                    format!("shipfirm_retail_dividend:{sid}:{}", ent.default_polity),
+                    None,
+                )?;
+            }
+        }
+
+        let next_morale = res
+            .get("next_morale_bp")
+            .and_then(serde_json::Value::as_i64)
+            .map(|v| v.clamp(0, 10_000) as u32)
+            .unwrap_or(ent.morale_bp);
+        let emit_note = res
+            .get("emit_summary_note")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        // 4. Roll monthly accumulators & update firm entries
+        if let Some(city) = world.assets.space_cities.get_mut(sid) {
+            city.morale_bp = next_morale;
+            city.cur_month_military_stipend += total_mil_paid;
+            city.cur_month_civilian_wages += total_civ_wages_paid;
+
+            city.last_month_promenade_gross = city.cur_month_promenade_gross;
+            city.last_month_promenade_owner_income = city.cur_month_promenade_owner_income;
+            city.last_month_civilian_wages = city.cur_month_civilian_wages;
+            city.last_month_military_stipend = city.cur_month_military_stipend;
+            city.last_month_spares_output = city.cur_month_spares_output;
+            city.last_month_ordnance_output = city.cur_month_ordnance_output;
+            city.last_month_propellant_output = city.cur_month_propellant_output;
+            city.last_month_hp_repaired_milli = city.cur_month_hp_repaired_milli;
+            city.last_month_components_fabricated = city.cur_month_components_fabricated;
+
+            let firm_count = city.firms.len().max(1) as i64;
+            for f in city.firms.values_mut() {
+                f.last_monthly_wages_paid =
+                    Milli(city.last_month_civilian_wages.raw() / firm_count);
+                match f.kind {
+                    ShipboardFirmKind::StarCommercialPromenade => {
+                        f.last_monthly_revenue = city.last_month_promenade_gross;
+                        f.last_monthly_rent_and_tax_paid = city.last_month_promenade_owner_income;
+                    }
+                    ShipboardFirmKind::ShipboardArmsFactory => {
+                        f.last_monthly_spares_output = city.last_month_spares_output;
+                        f.last_monthly_ordnance_output = city.last_month_ordnance_output;
+                    }
+                    ShipboardFirmKind::ShipboardComponentWorkshop => {
+                        f.last_monthly_spares_output =
+                            Milli::from_int(city.last_month_components_fabricated as i64);
+                    }
+                    ShipboardFirmKind::HeavyOreSolarRefinery => {
+                        f.last_monthly_propellant_output = city.last_month_propellant_output;
+                    }
+                    ShipboardFirmKind::CivilianHabitatCity => {}
                 }
             }
 
-            let next_morale = res
-                .get("next_morale_bp")
-                .and_then(serde_json::Value::as_i64)
-                .map(|v| v.clamp(0, 10_000) as u32)
-                .unwrap_or(ent.morale_bp);
-            let emit_note = res
-                .get("emit_summary_note")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+            if (city.last_month_promenade_owner_income.raw() > 0
+                || city.last_month_spares_output.raw() > 0)
+                && emit_note
+            {
+                notes.push(format!(
+                    "【太空舰城月结】「{}」商业天街上缴租税 {} Cr · 随舰平民薪资 {} Cr · 深空自产备件 {} 吨",
+                    ent.ship_name,
+                    fmt_milli(city.last_month_promenade_owner_income),
+                    fmt_milli(city.last_month_civilian_wages),
+                    fmt_milli(city.last_month_spares_output),
+                ));
+            }
 
-            // 4. Roll monthly accumulators & update firm entries
-            if let Some(city) = world.assets.space_cities.get_mut(sid) {
-                city.morale_bp = next_morale;
-                city.cur_month_military_stipend += total_mil_paid;
-                city.cur_month_civilian_wages += total_civ_wages_paid;
+            city.cur_month_promenade_gross = Milli::ZERO;
+            city.cur_month_promenade_owner_income = Milli::ZERO;
+            city.cur_month_civilian_wages = Milli::ZERO;
+            city.cur_month_military_stipend = Milli::ZERO;
+            city.cur_month_spares_output = Milli::ZERO;
+            city.cur_month_ordnance_output = Milli::ZERO;
+            city.cur_month_propellant_output = Milli::ZERO;
+            city.cur_month_hp_repaired_milli = 0;
+            city.cur_month_components_fabricated = 0;
+        }
+        Ok(())
+    };
 
-                city.last_month_promenade_gross = city.cur_month_promenade_gross;
-                city.last_month_promenade_owner_income = city.cur_month_promenade_owner_income;
-                city.last_month_civilian_wages = city.cur_month_civilian_wages;
-                city.last_month_military_stipend = city.cur_month_military_stipend;
-                city.last_month_spares_output = city.cur_month_spares_output;
-                city.last_month_ordnance_output = city.cur_month_ordnance_output;
-                city.last_month_propellant_output = city.cur_month_propellant_output;
-                city.last_month_hp_repaired_milli = city.cur_month_hp_repaired_milli;
-                city.last_month_components_fabricated = city.cur_month_components_fabricated;
+    if all_owners_isolated && owner_map.len() >= 2 {
+        let rules_data = world.data_arc();
+        let owner_groups: Vec<(String, i64, Vec<usize>)> = owner_map
+            .into_iter()
+            .map(|(k, (bal, idxs))| (k, bal, idxs))
+            .collect();
 
-                let firm_count = city.firms.len().max(1) as i64;
-                for f in city.firms.values_mut() {
-                    f.last_monthly_wages_paid =
-                        Milli(city.last_month_civilian_wages.raw() / firm_count);
-                    match f.kind {
-                        ShipboardFirmKind::StarCommercialPromenade => {
-                            f.last_monthly_revenue = city.last_month_promenade_gross;
-                            f.last_monthly_rent_and_tax_paid =
-                                city.last_month_promenade_owner_income;
+        let eval_owner_group = |(okey, init_bal, idxs): &(String, i64, Vec<usize>)| -> Result<Vec<(usize, serde_json::Value)>, CoreError> {
+            let mut cur_bal = *init_bal;
+            let mut group_out = Vec::with_capacity(idxs.len());
+            for chunk_idxs in idxs.chunks(BATCH_SIZE) {
+                let mut owner_balances = serde_json::Map::new();
+                owner_balances.insert(okey.clone(), serde_json::json!(cur_bal));
+                let batch_ships: Vec<serde_json::Value> = chunk_idxs
+                    .iter()
+                    .map(|&i| build_ship_json(&prepared[i], cur_bal))
+                    .collect();
+                let batch_ctx = serde_json::json!({
+                    "owner_balances": owner_balances,
+                    "ships": batch_ships,
+                });
+                let lua_out = crate::v2::policy_host::eval_data_lua_policy(
+                    &rules_data,
+                    "economy/space_city_rules.lua",
+                    "settle_space_city_ships_batch",
+                    &batch_ctx,
+                )?;
+                let results = lua_out
+                    .get("results")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for (pos, &ship_idx) in chunk_idxs.iter().enumerate() {
+                    if let Some(res) = results.get(pos) {
+                        if let Some(next_bal) = res
+                            .get("next_owner_balance_milli")
+                            .and_then(serde_json::Value::as_i64)
+                        {
+                            cur_bal = next_bal;
                         }
-                        ShipboardFirmKind::ShipboardArmsFactory => {
-                            f.last_monthly_spares_output = city.last_month_spares_output;
-                            f.last_monthly_ordnance_output = city.last_month_ordnance_output;
-                        }
-                        ShipboardFirmKind::ShipboardComponentWorkshop => {
-                            f.last_monthly_spares_output =
-                                Milli::from_int(city.last_month_components_fabricated as i64);
-                        }
-                        ShipboardFirmKind::HeavyOreSolarRefinery => {
-                            f.last_monthly_propellant_output = city.last_month_propellant_output;
-                        }
-                        ShipboardFirmKind::CivilianHabitatCity => {}
+                        group_out.push((ship_idx, res.clone()));
                     }
                 }
+            }
+            Ok(group_out)
+        };
 
-                if (city.last_month_promenade_owner_income.raw() > 0
-                    || city.last_month_spares_output.raw() > 0)
-                    && emit_note
-                {
-                    notes.push(format!(
-                        "【太空舰城月结】「{}」商业天街上缴租税 {} Cr · 随舰平民薪资 {} Cr · 深空自产备件 {} 吨",
-                        ent.ship_name,
-                        fmt_milli(city.last_month_promenade_owner_income),
-                        fmt_milli(city.last_month_civilian_wages),
-                        fmt_milli(city.last_month_spares_output),
-                    ));
+        let group_results = owner_groups
+            .par_iter()
+            .with_max_len(1)
+            .map(eval_owner_group)
+            .collect::<Result<Vec<_>, CoreError>>()?;
+
+        let mut all_results: Vec<Option<serde_json::Value>> = vec![None; prepared.len()];
+        for grp in group_results {
+            for (ship_idx, val) in grp {
+                all_results[ship_idx] = Some(val);
+            }
+        }
+
+        // Deterministic sorted `ShipId` commit (`0..prepared.len()`):
+        for (ent, res_opt) in prepared.iter().zip(all_results.iter()) {
+            if let Some(res) = res_opt {
+                commit_one_ship(world, &mut notes, ent, res)?;
+            }
+        }
+    } else {
+        // Sequential fallback when < 2 distinct owners exist (or non-standard synthetic owner account).
+        for chunk in prepared.chunks(BATCH_SIZE) {
+            let mut owner_balances = serde_json::Map::new();
+            let mut batch_ships = Vec::with_capacity(chunk.len());
+            for ent in chunk {
+                let owner_bal = world.ledger.balance(&ent.owner_acc).raw();
+                owner_balances
+                    .entry(ent.owner_key.clone())
+                    .or_insert_with(|| serde_json::json!(owner_bal));
+                batch_ships.push(build_ship_json(ent, owner_bal));
+            }
+            let batch_ctx = serde_json::json!({
+                "owner_balances": owner_balances,
+                "ships": batch_ships,
+            });
+            let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "economy/space_city_rules.lua",
+                "settle_space_city_ships_batch",
+                &batch_ctx,
+            )?;
+            let results = lua_out
+                .get("results")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            for (idx, ent) in chunk.iter().enumerate() {
+                if let Some(res) = results.get(idx) {
+                    commit_one_ship(world, &mut notes, ent, res)?;
                 }
-
-                city.cur_month_promenade_gross = Milli::ZERO;
-                city.cur_month_promenade_owner_income = Milli::ZERO;
-                city.cur_month_civilian_wages = Milli::ZERO;
-                city.cur_month_military_stipend = Milli::ZERO;
-                city.cur_month_spares_output = Milli::ZERO;
-                city.cur_month_ordnance_output = Milli::ZERO;
-                city.cur_month_propellant_output = Milli::ZERO;
-                city.cur_month_hp_repaired_milli = 0;
-                city.cur_month_components_fabricated = 0;
             }
         }
     }
@@ -4385,6 +4698,43 @@ fn inspect_ship_component_workshop_capacity_with_params(
     };
     if ship.hp_milli <= 0 || ship.specs.hull_class != crate::v2::types::HullClass::Battleship {
         return (0, 0, 0);
+    }
+    // Fast zero-clone reject for ordinary Battleships without any `ShipboardComponentWorkshop` block or fitout override!
+    {
+        let base_layout_opt = world
+            .assets
+            .ship_block_layouts
+            .get(ship_id)
+            .or_else(|| {
+                world
+                    .corps
+                    .values()
+                    .find_map(|c| c.blueprints.get(&ship.blueprint_id))
+                    .and_then(|bp| bp.block_layout.as_ref())
+            });
+        let Some(base_layout) = base_layout_opt else {
+            return (0, 0, 0);
+        };
+        let has_open_megabay = base_layout
+            .blocks
+            .iter()
+            .any(|b| b.shell == ship_blocks::HullShellKind::OpenMegaBay);
+        if !has_open_megabay {
+            return (0, 0, 0);
+        }
+        let has_base_ws = base_layout.blocks.iter().any(|b| {
+            b.shell == ship_blocks::HullShellKind::OpenMegaBay
+                && b.fitout == Some(FitOutKind::ShipboardComponentWorkshop)
+        });
+        let has_override_ws = !world.assets.ship_block_layouts.contains_key(ship_id)
+            && world
+                .assets
+                .ship_fitouts
+                .get(ship_id)
+                .is_some_and(|ov| ov.values().any(|&fo| fo == FitOutKind::ShipboardComponentWorkshop));
+        if !has_base_ws && !has_override_ws {
+            return (0, 0, 0);
+        }
     }
     let Some((layout, eval)) = resolve_cached_ship_macro_state(world, ship_id) else {
         return (0, 0, 0);
@@ -4482,8 +4832,16 @@ pub fn canonical_workshop_component_for_fitout(fo: FitOutKind) -> &'static str {
 
 /// Infer canonical functional family for a certified `component_id` (e.g. `comp_gen0_thruster` or custom `comp_*`).
 pub fn canonical_family_for_component_id(world: &WorldV2, comp_id: &str) -> Option<&'static str> {
-    let canonical_list = canonical_workshop_components_from_world(world);
-    if canonical_list.iter().any(|k| k == comp_id) {
+    let cfg = SpaceCityDailyParams::from_world(world);
+    canonical_family_for_component_id_with_params(world, &cfg, comp_id)
+}
+
+fn canonical_family_for_component_id_with_params(
+    world: &WorldV2,
+    cfg: &SpaceCityDailyParams,
+    comp_id: &str,
+) -> Option<&'static str> {
+    if cfg.workshop_canonical_components.iter().any(|k| k == comp_id) {
         if let Some(interned) = intern_canonical_workshop_family(comp_id) {
             return Some(interned);
         }
@@ -4533,31 +4891,31 @@ pub fn workshop_recipe_for_component(
     world: &WorldV2,
     component_kind: &str,
 ) -> [(&'static str, Milli); 4] {
-    let family = canonical_family_for_component_id(world, component_kind)
+    let cfg = SpaceCityDailyParams::from_world(world);
+    workshop_recipe_for_component_with_params(world, &cfg, component_kind)
+}
+
+#[inline]
+fn workshop_recipe_for_component_with_params(
+    world: &WorldV2,
+    cfg: &SpaceCityDailyParams,
+    component_kind: &str,
+) -> [(&'static str, Milli); 4] {
+    let family = canonical_family_for_component_id_with_params(world, cfg, component_kind)
         .unwrap_or("propulsion_kit");
-    let data = world.data();
-    let luts = world.try_luts();
-    let read_res = |res: &str, fallback: i64| -> Milli {
-        let ptr = format!("/component_workshop/recipes_milli/{family}/{res}");
-        Milli(sc_i64(data, luts, &ptr, fallback).max(0))
+    let slot = match family {
+        "propulsion_kit" => 0,
+        "fire_control_module" => 1,
+        "turret_assembly" => 2,
+        _ => 3,
     };
-    let (fb_alloys, fb_sc, fb_comp, fb_gas) = match family {
-        "propulsion_kit" => (2_000, 1_500, 0, 1_000),
-        "fire_control_module" => (0, 2_000, 1_500, 800),
-        "turret_assembly" => (2_500, 1_000, 1_500, 0),
-        _ => (1_800, 0, 2_200, 500),
-    };
-    [
-        ("alloys", read_res("alloys", fb_alloys)),
-        ("superconductors", read_res("superconductors", fb_sc)),
-        ("composites", read_res("composites", fb_comp)),
-        ("rare_gas", read_res("rare_gas", fb_gas)),
-    ]
+    cfg.workshop_recipes[slot]
 }
 
 fn workshop_inputs_available_for_one_unit(
     world: &WorldV2,
-    ship: &ShipInstance,
+    ship_owner: &OwnerId,
+    ship_location: &LocationId,
     city: &ShipSpaceCityState,
     recipe: &[(&'static str, Milli); 4],
 ) -> bool {
@@ -4572,7 +4930,7 @@ fn workshop_inputs_available_for_one_unit(
         let rem = need - in_hold;
         let owner_wh = world
             .assets
-            .stock(&ship.owner, &ship.location, &ItemKey::resource(res_id), None);
+            .stock(ship_owner, ship_location, &ItemKey::resource(res_id), None);
         if owner_wh < rem {
             return false;
         }
@@ -4583,7 +4941,8 @@ fn workshop_inputs_available_for_one_unit(
 fn consume_workshop_inputs_for_one_unit(
     world: &mut WorldV2,
     ship_id: &str,
-    ship: &ShipInstance,
+    ship_owner: &OwnerId,
+    ship_location: &LocationId,
     recipe: &[(&'static str, Milli); 4],
 ) -> Result<(), CoreError> {
     for &(res_id, need) in recipe {
@@ -4608,8 +4967,8 @@ fn consume_workshop_inputs_for_one_unit(
         let rem = need - from_hold;
         if rem > Milli::ZERO {
             world.assets.remove_stock(
-                &ship.owner,
-                &ship.location,
+                ship_owner,
+                ship_location,
                 &ItemKey::resource(res_id),
                 None,
                 rem,
@@ -4626,6 +4985,15 @@ pub fn step_onboard_component_workshop_day(
     world: &mut WorldV2,
     ship_id: &str,
 ) -> Result<(), CoreError> {
+    let cfg = SpaceCityDailyParams::from_world(world);
+    step_onboard_component_workshop_day_with_params(world, ship_id, &cfg)
+}
+
+fn step_onboard_component_workshop_day_with_params(
+    world: &mut WorldV2,
+    ship_id: &str,
+    cfg: &SpaceCityDailyParams,
+) -> Result<(), CoreError> {
     if world
         .assets
         .ships
@@ -4634,17 +5002,20 @@ pub fn step_onboard_component_workshop_day(
     {
         return Ok(());
     }
-    let cfg = SpaceCityDailyParams::from_world(world);
     let (_, intact_cells, daily_fab_milli) =
-        inspect_ship_component_workshop_capacity_with_params(world, ship_id, &cfg);
+        inspect_ship_component_workshop_capacity_with_params(world, ship_id, cfg);
     if intact_cells == 0 || daily_fab_milli <= 0 {
         return Ok(());
     }
-    let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
+    let Some((ship_owner, ship_location)) = world
+        .assets
+        .ships
+        .get(ship_id)
+        .map(|s| (s.owner.clone(), s.location.clone()))
+    else {
         return Ok(());
     };
 
-    let canonical_components = canonical_workshop_components_from_world(world);
     let max_stock = cfg.workshop_max_stock_per_kind;
     let work_per_unit = cfg.workshop_work_per_component_milli;
 
@@ -4660,11 +5031,12 @@ pub fn step_onboard_component_workshop_day(
         let Some(city) = world.assets.space_cities.get(ship_id) else {
             return Ok(());
         };
-        let mut candidates: Vec<(String, u32)> = canonical_components
-            .into_iter()
+        let mut candidates: Vec<(String, u32)> = cfg
+            .workshop_canonical_components
+            .iter()
             .map(|k| {
-                let cnt = city.shipboard_component_stock.get(&k).copied().unwrap_or(0);
-                (k, cnt)
+                let cnt = city.shipboard_component_stock.get(k).copied().unwrap_or(0);
+                (k.clone(), cnt)
             })
             .filter(|(_, cnt)| *cnt < max_stock)
             .collect();
@@ -4672,8 +5044,8 @@ pub fn step_onboard_component_workshop_day(
         candidates
             .into_iter()
             .find(|(k, _)| {
-                let rec = workshop_recipe_for_component(world, k);
-                workshop_inputs_available_for_one_unit(world, &ship_snap, city, &rec)
+                let rec = workshop_recipe_for_component_with_params(world, cfg, k);
+                workshop_inputs_available_for_one_unit(world, &ship_owner, &ship_location, city, &rec)
             })
             .map(|(k, _)| k)
     } else {
@@ -4685,9 +5057,15 @@ pub fn step_onboard_component_workshop_day(
             .get(&configured_target)
             .copied()
             .unwrap_or(0);
-        let rec = workshop_recipe_for_component(world, &configured_target);
+        let rec = workshop_recipe_for_component_with_params(world, cfg, &configured_target);
         if cur_cnt < max_stock
-            && workshop_inputs_available_for_one_unit(world, &ship_snap, city, &rec)
+            && workshop_inputs_available_for_one_unit(
+                world,
+                &ship_owner,
+                &ship_location,
+                city,
+                &rec,
+            )
         {
             Some(configured_target)
         } else {
@@ -4698,7 +5076,7 @@ pub fn step_onboard_component_workshop_day(
     let Some(target_kind) = chosen_target else {
         return Ok(());
     };
-    let recipe = workshop_recipe_for_component(world, &target_kind);
+    let recipe = workshop_recipe_for_component_with_params(world, cfg, &target_kind);
 
     if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
         city.workshop_progress_milli = city.workshop_progress_milli.saturating_add(daily_fab_milli);
@@ -4718,7 +5096,13 @@ pub fn step_onboard_component_workshop_day(
             (
                 city.workshop_progress_milli,
                 cnt,
-                workshop_inputs_available_for_one_unit(world, &ship_snap, city, &recipe),
+                workshop_inputs_available_for_one_unit(
+                    world,
+                    &ship_owner,
+                    &ship_location,
+                    city,
+                    &recipe,
+                ),
             )
         };
         if prog < work_per_unit {
@@ -4730,7 +5114,7 @@ pub fn step_onboard_component_workshop_day(
             }
             break;
         }
-        consume_workshop_inputs_for_one_unit(world, ship_id, &ship_snap, &recipe)?;
+        consume_workshop_inputs_for_one_unit(world, ship_id, &ship_owner, &ship_location, &recipe)?;
         if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
             city.workshop_progress_milli -= work_per_unit;
             *city

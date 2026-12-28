@@ -151,25 +151,24 @@ impl Ledger {
             ));
         }
 
-        // Enforce I3: non-External source must have sufficient balance.
-        if !matches!(from, AccountId::External) {
-            let have = self.balance(&from);
-            if have.raw() < amount.raw() {
-                return Err(CoreError::InvalidAction(format!(
-                    "账户余额不足: {:?} 仅有 {}，需 {}",
-                    from,
-                    fmt_amount(have, 2),
-                    fmt_amount(amount, 2)
-                )));
-            }
+        // Enforce I3: non-External source must have sufficient balance (single lookup per leg).
+        let from_cur = self.balance(&from);
+        if !matches!(from, AccountId::External) && from_cur.raw() < amount.raw() {
+            return Err(CoreError::InvalidAction(format!(
+                "账户余额不足: {:?} 仅有 {}，需 {}",
+                from,
+                fmt_amount(from_cur, 2),
+                fmt_amount(amount, 2)
+            )));
         }
 
         // Apply atomically using i128 checked arithmetic.
-        let from_next = (self.balance(&from).raw() as i128)
+        let from_next = (from_cur.raw() as i128)
             .checked_sub(amount.raw() as i128)
             .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(|| CoreError::InvalidAction("账本扣款溢出".into()))?;
-        let to_next = (self.balance(&to).raw() as i128)
+        let to_cur = self.balance(&to);
+        let to_next = (to_cur.raw() as i128)
             .checked_add(amount.raw() as i128)
             .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
@@ -428,7 +427,30 @@ pub struct AssetRegistry {
 }
 
 impl AssetRegistry {
+    #[inline]
+    pub fn has_any_stock_for_owner(&self, owner: &OwnerId) -> bool {
+        if self.stocks.is_empty() {
+            return false;
+        }
+        self.stocks.keys().any(|k| &k.owner == owner)
+    }
+
     pub fn stock(&self, owner: &OwnerId, loc: &LocationId, item: &ItemKey, lien: Option<&ContractId>) -> Milli {
+        if self.stocks.is_empty() {
+            return Milli::ZERO;
+        }
+        if self.stocks.len() <= 64 {
+            for (k, &v) in &self.stocks {
+                if &k.owner == owner
+                    && &k.location == loc
+                    && &k.item == item
+                    && k.lien.as_ref() == lien
+                {
+                    return v;
+                }
+            }
+            return Milli::ZERO;
+        }
         let key = StockKey {
             owner: owner.clone(),
             location: loc.clone(),

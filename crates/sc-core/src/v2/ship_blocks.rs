@@ -5092,10 +5092,36 @@ pub fn design_multi_deck_blueprint(
 }
 
 /// Resolve authoritative module-driven `ShipCapabilities` for any live `ShipInstance`.
+/// Uses a zero-layout-clone reference fast-path whenever `ship_block_evals` or an unoverridden
+/// `bp.block_eval` is already cached.
 pub fn resolve_ship_capabilities(
     world: &WorldV2,
     ship: &crate::v2::types::ShipInstance,
 ) -> ShipCapabilities {
+    if let Some(ev) = world.assets.ship_block_evals.get(&ship.id) {
+        if world.assets.ship_block_layouts.contains_key(&ship.id)
+            && (!ev.capabilities.role_tags_zh.is_empty() || ev.capabilities.skeleton_immutable)
+        {
+            return ev.capabilities.clone();
+        }
+    } else if world
+        .assets
+        .ship_fitouts
+        .get(&ship.id)
+        .is_none_or(|m| m.is_empty())
+    {
+        if let Some(ev) = world
+            .corps
+            .values()
+            .find_map(|c| c.blueprints.get(&ship.blueprint_id))
+            .filter(|bp| bp.block_layout.is_some())
+            .and_then(|bp| bp.block_eval.as_ref())
+        {
+            if !ev.capabilities.role_tags_zh.is_empty() || ev.capabilities.skeleton_immutable {
+                return ev.capabilities.clone();
+            }
+        }
+    }
     if let Some((_, eval)) = resolve_ship_macro_state(world, &ship.id) {
         if !eval.capabilities.role_tags_zh.is_empty() || eval.capabilities.skeleton_immutable {
             return eval.capabilities;

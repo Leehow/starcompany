@@ -251,16 +251,15 @@ flowchart TB
 
 ## 6. 全代码库模块与文件地图
 
-### 6.1 Workspace 8 个 Crate 与数据/Mod 目录总览
-- [`crates/sc-v2-data`](../crates/sc-v2-data/src/lib.rs)：Layer-1 纯整数 JSON 编译器与合并器（拒浮点/拒重复键/冲突墓碑）、开放式 128 兵种 `UnitBitSet([u64; 2])`、纯整数数学算子、一维/二维 LUT 烘培库与 `Q30 i128 LDLᵀ` 经验拟合引擎。
-- [`crates/sc-v2-lua`](../crates/sc-v2-lua/src/lib.rs)：Layer-2 确定性 Lua 5.4.7 沙箱运行时、字节码门禁（拒浮点/`pairs`/`OP_SETUPVAL`）、指令 Gas 限制、瞬态 `TruthHost` 未来物理评估与常驻 `SeatHost` 模块缓存池。
-- [`crates/sc-core`](../crates/sc-core/src/v2/mod.rs)：纯整数确定性模拟内核（V2 多文明主引擎位于 `src/v2/`，`PolicyHost` 抽象支持 `V2LuaPolicyHost` 与 `NullPolicyHost`）。
+### 6.1 Workspace 7 个 Crate 与三层数据/Mod 目录总览
+- [`crates/sc-v2-data`](../crates/sc-v2-data/src/lib.rs)：Layer-1 纯整数 JSON 编译器与合并器（42 份官方 JSON，拒浮点/拒重复键/冲突墓碑）、`fast_json_pointer` 零分配寻址、开放式 128 兵种 `UnitBitSet([u64; 2])`、纯整数数学算子、一维/二维 LUT 烘培库与 `Q30 i128 LDLᵀ` 经验拟合引擎。
+- [`crates/sc-v2-lua`](../crates/sc-v2-lua/src/lib.rs)：Layer-2 确定性 Lua 5.4.7 沙箱运行时（48 份官方 Lua 脚本）、字节码门禁（拒浮点/`pairs`/`OP_SETUPVAL`）、指令 Gas 限制、瞬态 `TruthHost` 未来物理评估与线程局部常驻 `BUNDLE_LUA_RUNTIMES` 模块缓存池。
+- [`crates/sc-core`](../crates/sc-core/src/v2/mod.rs)：Layer-3 纯整数确定性多核模拟算子与执行内核（`PolicyHost` 抽象支持多线程并行 `V2LuaPolicyHost` 与 `NullPolicyHost`，已彻底移除旧 V1 代码以及 `sc-app`/`sc-data` 历史遗留包）。
 - [`crates/sc-script`](../crates/sc-script/src/v2.rs)：委托至 `sc-v2-data` / `sc-v2-lua` 的编译包加载门面（支持 `SC_MOD_DIRS` 多 Mod 栈加载）。
 - [`crates/sc-storage`](../crates/sc-storage/src/v2.rs)：SQLite WAL 持久化（`v2_rooms` / `v2_live_state` / `v2_snapshots` / `v2_cmd_log` / `v2_audit_incidents` / `v2_bundle_blobs` / `v2_room_epochs`）。
-- [`crates/sc-server`](../crates/sc-server/src/room.rs)：Axum HTTP + WebSocket 权威多人房间服务（每房间独立 OS 线程 `RoomActor`、按席位独立差量推送、在线安全热重载、归档包重启恢复与故障自动回滚）。
+- [`crates/sc-server`](../crates/sc-server/src/room.rs)：Axum HTTP + WebSocket 权威多人房间服务（每房间独立 OS 线程 `RoomActor`、多房间 Barrier 2PC 原子在线热重载、归档包重启恢复与故障自动回滚）。
 - [`crates/sc-cli`](../crates/sc-cli/src/main.rs)：与 Web 同源的无头控制端与 Mod 校验工具（`schema` / `catalog` / `mod-check` / `room` / `state` / `cmd` / `batch` / `order-quote` / `step` / `clock` / `ai` / `lua-reload` / `rollback` / `watch`）。
-- [`crates/sc-app`](../crates/sc-app/src/lib.rs) & [`crates/sc-data`](../crates/sc-data/src/lib.rs)：Classic 兼容应用服务、集成测试与静态配置数据。
-- **数据、脚本与 Mod SDK 目录**：`data/v2/`（基础纯整数 JSON）、`scripts/v2/`（基础确定性 Lua + `types.lua` IDE 声明）、`schemas/v2/`（6 份 JSON Schema 2020-12）、`mods/example_fast_crises/`（危机加速补丁示例）、`mods/example_custom_physics_and_unit/`（完整内容 + 物理补丁 + 行为覆写示例，新增第 22 号兵种「轨降雷霆突击旅」）。
+- **数据、脚本与免编译扩展能力**：`data/v2/`（42 份基础纯整数 JSON，含 `ship/hull_topologies.json` 数据驱动三维船体拓扑与 `ui/dynamic_commands.json` 免编译动态交互命令）、`scripts/v2/`（48 份确定性 Lua 脚本，含 `commands/custom_actions.lua` 动态命令路由与 `ui/ext_view.lua` 免编译 `SeatView.ui_ext` 面板扩展）、`schemas/v2/`（JSON Schema 2020-12）、`mods/example_fast_crises/` 与 `mods/example_custom_physics_and_unit/`。
 
 ### 6.2 `crates/sc-core/src/v2/` 核心模块速查表
 
@@ -284,7 +283,7 @@ flowchart TB
 
 ## 7. 性能工程经验与热点防劣化指南
 
-本引擎在 Apple M1 Max（8 P 核 + 2 E 核，建议 `RAYON_NUM_THREADS=6` 贴合 P 核规模）本机上，在完整接入 JSON+Lua 5.4.7 三层架构、过程化未来物理、民间资本科研咬合、双层循环危机与动态凸权重维保后，实测 **100 年（`36,000` 天）全银河仿真耗时 `190.60s`（`3.18 分钟`）**（普通日 `P50 = 3.07ms`、`P95 = 6.78ms`，月结 `P50 = 44.1ms`），**400 年（`144,000` 天）完整长程仿真耗时 `655.16s`（`10.9 分钟`）**（普通日 `P50 = 3.04ms`、`P95 = 5.67ms`，月结 `P50 = 42.0ms`，无任何随年份二次方膨胀）。后续开发者写代码时务必严守以下 9 条性能纪律：
+本引擎在 Apple M1 Max（8 P 核 + 2 E 核，建议 `RAYON_NUM_THREADS=6` 避开宿主占用的 1–2 个大核、防止工作线程溢入小核引发自旋等待，详见 [`.agents/rules/multicore-cpu-saturation.md`](../.agents/rules/multicore-cpu-saturation.md)）本机上，在 100% 完成 42 份 JSON + 48 份 Lua 5.4.7 三层架构全迁移后，实测 **100 年（`36,000` 天）全银河多核仿真耗时 `164.96s`（`2.75 分钟`，较单核排队基线 `500.56s` 提速 `3.03×`）**（普通日 `P50 = 1.990ms`、`P95 = 3.199ms`，月结 `P50 = 71.889ms`），**400 年（`144,000` 天）完整长程仿真耗时 `655.78s`（`10.9 分钟`）**（全程无随年份二次方膨胀）。后续开发者写代码时务必严守以下性能纪律：
 
 1. **绝不在每日循环中整对象 `.clone()` `WorldV2` 或 `Ledger`，账本日志用 `VecDeque` 零搬移**：
    - `Ledger::commit_batch`（[ledger.rs](../crates/sc-core/src/v2/ledger.rs)）仅记录受影响账户的微型 `BTreeMap<AccountId, i64>` 预校验叠加层，严禁恢复 `self.clone()`；
@@ -316,8 +315,8 @@ flowchart TB
 ## 8. 后续开发者与 AI Agent 接力开发 SOP
 
 ### 8.1 新 Agent 接手后的 5 分钟启动清单
-1. 阅读 [`AGENTS.md`](../AGENTS.md) 与 [`.agents/rules/explicit-reasoning.md`](../.agents/rules/explicit-reasoning.md)（记住输出可见思考过程、严守纯整数与 SFC 守恒）。
-2. 阅读本文档第 2–5 节与 [`scripts/rules/v2_rules.lua`](../scripts/rules/v2_rules.lua) / [`scripts/ai/v2_ai.lua`](../scripts/ai/v2_ai.lua)。
+1. 阅读 [`AGENTS.md`](../AGENTS.md)、[`.agents/rules/explicit-reasoning.md`](../.agents/rules/explicit-reasoning.md) 与 [`.agents/rules/multicore-cpu-saturation.md`](../.agents/rules/multicore-cpu-saturation.md)（输出可见思考过程、严守三层纯整数解耦、SFC 守恒与多核 CPU 满载排查纪律）。
+2. 阅读本文档第 2–5 节以及 `data/v2/` 与 `scripts/v2/` 目录（旧 `scripts/rules/v2_rules.lua` 与 `scripts/ai/v2_ai.lua` 已彻底退役，全部数值在 `data/v2/**/*.json`，全部公式与逻辑在 `scripts/v2/**/*.lua`）。
 3. 跑一次增量单测确认基线绿灯：
    ```bash
    CARGO_TARGET_DIR="$(pwd)/target" cargo test --release --workspace
@@ -432,12 +431,12 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
   - 配备 6 份 `schemas/v2/*.schema.json`、`scripts/v2/types.lua`、[`docs/MODDING_GUIDE.md`](MODDING_GUIDE.md) 及两套可叠加示例 Mod（`example_fast_crises` 与新增 22 号兵种「轨降雷霆突击旅」的 `example_custom_physics_and_unit`），全部 4 组 `sc-cli mod-check` 均通过校验；
   - 已通过 **344 项全仓自动化测试**（含 100 轮交替热重载 + 5 类故障注入 + SQLite 归档包重启比特级重放测试、Mod 第 22 号兵种全链路招募/登舰/陆战测试、60 月连续 vs 30 月存盘冷重启新 VM 比特级一致测试）、实机挂载 Mod 2 的 `sc-server` / `sc-cli` / `ego-browser` 零刷新双向同步验收；
 - **过程化随机未来物理 + 民间资本科研生态咬合（P2）**：每局独立生成隐藏未来物理曲面与跨领域耦合，由 `Q30 i128 LDLᵀ` 经验拟合 + 认知探索 AI 驱动；低税负与高星球发展度催生高效率民间资本涌入垄断留白高溢价赛道，重税则倒逼垄断巨企稀释专注度扩线自研；
-- **100 年（36,000 天）与 400 年（144,000 天）全系统验收压测实测数据（`RAYON_NUM_THREADS=6`）**：
-  - **100 年全量压测（`190.60s`，较优化前 `465.10s` 提速 `2.44×`）**：`Post-Genesis External Money Drift = 0 mCr`、`Human OriginCohort Drift = 0 persons`、`StarweaveSouls = 18000/18000`、`DailyLuaCalls = 0`；噬星虫潮第 1 周期（Y45）席卷 `34/100` 星系后，联军 0 内战互签 `12,170` 对月通商条约、100% 解剖弱点并全歼 `115` 艘虫舰彻底肃清（Y85 `Purged`），同时由 `swarm_director.lua` 排期第 152 年第 2 轮变异入侵；在役维保净毛利全面转正（`CumSlaRevenue = 144,557 Cr` vs 部件总成本 `61,941 Cr`，净毛利 `+57.2%`）；Y100 稳定收敛至 `7` 国（含 `4` 个议会共和制，`TotalPolitiesEver = 19`）；
-  - **400 年长程压测（`655.16s`，普通日 `P50 = 3.04ms` / `P95 = 5.67ms`，月结 `P50 = 42.0ms`，全程 O(1) 无膨胀）**：跨越 4 个世纪依然严格保持 `0 mCr` 资金漂移、`0` 人口漂移、`18000/18000` 星织灵魂守恒、`0` 次日级 Lua 调用；`SharedTechEntries` 封顶 `1,155`、`TotalPolitiesEver = 20`（`5` 存活大国 + `7` 议会制）、四大野生阵营完成 `73` 次远征与 `5` 次肃清/`2` 次卷土重来；400 年累计售后维保依然维持正毛利（`CumSlaRevenue = 153,327 Cr` vs 部件总成本 `133,612 Cr`）。
-- **当前已记录待跟进项（400 年长程实测暴露，实事求是列出）**：
-  1. **400 年第 2 轮虫潮（Y155–Y400）僵持缺口**：第 1 轮虫潮（Y45–Y85）已按三幕剧完美肃清，但在 Y155 第 2 轮变异虫潮中，4 支虫群主力（92 艘）在 `sys_004`（`owner=empire_0, occ=none, sb_hp=0`）陷入原地等待——根因在 `void_swarm.rs` 的 `needs_siege` 仅检查 `occupied_by != Some("void_swarm")` 未排除 `starbase_hp == 0` 或非交战态，同时人类侧 `empire_2` 积压了一批未编组合队的单舰 `ready=0` 地方船厂船，导致第 2 轮虫潮拉锯停滞至 Y400；下一轮可优先做定向修复；
-  2. **月末本土市场 Phase 3 仍为单核串行**：当前 6 P 核已在 `plan_ai`（3.3×–3.9×）与 `sci_ai`（1.9×）取得显著加速，但单局全时段平均多核利用率仍受 70% 高频日结算与月末 Phase 3 串行占比限制（约 `1.06–1.17` 核均载）；若后续追求极致单局百倍速挂机，可进一步将 Phase 3 按政权切片分桶并行（各政权本土市场在跨国溢出前天然互不相交）。
+- **100 年（36,000 天）与 400 年（144,000 天）全系统多核验收压测实测数据（`RAYON_NUM_THREADS=6`，`389` 项全仓自动化测试全绿）**：
+  - **100 年全量压测（`164.96s` / 墙钟 `165.6s`，较优化前 `500.56s` 提速 `3.03×`，普通日 `P50 = 1.990ms` / `P95 = 3.199ms`，月结 `P50 = 71.889ms`）**：`Post-Genesis External Money Drift = 0 mCr`、`Human OriginCohort Drift = 0 persons`、`StarweaveSouls = 18000/18000`、`DailyLuaCalls = 0`；战前多极战争（25 战争月）→ 虫潮期全人类零内战联防（互签 `2,442` 对月通商条约、100% 弱点破译、全歼 `115` 艘虫舰彻底肃清 `Purged`）→ 战后重回多极博弈（56 战争月）；7 家巨企形成 `G3–G6` 异构专精梯度，在役舰队 SLA 维保净毛利 `+42.0%`（`CumSlaRevenue = 88,690 Cr` vs 部件总成本 `51,449 Cr`）；
+  - **400 年长程压测（`655.78s`，`user = 1486.27s` / `sys = 142.20s`，全程无二次方膨胀）**：跨越 4 个世纪严格保持 `0 mCr` 资金漂移、`0` 人口漂移、`18000/18000` 星织灵魂守恒、`0` 次日级 Lua 调用；`SharedTechEntries` 封顶 `1,373`、`TotalPolitiesEver = 19`、四大野生阵营完成 `113` 次远征与 `8` 次肃清/`2` 次卷土重来；400 年累计售后维保维持正毛利（`CumSlaRevenue = 249,247 Cr` vs 部件总成本 `214,891 Cr`）。
+- **当前已记录待跟进项（实事求是列出）**：
+  1. **400 年第 2 轮变异虫潮（Y185–Y400）对峙拉锯**：第 1 轮虫潮已完整按三幕剧肃清，第 2 轮变异虫潮在吞噬 2 颗星球后，4 支虫群战群（共 88 艘）驻扎在已占领重生物质星系 `sys_002` 与人类列强形成长期对峙；下一轮可在 `directors/swarm_director.lua` 或联军集结阈值上微调高周期集火推进。
+  2. **单局 2ms 日跳的物理跨核唤醒边界**：月末 14 个重计算与 Lua 策略阶段（含本土市场 `PolityMarketShard` Phase 3/CapEx、跨星系并购、宏观出清、治理、人口、路演舰城、区域船厂、议会、行商与 5 类细粒度 AI 任务）以及日级多国后勤/多星系海战/战术 AI 已全部实现多核工作窃取（单局平均有效核数约 `2.2–2.5×`，月末峰值吃满大核）；而普通日整天仅耗时 `1.99ms` 且以单世界账本状态顺序写为主，若把 `< 200 µs` 的微循环强拆多线程会引发内核条件变量唤醒损耗反噬总速度（实测已验证），若未来需跑多局蒙特卡洛调参则可直接按进程/房间级 `100%` 线性跑满全部物理核。
 
 ### 推荐下一阶段演进方向（供接力团队参考）
 1. **浏览器端高密度 UI/UX 精雕与视觉打磨**：在零前端数学约束下，为积木宏块拖拽编辑器增加实时龙骨剪切受力热力动画、船体剖面 5 部位战损与跳帮逐格战况回放，以及双层 SLA 维保收支趋势折线图。

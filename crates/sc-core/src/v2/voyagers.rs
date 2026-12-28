@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -3649,16 +3650,25 @@ pub fn record_confirmed_voyager_cargo_loss(
 /// - If `P < 0`: `loss_carry' = loss_carry + (-P)`, `due = 0`.
 /// - If `P >= 0`: `T = max(0, P - loss_carry)`, `loss_carry' = max(0, loss_carry - P)`,
 ///   `due = floor(T * voyage_due_bp / 10000)` paid `NobleHouse -> Polity` (unpaid remainder booked as `tax_arrears`).
+#[derive(Default)]
+struct PreVoyagerMonthlyEval {
+    accounting: Option<(Value, Value)>,
+    upgrade_focus: Option<(Value, Value)>,
+    drydock_specs: Option<(Value, Value)>,
+}
+
 pub fn settle_voyager_house_monthly_accounting(
     world: &mut WorldV2,
     house_id: &str,
 ) -> Result<(Milli, Milli, Milli), CoreError> {
-    let (profit, taxable, paid, _, _) = settle_voyager_accounts(world, house_id)?;
+    let (profit, taxable, paid, _, _) = settle_voyager_accounts(world, house_id, None)?;
     Ok((profit, taxable, paid))
 }
+
 fn settle_voyager_accounts(
     world: &mut WorldV2,
     house_id: &str,
+    pre: Option<&(Value, Value)>,
 ) -> Result<(Milli, Milli, Milli, Milli, Milli), CoreError> {
     let Some(rec_snap) = world
         .governance
@@ -3697,19 +3707,23 @@ fn settle_voyager_accounts(
         }
     };
 
-    let out = eval_world_lua_policy(
-        world,
-        "world/blind_box_and_voyagers.lua",
-        "evaluate_voyager_monthly_accounting",
-        &json!({
-            "sales_revenue_milli": rec_snap.month_sales_revenue.raw(),
-            "cogs_sold_milli": rec_snap.month_cogs_sold.raw(),
-            "opex_milli": rec_snap.month_opex.raw(),
-            "confirmed_cargo_loss_milli": rec_snap.month_confirmed_cargo_loss.raw(),
-            "prev_loss_carry_milli": prev_loss_carry.raw(),
-            "voyage_due_bp": voyage_due_bp
-        }),
-    )?;
+    let cur_ctx = json!({
+        "sales_revenue_milli": rec_snap.month_sales_revenue.raw(),
+        "cogs_sold_milli": rec_snap.month_cogs_sold.raw(),
+        "opex_milli": rec_snap.month_opex.raw(),
+        "confirmed_cargo_loss_milli": rec_snap.month_confirmed_cargo_loss.raw(),
+        "prev_loss_carry_milli": prev_loss_carry.raw(),
+        "voyage_due_bp": voyage_due_bp
+    });
+    let out = match pre {
+        Some((pre_ctx, pre_out)) if pre_ctx == &cur_ctx => pre_out.clone(),
+        _ => eval_world_lua_policy(
+            world,
+            "world/blind_box_and_voyagers.lua",
+            "evaluate_voyager_monthly_accounting",
+            &cur_ctx,
+        )?,
+    };
     let p_raw = out["net_profit_milli"].as_i64().unwrap();
     let net_profit = Milli(p_raw);
     let new_loss_carry = Milli(out["new_loss_carry_milli"].as_i64().unwrap());
@@ -3779,9 +3793,19 @@ fn settle_voyager_accounts(
 
 /// Wealthy profitable Voyager Houses order paid interior `FitOut` upgrades / overhaul contracts
 /// from the player shipyard (`NobleHouse -> Corp`, tracked as capex so it NEVER offsets trade tax base!).
+#[allow(dead_code)]
 fn try_order_voyager_fitout_upgrade(
     world: &mut WorldV2,
     house_id: &str,
+) -> Result<Option<String>, CoreError> {
+    let terms = emergence(world)?;
+    try_order_voyager_fitout_upgrade_with_terms(world, house_id, &terms)
+}
+
+fn try_order_voyager_fitout_upgrade_with_terms(
+    world: &mut WorldV2,
+    house_id: &str,
+    terms: &Value,
 ) -> Result<Option<String>, CoreError> {
     let Some(rec) = world
         .governance
@@ -3803,7 +3827,6 @@ fn try_order_voyager_fitout_upgrade(
     else {
         return Ok(None);
     };
-    let terms = emergence(world)?;
     let required_profit = Milli(
         terms["fitout_base_profit_req_milli"].as_i64().unwrap()
             + i64::from(rec.fitout_upgrades_count)
@@ -4443,34 +4466,27 @@ fn find_friendly_shipyard_berth_at_system(
     None
 }
 
-/// When `voyager_rd_points` crosses threshold, synthesize a bespoke `Block II / III+` functional upgrade plan
-/// and (when `voyager_tech_gen >= 2`) publish the Voyager House's bespoke deep-space patent onto `PatentExchange`!
-pub fn try_synthesize_voyager_upgrade_plan(world: &mut WorldV2, house_id: &str) -> Option<String> {
+fn build_voyager_upgrade_focus_ctx(
+    world: &WorldV2,
+    house_id: &str,
+) -> Option<(String, u16, u16, u32, Value)> {
     let max_gen = world.rules_cfg.rd_gen_metric_thresholds_bp.len() as u16 + 1;
-    let (house_name, next_gen, next_block, threshold) = {
-        let rec = world.governance.voyager_book.charters.get(house_id)?;
-        if !matches!(rec.state, VoyageCharterStage::Operating { .. })
-            || rec.pending_upgrade_plan.is_some()
-            || rec.voyager_tech_gen >= max_gen
-        {
-            return None;
-        }
-        let th = voyager_rd_threshold_for_gen_with_data(
-            &world.data().world_systems.voyagers,
-            rec.voyager_tech_gen,
-        );
-        if rec.voyager_rd_points < th {
-            return None;
-        }
-        (
-            rec.house_name.clone(),
-            rec.voyager_tech_gen + 1,
-            rec.self_upgraded_blocks + 2,
-            th,
-        )
-    };
-
-    let rec = &world.governance.voyager_book.charters[house_id];
+    let rec = world.governance.voyager_book.charters.get(house_id)?;
+    if !matches!(rec.state, VoyageCharterStage::Operating { .. })
+        || rec.pending_upgrade_plan.is_some()
+        || rec.voyager_tech_gen >= max_gen
+    {
+        return None;
+    }
+    let th = voyager_rd_threshold_for_gen_with_data(
+        &world.data().world_systems.voyagers,
+        rec.voyager_tech_gen,
+    );
+    if rec.voyager_rd_points < th {
+        return None;
+    }
+    let next_gen = rec.voyager_tech_gen + 1;
+    let next_block = rec.self_upgraded_blocks + 2;
     let VoyageCharterStage::Operating {
         flagship_id,
         current_system_id,
@@ -4509,13 +4525,32 @@ pub fn try_synthesize_voyager_upgrade_plan(world: &mut WorldV2, house_id: &str) 
         .max(1);
     ctx["cargo_util_bp"] =
         json!(((i128::from(carried) * 10_000) / i128::from(capacity)).clamp(0, 10_000) as i64);
-    let out = eval_world_lua_policy(
-        world,
-        "world/blind_box_and_voyagers.lua",
-        "choose_voyager_upgrade_focus",
-        &ctx,
-    )
-    .expect("voyager upgrade focus");
+    Some((rec.house_name.clone(), next_gen, next_block, th, ctx))
+}
+
+/// When `voyager_rd_points` crosses threshold, synthesize a bespoke `Block II / III+` functional upgrade plan
+/// and (when `voyager_tech_gen >= 2`) publish the Voyager House's bespoke deep-space patent onto `PatentExchange`!
+pub fn try_synthesize_voyager_upgrade_plan(world: &mut WorldV2, house_id: &str) -> Option<String> {
+    try_synthesize_voyager_upgrade_plan_with_pre(world, house_id, None)
+}
+
+fn try_synthesize_voyager_upgrade_plan_with_pre(
+    world: &mut WorldV2,
+    house_id: &str,
+    pre_focus: Option<&(Value, Value)>,
+) -> Option<String> {
+    let (house_name, next_gen, next_block, threshold, ctx) =
+        build_voyager_upgrade_focus_ctx(world, house_id)?;
+    let out = match pre_focus {
+        Some((pre_ctx, pre_out)) if pre_ctx == &ctx => pre_out.clone(),
+        _ => eval_world_lua_policy(
+            world,
+            "world/blind_box_and_voyagers.lua",
+            "choose_voyager_upgrade_focus",
+            &ctx,
+        )
+        .expect("voyager upgrade focus"),
+    };
     let focus: VoyagerUpgradeFocus =
         serde_json::from_value(out["focus"].clone()).expect("upgrade focus");
     let frontier = focus.frontier();
@@ -4586,14 +4621,47 @@ pub fn try_synthesize_voyager_upgrade_plan(world: &mut WorldV2, house_id: &str) 
 /// (refitting an existing `OpenMegaBay` cargo/promenade cell when docked at a friendly shipyard for a real
 /// `NobleHouse -> Corp` fee, NEVER altering `HullShell` cell count `3A`!), stock `industrial_hold` inputs at ports,
 /// steer `workshop_target_component`, and execute the paid drydock iterative `Block II / III` upgrade once parts are ready!
+fn build_drydock_specs_ctx(
+    s: &crate::v2::types::FrozenShipSpecs,
+    focus: VoyagerUpgradeFocus,
+    is_titan: bool,
+) -> Value {
+    json!({
+        "op": "drydock_specs",
+        "focus": focus,
+        "is_titan": is_titan,
+        "delta_v_milli": s.delta_v_milli,
+        "accel_milli": s.accel_milli,
+        "firepower_milli": s.firepower_milli,
+        "pd_intercept_milli": s.pd_intercept_milli,
+        "ew_power_bp": s.ew_power_bp,
+        "damage_control_bp": s.damage_control_bp,
+        "cargo_cap_milli": s.cargo_cap_milli,
+        "reliability_bp": s.reliability_bp
+    })
+}
+
 pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
     world: &mut WorldV2,
     house_id: &str,
     current_sys: &str,
 ) -> Result<Vec<String>, CoreError> {
+    advance_voyager_autonomous_rd_and_upgrade_cycle_with_pre(world, house_id, current_sys, None)
+}
+
+fn advance_voyager_autonomous_rd_and_upgrade_cycle_with_pre(
+    world: &mut WorldV2,
+    house_id: &str,
+    current_sys: &str,
+    pre: Option<&PreVoyagerMonthlyEval>,
+) -> Result<Vec<String>, CoreError> {
     let rules_data = world.data_arc();
     let mut notes = Vec::new();
-    if let Some(synth_note) = try_synthesize_voyager_upgrade_plan(world, house_id) {
+    if let Some(synth_note) = try_synthesize_voyager_upgrade_plan_with_pre(
+        world,
+        house_id,
+        pre.and_then(|p| p.upgrade_focus.as_ref()),
+    ) {
         notes.push(synth_note);
     }
 
@@ -4644,24 +4712,16 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
     let rd = &voyage_rules(&data)["rd_and_drydock"];
     let quote = |world: &WorldV2| {
         let s = &world.assets.ships[flagship_id].specs;
-        eval_world_lua_policy(
-            world,
-            "world/blind_box_and_voyagers.lua",
-            "evaluate_voyager_rd_and_drydock_upgrade",
-            &json!({
-                "op": "drydock_specs",
-                "focus": plan.focus,
-                "is_titan": orig_chassis==BlockChassisTier::Titan,
-                "delta_v_milli": s.delta_v_milli,
-                "accel_milli": s.accel_milli,
-                "firepower_milli": s.firepower_milli,
-                "pd_intercept_milli": s.pd_intercept_milli,
-                "ew_power_bp": s.ew_power_bp,
-                "damage_control_bp": s.damage_control_bp,
-                "cargo_cap_milli": s.cargo_cap_milli,
-                "reliability_bp": s.reliability_bp
-            }),
-        )
+        let cur_ctx = build_drydock_specs_ctx(s, plan.focus, orig_chassis == BlockChassisTier::Titan);
+        match pre.and_then(|p| p.drydock_specs.as_ref()) {
+            Some((pre_ctx, pre_out)) if pre_ctx == &cur_ctx => Ok(pre_out.clone()),
+            _ => eval_world_lua_policy(
+                world,
+                "world/blind_box_and_voyagers.lua",
+                "evaluate_voyager_rd_and_drydock_upgrade",
+                &cur_ctx,
+            ),
+        }
     };
     // If lacking an onboard workshop, install `ShipboardComponentWorkshop` inside an existing `OpenMegaBay` cell
     // when calling at a friendly shipyard (paying real refit fee `NobleHouse -> Corp`, STRICTLY keeping `chassis` & cell count immutable!).
@@ -5498,6 +5558,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
     }
 
     // 2. Eligibility & Automatic Petition (`Eligible -> Petitioned`) for wealthy unlanded capital families!
+    let mut cached_default_charter_fee: Option<Milli> = None;
     if has_capital_ark_capability(world) {
         let player_pid = world.player_polity_id.clone();
         let cap_planet = world.polities[&player_pid].capital_planet_id.clone();
@@ -5550,7 +5611,8 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
         if !eligible_families.is_empty() {
             let ark_price = estimate_capital_ark_commission_price(world);
             let proposed_due_bp = vcfg.default_voyage_due_bp;
-            let charter_fee_proposed = compute_voyage_charter_fee_with_data(&data, proposed_due_bp);
+            let charter_fee_proposed = *cached_default_charter_fee
+                .get_or_insert_with(|| compute_voyage_charter_fee_with_data(&data, proposed_due_bp));
             let petition_threshold = charter_fee_proposed
                 + ark_price
                 + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
@@ -5689,7 +5751,8 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 .map(|pol| pol.id.clone())
                 .collect();
             let proposed_due_bp = vcfg.default_voyage_due_bp;
-            let proposed_fee = compute_voyage_charter_fee_with_data(&data, proposed_due_bp);
+            let proposed_fee = *cached_default_charter_fee
+                .get_or_insert_with(|| compute_voyage_charter_fee_with_data(&data, proposed_due_bp));
             let min_possible_threshold = proposed_fee
                 + Milli::from_int(cfg["ark_price_min_cr"].as_i64().unwrap())
                 + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
@@ -5781,6 +5844,150 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
         .keys()
         .cloned()
         .collect();
+
+    let active_eval_hids: Vec<HouseId> = charter_ids
+        .iter()
+        .filter(|hid| {
+            world
+                .governance
+                .voyager_book
+                .charters
+                .get(*hid)
+                .is_some_and(|r| {
+                    matches!(
+                        r.state,
+                        VoyageCharterStage::Operating { .. }
+                            | VoyageCharterStage::Distressed { .. }
+                    )
+                })
+        })
+        .cloned()
+        .collect();
+    let op_dues_milli = Milli::from_int(bank.rule_i64("/voyager_daily/voyager_monthly_dues_cr", 0));
+    let dist_dues_milli =
+        Milli::from_int(bank.rule_i64("/voyager_daily/distressed_monthly_dues_cr", 0));
+    let base_opex_milli = Milli::from_int(vcfg.voyager_monthly_opex_base_cr);
+    let pre_voyager_evals: BTreeMap<HouseId, PreVoyagerMonthlyEval> =
+        if active_eval_hids.len() >= 2 {
+            let world_ref: &WorldV2 = &*world;
+            active_eval_hids
+                .par_iter()
+                .with_max_len(1)
+                .map(|hid| {
+                    let mut ev = PreVoyagerMonthlyEval::default();
+                    let rec = &world_ref.governance.voyager_book.charters[hid];
+                    let (due_bp, prev_lc, cur_sys, is_op, flagship_opt) = match &rec.state {
+                        VoyageCharterStage::Operating {
+                            voyage_due_bp,
+                            loss_carry,
+                            current_system_id,
+                            flagship_id,
+                            ..
+                        } => (
+                            *voyage_due_bp,
+                            *loss_carry,
+                            current_system_id.as_str(),
+                            true,
+                            Some(flagship_id.as_str()),
+                        ),
+                        VoyageCharterStage::Distressed {
+                            voyage_due_bp,
+                            loss_carry,
+                            current_system_id,
+                            ..
+                        } => (
+                            *voyage_due_bp,
+                            *loss_carry,
+                            current_system_id.as_str(),
+                            false,
+                            None,
+                        ),
+                        _ => return (hid.clone(), ev),
+                    };
+                    let has_port_owner = world_ref
+                        .galaxy
+                        .systems
+                        .get(cur_sys)
+                        .and_then(|s| s.owner_polity.as_ref())
+                        .is_some();
+                    let avail = world_ref
+                        .ledger
+                        .balance(&AccountId::NobleHouse(hid.clone()));
+                    let dues = if is_op { op_dues_milli } else { dist_dues_milli };
+                    let predicted_paid_opex = if has_port_owner {
+                        (base_opex_milli + dues).min(avail)
+                    } else {
+                        Milli::ZERO
+                    };
+                    let acct_ctx = json!({
+                        "sales_revenue_milli": rec.month_sales_revenue.raw(),
+                        "cogs_sold_milli": rec.month_cogs_sold.raw(),
+                        "opex_milli": (rec.month_opex + predicted_paid_opex).raw(),
+                        "confirmed_cargo_loss_milli": rec.month_confirmed_cargo_loss.raw(),
+                        "prev_loss_carry_milli": prev_lc.raw(),
+                        "voyage_due_bp": due_bp
+                    });
+                    if let Ok(acct_out) = eval_data_lua_policy(
+                        &data,
+                        "world/blind_box_and_voyagers.lua",
+                        "evaluate_voyager_monthly_accounting",
+                        &acct_ctx,
+                    ) {
+                        ev.accounting = Some((acct_ctx, acct_out));
+                    }
+
+                    if is_op {
+                        let mut eff_focus: Option<VoyagerUpgradeFocus> =
+                            rec.pending_upgrade_plan.as_ref().map(|p| p.focus);
+                        if let Some((_, _, _, _, f_ctx)) =
+                            build_voyager_upgrade_focus_ctx(world_ref, hid)
+                        {
+                            if let Ok(f_out) = eval_data_lua_policy(
+                                &data,
+                                "world/blind_box_and_voyagers.lua",
+                                "choose_voyager_upgrade_focus",
+                                &f_ctx,
+                            ) {
+                                eff_focus =
+                                    serde_json::from_value(f_out["focus"].clone()).ok();
+                                ev.upgrade_focus = Some((f_ctx, f_out));
+                            }
+                        }
+                        if let (Some(focus), Some(fid)) = (eff_focus, flagship_opt) {
+                            if let (Some(sh), Some((lay, _))) = (
+                                world_ref.assets.ships.get(fid),
+                                resolve_ship_macro_state(world_ref, fid),
+                            ) {
+                                if find_friendly_shipyard_berth_at_system(
+                                    world_ref,
+                                    &rec.polity_id,
+                                    cur_sys,
+                                )
+                                .is_some()
+                                {
+                                    let d_ctx = build_drydock_specs_ctx(
+                                        &sh.specs,
+                                        focus,
+                                        lay.chassis == BlockChassisTier::Titan,
+                                    );
+                                    if let Ok(d_out) = eval_data_lua_policy(
+                                        &data,
+                                        "world/blind_box_and_voyagers.lua",
+                                        "evaluate_voyager_rd_and_drydock_upgrade",
+                                        &d_ctx,
+                                    ) {
+                                        ev.drydock_specs = Some((d_ctx, d_out));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (hid.clone(), ev)
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
 
     for hid in charter_ids {
         let Some(rec_snap) = world.governance.voyager_book.charters.get(&hid).cloned() else {
@@ -5877,7 +6084,13 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     r_mut.month_opex += paid_opex;
                 }
 
-                let (_, _, _, enter_nav, _) = settle_voyager_accounts(world, &hid)?;
+                let (_, _, _, enter_nav, _) = settle_voyager_accounts(
+                    world,
+                    &hid,
+                    pre_voyager_evals
+                        .get(&hid)
+                        .and_then(|e| e.accounting.as_ref()),
+                )?;
 
                 let rem_cash = world.ledger.balance(&house_acc);
                 let cargo_basis: Milli = world
@@ -5931,13 +6144,16 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                         let _ = dest_system_id;
                     }
                 } else {
-                    let cyc_notes = advance_voyager_autonomous_rd_and_upgrade_cycle(
+                    let cyc_notes = advance_voyager_autonomous_rd_and_upgrade_cycle_with_pre(
                         world,
                         &hid,
                         current_system_id,
+                        pre_voyager_evals.get(&hid),
                     )?;
                     notes.extend(cyc_notes);
-                    if let Some(up_note) = try_order_voyager_fitout_upgrade(world, &hid)? {
+                    if let Some(up_note) =
+                        try_order_voyager_fitout_upgrade_with_terms(world, &hid, &terms)?
+                    {
                         notes.push(up_note);
                     }
 
@@ -6040,7 +6256,13 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 if let Some(r_mut) = world.governance.voyager_book.charters.get_mut(&hid) {
                     r_mut.month_opex += paid_opex;
                 }
-                let (_, _, _, _, recover_cash) = settle_voyager_accounts(world, &hid)?;
+                let (_, _, _, _, recover_cash) = settle_voyager_accounts(
+                    world,
+                    &hid,
+                    pre_voyager_evals
+                        .get(&hid)
+                        .and_then(|e| e.accounting.as_ref()),
+                )?;
 
                 let rem_cash = world.ledger.balance(&house_acc);
                 if covered && rem_cash >= recover_cash {

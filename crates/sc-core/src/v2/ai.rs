@@ -81,6 +81,10 @@ impl crate::v2::policy_host::PolicyHost for WorldDataLuaHost {
         self.luts.clone()
     }
 
+    fn supports_parallel_data_lua(&self) -> bool {
+        true
+    }
+
     fn evaluate_monthly_narrative(
         &mut self,
         _input: &crate::v2::policy_host::MonthlyNarrativeInput,
@@ -1854,8 +1858,8 @@ fn react_polity_daily_with_routes(
     cmds
 }
 
-const PAR_MONTHLY_AI_THRESHOLD: usize = 6;
-const PAR_DAILY_AI_THRESHOLD: usize = 32;
+const PAR_MONTHLY_AI_THRESHOLD: usize = 2;
+const PAR_DAILY_AI_THRESHOLD: usize = 2;
 
 /// Pure-Rust daily tactical reactor (`DailyLuaCalls == 0`!).
 pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
@@ -1879,55 +1883,80 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
         })
         .collect();
 
-    let (mut corp_buckets, mut polity_buckets): (
-        Vec<(String, Vec<(Seat, SeatCommand)>)>,
-        Vec<(String, Vec<(Seat, SeatCommand)>)>,
-    ) = if ai_polities.len() >= PAR_DAILY_AI_THRESHOLD {
-        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
-        rayon::join(
-            || {
-                ai_corps
-                    .par_iter()
-                    .map(|c| daily_tok.run(|| (c.id.clone(), react_corp_daily(world, c, &weights))))
-                    .collect()
-            },
-            || {
-                ai_polities
-                    .par_iter()
-                    .map(|p| {
-                        daily_tok.run(|| {
-                            (
-                                p.id.clone(),
-                                react_polity_daily_with_routes(
-                                    world,
-                                    p,
-                                    &routes,
-                                    &routes.0,
-                                    &geo_eval,
-                                ),
-                            )
-                        })
-                    })
-                    .collect()
-            },
-        )
-    } else {
-        (
-            ai_corps
-                .iter()
-                .map(|c| (c.id.clone(), react_corp_daily(world, c, &weights)))
-                .collect(),
-            ai_polities
-                .iter()
-                .map(|p| {
-                    (
-                        p.id.clone(),
-                        react_polity_daily_with_routes(world, p, &routes, &routes.0, &geo_eval),
-                    )
-                })
-                .collect(),
-        )
+    enum DailyAiTask<'a> {
+        Polity(&'a PolityState),
+        Corp(&'a CorpState),
+        BoardingRelief,
+    }
+    enum DailyAiOut {
+        Polity(String, Vec<(Seat, SeatCommand)>),
+        Corp(String, Vec<(Seat, SeatCommand)>),
+        BoardingRelief(Vec<(Seat, SeatCommand)>),
+    }
+
+    // Unified flat work-stealing queue across all P-cores: sort polities and corps heaviest-first
+    // so large late-game empires start immediately rather than straggling at the tail.
+    let mut polities_by_weight = ai_polities.clone();
+    polities_by_weight.sort_by(|a, b| {
+        let wa = a.fleets.len() + a.pop_pools.len();
+        let wb = b.fleets.len() + b.pop_pools.len();
+        wb.cmp(&wa).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut corps_by_weight = ai_corps.clone();
+    corps_by_weight.sort_by(|a, b| {
+        let wa = a.shipyard_jobs.len() + a.blueprints.len();
+        let wb = b.shipyard_jobs.len() + b.blueprints.len();
+        wb.cmp(&wa).then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut tasks: Vec<DailyAiTask<'_>> =
+        Vec::with_capacity(polities_by_weight.len() + corps_by_weight.len() + 1);
+    for p in &polities_by_weight {
+        tasks.push(DailyAiTask::Polity(p));
+    }
+    for c in &corps_by_weight {
+        tasks.push(DailyAiTask::Corp(c));
+    }
+    tasks.push(DailyAiTask::BoardingRelief);
+
+    let eval_task = |task: &DailyAiTask<'_>| -> DailyAiOut {
+        match *task {
+            DailyAiTask::Polity(p) => DailyAiOut::Polity(
+                p.id.clone(),
+                react_polity_daily_with_routes(world, p, &routes, &routes.0, &geo_eval),
+            ),
+            DailyAiTask::Corp(c) => {
+                DailyAiOut::Corp(c.id.clone(), react_corp_daily(world, c, &weights))
+            }
+            DailyAiTask::BoardingRelief => DailyAiOut::BoardingRelief(
+                super::boarding_combat::plan_daily_boarding_relief_fleet_moves(world),
+            ),
+        }
     };
+
+    let task_outputs: Vec<DailyAiOut> = if tasks.len() >= PAR_DAILY_AI_THRESHOLD {
+        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+        tasks
+            .par_iter()
+            .with_max_len(1)
+            .map(|t| daily_tok.run(|| eval_task(t)))
+            .collect()
+    } else {
+        tasks.iter().map(eval_task).collect()
+    };
+
+    let mut corp_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
+        Vec::with_capacity(ai_corps.len());
+    let mut polity_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
+        Vec::with_capacity(ai_polities.len());
+    let mut boarding_relief_cmds: Vec<(Seat, SeatCommand)> = Vec::new();
+    for out_item in task_outputs {
+        match out_item {
+            DailyAiOut::Corp(id, cmds) => corp_buckets.push((id, cmds)),
+            DailyAiOut::Polity(id, cmds) => polity_buckets.push((id, cmds)),
+            DailyAiOut::BoardingRelief(cmds) => boarding_relief_cmds = cmds,
+        }
+    }
 
     corp_buckets.sort_by(|a, b| a.0.cmp(&b.0));
     polity_buckets.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1950,7 +1979,7 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
             out.push((seat, cmd));
         }
     }
-    out.extend(super::boarding_combat::plan_daily_boarding_relief_fleet_moves(world));
+    out.extend(boarding_relief_cmds);
     out
 }
 
@@ -4890,7 +4919,11 @@ type MonthlyAiBuckets = (
     Vec<(String, Vec<(Seat, SeatCommand)>)>,
 );
 
-fn plan_month_ai_buckets(world: &WorldV2, weights: &V2AiWeights) -> MonthlyAiBuckets {
+fn plan_month_ai_buckets(
+    world: &WorldV2,
+    weights: &V2AiWeights,
+    inline_lua_strategy: bool,
+) -> MonthlyAiBuckets {
     let routes = StaticGalaxyRoutes::build(world);
     let geo_eval =
         super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &routes.0);
@@ -4910,50 +4943,172 @@ fn plan_month_ai_buckets(world: &WorldV2, weights: &V2AiWeights) -> MonthlyAiBuc
         })
         .collect();
 
-    let (mut corp_buckets, mut polity_buckets): (
-        Vec<(String, Vec<(Seat, SeatCommand)>)>,
-        Vec<(String, Vec<(Seat, SeatCommand)>)>,
-    ) = if ai_polities.len() >= PAR_MONTHLY_AI_THRESHOLD {
-        rayon::join(
-            || {
-                ai_corps
-                    .par_iter()
-                    .map(|c| (c.id.clone(), plan_corp_month(world, c, weights)))
-                    .collect()
-            },
-            || {
-                ai_polities
-                    .par_iter()
-                    .map(|p| {
-                        (
-                            p.id.clone(),
-                            plan_polity_month_with_routes(
-                                world, p, weights, &routes, &routes.0, &geo_eval,
-                            ),
-                        )
-                    })
-                    .collect()
-            },
-        )
+    enum MonthlyAiTask<'a> {
+        PolityCore(&'a PolityState),
+        CorpCore(&'a CorpState),
+        PolityLuaStrat(&'a PolityState),
+        CorpLuaStrat(&'a CorpState),
+        PolityPeacetime(&'a PolityState),
+    }
+    enum MonthlyAiOut {
+        PolityCore(String, Vec<(Seat, SeatCommand)>),
+        CorpCore(String, Vec<(Seat, SeatCommand)>),
+        PolityLuaStrat(String, Option<SovereignLuaStrategy>),
+        CorpLuaStrat(String, Option<CorpLuaStrategy>),
+        PolityPeacetime(String, Option<super::peacetime_ops::PeacetimeDoctrinePreset>),
+    }
+
+    let mut polities_by_weight = ai_polities.clone();
+    polities_by_weight.sort_by(|a, b| {
+        let wa = a.fleets.len() + a.pop_pools.len();
+        let wb = b.fleets.len() + b.pop_pools.len();
+        wb.cmp(&wa).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut corps_by_weight = ai_corps.clone();
+    corps_by_weight.sort_by(|a, b| {
+        let wa = a.shipyard_jobs.len() + a.blueprints.len();
+        let wb = b.shipyard_jobs.len() + b.blueprints.len();
+        wb.cmp(&wa).then_with(|| a.id.cmp(&b.id))
+    });
+
+    let cap = if inline_lua_strategy {
+        ai_polities.len() * 3 + ai_corps.len() * 2
     } else {
-        (
-            ai_corps
-                .iter()
-                .map(|c| (c.id.clone(), plan_corp_month(world, c, weights)))
-                .collect(),
-            ai_polities
-                .iter()
-                .map(|p| {
-                    (
-                        p.id.clone(),
-                        plan_polity_month_with_routes(
-                            world, p, weights, &routes, &routes.0, &geo_eval,
-                        ),
-                    )
-                })
-                .collect(),
-        )
+        ai_polities.len() + ai_corps.len()
     };
+    let mut tasks: Vec<MonthlyAiTask<'_>> = Vec::with_capacity(cap);
+    for p in &polities_by_weight {
+        tasks.push(MonthlyAiTask::PolityCore(p));
+    }
+    for c in &corps_by_weight {
+        tasks.push(MonthlyAiTask::CorpCore(c));
+    }
+    if inline_lua_strategy {
+        for p in &polities_by_weight {
+            tasks.push(MonthlyAiTask::PolityLuaStrat(p));
+        }
+        for c in &corps_by_weight {
+            tasks.push(MonthlyAiTask::CorpLuaStrat(c));
+        }
+        for p in &polities_by_weight {
+            tasks.push(MonthlyAiTask::PolityPeacetime(p));
+        }
+    }
+
+    let eval_task = |task: &MonthlyAiTask<'_>| -> MonthlyAiOut {
+        match *task {
+            MonthlyAiTask::PolityCore(p) => MonthlyAiOut::PolityCore(
+                p.id.clone(),
+                plan_polity_month_with_routes(world, p, weights, &routes, &routes.0, &geo_eval),
+            ),
+            MonthlyAiTask::CorpCore(c) => {
+                MonthlyAiOut::CorpCore(c.id.clone(), plan_corp_month(world, c, weights))
+            }
+            MonthlyAiTask::PolityLuaStrat(p) => {
+                let mut local_host = WorldDataLuaHost::from_world(world);
+                MonthlyAiOut::PolityLuaStrat(
+                    p.id.clone(),
+                    evaluate_sovereign_strategy_with_host(world, p, &geo_eval, &mut local_host),
+                )
+            }
+            MonthlyAiTask::CorpLuaStrat(c) => {
+                let mut local_host = WorldDataLuaHost::from_world(world);
+                MonthlyAiOut::CorpLuaStrat(
+                    c.id.clone(),
+                    evaluate_corp_strategy_with_host(world, c, &mut local_host),
+                )
+            }
+            MonthlyAiTask::PolityPeacetime(p) => {
+                let mut local_host = WorldDataLuaHost::from_world(world);
+                MonthlyAiOut::PolityPeacetime(
+                    p.id.clone(),
+                    super::peacetime_ops::recommend_peacetime_preset_with_host(
+                        world,
+                        &p.id,
+                        &mut local_host,
+                    )
+                    .map(|(lua_preset, _)| lua_preset),
+                )
+            }
+        }
+    };
+
+    let task_outputs: Vec<MonthlyAiOut> = if tasks.len() >= PAR_MONTHLY_AI_THRESHOLD {
+        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+        tasks
+            .par_iter()
+            .with_max_len(1)
+            .map(|t| daily_tok.run(|| eval_task(t)))
+            .collect()
+    } else {
+        tasks.iter().map(eval_task).collect()
+    };
+
+    let mut polity_cmds_map: BTreeMap<String, Vec<(Seat, SeatCommand)>> = BTreeMap::new();
+    let mut corp_cmds_map: BTreeMap<String, Vec<(Seat, SeatCommand)>> = BTreeMap::new();
+    let mut polity_strat_map: BTreeMap<String, SovereignLuaStrategy> = BTreeMap::new();
+    let mut corp_strat_map: BTreeMap<String, CorpLuaStrategy> = BTreeMap::new();
+    let mut polity_peacetime_map: BTreeMap<String, super::peacetime_ops::PeacetimeDoctrinePreset> =
+        BTreeMap::new();
+
+    for out_item in task_outputs {
+        match out_item {
+            MonthlyAiOut::PolityCore(id, cmds) => {
+                polity_cmds_map.insert(id, cmds);
+            }
+            MonthlyAiOut::CorpCore(id, cmds) => {
+                corp_cmds_map.insert(id, cmds);
+            }
+            MonthlyAiOut::PolityLuaStrat(id, Some(strat)) => {
+                polity_strat_map.insert(id, strat);
+            }
+            MonthlyAiOut::CorpLuaStrat(id, Some(strat)) => {
+                corp_strat_map.insert(id, strat);
+            }
+            MonthlyAiOut::PolityPeacetime(id, Some(preset)) => {
+                polity_peacetime_map.insert(id, preset);
+            }
+            MonthlyAiOut::PolityLuaStrat(_, None)
+            | MonthlyAiOut::CorpLuaStrat(_, None)
+            | MonthlyAiOut::PolityPeacetime(_, None) => {}
+        }
+    }
+
+    let mut corp_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
+        Vec::with_capacity(ai_corps.len());
+    for c in &ai_corps {
+        let mut cmds = corp_cmds_map.remove(&c.id).unwrap_or_default();
+        if inline_lua_strategy {
+            if let Some(strat) = corp_strat_map.get(&c.id) {
+                apply_corp_lua_strategy(world, c, weights, strat, &mut cmds);
+            }
+        }
+        corp_buckets.push((c.id.clone(), cmds));
+    }
+
+    let mut polity_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
+        Vec::with_capacity(ai_polities.len());
+    for p in &ai_polities {
+        let mut cmds = polity_cmds_map.remove(&p.id).unwrap_or_default();
+        if inline_lua_strategy {
+            if let Some(strat) = polity_strat_map.get(&p.id) {
+                apply_sovereign_lua_strategy(world, p, weights, &geo_eval, strat, &mut cmds);
+            }
+            if let Some(&lua_preset) = polity_peacetime_map.get(&p.id) {
+                cmds.retain(|(_, c)| {
+                    !matches!(c, SeatCommand::ApplyFleetPeacetimePreset { .. })
+                });
+                if let Some(pt_cmd) =
+                    super::peacetime_ops::plan_ai_lord_peacetime_ops_command_for_preset(
+                        world, &p.id, lua_preset,
+                    )
+                {
+                    cmds.push(pt_cmd);
+                }
+            }
+        }
+        polity_buckets.push((p.id.clone(), cmds));
+    }
 
     corp_buckets.sort_by(|a, b| a.0.cmp(&b.0));
     polity_buckets.sort_by(|a, b| a.0.cmp(&b.0));
@@ -4998,11 +5153,11 @@ fn arbitrate_month_ai_buckets(
 
 /// Monthly strategic planner for AI Lord, AI Corp, and ALL Rival AI Empires.
 ///
-/// Routes directly through `plan_month_ai_with_host` using `WorldDataLuaHost::from_world(world)`
-/// (`world.data_arc()` Lua evaluation), so `plan_month_ai` never bypasses Lua!
+/// Executes per-seat planning AND `sovereign_and_corp_ai.lua` / `peacetime_ops` Lua evaluation
+/// concurrently across Rayon workers via each worker thread's resident `WorldDataLuaHost`.
 pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatCommand)> {
-    let mut host = WorldDataLuaHost::from_world(world);
-    plan_month_ai_with_host(world, weights, &mut host)
+    let (_geo_eval, corp_buckets, polity_buckets) = plan_month_ai_buckets(world, weights, true);
+    arbitrate_month_ai_buckets(corp_buckets, polity_buckets)
 }
 
 /// Host-assisted monthly strategic planner (`ai/sovereign_and_corp_ai.lua`).
@@ -5011,7 +5166,13 @@ pub fn plan_month_ai_with_host(
     weights: &V2AiWeights,
     host: &mut dyn crate::v2::policy_host::PolicyHost,
 ) -> Vec<(Seat, SeatCommand)> {
-    let (geo_eval, mut corp_buckets, mut polity_buckets) = plan_month_ai_buckets(world, weights);
+    let inline_lua =
+        host.supports_parallel_data_lua() && host.data().bundle_hash == world.data_arc().bundle_hash;
+    let (geo_eval, mut corp_buckets, mut polity_buckets) =
+        plan_month_ai_buckets(world, weights, inline_lua);
+    if inline_lua {
+        return arbitrate_month_ai_buckets(corp_buckets, polity_buckets);
+    }
 
     for (cid, cmds) in &mut corp_buckets {
         if let Some(corp) = world.corps.get(cid) {

@@ -2048,7 +2048,14 @@ pub fn apply_round_regional_combat_damage(
 
 // ============================= 6. Outcome 1: `LimpHome` Disengagement & Dockyard Repair =============================
 
-fn is_safe_friendly_repair_system(world: &WorldV2, polity_id: &str, sys_id: &str, avoid_sys: &str) -> bool {
+fn is_safe_friendly_repair_system_indexed(
+    world: &WorldV2,
+    polity_id: &str,
+    sys_id: &str,
+    avoid_sys: &str,
+    hostile_blocked: &BTreeSet<&str>,
+    battle_systems: &BTreeSet<&str>,
+) -> bool {
     if sys_id == avoid_sys {
         return false;
     }
@@ -2068,16 +2075,58 @@ fn is_safe_friendly_repair_system(world: &WorldV2, polity_id: &str, sys_id: &str
     if !friendly || sys.blockaded_days > 0 {
         return false;
     }
-    if world.battles.iter().any(|b| b.system_id == sys_id) {
+    if battle_systems.contains(sys_id) || hostile_blocked.contains(sys_id) {
         return false;
     }
-    // Must not contain active hostile fleets
+    true
+}
+
+/// Rank and find the nearest safe repair shipyard / operational starport escape route `[from_sys, hop1, ..., target_port]`.
+/// Computes a single zero-String-clone `&str` BFS tree from `from_sys` instead of running `O(|systems|)`
+/// separate full-galaxy BFS + fleet scans per hit (100% bit-exact identical route & tie-breaking).
+fn find_limp_home_escape_route(
+    world: &WorldV2,
+    ship: &ShipInstance,
+    from_sys: &str,
+) -> Option<(SystemId, Vec<SystemId>)> {
+    let polity_id: &str = match &ship.owner {
+        OwnerId::Polity(pid) => pid.as_str(),
+        OwnerId::Corp(cid) => world.corps.get(cid)?.host_polity_id.as_str(),
+        OwnerId::NobleHouse(hid) => world
+            .governance
+            .houses
+            .get(hid)
+            .map(|h| h.polity_id.as_str())
+            .or_else(|| {
+                world
+                    .governance
+                    .voyager_book
+                    .charters
+                    .get(hid)
+                    .map(|c| c.polity_id.as_str())
+            })?,
+        OwnerId::NpcEco(_) | OwnerId::Market(_) | OwnerId::InternationalMarket => return None,
+    };
+    if polity_id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        return None;
+    }
+    let Some((from_key, from_node)) = world.galaxy.systems.get_key_value(from_sys) else {
+        return None;
+    };
+
+    let mut hostile_blocked: BTreeSet<&str> = BTreeSet::new();
     for (other_pid, other_pol) in &world.polities {
+        let at_war_pol =
+            other_pid != polity_id && polities_at_war(world, polity_id, other_pid);
+        let same_pol = other_pid == polity_id;
+        if !at_war_pol && !same_pol {
+            continue;
+        }
         for flt in other_pol.fleets.values() {
-            if flt.ship_ids.is_empty() || flt.system_id != sys_id {
+            if flt.ship_ids.is_empty() {
                 continue;
             }
-            let rebel_hostile = other_pid == polity_id
+            let rebel_hostile = same_pol
                 && flt.owner_house.as_ref().is_some_and(|hid| {
                     world
                         .governance
@@ -2085,61 +2134,74 @@ fn is_safe_friendly_repair_system(world: &WorldV2, polity_id: &str, sys_id: &str
                         .get(hid)
                         .is_some_and(|h| h.stance == HouseStance::Revolting)
                 });
-            if rebel_hostile || polities_at_war(world, polity_id, other_pid) {
-                return false;
+            if at_war_pol || rebel_hostile {
+                hostile_blocked.insert(flt.system_id.as_str());
             }
         }
     }
-    true
-}
-
-/// Rank and find the nearest safe repair shipyard / operational starport escape route `[from_sys, hop1, ..., target_port]`.
-fn find_limp_home_escape_route(
-    world: &WorldV2,
-    ship: &ShipInstance,
-    from_sys: &str,
-) -> Option<(SystemId, Vec<SystemId>)> {
-    let polity_id = match &ship.owner {
-        OwnerId::Polity(pid) => pid.clone(),
-        OwnerId::Corp(cid) => world.corps.get(cid)?.host_polity_id.clone(),
-        OwnerId::NobleHouse(hid) => world
-            .governance
-            .houses
-            .get(hid)
-            .map(|h| h.polity_id.clone())
-            .or_else(|| {
-                world
-                    .governance
-                    .voyager_book
-                    .charters
-                    .get(hid)
-                    .map(|c| c.polity_id.clone())
-            })?,
-        OwnerId::NpcEco(_) | OwnerId::Market(_) | OwnerId::InternationalMarket => return None,
-    };
+    let battle_systems: BTreeSet<&str> =
+        world.battles.iter().map(|b| b.system_id.as_str()).collect();
 
     // Candidate systems: prioritize shipyard systems (corp HQ / forward shipyard), then operational planets, then friendly neighbors!
-    let mut shipyard_systems = BTreeSet::new();
+    let mut shipyard_systems: BTreeSet<&str> = BTreeSet::new();
     for corp in world.corps.values() {
         if corp.host_polity_id == polity_id {
-            shipyard_systems.insert(corp.hq_system_id.clone());
+            shipyard_systems.insert(corp.hq_system_id.as_str());
             for br in &corp.branches {
                 if let Some(pl) = world.galaxy.planets.get(&br.planet_id) {
-                    shipyard_systems.insert(pl.system_id.clone());
+                    shipyard_systems.insert(pl.system_id.as_str());
                 }
             }
         }
     }
 
-    let mut best: Option<(usize, u8, SystemId, Vec<SystemId>)> = None;
-    for cand_sys in world.galaxy.systems.keys() {
-        if !is_safe_friendly_repair_system(world, &polity_id, cand_sys, from_sys) {
+    // Single-source unweighted BFS tree from `from_sys` matching `military::find_system_route`
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    let mut parent: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    visited.insert(from_key.as_str());
+    queue.push_back(from_key.as_str());
+
+    while let Some(curr) = queue.pop_front() {
+        let Some(sys) = world.galaxy.systems.get(curr) else {
+            continue;
+        };
+        let curr_hops = parent.get(curr).map_or(0, |&(_, h)| h);
+        let mut nbrs: Vec<&str> = sys.neighbors.iter().map(String::as_str).collect();
+        nbrs.sort_unstable();
+        for nxt in nbrs {
+            if visited.contains(nxt) {
+                continue;
+            }
+            if !crate::v2::military::is_friendly_system(world, nxt, polity_id)
+                || hostile_blocked.contains(nxt)
+            {
+                continue;
+            }
+            visited.insert(nxt);
+            parent.insert(nxt, (curr, curr_hops + 1));
+            queue.push_back(nxt);
+        }
+    }
+
+    // `(hops, tier_prio, cand_sys, used_direct_neighbor_fallback)`
+    let mut best: Option<(usize, u8, &str, bool)> = None;
+    for (cand_key, cand_node) in &world.galaxy.systems {
+        let cand_sys = cand_key.as_str();
+        if !is_safe_friendly_repair_system_indexed(
+            world,
+            polity_id,
+            cand_sys,
+            from_sys,
+            &hostile_blocked,
+            &battle_systems,
+        ) {
             continue;
         }
-        let has_op_planet = world.galaxy.systems[cand_sys].planet_ids.iter().any(|pid| {
+        let has_op_planet = cand_node.planet_ids.iter().any(|pid| {
             world.galaxy.planets.get(pid).is_some_and(|pl| {
                 pl.stage == ColonizationStage::Operational
-                    && pl.owner_polity.as_deref() == Some(polity_id.as_str())
+                    && pl.owner_polity.as_deref() == Some(polity_id)
             })
         });
         let tier_prio: u8 = if shipyard_systems.contains(cand_sys) && has_op_planet {
@@ -2150,32 +2212,40 @@ fn find_limp_home_escape_route(
             2
         };
 
-        let route_opt = find_system_route(world, from_sys, cand_sys, Some(&polity_id))
-            .filter(|r| r.len() >= 2)
-            .or_else(|| {
-                // Direct 1-hop friendly retreat neighbor check
-                world
-                    .galaxy
-                    .systems
-                    .get(from_sys)
-                    .and_then(|s| s.neighbors.iter().find(|&n| n == cand_sys))
-                    .map(|n| vec![from_sys.to_string(), n.clone()])
-            });
+        let hops_and_fb: Option<(usize, bool)> = if let Some(&(_, h)) = parent.get(cand_sys) {
+            (h >= 1).then_some((h, false))
+        } else if from_node.neighbors.iter().any(|n| n == cand_sys) {
+            Some((1, true))
+        } else {
+            None
+        };
 
-        if let Some(route) = route_opt {
-            let hops = route.len() - 1;
+        if let Some((hops, is_fb)) = hops_and_fb {
             let key = (tier_prio, hops);
-            let better = match &best {
+            let better = match best {
                 None => true,
-                Some((b_hops, b_prio, _, _)) => key < (*b_prio, *b_hops),
+                Some((b_hops, b_prio, _, _)) => key < (b_prio, b_hops),
             };
             if better {
-                best = Some((hops, tier_prio, cand_sys.clone(), route));
+                best = Some((hops, tier_prio, cand_sys, is_fb));
             }
         }
     }
 
-    best.map(|(_, _, target, route)| (target, route))
+    let (_, _, target_sys, is_fb) = best?;
+    let route = if is_fb {
+        vec![from_sys.to_string(), target_sys.to_string()]
+    } else {
+        let mut path = vec![target_sys.to_string()];
+        let mut cur = target_sys;
+        while let Some(&(p, _)) = parent.get(cur) {
+            path.push(p.to_string());
+            cur = p;
+        }
+        path.reverse();
+        path
+    };
+    Some((target_sys.to_string(), route))
 }
 
 /// Check whether `ship_id` meets `LimpHome` criteria (`hp < 35%` OR `weapons < 2,500 bp` OR `bridge < 2,500 bp`,

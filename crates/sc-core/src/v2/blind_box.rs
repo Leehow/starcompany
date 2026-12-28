@@ -571,8 +571,274 @@ pub fn build_profile_from_macro_layout_with_data(
     }
 }
 
-fn scan_layout(
-    data: &CompiledV2Data,
+#[derive(Clone, Copy)]
+struct BlindBoxChassisScanCfg {
+    rows: u8,
+    cols: u8,
+    deep_core_cell_id: Option<u8>,
+    perimeter_mask: u64,
+    mass_scale: i128,
+}
+
+#[derive(Clone)]
+struct BlindBoxDailyScanParams {
+    min_ship_cr: i64,
+    trade_price_cr: i64,
+    marine_div: i64,
+    min_marines: i64,
+    weapon_heat_div: i64,
+    cooling_pct: i64,
+    radiator_cooling: i64,
+    plume_per_cell: i64,
+    excess_heat_mult: i64,
+    hot_link_heat: i64,
+    min_heat: i64,
+    gravity_mult: i64,
+    min_gravity: i64,
+    sensor_base_bp: u32,
+    sensor_bridge_cap: u32,
+    sensor_bridge_bp: u32,
+    sensor_fc_cap: u32,
+    sensor_fc_bp: u32,
+    sensor_pd_cap: u32,
+    sensor_pd_bp: u32,
+    sensor_ew_cap_bp: u32,
+    sensor_survey_bonus_bp: u32,
+    sensor_min_sensor_bp: u32,
+    max_span_rows: u8,
+    max_span_cols: u8,
+    chassis: [BlindBoxChassisScanCfg; 4],
+    shell_default_fitout: [FitOutKind; 5],
+    shell_frame_mass: [i128; 5],
+    keel_frame_mass_mult_bp: [i128; 3],
+    keel_gravity_damping_bp: [i128; 3],
+    fitout_mass: [(i128, i128); 17],
+}
+
+#[inline]
+const fn bb_chassis_idx(ch: BlockChassisTier) -> usize {
+    match ch {
+        BlockChassisTier::Small => 0,
+        BlockChassisTier::Medium => 1,
+        BlockChassisTier::Capital => 2,
+        BlockChassisTier::Titan => 3,
+    }
+}
+
+#[inline]
+const fn bb_shell_idx(sh: HullShellKind) -> usize {
+    match sh {
+        HullShellKind::OpenMegaBay => 0,
+        HullShellKind::HoneycombCellDeck => 1,
+        HullShellKind::ArmoredCitadelVault => 2,
+        HullShellKind::ExteriorApertureBay => 3,
+        HullShellKind::SternNozzleBay => 4,
+    }
+}
+
+#[inline]
+const fn bb_keel_idx(km: KeelMaterialTier) -> usize {
+    match km {
+        KeelMaterialTier::StandardSteel => 0,
+        KeelMaterialTier::CarbonNanoKeel => 1,
+        KeelMaterialTier::InertialGravityMesh => 2,
+    }
+}
+
+#[inline]
+const fn bb_fitout_idx(fo: FitOutKind) -> usize {
+    match fo {
+        FitOutKind::BulkCargoRacks => 0,
+        FitOutKind::ShipboardArmsFactory => 1,
+        FitOutKind::ShipboardComponentWorkshop => 2,
+        FitOutKind::StarCommercialPromenade => 3,
+        FitOutKind::AssaultShuttleHangar => 4,
+        FitOutKind::HeavyOreSolarRefinery => 5,
+        FitOutKind::CivilianHabitatCity => 6,
+        FitOutKind::HeavyMarineBarracks => 7,
+        FitOutKind::FireControlSupercomputer => 8,
+        FitOutKind::FieldHospitalBioLab => 9,
+        FitOutKind::FusionReactorCore => 10,
+        FitOutKind::ArmoredCommandBridge => 11,
+        FitOutKind::HeavyTurretOrSpinalMount => 12,
+        FitOutKind::PointDefenseArray => 13,
+        FitOutKind::ThermalRadiatorWing => 14,
+        FitOutKind::MagneticTorchEngine => 15,
+    }
+}
+
+impl BlindBoxDailyScanParams {
+    fn from_bundle(
+        data: &CompiledV2Data,
+        _luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let cfg = &blind_box_rules(data)["signature"];
+        let coeff = |key: &str| cfg[key].as_i64().unwrap();
+        let sensor = |key: &str| coeff(key) as u32;
+        let build_chassis = |ch: BlockChassisTier| -> BlindBoxChassisScanCfg {
+            let catalog = ship_blocks::chassis_cell_catalog_with_data(data, ch);
+            let mut perimeter_mask = 0u64;
+            for c in &catalog {
+                if c.is_exterior_perimeter && (c.cell_id as u32) < 64 {
+                    perimeter_mask |= 1u64 << (c.cell_id as u32);
+                }
+            }
+            let deep_core_cell_id = if ch.has_deep_core_with_data(data) {
+                Some(
+                    data.u16_at(
+                        &format!(
+                            "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}/deep_core_cell_id",
+                            ch.as_str()
+                        ),
+                        15,
+                    ) as u8,
+                )
+            } else {
+                None
+            };
+            BlindBoxChassisScanCfg {
+                rows: ch.grid_rows_with_data(data),
+                cols: ch.grid_cols_with_data(data),
+                deep_core_cell_id,
+                perimeter_mask,
+                mass_scale: ch.mass_scale_with_data(data),
+            }
+        };
+        let all_fitouts = [
+            FitOutKind::BulkCargoRacks,
+            FitOutKind::ShipboardArmsFactory,
+            FitOutKind::ShipboardComponentWorkshop,
+            FitOutKind::StarCommercialPromenade,
+            FitOutKind::AssaultShuttleHangar,
+            FitOutKind::HeavyOreSolarRefinery,
+            FitOutKind::CivilianHabitatCity,
+            FitOutKind::HeavyMarineBarracks,
+            FitOutKind::FireControlSupercomputer,
+            FitOutKind::FieldHospitalBioLab,
+            FitOutKind::FusionReactorCore,
+            FitOutKind::ArmoredCommandBridge,
+            FitOutKind::HeavyTurretOrSpinalMount,
+            FitOutKind::PointDefenseArray,
+            FitOutKind::ThermalRadiatorWing,
+            FitOutKind::MagneticTorchEngine,
+        ];
+        let mut fitout_mass = [(0i128, 0i128); 17];
+        for fo in all_fitouts {
+            fitout_mass[bb_fitout_idx(fo)] = fo.equip_and_payload_mass_units_with_data(data);
+        }
+        Self {
+            min_ship_cr: coeff("min_ship_cr"),
+            trade_price_cr: coeff("trade_price_cr"),
+            marine_div: coeff("marine_div").max(1),
+            min_marines: coeff("min_marines"),
+            weapon_heat_div: coeff("weapon_heat_div").max(1),
+            cooling_pct: coeff("cooling_pct"),
+            radiator_cooling: coeff("radiator_cooling"),
+            plume_per_cell: coeff("plume_per_cell"),
+            excess_heat_mult: coeff("excess_heat_mult"),
+            hot_link_heat: coeff("hot_link_heat"),
+            min_heat: coeff("min_heat"),
+            gravity_mult: coeff("gravity_mult"),
+            min_gravity: coeff("min_gravity"),
+            sensor_base_bp: sensor("base_bp"),
+            sensor_bridge_cap: sensor("bridge_cap"),
+            sensor_bridge_bp: sensor("bridge_bp"),
+            sensor_fc_cap: sensor("fc_cap"),
+            sensor_fc_bp: sensor("fc_bp"),
+            sensor_pd_cap: sensor("pd_cap"),
+            sensor_pd_bp: sensor("pd_bp"),
+            sensor_ew_cap_bp: sensor("ew_cap_bp"),
+            sensor_survey_bonus_bp: sensor("survey_bonus_bp"),
+            sensor_min_sensor_bp: sensor("min_sensor_bp"),
+            max_span_rows: data.hull_topologies.placement_rules.max_block_span_rows.max(1),
+            max_span_cols: data.hull_topologies.placement_rules.max_block_span_cols.max(1),
+            chassis: [
+                build_chassis(BlockChassisTier::Small),
+                build_chassis(BlockChassisTier::Medium),
+                build_chassis(BlockChassisTier::Capital),
+                build_chassis(BlockChassisTier::Titan),
+            ],
+            shell_default_fitout: [
+                FitOutKind::default_for_shell_with_data(data, HullShellKind::OpenMegaBay),
+                FitOutKind::default_for_shell_with_data(data, HullShellKind::HoneycombCellDeck),
+                FitOutKind::default_for_shell_with_data(data, HullShellKind::ArmoredCitadelVault),
+                FitOutKind::default_for_shell_with_data(data, HullShellKind::ExteriorApertureBay),
+                FitOutKind::default_for_shell_with_data(data, HullShellKind::SternNozzleBay),
+            ],
+            shell_frame_mass: [
+                HullShellKind::OpenMegaBay.frame_mass_units_with_data(data),
+                HullShellKind::HoneycombCellDeck.frame_mass_units_with_data(data),
+                HullShellKind::ArmoredCitadelVault.frame_mass_units_with_data(data),
+                HullShellKind::ExteriorApertureBay.frame_mass_units_with_data(data),
+                HullShellKind::SternNozzleBay.frame_mass_units_with_data(data),
+            ],
+            keel_frame_mass_mult_bp: [
+                KeelMaterialTier::StandardSteel.frame_mass_mult_bp_with_data(data),
+                KeelMaterialTier::CarbonNanoKeel.frame_mass_mult_bp_with_data(data),
+                KeelMaterialTier::InertialGravityMesh.frame_mass_mult_bp_with_data(data),
+            ],
+            keel_gravity_damping_bp: [
+                KeelMaterialTier::StandardSteel.gravity_damping_bp_with_data(data),
+                KeelMaterialTier::CarbonNanoKeel.gravity_damping_bp_with_data(data),
+                KeelMaterialTier::InertialGravityMesh.gravity_damping_bp_with_data(data),
+            ],
+            fitout_mass,
+        }
+    }
+
+    #[inline]
+    fn from_world(world: &WorldV2) -> std::sync::Arc<Self> {
+        use super::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<BlindBoxDailyScanParams>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        LAST.with(|cached| DerivedRules::load(cached, world, Self::from_bundle))
+    }
+
+    #[inline]
+    fn covered_cells_inline(
+        &self,
+        ch_cfg: &BlindBoxChassisScanCfg,
+        blk: &ship_blocks::MacroBlockPlacement,
+    ) -> ([u8; 4], usize) {
+        let sr = blk.span_rows.max(1);
+        let sc = blk.span_cols.max(1);
+        if sr > self.max_span_rows || sc > self.max_span_cols {
+            return ([blk.anchor_cell, 0, 0, 0], 1);
+        }
+        if let Some(dc_id) = ch_cfg.deep_core_cell_id {
+            if blk.anchor_cell == dc_id {
+                return ([blk.anchor_cell, 0, 0, 0], 1);
+            }
+        }
+        let rows = ch_cfg.rows;
+        let cols = ch_cfg.cols;
+        let grid_cells = rows.saturating_mul(cols);
+        if cols == 0 || blk.anchor_cell >= grid_cells {
+            return ([blk.anchor_cell, 0, 0, 0], 1);
+        }
+        let r0 = blk.anchor_cell / cols;
+        let c0 = blk.anchor_cell % cols;
+        if r0 + sr > rows || c0 + sc > cols {
+            return ([blk.anchor_cell, 0, 0, 0], 1);
+        }
+        let mut buf = [0u8; 4];
+        let mut len = 0usize;
+        for dr in 0..sr {
+            for dc in 0..sc {
+                if len < 4 {
+                    buf[len] = (r0 + dr) * cols + (c0 + dc);
+                    len += 1;
+                }
+            }
+        }
+        (buf, len.max(1))
+    }
+}
+
+fn scan_layout_with_params(
+    p: &BlindBoxDailyScanParams,
     layout: &MacroBlockLayout,
     eval: Option<&MacroBlockEvaluation>,
     specs: &crate::v2::types::FrozenShipSpecs,
@@ -580,16 +846,10 @@ fn scan_layout(
     ew_bonus_bp: u32,
     is_survey_hull: bool,
 ) -> Contact {
-    let cfg = &blind_box_rules(data)["signature"];
-    let coeff = |key: &str| cfg[key].as_i64().unwrap();
-    let sensor = |key: &str| coeff(key) as u32;
-    let catalog = ship_blocks::chassis_cell_catalog_with_data(data, layout.chassis);
-    let mut perimeter_cells = BTreeSet::new();
-    for c in &catalog {
-        if c.is_exterior_perimeter {
-            perimeter_cells.insert(c.cell_id);
-        }
-    }
+    let ch_cfg = &p.chassis[bb_chassis_idx(layout.chassis)];
+    let keel_idx = bb_keel_idx(layout.keel_material);
+    let keel_mult_bp = p.keel_frame_mass_mult_bp[keel_idx];
+    let mass_scale = ch_cfg.mass_scale;
 
     let mut point_defense_cells = 0u32;
     let mut honeycomb_cells = 0u32;
@@ -608,30 +868,26 @@ fn scan_layout(
     let mut bridge_cells = 0u32;
 
     let mut total_cell_mass_units: i128 = 0;
-    let mass_scale = layout.chassis.mass_scale_with_data(data);
 
     for blk in &layout.blocks {
-        let covered = blk
-            .covered_cells_with_data(data, layout.chassis)
-            .unwrap_or_else(|_| vec![blk.anchor_cell]);
-        let n = covered.len() as u32;
-        let fo = blk
-            .fitout
-            .unwrap_or_else(|| FitOutKind::default_for_shell_with_data(data, blk.shell));
-        let (eq_m, pay_m) = fo.equip_and_payload_mass_units_with_data(data);
-        let frame_m = (blk.shell.frame_mass_units_with_data(data)
-            * layout.keel_material.frame_mass_mult_bp_with_data(data))
-            / 10_000;
+        let (cov_buf, cov_len) = p.covered_cells_inline(ch_cfg, blk);
+        let n = cov_len as u32;
+        let sh_idx = bb_shell_idx(blk.shell);
+        let fo = blk.fitout.unwrap_or(p.shell_default_fitout[sh_idx]);
+        let (eq_m, pay_m) = p.fitout_mass[bb_fitout_idx(fo)];
+        let frame_m = (p.shell_frame_mass[sh_idx] * keel_mult_bp) / 10_000;
         total_cell_mass_units += (frame_m + eq_m + pay_m) * mass_scale * (n as i128);
 
         match blk.shell {
             HullShellKind::HoneycombCellDeck => honeycomb_cells += n,
             HullShellKind::OpenMegaBay => {
                 open_megabay_cells += n;
-                let outer_n = covered
-                    .iter()
-                    .filter(|cid| perimeter_cells.contains(cid))
-                    .count() as u32;
+                let mut outer_n = 0u32;
+                for &cid in &cov_buf[..cov_len] {
+                    if (cid as u32) < 64 && (ch_cfg.perimeter_mask & (1u64 << (cid as u32))) != 0 {
+                        outer_n += 1;
+                    }
+                }
                 outer_open_megabay_cells += outer_n;
             }
             HullShellKind::ArmoredCitadelVault => citadel_vault_cells += n,
@@ -665,44 +921,39 @@ fn scan_layout(
             .count() as i64
     });
     let raw_heat_flux = eval.map_or(specs.heat_gen_milli.max(0), |ev| {
-        ev.base_heat_gen_milli.max(0)
-            + ev.weapon_heat_gen_milli.max(0) / coeff("weapon_heat_div").max(1)
+        ev.base_heat_gen_milli.max(0) + ev.weapon_heat_gen_milli.max(0) / p.weapon_heat_div
     });
     let baffled_cooling = (eval
         .map_or(specs.heat_diss_milli, |ev| ev.heat_diss_milli)
         .max(0)
-        * coeff("cooling_pct"))
+        * p.cooling_pct)
         / 100
-        + (radiator_wing_cells as i64) * (mass_scale as i64) * coeff("radiator_cooling");
+        + (radiator_wing_cells as i64) * (mass_scale as i64) * p.radiator_cooling;
     let unshielded_excess_heat = (raw_heat_flux - baffled_cooling).max(0);
     let plume_base = ((reactor_cells + torch_cells + industrial_heat_cells) as i64)
         * (mass_scale as i64)
-        * coeff("plume_per_cell");
+        * p.plume_per_cell;
     let thermal_signature_from_blocks = (plume_base
-        + unshielded_excess_heat * coeff("excess_heat_mult")
-        + hot_bulkhead_links * coeff("hot_link_heat"))
-    .max(coeff("min_heat"));
+        + unshielded_excess_heat * p.excess_heat_mult
+        + hot_bulkhead_links * p.hot_link_heat)
+        .max(p.min_heat);
 
-    // 2. Self-gravity tidal mass signature:
-    // Combines `StructuralGraphEval::self_gravity_total_load` with chassis-scaled wet mass,
-    // damped by `InertialGravityMesh` (-35% tidal gravity signature!).
     let raw_grav_mass = eval.map_or(0, |ev| ev.structural.self_gravity_total_load as i128)
-        * i128::from(coeff("gravity_mult"))
+        * i128::from(p.gravity_mult)
         + total_cell_mass_units;
-    let damped_grav_mass =
-        (raw_grav_mass * layout.keel_material.gravity_damping_bp_with_data(data)) / 10_000;
+    let damped_grav_mass = (raw_grav_mass * p.keel_gravity_damping_bp[keel_idx]) / 10_000;
     let self_gravity_mass_from_blocks =
-        damped_grav_mass.clamp(i128::from(coeff("min_gravity")), i64::MAX as i128) as i64;
+        damped_grav_mass.clamp(i128::from(p.min_gravity), i64::MAX as i128) as i64;
 
-    let mut sensor_bp = sensor("base_bp")
-        + bridge_cells.min(sensor("bridge_cap")) * sensor("bridge_bp")
-        + fire_control_cells.min(sensor("fc_cap")) * sensor("fc_bp")
-        + point_defense_cells.min(sensor("pd_cap")) * sensor("pd_bp")
-        + ew_bonus_bp.min(sensor("ew_cap_bp"));
+    let mut sensor_bp = p.sensor_base_bp
+        + bridge_cells.min(p.sensor_bridge_cap) * p.sensor_bridge_bp
+        + fire_control_cells.min(p.sensor_fc_cap) * p.sensor_fc_bp
+        + point_defense_cells.min(p.sensor_pd_cap) * p.sensor_pd_bp
+        + ew_bonus_bp.min(p.sensor_ew_cap_bp);
     if is_survey_hull {
-        sensor_bp = sensor_bp.saturating_add(sensor("survey_bonus_bp"));
+        sensor_bp = sensor_bp.saturating_add(p.sensor_survey_bonus_bp);
     }
-    let sensor_rating_bp = sensor_bp.clamp(sensor("min_sensor_bp"), 10_000);
+    let sensor_rating_bp = sensor_bp.clamp(p.sensor_min_sensor_bp, 10_000);
     let empty_corridor_cells = eval.map_or(0, |ev| ev.empty_corridor_cells.len() as u32);
     let max_edge_util_bp = eval.map_or(0, |ev| ev.structural.max_edge_util_bp);
     Contact {
@@ -725,6 +976,27 @@ fn scan_layout(
         empty_corridor_cells,
         max_edge_util_bp,
     }
+}
+
+fn scan_layout(
+    data: &CompiledV2Data,
+    layout: &MacroBlockLayout,
+    eval: Option<&MacroBlockEvaluation>,
+    specs: &crate::v2::types::FrozenShipSpecs,
+    ship_and_cargo_value: Milli,
+    ew_bonus_bp: u32,
+    is_survey_hull: bool,
+) -> Contact {
+    let params = BlindBoxDailyScanParams::from_bundle(data, None);
+    scan_layout_with_params(
+        &params,
+        layout,
+        eval,
+        specs,
+        ship_and_cargo_value,
+        ew_bonus_bp,
+        is_survey_hull,
+    )
 }
 
 /// Extract live `VesselBlindBoxProfile` for a ship/group in `WorldV2`.
@@ -769,6 +1041,7 @@ pub fn extract_vessel_blind_box_profile(
 }
 
 fn daily_contact(world: &WorldV2, cand: &InTransitCandidate) -> Option<Contact> {
+    let scan_params = BlindBoxDailyScanParams::from_world(world);
     let id = &cand.primary_ship_id;
     let ship = world.assets.ships.get(id)?;
     let bp = || {
@@ -786,15 +1059,16 @@ fn daily_contact(world: &WorldV2, cand: &InTransitCandidate) -> Option<Contact> 
         fallback = fallback_layout_for_hull_class(world.data(), ship.specs.hull_class);
         (&fallback, None)
     };
-    let (total, ..) = group_manifest(
+    let (total, ..) = group_manifest_with_params(
         world,
+        &scan_params,
         id,
         &cand.group_ship_ids,
         cand.extra_cargo_value,
         layout,
     )?;
-    Some(scan_layout(
-        world.data(),
+    Some(scan_layout_with_params(
+        &scan_params,
         layout,
         eval,
         &ship.specs,
@@ -811,25 +1085,42 @@ fn group_manifest(
     extra_cargo_value: Milli,
     layout: &MacroBlockLayout,
 ) -> Option<(Milli, i64, i64, i64)> {
+    let scan_params = BlindBoxDailyScanParams::from_world(world);
+    group_manifest_with_params(
+        world,
+        &scan_params,
+        primary_ship_id,
+        group_ship_ids,
+        extra_cargo_value,
+        layout,
+    )
+}
+
+fn group_manifest_with_params(
+    world: &WorldV2,
+    p_cfg: &BlindBoxDailyScanParams,
+    primary_ship_id: &str,
+    group_ship_ids: &[ShipId],
+    extra_cargo_value: Milli,
+    layout: &MacroBlockLayout,
+) -> Option<(Milli, i64, i64, i64)> {
     let primary_ship = world.assets.ships.get(primary_ship_id)?;
-    let sig = &blind_box_rules(world.data())["signature"];
     let mut total_val = extra_cargo_value.max(Milli::ZERO);
     let mut marines: i64 = 0;
     let mut naval_crew: i64 = 0;
     let mut civilians: i64 = 0;
 
-    let ship_iter: Vec<&str> = if group_ship_ids.is_empty() {
-        vec![primary_ship_id]
-    } else {
-        group_ship_ids.iter().map(String::as_str).collect()
-    };
-
-    for sid in ship_iter {
+    let single_buf = [primary_ship_id];
+    let process_sid = |sid: &str,
+                       total_val: &mut Milli,
+                       marines: &mut i64,
+                       naval_crew: &mut i64,
+                       civilians: &mut i64| {
         if let Some(sh) = world.assets.ships.get(sid) {
-            total_val += sh
+            *total_val += sh
                 .specs
                 .estimated_cost
-                .max(Milli::from_int(sig["min_ship_cr"].as_i64().unwrap()));
+                .max(Milli::from_int(p_cfg.min_ship_cr));
         }
         if let Some(city) = world.assets.space_cities.get(sid) {
             for (res, &qty) in &city.trade_cargo_hold.commodities {
@@ -839,19 +1130,36 @@ fn group_manifest(
                     .prices
                     .get(res)
                     .copied()
-                    .unwrap_or(Milli::from_int(sig["trade_price_cr"].as_i64().unwrap()));
-                total_val += Milli(((qty.raw() as i128 * p.raw() as i128) / 1_000) as i64);
+                    .unwrap_or(Milli::from_int(p_cfg.trade_price_cr));
+                *total_val += Milli(((qty.raw() as i128 * p.raw() as i128) / 1_000) as i64);
             }
         }
         if let Some(cohorts) = world.assets.ship_cohorts.get(sid) {
             for c in cohorts {
                 match c.role {
-                    ShipCohortRole::Marine => marines += c.persons,
-                    ShipCohortRole::NavalCrew => naval_crew += c.persons,
-                    ShipCohortRole::Civilian | ShipCohortRole::Passenger => civilians += c.persons,
+                    ShipCohortRole::Marine => *marines += c.persons,
+                    ShipCohortRole::NavalCrew => *naval_crew += c.persons,
+                    ShipCohortRole::Civilian | ShipCohortRole::Passenger => {
+                        *civilians += c.persons
+                    }
                     ShipCohortRole::Prisoner => {}
                 }
             }
+        }
+    };
+    if group_ship_ids.is_empty() {
+        for &sid in &single_buf {
+            process_sid(sid, &mut total_val, &mut marines, &mut naval_crew, &mut civilians);
+        }
+    } else {
+        for sid in group_ship_ids {
+            process_sid(
+                sid.as_str(),
+                &mut total_val,
+                &mut marines,
+                &mut naval_crew,
+                &mut civilians,
+            );
         }
     }
     if naval_crew == 0 {
@@ -863,8 +1171,7 @@ fn group_manifest(
             .iter()
             .any(|b| b.fitout == Some(FitOutKind::HeavyMarineBarracks))
     {
-        marines = (naval_crew / sig["marine_div"].as_i64().unwrap().max(1))
-            .max(sig["min_marines"].as_i64().unwrap());
+        marines = (naval_crew / p_cfg.marine_div).max(p_cfg.min_marines);
     }
 
     Some((total_val, marines, naval_crew, civilians))

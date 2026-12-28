@@ -89,14 +89,18 @@ struct BankingDailyCfg {
 }
 
 impl BankingDailyCfg {
-    fn from_world(w: &WorldV2) -> Self {
-        let d = w.data();
+    fn from_bundle(
+        d: &sc_v2_data::types::CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
         let get = |lut_ptr: &str, data_ptr: &str, fb: i64| -> i64 {
-            let data_fb = d.i64_at(data_ptr, fb);
-            match w.try_luts() {
-                Some(luts) => luts.rule_i64(lut_ptr, data_fb),
-                None => data_fb,
+            if let Some(v) = luts
+                .and_then(|l| l.rule_at(lut_ptr))
+                .and_then(serde_json::Value::as_i64)
+            {
+                return v;
             }
+            d.i64_at(data_ptr, fb)
         };
         Self {
             interest_year_bp_divisor: get(
@@ -188,6 +192,16 @@ impl BankingDailyCfg {
                 2_000,
             ),
         }
+    }
+
+    #[inline]
+    fn from_world(w: &WorldV2) -> Self {
+        use super::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<BankingDailyCfg>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        *LAST.with(|cached| DerivedRules::load(cached, w, Self::from_bundle))
     }
 }
 

@@ -466,14 +466,26 @@ pub fn maybe_emit_survey_ship_offer(
         return Ok(None);
     };
 
-    let luts = world.luts().clone();
-    let max_agency_ships = survey_daily_rule(&luts, "max_agency_ships", 4).max(1) as usize;
-    let ai_max_ships = survey_daily_rule(&luts, "ai_commercial_max_ships", 3).max(1) as usize;
-    let min_price_cr = survey_daily_rule(&luts, "min_price_cr", SURVEY_SHIP_MIN_PRICE_TRADE);
-    let max_reward_cr = survey_daily_rule(&luts, "max_offer_reward_cr", 480);
-    let expiry_days = survey_daily_rule(&luts, "offer_expiry_days", 90).max(1) as u64;
-    let min_cap_bp = survey_daily_rule(&luts, "min_capability_bp", 11_000).max(1) as u32;
-    let comm_cap_bp = survey_daily_rule(&luts, "commercial_ship_cap_bp", 11_500).max(1) as u32;
+    let (
+        max_agency_ships,
+        ai_max_ships,
+        min_price_cr,
+        max_reward_cr,
+        expiry_days,
+        min_cap_bp,
+        comm_cap_bp,
+    ) = {
+        let luts = world.luts();
+        (
+            survey_daily_rule(luts, "max_agency_ships", 4).max(1) as usize,
+            survey_daily_rule(luts, "ai_commercial_max_ships", 3).max(1) as usize,
+            survey_daily_rule(luts, "min_price_cr", SURVEY_SHIP_MIN_PRICE_TRADE),
+            survey_daily_rule(luts, "max_offer_reward_cr", 480),
+            survey_daily_rule(luts, "offer_expiry_days", 90).max(1) as u64,
+            survey_daily_rule(luts, "min_capability_bp", 11_000).max(1) as u32,
+            survey_daily_rule(luts, "commercial_ship_cap_bp", 11_500).max(1) as u32,
+        )
+    };
 
     let min_price = Milli::from_int(min_price_cr);
     let bal = world
@@ -664,7 +676,10 @@ pub fn order_survey_expedition(
     ensure_survey_agency(world, polity_id);
     let order_id = world.ids.alloc("svexp");
     let now_day = world.clock.day;
-    let luts = world.luts().clone();
+    let luts = world
+        .runtime_luts
+        .clone()
+        .expect("WorldV2.runtime_luts must be bound");
 
     let (agency_name, assigned_ship_name, est_days) = {
         let agency = world.survey_agencies.get_mut(polity_id).unwrap();
@@ -729,6 +744,12 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
     let now_day = world.clock.day;
     let player_pid = world.player_polity_id.clone();
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
+    let luts = world
+        .runtime_luts
+        .clone()
+        .expect("WorldV2.runtime_luts must be bound");
+    let skill_gain_bp = survey_daily_rule(&luts, "skill_gain_per_survey_bp", 250).max(0) as u32;
+    let max_skill_bp = survey_daily_rule(&luts, "max_crew_skill_bp", 22_000).max(5_000) as u32;
 
     for pid in polity_ids {
         if crate::v2::wild_factions::is_non_civilized_polity(&pid)
@@ -764,9 +785,6 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             .unwrap_or_default();
 
         // 2. Assign idle vessels, advance active orders, finalize completions, expire stale offers.
-        let luts = world.luts().clone();
-        let skill_gain_bp = survey_daily_rule(&luts, "skill_gain_per_survey_bp", 250).max(0) as u32;
-        let max_skill_bp = survey_daily_rule(&luts, "max_crew_skill_bp", 22_000).max(5_000) as u32;
         let completed_systems: Vec<(String, u32)> = {
             let agency = world.survey_agencies.get_mut(&pid).unwrap();
 

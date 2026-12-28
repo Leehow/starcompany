@@ -1595,6 +1595,32 @@ fn mount_path_for_rel_json(rel: &str) -> Vec<&str> {
 
 static OFFICIAL_BASE_CACHE: OnceLock<Arc<CompiledV2Data>> = OnceLock::new();
 
+/// Zero-allocation RFC-6901 JSON Pointer lookup when `pointer` contains no `'~'` escape tokens
+/// (avoiding `serde_json::Value::pointer`'s two `String::replace` heap allocations per path segment).
+#[inline]
+pub fn fast_json_pointer<'a>(mut cur: &'a Value, pointer: &str) -> Option<&'a Value> {
+    if pointer.is_empty() {
+        return Some(cur);
+    }
+    if pointer.as_bytes().contains(&b'~') {
+        return cur.pointer(pointer);
+    }
+    let rest = pointer.strip_prefix('/')?;
+    for seg in rest.split('/') {
+        cur = match cur {
+            Value::Object(map) => map.get(seg)?,
+            Value::Array(arr) => {
+                if seg.len() > 1 && seg.starts_with('0') {
+                    return None;
+                }
+                arr.get(seg.parse::<usize>().ok()?)?
+            }
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 impl CompiledV2Data {
     /// Static reference to the compile-time embedded official base (zero leak, zero deadlock).
     pub fn official_base_static() -> &'static Self {
@@ -1608,13 +1634,12 @@ impl CompiledV2Data {
     /// Read any JSON node by RFC-6901 JSON Pointer (e.g. `"/economy/space_city/default_promenade_rent_bp"`).
     #[inline]
     pub fn section(&self, pointer: &str) -> Option<&Value> {
-        self.merged_json_root.pointer(pointer)
+        fast_json_pointer(&self.merged_json_root, pointer)
     }
 
     #[inline]
     pub fn i64_at(&self, pointer: &str, fallback: i64) -> i64 {
-        self.merged_json_root
-            .pointer(pointer)
+        fast_json_pointer(&self.merged_json_root, pointer)
             .and_then(Value::as_i64)
             .unwrap_or(fallback)
     }
@@ -1633,16 +1658,14 @@ impl CompiledV2Data {
 
     #[inline]
     pub fn bool_at(&self, pointer: &str, fallback: bool) -> bool {
-        self.merged_json_root
-            .pointer(pointer)
+        fast_json_pointer(&self.merged_json_root, pointer)
             .and_then(Value::as_bool)
             .unwrap_or(fallback)
     }
 
     #[inline]
     pub fn str_at<'a>(&'a self, pointer: &str, fallback: &'a str) -> &'a str {
-        self.merged_json_root
-            .pointer(pointer)
+        fast_json_pointer(&self.merged_json_root, pointer)
             .and_then(Value::as_str)
             .unwrap_or(fallback)
     }

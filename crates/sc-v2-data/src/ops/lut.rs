@@ -691,14 +691,13 @@ impl BakedLutBank {
     /// Read a JSON pointer inside `baked_rules` (pre-evaluated by Lua on bundle compile / `lua-reload`).
     #[inline]
     pub fn rule_at(&self, pointer: &str) -> Option<&serde_json::Value> {
-        self.baked_rules.pointer(pointer)
+        crate::types::fast_json_pointer(&self.baked_rules, pointer)
     }
 
     /// Read an `i64` parameter inside `baked_rules`, returning `fallback` if absent.
     #[inline]
     pub fn rule_i64(&self, pointer: &str, fallback: i64) -> i64 {
-        self.baked_rules
-            .pointer(pointer)
+        crate::types::fast_json_pointer(&self.baked_rules, pointer)
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(fallback)
     }

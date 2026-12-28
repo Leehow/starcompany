@@ -25,6 +25,7 @@ pub(super) use yard_orders::{contract_demand, stage_prepaid_phase3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
+use rayon::prelude::*;
 use sc_v2_data::ops::lut::BakedLutBank;
 use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
@@ -286,7 +287,49 @@ pub fn migrate_corp_v23(corp: &mut CorpState, rng_secret: &str) {
     migrate_corp_v23_with_data(&CompiledV2Data::official_base(), corp, rng_secret)
 }
 
+#[inline]
+fn is_corp_migrated_v23_fast(corp: &CorpState) -> bool {
+    !corp.science.physics_laws.is_empty()
+        && !corp.assembly_yards.is_empty()
+        && corp
+            .blueprints
+            .get("bp_survey_mk1")
+            .is_some_and(|b| b.hull_class == HullClass::Survey && b.specs.valid)
+        && corp
+            .science
+            .components
+            .contains_key("comp_gen0_shell_stealth")
+        && corp.science.components.contains_key("comp_gen0_ew_control")
+        && [
+            "comp_gen0_armor",
+            "comp_gen0_shell_ceramic",
+            "comp_gen0_shell_mirror",
+            "comp_gen0_shell_nanoweave",
+            "comp_gen0_shell_stealth",
+        ]
+        .iter()
+        .all(|id| {
+            corp.science
+                .components
+                .get(*id)
+                .is_none_or(|c| c.category != ComponentCategory::Cabin)
+        })
+        && ComponentCategory::ALL.iter().all(|cat| {
+            corp.workshops
+                .get(cat.workshop_id())
+                .is_some_and(|w| w.category == Some(*cat) && !w.art_key.is_empty())
+        })
+}
+
 pub(super) fn migrate_corp_v23_with_data(data: &Arc<CompiledV2Data>, corp: &mut CorpState, rng_secret: &str) {
+    if is_corp_migrated_v23_fast(corp) {
+        let expected_bays: u32 = corp.assembly_yards.values().map(|y| y.berths).sum();
+        if corp.shipyard_bays != expected_bays {
+            corp.shipyard_bays = expected_bays;
+        }
+        return;
+    }
+
     let already_v23 = !corp.science.physics_laws.is_empty()
         && corp.science.components.contains_key("comp_gen0_shell_stealth")
         && corp.science.components.contains_key("comp_gen0_ew_control")
@@ -1316,8 +1359,445 @@ fn ind_rule_i64(
     data_ptr: &str,
     fallback: i64,
 ) -> i64 {
-    let df = data.i64_at(data_ptr, fallback);
-    luts.map(|l| l.rule_i64(lut_ptr, df)).unwrap_or(df)
+    if let Some(v) = luts
+        .and_then(|l| l.rule_at(lut_ptr))
+        .and_then(serde_json::Value::as_i64)
+    {
+        return v;
+    }
+    data.i64_at(data_ptr, fallback)
+}
+
+#[inline]
+fn yard_scale_idx(scale: YardScale) -> usize {
+    match scale {
+        YardScale::Small => 0,
+        YardScale::Medium => 1,
+        YardScale::Capital => 2,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IndustryDailyParams {
+    legacy_per_bay: i64,
+    oem_workshop_staff: i64,
+    flex_base_staff: i64,
+    flex_step_staff: i64,
+    flow_base_staff: i64,
+    flow_step_staff: i64,
+    min_total_corp_staff: i64,
+    planet_survival_floor_bp: i64,
+    yard_workforce_per_berth: [i64; 3],
+    yard_base_daily_labor: [u32; 3],
+    workshop_level_labor_step_bp: i64,
+    overtime_shift_labor_mult_bp: i64,
+    vertical_titan_workshop_mult_bp: i64,
+    weld_qa_workshop_mult_bp: i64,
+    cryo_reclaim_workshop_mult_bp: i64,
+    min_workshop_base_daily_labor: u32,
+    min_workshop_effective_daily_labor: u32,
+    quick_jig_yard_daily_mult_bp: i64,
+    min_yard_base_daily_labor: u32,
+    min_yard_effective_daily_labor: u32,
+    layup_trigger_days: u32,
+    stage_p1_max: u128,
+    stage_p2_max: u128,
+    legacy_prog_pct: u128,
+    completed_rel_cap_bp: u32,
+    deck_default_integrity_bp: i64,
+    house_retreat_bp: u32,
+    house_infra_add_bp: u32,
+    house_infra_cap_bp: u32,
+    contract_overdue_grace_days: u64,
+    default_forfeit_salvage_bp: i64,
+}
+
+impl IndustryDailyParams {
+    fn from_bundle(data: &CompiledV2Data, luts: Option<&BakedLutBank>) -> Self {
+        let sm = yard_scale_spec_with_data(data, YardScale::Small);
+        let md = yard_scale_spec_with_data(data, YardScale::Medium);
+        let cp = yard_scale_spec_with_data(data, YardScale::Capital);
+        let stage_p1_i64 = ind_rule_i64(
+            data,
+            luts,
+            "/industry_daily/stage_pct_phase1_max",
+            "/shipbuilding/workshops_and_yards/staging_and_salvage/stage_pct_phase1_max",
+            39,
+        )
+        .max(0);
+        let stage_p2_i64 = ind_rule_i64(
+            data,
+            luts,
+            "/industry_daily/stage_pct_phase2_max",
+            "/shipbuilding/workshops_and_yards/staging_and_salvage/stage_pct_phase2_max",
+            79,
+        )
+        .max(stage_p1_i64);
+        Self {
+            legacy_per_bay: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/legacy_staff_per_bay",
+                "/shipbuilding/workshops_and_yards/workforce_staffing/legacy_staff_per_bay",
+                105,
+            ),
+            oem_workshop_staff: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/oem_workshop_staff",
+                "/shipbuilding/workshops_and_yards/workforce_staffing/oem_workshop_staff",
+                8,
+            ),
+            flex_base_staff: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/flexible_base_staff",
+                "/shipbuilding/workshops_and_yards/workforce_staffing/flexible_base_staff",
+                28,
+            ),
+            flex_step_staff: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/flexible_per_extra_level_staff",
+                "/shipbuilding/workshops_and_yards/workforce_staffing/flexible_per_extra_level_staff",
+                12,
+            ),
+            flow_base_staff: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/flow_line_base_staff",
+                "/shipbuilding/workshops_and_yards/workforce_staffing/flow_line_base_staff",
+                36,
+            ),
+            flow_step_staff: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/flow_line_per_extra_level_staff",
+                "/shipbuilding/workshops_and_yards/workforce_staffing/flow_line_per_extra_level_staff",
+                16,
+            ),
+            min_total_corp_staff: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/min_total_corp_staff",
+                "/shipbuilding/workshops_and_yards/workforce_staffing/min_total_corp_staff",
+                120,
+            ),
+            planet_survival_floor_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/planet_survival_floor_bp",
+                "/shipbuilding/workshops_and_yards/workforce_staffing/planet_survival_floor_bp",
+                2_500,
+            ),
+            yard_workforce_per_berth: [sm.2, md.2, cp.2],
+            yard_base_daily_labor: [sm.1, md.1, cp.1],
+            workshop_level_labor_step_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/workshop_level_labor_step_bp",
+                "/shipbuilding/workshops_and_yards/workshop_level_labor_step_bp",
+                5_000,
+            ),
+            overtime_shift_labor_mult_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/overtime_shift_labor_mult_bp",
+                "/shipbuilding/workshops_and_yards/overtime_shift_labor_mult_bp",
+                16_000,
+            ),
+            vertical_titan_workshop_mult_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/vertical_titan_workshop_mult_bp",
+                "/shipbuilding/workshops_and_yards/vertical_titan_workshop_mult_bp",
+                11_500,
+            ),
+            weld_qa_workshop_mult_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/weld_qa_workshop_mult_bp",
+                "/shipbuilding/workshops_and_yards/weld_qa_workshop_mult_bp",
+                12_000,
+            ),
+            cryo_reclaim_workshop_mult_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/cryo_reclaim_workshop_mult_bp",
+                "/shipbuilding/workshops_and_yards/cryo_reclaim_workshop_mult_bp",
+                12_500,
+            ),
+            min_workshop_base_daily_labor: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/min_workshop_base_daily_labor",
+                "/shipbuilding/workshops_and_yards/min_workshop_base_daily_labor",
+                8,
+            )
+            .max(1) as u32,
+            min_workshop_effective_daily_labor: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/min_workshop_effective_daily_labor",
+                "/shipbuilding/workshops_and_yards/min_workshop_effective_daily_labor",
+                4,
+            )
+            .max(1) as u32,
+            quick_jig_yard_daily_mult_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/quick_jig_yard_daily_mult_bp",
+                "/shipbuilding/workshops_and_yards/quick_jig_yard_daily_mult_bp",
+                11_500,
+            ),
+            min_yard_base_daily_labor: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/min_yard_base_daily_labor",
+                "/shipbuilding/workshops_and_yards/min_yard_base_daily_labor",
+                10,
+            )
+            .max(1) as u32,
+            min_yard_effective_daily_labor: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/min_yard_effective_daily_labor",
+                "/shipbuilding/workshops_and_yards/min_yard_effective_daily_labor",
+                6,
+            )
+            .max(1) as u32,
+            layup_trigger_days: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/layup_trigger_days",
+                "/shipbuilding/workshops_and_yards/layup_trigger_days",
+                90,
+            )
+            .max(1) as u32,
+            stage_p1_max: stage_p1_i64 as u128,
+            stage_p2_max: stage_p2_i64 as u128,
+            legacy_prog_pct: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/legacy_progress_milestone_pct",
+                "/shipbuilding/workshops_and_yards/staging_and_salvage/legacy_progress_milestone_pct",
+                50,
+            )
+            .max(1) as u128,
+            completed_rel_cap_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/completed_ship_reliability_cap_bp",
+                "/shipbuilding/workshops_and_yards/staging_and_salvage/completed_ship_reliability_cap_bp",
+                9_950,
+            )
+            .max(5_000) as u32,
+            deck_default_integrity_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/deck_init_default_integrity_bp",
+                "/shipbuilding/workshops_and_yards/staging_and_salvage/deck_init_default_integrity_bp",
+                45_000,
+            )
+            .max(1),
+            house_retreat_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/house_private_fleet_retreat_bp",
+                "/shipbuilding/workshops_and_yards/staging_and_salvage/house_private_fleet_retreat_bp",
+                3_000,
+            )
+            .max(0) as u32,
+            house_infra_add_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/house_civilian_ship_infra_bonus_bp",
+                "/shipbuilding/workshops_and_yards/staging_and_salvage/house_civilian_ship_infra_bonus_bp",
+                550,
+            )
+            .max(0) as u32,
+            house_infra_cap_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/house_civilian_ship_infra_cap_bp",
+                "/shipbuilding/workshops_and_yards/staging_and_salvage/house_civilian_ship_infra_cap_bp",
+                22_000,
+            )
+            .max(0) as u32,
+            contract_overdue_grace_days: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/contract_overdue_grace_days",
+                "/shipbuilding/workshops_and_yards/staging_and_salvage/contract_overdue_grace_days",
+                30,
+            )
+            .max(0) as u64,
+            default_forfeit_salvage_bp: ind_rule_i64(
+                data,
+                luts,
+                "/industry_daily/default_forfeit_salvage_bp",
+                "/shipbuilding/workshops_and_yards/staging_and_salvage/default_forfeit_salvage_bp",
+                4_000,
+            ),
+        }
+    }
+
+    #[inline]
+    fn from_world(world: &WorldV2) -> Arc<Self> {
+        use super::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<IndustryDailyParams>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        LAST.with(|cached| DerivedRules::load(cached, world, Self::from_bundle))
+    }
+
+    #[inline]
+    fn staff_need(&self, corp: &CorpState) -> i64 {
+        let yard_staff: i64 = if corp.assembly_yards.is_empty() {
+            (corp.shipyard_bays.max(1) as i64) * self.legacy_per_bay
+        } else {
+            corp.assembly_yards
+                .values()
+                .map(|y| (y.berths as i64) * self.yard_workforce_per_berth[yard_scale_idx(y.scale)])
+                .sum()
+        };
+        let workshop_staff: i64 = corp
+            .workshops
+            .values()
+            .map(|w| {
+                let extra = (w.level.saturating_sub(1)) as i64;
+                match w.line_mode {
+                    ProductionLineMode::OemOutsource => self.oem_workshop_staff,
+                    ProductionLineMode::FlexibleJobShop => {
+                        self.flex_base_staff + extra * self.flex_step_staff
+                    }
+                    ProductionLineMode::DedicatedFlowLine => {
+                        self.flow_base_staff + extra * self.flow_step_staff
+                    }
+                }
+            })
+            .sum();
+        (yard_staff + workshop_staff).max(self.min_total_corp_staff)
+    }
+
+    #[inline]
+    fn workshop_effective_daily_labor(
+        &self,
+        corp: &CorpState,
+        workshop: &WorkshopLineState,
+        wf_eff_bp: u32,
+    ) -> u32 {
+        let lvl = workshop.level.max(1) as i64;
+        let lvl_mult_bp = 10_000 + (lvl - 1) * self.workshop_level_labor_step_bp;
+        let shift_bp: i64 = if corp.overtime_shift {
+            self.overtime_shift_labor_mult_bp
+        } else {
+            10_000
+        };
+        let doc_bp: i64 = if corp.doctrine == CorpDoctrine::VerticalTitan {
+            self.vertical_titan_workshop_mult_bp
+        } else {
+            10_000
+        };
+        let tool_bp: i64 = if matches!(workshop.id.as_str(), "structures_shop" | "ordnance_shop")
+            && corp.unlocked_tooling.contains("imp_weld_phased_qa")
+        {
+            self.weld_qa_workshop_mult_bp
+        } else if matches!(workshop.id.as_str(), "electronics_shop" | "thermal_shop")
+            && corp.unlocked_tooling.contains("imp_cryo_reclaim_loop")
+        {
+            self.cryo_reclaim_workshop_mult_bp
+        } else {
+            10_000
+        };
+        (round_div_i128(
+            round_div_i128(
+                (workshop.base_daily_labor.max(self.min_workshop_base_daily_labor) as i128)
+                    * (lvl_mult_bp * shift_bp) as i128,
+                100_000_000,
+            ) * (doc_bp * tool_bp * (wf_eff_bp as i64)) as i128,
+            1_000_000_000_000,
+        ) as u32)
+            .max(self.min_workshop_effective_daily_labor)
+    }
+
+    #[inline]
+    fn yard_effective_daily_labor(
+        &self,
+        corp: &CorpState,
+        scale: YardScale,
+        wf_eff_bp: u32,
+    ) -> u32 {
+        let base = corp
+            .assembly_yards
+            .get(&scale)
+            .map(|y| y.daily_labor_per_berth)
+            .unwrap_or(self.yard_base_daily_labor[yard_scale_idx(scale)]);
+        let shift_bp: i64 = if corp.overtime_shift {
+            self.overtime_shift_labor_mult_bp
+        } else {
+            10_000
+        };
+        let jig_bp: i64 = if corp.unlocked_tooling.contains("imp_quick_jig") {
+            self.quick_jig_yard_daily_mult_bp
+        } else {
+            10_000
+        };
+        (round_div_i128(
+            (base.max(self.min_yard_base_daily_labor) as i128)
+                * (shift_bp * jig_bp * (wf_eff_bp as i64)) as i128,
+            1_000_000_000_000,
+        ) as u32)
+            .max(self.min_yard_effective_daily_labor)
+    }
+
+    #[inline]
+    fn all_yard_daily_labor(&self, corp: &CorpState, wf_eff_bp: u32) -> [u32; 3] {
+        [
+            self.yard_effective_daily_labor(corp, YardScale::Small, wf_eff_bp),
+            self.yard_effective_daily_labor(corp, YardScale::Medium, wf_eff_bp),
+            self.yard_effective_daily_labor(corp, YardScale::Capital, wf_eff_bp),
+        ]
+    }
+}
+
+fn compute_corp_workforce_efficiency_bp_with_params(
+    world: &WorldV2,
+    params: &IndustryDailyParams,
+    corp: &CorpState,
+) -> u32 {
+    let Some(pol) = world.polities.get(&corp.host_polity_id) else {
+        return 10_000;
+    };
+    let hq_planet_id = world
+        .galaxy
+        .systems
+        .get(&corp.hq_system_id)
+        .and_then(|s| s.planet_ids.first())
+        .unwrap_or(&pol.capital_planet_id);
+    let Some(pool) = pol.pop_pools.get(hq_planet_id) else {
+        return 10_000;
+    };
+
+    let corp_staff_need = params.staff_need(corp);
+    let survival_floor = (pool.total_persons() * params.planet_survival_floor_bp) / 10_000;
+    let available = (pool.civilian_persons - survival_floor).max(0);
+    let combined: i64 = world
+        .corps
+        .values()
+        .filter(|c| c.host_polity_id == corp.host_polity_id && c.hq_system_id == corp.hq_system_id)
+        .map(|c| params.staff_need(c))
+        .sum();
+    let avail_industrial =
+        (available as i128 * corp_staff_need as i128 / combined.max(corp_staff_need) as i128) as i64;
+
+    if avail_industrial >= corp_staff_need {
+        10_000
+    } else {
+        (((avail_industrial as i128 * 10_000) / (corp_staff_need.max(1) as i128)).clamp(0, 10_000))
+            as u32
+    }
 }
 
 pub fn staff_need_with_bundle(
@@ -1408,46 +1888,8 @@ pub fn staff_need(corp: &CorpState) -> i64 {
 
 /// Re-anchored local HQ planet workforce staffing ratio (`0..=10000 bp`) across 3 Scaled Yards + 7 Workshops (M7).
 pub fn compute_corp_workforce_efficiency_bp(world: &WorldV2, corp: &CorpState) -> u32 {
-    let Some(pol) = world.polities.get(&corp.host_polity_id) else {
-        return 10_000;
-    };
-    let hq_planet_id = world
-        .galaxy
-        .systems
-        .get(&corp.hq_system_id)
-        .and_then(|s| s.planet_ids.first())
-        .unwrap_or(&pol.capital_planet_id);
-    let Some(pool) = pol.pop_pools.get(hq_planet_id) else {
-        return 10_000;
-    };
-
-    let data = world.data();
-    let luts = world.try_luts();
-    let corp_staff_need = staff_need_with_bundle(data, luts, corp);
-    let survival_floor_bp = ind_rule_i64(
-        data,
-        luts,
-        "/industry_daily/planet_survival_floor_bp",
-        "/shipbuilding/workshops_and_yards/workforce_staffing/planet_survival_floor_bp",
-        2_500,
-    );
-    let survival_floor = (pool.total_persons() * survival_floor_bp) / 10_000;
-    let available = (pool.civilian_persons - survival_floor).max(0);
-    let combined: i64 = world
-        .corps
-        .values()
-        .filter(|c| c.host_polity_id == corp.host_polity_id && c.hq_system_id == corp.hq_system_id)
-        .map(|c| staff_need_with_bundle(data, luts, c))
-        .sum();
-    let avail_industrial =
-        (available as i128 * corp_staff_need as i128 / combined.max(corp_staff_need) as i128) as i64;
-
-    if avail_industrial >= corp_staff_need {
-        10_000
-    } else {
-        (((avail_industrial as i128 * 10_000) / (corp_staff_need.max(1) as i128)).clamp(0, 10_000))
-            as u32
-    }
+    let params = IndustryDailyParams::from_world(world);
+    compute_corp_workforce_efficiency_bp_with_params(world, &params, corp)
 }
 
 /// Compute effective daily labor output of a specific component workshop (`DailyLuaCalls == 0` via `baked_industry.lua`).
@@ -3928,21 +4370,9 @@ pub(super) fn settle_legacy_house_orders(world: &mut WorldV2) -> Result<(), Core
 pub fn enforce_overdue_contract_defaults_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     let now_day = world.clock.day;
-    let grace_days = ind_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/industry_daily/contract_overdue_grace_days",
-        "/shipbuilding/workshops_and_yards/staging_and_salvage/contract_overdue_grace_days",
-        30,
-    )
-    .max(0) as u64;
-    let forfeit_salvage_bp = ind_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/industry_daily/default_forfeit_salvage_bp",
-        "/shipbuilding/workshops_and_yards/staging_and_salvage/default_forfeit_salvage_bp",
-        4_000,
-    );
+    let ind_params = IndustryDailyParams::from_world(world);
+    let grace_days = ind_params.contract_overdue_grace_days;
+    let forfeit_salvage_bp = ind_params.default_forfeit_salvage_bp;
     let overdue_ids: Vec<String> = world
         .contracts
         .procurements
@@ -4079,97 +4509,96 @@ pub fn enforce_overdue_contract_defaults_day(world: &mut WorldV2) -> Result<Vec<
 /// and 3 Size-Scaled Final Assembly Yards (Stage 0 Workshop -> Stage 1..3 Scaled Berth Assembly -> Launch)!
 pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let rules_data = world.data_arc();
-    let rules_luts = world.runtime_luts.clone().expect("bound simulation LUTs");
+    let rules_luts = world
+        .runtime_luts
+        .clone()
+        .expect("WorldV2.runtime_luts must be bound");
+    let ind_params = IndustryDailyParams::from_world(world);
+    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
 
     let mut notes = Vec::new();
     let now_day = world.clock.day;
-    let rng_secret = world.rng_secret.clone();
-    let migration_data = world.data_arc();
-    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
-
-    for cid in corp_ids {
-        if let Some(corp) = world.corps.get_mut(&cid) {
-            migrate_corp_v23_with_data(&migration_data, corp, &rng_secret);
+    const PAR_CORP_DAILY_THRESHOLD: usize = 32;
+    let needs_corp_migration = world.corps.values().any(|corp| {
+        !is_corp_migrated_v23_fast(corp)
+            || corp.shipyard_bays != corp.assembly_yards.values().map(|y| y.berths).sum::<u32>()
+    });
+    if needs_corp_migration {
+        let rng_secret = world.rng_secret.clone();
+        if world.corps.len() >= PAR_CORP_DAILY_THRESHOLD {
+            let corps = &mut world.corps;
+            corps.par_iter_mut().for_each(|(_, corp)| {
+                daily_tok.run(|| {
+                    migrate_corp_v23_with_data(&rules_data, corp, &rng_secret);
+                });
+            });
+        } else {
+            for corp in world.corps.values_mut() {
+                migrate_corp_v23_with_data(&rules_data, corp, &rng_secret);
+            }
         }
-        yard_orders::stage(world, &cid, &mut notes)?;
-        let wf_eff_bp = world
-            .corps
-            .get(&cid)
-            .map(|c| compute_corp_workforce_efficiency_bp(world, c))
-            .unwrap_or(10_000);
+    }
 
-        let data_arc = world.data_arc();
-        let luts_opt = world.runtime_luts.clone();
-        let layup_trigger_days = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/layup_trigger_days",
-            "/shipbuilding/workshops_and_yards/layup_trigger_days",
-            90,
-        )
-        .max(1) as u32;
-        let stage_p1_max = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/stage_pct_phase1_max",
-            "/shipbuilding/workshops_and_yards/staging_and_salvage/stage_pct_phase1_max",
-            39,
-        )
-        .max(0) as u128;
-        let stage_p2_max = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/stage_pct_phase2_max",
-            "/shipbuilding/workshops_and_yards/staging_and_salvage/stage_pct_phase2_max",
-            79,
-        )
-        .max(stage_p1_max as i64) as u128;
-        let legacy_prog_pct = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/legacy_progress_milestone_pct",
-            "/shipbuilding/workshops_and_yards/staging_and_salvage/legacy_progress_milestone_pct",
-            50,
-        )
-        .max(1) as u128;
-        let completed_rel_cap_bp = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/completed_ship_reliability_cap_bp",
-            "/shipbuilding/workshops_and_yards/staging_and_salvage/completed_ship_reliability_cap_bp",
-            9_950,
-        )
-        .max(5_000) as u32;
-        let deck_default_integrity_bp = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/deck_init_default_integrity_bp",
-            "/shipbuilding/workshops_and_yards/staging_and_salvage/deck_init_default_integrity_bp",
-            45_000,
-        )
-        .max(1);
-        let house_retreat_bp = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/house_private_fleet_retreat_bp",
-            "/shipbuilding/workshops_and_yards/staging_and_salvage/house_private_fleet_retreat_bp",
-            3_000,
-        )
-        .max(0) as u32;
-        let house_infra_add_bp = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/house_civilian_ship_infra_bonus_bp",
-            "/shipbuilding/workshops_and_yards/staging_and_salvage/house_civilian_ship_infra_bonus_bp",
-            550,
-        ).max(0) as u32;
-        let house_infra_cap_bp = ind_rule_i64(
-            &data_arc,
-            luts_opt.as_deref(),
-            "/industry_daily/house_civilian_ship_infra_cap_bp",
-            "/shipbuilding/workshops_and_yards/staging_and_salvage/house_civilian_ship_infra_cap_bp",
-            22_000,
-        ).max(0) as u32;
+    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    let pre_corp_inputs: Vec<(String, u32, [u32; 3])> = if corp_ids.len() >= PAR_CORP_DAILY_THRESHOLD {
+        corp_ids
+            .par_iter()
+            .with_max_len(1)
+            .map(|cid| {
+                daily_tok.run(|| {
+                    let c = &world.corps[cid];
+                    let wf = compute_corp_workforce_efficiency_bp_with_params(&*world, &ind_params, c);
+                    let yr = ind_params.all_yard_daily_labor(c, wf);
+                    (cid.clone(), wf, yr)
+                })
+            })
+            .collect()
+    } else {
+        corp_ids
+            .iter()
+            .map(|cid| {
+                let c = &world.corps[cid];
+                let wf = compute_corp_workforce_efficiency_bp_with_params(&*world, &ind_params, c);
+                let yr = ind_params.all_yard_daily_labor(c, wf);
+                (cid.clone(), wf, yr)
+            })
+            .collect()
+    };
+
+    let active_po_corps: BTreeSet<String> = world
+        .ledger
+        .material_orders
+        .values()
+        .filter(|po| yard_orders::material_order_is_active(po))
+        .map(|po| po.corp_id.clone())
+        .collect();
+
+    let layup_trigger_days = ind_params.layup_trigger_days;
+    let stage_p1_max = ind_params.stage_p1_max;
+    let stage_p2_max = ind_params.stage_p2_max;
+    let legacy_prog_pct = ind_params.legacy_prog_pct;
+    let completed_rel_cap_bp = ind_params.completed_rel_cap_bp;
+    let deck_default_integrity_bp = ind_params.deck_default_integrity_bp;
+    let house_retreat_bp = ind_params.house_retreat_bp;
+    let house_infra_add_bp = ind_params.house_infra_add_bp;
+    let house_infra_cap_bp = ind_params.house_infra_cap_bp;
+    let mut any_delivery_completed = false;
+
+    for (cid, pre_wf_eff_bp, pre_yard_rates) in pre_corp_inputs {
+        yard_orders::stage_with_active_pos(world, &cid, Some(&active_po_corps), &mut notes)?;
+        let (wf_eff_bp, yard_rates) = if any_delivery_completed {
+            world
+                .corps
+                .get(&cid)
+                .map(|c| {
+                    let wf =
+                        compute_corp_workforce_efficiency_bp_with_params(world, &ind_params, c);
+                    (wf, ind_params.all_yard_daily_labor(c, wf))
+                })
+                .unwrap_or((10_000, pre_yard_rates))
+        } else {
+            (pre_wf_eff_bp, pre_yard_rates)
+        };
 
         // 1. Tick 7 Component Workshops: decrement retool cooldowns & advance real finite-capacity FIFO queues!
         let mut progress_milestones: Vec<(String, String)> = Vec::new();
@@ -4179,54 +4608,56 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
             if let Some(corp) = world.corps.get_mut(&cid) {
                 corp.last_workforce_eff_bp = wf_eff_bp;
 
-                let mut shop_daily_budget: BTreeMap<String, u32> = BTreeMap::new();
                 for w in corp.workshops.values_mut() {
                     if w.retool_days_left > 0 {
                         w.retool_days_left -= 1;
                     }
                 }
-                for (wid, w) in &corp.workshops {
-                    let cap = workshop_effective_daily_labor_with_bundle(
-                        &data_arc,
-                        luts_opt.as_deref(),
-                        corp,
-                        w,
-                        wf_eff_bp,
-                    );
-                    shop_daily_budget.insert(wid.clone(), cap);
+                if corp.workshop_tasks.is_empty() && corp.shipyard_jobs.is_empty() {
+                    continue;
                 }
 
-                // Deterministic FIFO work across all 7 workshops independently in parallel
-                let mut still_pending_tasks = Vec::with_capacity(corp.workshop_tasks.len());
-                let pending: BTreeSet<_> = corp
+                let pending: BTreeSet<String> = corp
                     .shipyard_jobs
                     .iter()
                     .filter(|j| !j.materials_due.is_empty() || j.is_in_layup_mooring())
                     .map(|j| j.id.clone())
                     .collect();
-                let mut old_tasks = std::mem::take(&mut corp.workshop_tasks);
-                for mut task in old_tasks.drain(..) {
-                    if pending.contains(&task.ship_job_id) {
-                        still_pending_tasks.push(task);
-                        continue;
+
+                if !corp.workshop_tasks.is_empty() {
+                    let mut shop_daily_budget: BTreeMap<String, u32> = BTreeMap::new();
+                    for (wid, w) in &corp.workshops {
+                        let cap = ind_params.workshop_effective_daily_labor(corp, w, wf_eff_bp);
+                        shop_daily_budget.insert(wid.clone(), cap);
                     }
-                    if let Some(rem_budget) = shop_daily_budget.get_mut(&task.workshop_id) {
-                        if *rem_budget > 0 {
-                            let need = task.total_labor.saturating_sub(task.completed_labor);
-                            let work = need.min(*rem_budget);
-                            task.completed_labor = task.completed_labor.saturating_add(work);
-                            *rem_budget -= work;
+
+                    let mut still_pending_tasks = Vec::with_capacity(corp.workshop_tasks.len());
+                    let mut old_tasks = std::mem::take(&mut corp.workshop_tasks);
+                    for mut task in old_tasks.drain(..) {
+                        if pending.contains(&task.ship_job_id) {
+                            still_pending_tasks.push(task);
+                            continue;
+                        }
+                        if let Some(rem_budget) = shop_daily_budget.get_mut(&task.workshop_id) {
+                            if *rem_budget > 0 {
+                                let need = task.total_labor.saturating_sub(task.completed_labor);
+                                let work = need.min(*rem_budget);
+                                task.completed_labor = task.completed_labor.saturating_add(work);
+                                *rem_budget -= work;
+                            }
+                        }
+                        if task.completed_labor >= task.total_labor {
+                            if let Some(comp) =
+                                corp.science.components.get_mut(&task.component_id)
+                            {
+                                comp.built_units = comp.built_units.saturating_add(task.quantity);
+                            }
+                        } else {
+                            still_pending_tasks.push(task);
                         }
                     }
-                    if task.completed_labor >= task.total_labor {
-                        if let Some(comp) = corp.science.components.get_mut(&task.component_id) {
-                            comp.built_units = comp.built_units.saturating_add(task.quantity);
-                        }
-                    } else {
-                        still_pending_tasks.push(task);
-                    }
+                    corp.workshop_tasks = still_pending_tasks;
                 }
-                corp.workshop_tasks = still_pending_tasks;
 
                 let blocked_job_ids: BTreeSet<String> = corp
                     .workshop_tasks
@@ -4270,7 +4701,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                 continue;
             }
 
-            let (_scale, daily_rate) = {
+            let daily_rate = {
                 let corp_ref = &world.corps[&cid];
                 let sc = job
                     .yard_scale
@@ -4282,16 +4713,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                             .map(|b| b.hull_class.yard_scale())
                             .unwrap_or(YardScale::Small)
                     });
-                (
-                    sc,
-                    yard_effective_daily_labor_with_bundle(
-                        &data_arc,
-                        luts_opt.as_deref(),
-                        corp_ref,
-                        sc,
-                        wf_eff_bp,
-                    ),
-                )
+                yard_rates[yard_scale_idx(sc)]
             };
 
             // RollingMilestone ($M_k / S_k$) stage escrow funding, incremental S_k release & FundingHold!
@@ -4471,7 +4893,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         }
                         live_bp.built_count = live_bp.built_count.saturating_add(1);
                         let (mat_bp, _, _) = blueprint_maturity_profile_with_bundle(
-                            &data_arc,
+                            &rules_data,
                             Some(&rules_luts),
                             live_bp.hull_class,
                             live_bp.prototype_tested,
@@ -4494,7 +4916,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         snap.built_count = series_built_count;
                         snap.prototype_tested = series_proto_tested;
                         let (mat_bp, _, rel_bonus) = blueprint_maturity_profile_with_bundle(
-                            &data_arc,
+                            &rules_data,
                             Some(&rules_luts),
                             snap.hull_class,
                             snap.prototype_tested,
@@ -4525,6 +4947,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
             contracts::release_lot_progress(world, &ctr_id, &lid)?;
         }
 
+        if !completed_builds.is_empty() {
+            any_delivery_completed = true;
+        }
         for (mut job, bp, host_polity, was_proto) in completed_builds {
             let was_proto = if was_proto {
                 crate::v2::corp_science::record_whole_ship_sea_trial_feedback_world(world, &cid, &bp) > 0

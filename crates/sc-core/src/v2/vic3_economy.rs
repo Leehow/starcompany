@@ -520,12 +520,8 @@ pub fn effective_export_quote(world: &WorldV2, polity_id: &str, res: &str) -> (M
     (net, tariff_signed, shipping)
 }
 
-/// Idempotently recompute per-planet happiness, crime, and stability for `polity_id`
-/// via authoritative `scripts/v2/economy/macro_and_market.lua::compute_polity_planets_mood`.
-pub fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
-    let Some(polity) = world.polities.get(polity_id) else {
-        return;
-    };
+fn build_polity_planet_mood_ctx(world: &WorldV2, polity_id: &str) -> Option<serde_json::Value> {
+    let polity = world.polities.get(polity_id)?;
     let at_war = polity
         .diplomacy
         .values()
@@ -548,7 +544,7 @@ pub fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
         .map(|p| p.id.clone())
         .collect();
     if planet_ids.is_empty() {
-        return;
+        return None;
     }
 
     let mut planets_ctx = Vec::with_capacity(planet_ids.len());
@@ -611,34 +607,81 @@ pub fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
         }));
     }
 
-    let ctx = serde_json::json!({
+    Some(serde_json::json!({
         "at_war": at_war,
         "poll_tax_happiness_bp": world.rules_cfg.poll_tax_happiness_bp,
         "planets": planets_ctx,
-    });
+    }))
+}
+
+fn apply_polity_planet_mood_val(world: &mut WorldV2, val: &serde_json::Value) {
+    if let Some(arr) = val.get("planets").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let Some(pid) = item.get("planet_id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if let Some(pl) = world.galaxy.planets.get_mut(pid) {
+                if let Some(h) = item.get("happiness_bp").and_then(serde_json::Value::as_i64) {
+                    pl.happiness_bp = h as i32;
+                }
+                if let Some(c) = item.get("crime_bp").and_then(serde_json::Value::as_i64) {
+                    pl.crime_bp = c as i32;
+                }
+                if let Some(s) = item.get("stability_bp").and_then(serde_json::Value::as_i64) {
+                    pl.stability_bp = s as i32;
+                }
+            }
+        }
+    }
+}
+
+/// Idempotently recompute per-planet happiness, crime, and stability for `polity_id`
+/// via authoritative `scripts/v2/economy/macro_and_market.lua::compute_polity_planets_mood`.
+pub fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
+    let Some(ctx) = build_polity_planet_mood_ctx(world, polity_id) else {
+        return;
+    };
     if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
         world,
         "economy/macro_and_market.lua",
         "compute_polity_planets_mood",
         &ctx,
     ) {
-        if let Some(arr) = val.get("planets").and_then(serde_json::Value::as_array) {
-            for item in arr {
-                let Some(pid) = item.get("planet_id").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                if let Some(pl) = world.galaxy.planets.get_mut(pid) {
-                    if let Some(h) = item.get("happiness_bp").and_then(serde_json::Value::as_i64) {
-                        pl.happiness_bp = h as i32;
-                    }
-                    if let Some(c) = item.get("crime_bp").and_then(serde_json::Value::as_i64) {
-                        pl.crime_bp = c as i32;
-                    }
-                    if let Some(s) = item.get("stability_bp").and_then(serde_json::Value::as_i64) {
-                        pl.stability_bp = s as i32;
-                    }
-                }
-            }
+        apply_polity_planet_mood_val(world, &val);
+    }
+}
+
+/// Recompute per-planet mood across multiple polities in parallel over `&WorldV2` and
+/// apply updates deterministically in `polity_ids` order (`1T == 8T` bit-exact).
+pub(crate) fn refresh_polities_planet_mood_parallel(world: &mut WorldV2, polity_ids: &[String]) {
+    let data_arc = world.data_arc();
+    let jobs: Vec<serde_json::Value> = polity_ids
+        .iter()
+        .filter_map(|pid| build_polity_planet_mood_ctx(world, pid))
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+    let eval_one = |ctx: &serde_json::Value| {
+        crate::v2::policy_host::eval_data_lua_policy(
+            &data_arc,
+            "economy/macro_and_market.lua",
+            "compute_polity_planets_mood",
+            ctx,
+        )
+    };
+    let results: Vec<Result<serde_json::Value, CoreError>> = if jobs.len() >= 2 {
+        jobs.par_iter()
+            .with_max_len(1)
+            .map(|ctx| daily_tok.run(|| eval_one(ctx)))
+            .collect()
+    } else {
+        jobs.iter().map(eval_one).collect()
+    };
+    for res in results {
+        if let Ok(val) = res {
+            apply_polity_planet_mood_val(world, &val);
         }
     }
 }
@@ -2118,7 +2161,15 @@ struct PlanetRoutingPlan {
 pub fn settle_planetary_routing_and_production(
     world: &mut WorldV2,
 ) -> Result<Vec<String>, CoreError> {
-    let planet_ids: Vec<String> = world.galaxy.planets.keys().cloned().collect();
+    let planet_ids: Vec<String> = world
+        .galaxy
+        .planets
+        .iter()
+        .filter_map(|(pid, p)| {
+            (p.stage == ColonizationStage::Operational && p.owner_polity.is_some())
+                .then(|| pid.clone())
+        })
+        .collect();
     let state_eff_bp = i128::from(vic3_rule_i64(
         world,
         "/vic3_daily/state_extraction/state_extraction_eff_bp",
@@ -2157,7 +2208,7 @@ pub fn settle_planetary_routing_and_production(
     ));
     let hop_days = freight_days_per_hop(world);
 
-    const PAR_PLANET_THRESHOLD: usize = 96;
+    const PAR_PLANET_THRESHOLD: usize = 4;
     let plan_planet = |planet_id: &String| {
         let planet = world.galaxy.planets.get(planet_id)?;
         if planet.stage != ColonizationStage::Operational {
@@ -2278,7 +2329,11 @@ pub fn settle_planetary_routing_and_production(
         })
     };
     let mut plans: Vec<PlanetRoutingPlan> = if planet_ids.len() >= PAR_PLANET_THRESHOLD {
-        planet_ids.par_iter().filter_map(plan_planet).collect()
+        planet_ids
+            .par_iter()
+            .with_max_len(1)
+            .filter_map(plan_planet)
+            .collect()
     } else {
         planet_ids.iter().filter_map(plan_planet).collect()
     };
@@ -2425,15 +2480,14 @@ pub fn settle_planetary_routing_and_production(
 }
 
 /// Clear a single `MarketBook` via `scripts/v2/economy/macro_and_market.lua::clear_market_book`
-/// paired with the Lua-baked `market_price_target_1d` LUT.
-fn clear_market_book(
+/// paired with the Lua-baked `market_price_target_1d` LUT, returning `interventions_add`.
+fn clear_market_book_counted(
     book: &mut MarketBook,
     floor_bp: u32,
     ceil_bp: u32,
-    interventions: &mut u32,
     market_target_lut: &sc_v2_data::ops::lut::BakedLut1D,
-    data: & std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
-) -> Result<(), CoreError> {
+    data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+) -> Result<u32, CoreError> {
     let keys: Vec<String> = book.base_prices.keys().cloned().collect();
     let depth = data.i64_at(
         "/economy/macro_and_sectors/market_book_clearing/market_depth_milli",
@@ -2491,7 +2545,6 @@ fn clear_market_book(
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(0)
         .max(0) as u32;
-    *interventions = interventions.saturating_add(add_int);
 
     if let Some(arr) = val.get("items").and_then(serde_json::Value::as_array) {
         for item in arr {
@@ -2530,6 +2583,20 @@ fn clear_market_book(
             book.monthly_demand.insert(res.to_string(), Milli::ZERO);
         }
     }
+    Ok(add_int)
+}
+
+#[allow(dead_code)]
+fn clear_market_book(
+    book: &mut MarketBook,
+    floor_bp: u32,
+    ceil_bp: u32,
+    interventions: &mut u32,
+    market_target_lut: &sc_v2_data::ops::lut::BakedLut1D,
+    data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+) -> Result<(), CoreError> {
+    let add_int = clear_market_book_counted(book, floor_bp, ceil_bp, market_target_lut, data)?;
+    *interventions = interventions.saturating_add(add_int);
     Ok(())
 }
 
@@ -2786,23 +2853,27 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     // 3. Domestic population baseline demand, mood refresh & Vic3 targeted consumption taxes
     //    via `scripts/v2/economy/macro_and_market.lua::compute_civilian_demand_and_ctax`.
     let data_arc = world.data_arc();
+    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
-    for pid in &polity_ids {
-        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
-            continue;
-        }
-        refresh_polity_planet_mood(world, pid);
-        let pop_total: i64 = world
-            .galaxy
-            .planets
-            .values()
-            .filter(|p| {
-                p.owner_polity.as_deref() == Some(pid.as_str())
-                    && p.stage == ColonizationStage::Operational
-            })
-            .map(|p| p.population.max(0))
-            .sum();
+    let civ_polity_ids: Vec<String> = polity_ids
+        .iter()
+        .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid))
+        .cloned()
+        .collect();
+    refresh_polities_planet_mood_parallel(world, &civ_polity_ids);
 
+    let mut op_pop_by_polity: BTreeMap<String, i64> = BTreeMap::new();
+    for pl in world.galaxy.planets.values() {
+        if pl.stage == ColonizationStage::Operational {
+            if let Some(ref pid) = pl.owner_polity {
+                *op_pop_by_polity.entry(pid.clone()).or_insert(0) += pl.population.max(0);
+            }
+        }
+    }
+    let commodity_list = commodity_ids_with_data(&data_arc);
+    let mut ctax_jobs: Vec<(String, serde_json::Value)> = Vec::with_capacity(civ_polity_ids.len());
+    for pid in &civ_polity_ids {
+        let pop_total = op_pop_by_polity.get(pid).copied().unwrap_or(0);
         if pop_total > 0 {
             let ctax_goods = world
                 .polities
@@ -2810,77 +2881,94 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 .map(|p| p.fiscal.consumption_tax_goods.clone())
                 .unwrap_or_default();
             let mut dom_prices = serde_json::Map::new();
-            for res in commodity_ids_with_data(&data_arc) {
+            for res in &commodity_list {
                 dom_prices.insert(
                     res.clone(),
-                    serde_json::json!(domestic_price(world, pid, &res).raw()),
+                    serde_json::json!(domestic_price(world, pid, res).raw()),
                 );
             }
             let mut ctax_enabled = serde_json::Map::new();
             for g in &ctax_goods {
                 ctax_enabled.insert(g.clone(), serde_json::Value::Bool(true));
             }
-            let ctax_ctx = serde_json::json!({
-                "pop_total": pop_total,
-                "baseline_colony_pop": BASELINE_COLONY_POP,
-                "domestic_prices_milli": dom_prices,
-                "ctax_enabled": ctax_enabled,
-            });
-            let ctax_val = crate::v2::policy_host::eval_world_lua_policy(
-                world,
-                "economy/macro_and_market.lua",
-                "compute_civilian_demand_and_ctax",
-                &ctax_ctx,
-            )?;
+            ctax_jobs.push((
+                pid.clone(),
+                serde_json::json!({
+                    "pop_total": pop_total,
+                    "baseline_colony_pop": BASELINE_COLONY_POP,
+                    "domestic_prices_milli": dom_prices,
+                    "ctax_enabled": ctax_enabled,
+                }),
+            ));
+        }
+    }
+    let eval_ctax = |(_, ctax_ctx): &(String, serde_json::Value)| {
+        crate::v2::policy_host::eval_data_lua_policy(
+            &data_arc,
+            "economy/macro_and_market.lua",
+            "compute_civilian_demand_and_ctax",
+            ctax_ctx,
+        )
+    };
+    let ctax_results: Vec<Result<serde_json::Value, CoreError>> = if ctax_jobs.len() >= 2 {
+        ctax_jobs
+            .par_iter()
+            .with_max_len(1)
+            .map(|job| daily_tok.run(|| eval_ctax(job)))
+            .collect()
+    } else {
+        ctax_jobs.iter().map(eval_ctax).collect()
+    };
 
-            if let Some(arr) = ctax_val.get("demands").and_then(serde_json::Value::as_array) {
-                let book = world
-                    .markets
-                    .domestic
-                    .entry(pid.clone())
-                    .or_insert_with(|| make_market_book_with_data(&data_arc));
-                for row in arr {
-                    if let (Some(res), Some(qty_raw)) = (
-                        row.get("resource").and_then(serde_json::Value::as_str),
-                        row.get("qty_milli").and_then(serde_json::Value::as_i64),
-                    ) {
-                        if qty_raw > 0 {
-                            *book
-                                .monthly_demand
-                                .entry(res.to_string())
-                                .or_insert(Milli::ZERO) += Milli(qty_raw);
-                        }
+    for ((pid, _), ctax_res) in ctax_jobs.into_iter().zip(ctax_results) {
+        let ctax_val = ctax_res?;
+        if let Some(arr) = ctax_val.get("demands").and_then(serde_json::Value::as_array) {
+            let book = world
+                .markets
+                .domestic
+                .entry(pid.clone())
+                .or_insert_with(|| make_market_book_with_data(&data_arc));
+            for row in arr {
+                if let (Some(res), Some(qty_raw)) = (
+                    row.get("resource").and_then(serde_json::Value::as_str),
+                    row.get("qty_milli").and_then(serde_json::Value::as_i64),
+                ) {
+                    if qty_raw > 0 {
+                        *book
+                            .monthly_demand
+                            .entry(res.to_string())
+                            .or_insert(Milli::ZERO) += Milli(qty_raw);
                     }
                 }
             }
+        }
 
-            let total_ctax = Milli(
-                ctax_val
-                    .get("total_ctax_milli")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0)
-                    .max(0),
-            );
-            if total_ctax.raw() > 0 {
-                let hh_acc = AccountId::Households(pid.clone());
-                let pay = total_ctax.min(world.ledger.balance(&hh_acc));
-                if pay.raw() > 0 {
-                    world.ledger.transfer(
-                        hh_acc,
-                        AccountId::Polity(pid.clone()),
-                        pay,
-                        "精准消费税",
-                        None,
-                    )?;
-                    if let Some(p) = world.polities.get_mut(pid) {
-                        p.last_monthly_tax_revenue += pay;
-                    }
+        let total_ctax = Milli(
+            ctax_val
+                .get("total_ctax_milli")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .max(0),
+        );
+        if total_ctax.raw() > 0 {
+            let hh_acc = AccountId::Households(pid.clone());
+            let pay = total_ctax.min(world.ledger.balance(&hh_acc));
+            if pay.raw() > 0 {
+                world.ledger.transfer(
+                    hh_acc,
+                    AccountId::Polity(pid.clone()),
+                    pay,
+                    "精准消费税",
+                    None,
+                )?;
+                if let Some(p) = world.polities.get_mut(&pid) {
+                    p.last_monthly_tax_revenue += pay;
                 }
             }
         }
     }
 
-    // 4. Clear Domestic and International market books smoothly with Trade Gate valves.
+    // 4. Clear Domestic and International market books smoothly with Trade Gate valves (parallel across books).
     let floor_bp = world.rules_cfg.trade_gate_floor_bp;
     let ceil_bp = world.rules_cfg.trade_gate_ceil_bp;
     let mut interventions = world.markets.trade_gate_interventions;
@@ -2910,25 +2998,29 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     }
 
     let market_luts = world.luts().market_price_target_1d.clone();
-    clear_market_book(
-        &mut world.markets.international,
-        floor_bp,
-        ceil_bp,
-        &mut interventions,
-        &market_luts,
-        &data_arc,
-    )?;
-    let dom_keys: Vec<String> = world.markets.domestic.keys().cloned().collect();
-    for pid in dom_keys {
-        if let Some(book) = world.markets.domestic.get_mut(&pid) {
-            clear_market_book(
-                book,
-                floor_bp,
-                ceil_bp,
-                &mut interventions,
-                &market_luts,
-                &data_arc,
-            )?;
+    {
+        let mut all_books: Vec<&mut MarketBook> =
+            Vec::with_capacity(1 + world.markets.domestic.len());
+        all_books.push(&mut world.markets.international);
+        all_books.extend(world.markets.domestic.values_mut());
+        let book_results: Vec<Result<u32, CoreError>> = if all_books.len() >= 2 {
+            all_books
+                .par_iter_mut()
+                .with_max_len(1)
+                .map(|b| {
+                    daily_tok.run(|| {
+                        clear_market_book_counted(b, floor_bp, ceil_bp, &market_luts, &data_arc)
+                    })
+                })
+                .collect()
+        } else {
+            all_books
+                .into_iter()
+                .map(|b| clear_market_book_counted(b, floor_bp, ceil_bp, &market_luts, &data_arc))
+                .collect()
+        };
+        for res in book_results {
+            interventions = interventions.saturating_add(res?);
         }
     }
     world.markets.trade_gate_interventions = interventions;
@@ -2984,6 +3076,17 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         7_500,
     );
 
+    struct PreparedCorpFiling {
+        cid: String,
+        host_pid: String,
+        revenue: Milli,
+        cogs: Milli,
+        rd_cur: Milli,
+        prev_wages_payable: Milli,
+        filing_ctx: serde_json::Value,
+    }
+
+    let mut prepared_filings: Vec<PreparedCorpFiling> = Vec::with_capacity(corp_ids.len());
     for cid in &corp_ids {
         let (host_pid, revenue, state_rev, cogs, rd_cur, prev_wages_payable, overtime) = {
             let Some(c) = world.corps.get(cid) else {
@@ -3000,10 +3103,6 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             )
         };
 
-        let corp_acc = AccountId::Corp(cid.clone());
-        let hh_acc = AccountId::Households(host_pid.clone());
-        let pol_acc = AccountId::Polity(host_pid.clone());
-
         let c = &world.corps[cid];
         let maintenance = &c.science.maintenance_summary;
         let passive_revenue = c.science.royalties_this_month
@@ -3013,11 +3112,17 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             + maintenance.last_month_inhouse_service_cost
             + maintenance.bond_interest_this_month;
         let receivership = c.receivership_active;
-        let waiting = |j: &super::types::ShipyardJobV2| !j.materials_due.is_empty() && j.completed_labor == 0;
+        let waiting = |j: &super::types::ShipyardJobV2| {
+            !j.materials_due.is_empty() && j.completed_labor == 0
+        };
         let yard_idle = !c.assembly_yards.is_empty()
             && c.factory_jobs.is_empty()
             && c.shipyard_jobs.iter().all(waiting)
-            && c.workshop_tasks.iter().all(|t| c.shipyard_jobs.iter().any(|j| j.id == t.ship_job_id && waiting(j)));
+            && c.workshop_tasks.iter().all(|t| {
+                c.shipyard_jobs
+                    .iter()
+                    .any(|j| j.id == t.ship_job_id && waiting(j))
+            });
 
         let mut award_tax_sum: i128 = 0;
         let mut award_tax_cnt: i128 = 0;
@@ -3062,7 +3167,10 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 Some(
                     c.assembly_yards
                         .values()
-                        .map(|y| (y.berths as i64) * y.scale.monthly_opex_per_berth_with_data(&rules_data))
+                        .map(|y| {
+                            (y.berths as i64)
+                                * y.scale.monthly_opex_per_berth_with_data(&rules_data)
+                        })
                         .sum::<i64>(),
                 )
             };
@@ -3107,7 +3215,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             .patent_ecosystem
             .corp_rd_plans
             .get(cid)
-            .map(|p| p.quote_with_data(world.data()).total_monthly_required)
+            .map(|p| p.quote_with_data(&data_arc).total_monthly_required)
             .unwrap_or(Milli::ZERO);
         let queued_prepaid_bom: Milli = world
             .contracts
@@ -3181,12 +3289,46 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             "min_keel_bom_milli": min_keel_bom.raw(),
             "queued_prepaid_bom_milli": queued_prepaid_bom.raw(),
         });
-        let f_val = crate::v2::policy_host::eval_world_lua_policy(
-            world,
+        prepared_filings.push(PreparedCorpFiling {
+            cid: cid.clone(),
+            host_pid,
+            revenue,
+            cogs,
+            rd_cur,
+            prev_wages_payable,
+            filing_ctx,
+        });
+    }
+
+    let eval_filing = |prep: &PreparedCorpFiling| {
+        crate::v2::policy_host::eval_data_lua_policy(
+            &data_arc,
             "economy/macro_and_market.lua",
             "compute_corp_monthly_filing",
-            &filing_ctx,
-        )?;
+            &prep.filing_ctx,
+        )
+    };
+    let filing_results: Vec<Result<serde_json::Value, CoreError>> = if prepared_filings.len() >= 2 {
+        prepared_filings
+            .par_iter()
+            .with_max_len(1)
+            .map(|p| daily_tok.run(|| eval_filing(p)))
+            .collect()
+    } else {
+        prepared_filings.iter().map(eval_filing).collect()
+    };
+
+    for (prep, f_res) in prepared_filings.into_iter().zip(filing_results) {
+        let f_val = f_res?;
+        let cid = &prep.cid;
+        let host_pid = prep.host_pid;
+        let revenue = prep.revenue;
+        let cogs = prep.cogs;
+        let rd_cur = prep.rd_cur;
+        let prev_wages_payable = prep.prev_wages_payable;
+        let corp_acc = AccountId::Corp(cid.clone());
+        let hh_acc = AccountId::Households(host_pid.clone());
+        let pol_acc = AccountId::Polity(host_pid.clone());
 
         let plant = Milli(f_val["plant_milli"].as_i64().unwrap_or(0));
         let base_opex = Milli(f_val["base_opex_milli"].as_i64().unwrap_or(0));
@@ -3399,6 +3541,19 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         "/economy/macro_and_sectors/sovereign_and_partition/successor_default_routing_sell_dom_bp",
         10_000,
     );
+
+    let active_hauler_pids: Vec<String> = polity_ids
+        .iter()
+        .filter(|pid| {
+            !crate::v2::wild_factions::is_non_civilized_polity(pid)
+                && world.polities.get(*pid).is_some_and(|p| !p.defeated)
+        })
+        .cloned()
+        .collect();
+    let precomputed_haulers =
+        super::haulers::precompute_hauler_month_inputs(world, &active_hauler_pids);
+    let _hauler_pre_guard =
+        super::haulers::install_precomputed_hauler_month_inputs(precomputed_haulers);
 
     for pid in &polity_ids {
         if crate::v2::wild_factions::is_non_civilized_polity(pid) {
@@ -3657,6 +3812,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         }
 
         if let Some(msg) = defeat_msg {
+            super::haulers::invalidate_precomputed_hauler_month_inputs();
             logs.push(msg.clone());
             let civilized_conqueror = world
                 .galaxy
@@ -3917,6 +4073,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             }
         }
     }
+    drop(_hauler_pre_guard);
 
     // 7. Zero-zombie-money sweep
     let dead_pids: Vec<String> = world

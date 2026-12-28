@@ -156,6 +156,12 @@ pub trait PolicyHost {
         Ok(None)
     }
 
+    /// Whether pure-read `eval_json_policy` calls against `self.data()` may be evaluated
+    /// concurrently across Rayon worker threads via `eval_data_lua_policy`.
+    fn supports_parallel_data_lua(&self) -> bool {
+        false
+    }
+
     /// Run optional month-end GC sweep on the single resident VM (`< 0.2 ms`).
     fn gc_collect(&mut self) {}
 }
@@ -302,6 +308,10 @@ impl PolicyHost for V2LuaPolicyHost {
             .eval_json_policy_value(script_path, fn_name, ctx_json)
             .map(Some)
             .map_err(|e| CoreError::InvalidAction(format!("Lua policy {script_path}:{fn_name} error: {e}")))
+    }
+
+    fn supports_parallel_data_lua(&self) -> bool {
+        true
     }
 
     fn gc_collect(&mut self) {

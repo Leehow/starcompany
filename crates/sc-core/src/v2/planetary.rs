@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rayon::prelude::*;
 use sc_v2_data::types::CompiledV2Data;
 
 use crate::hooks::CoreError;
@@ -2205,7 +2206,7 @@ fn parse_lua_dev_focus(raw: &str) -> (PlanetDevFocus, bool) {
 
 /// Evaluate `governance/vassal_governor.lua::evaluate_planet_plan` directly (zero duplicate Rust fallback!).
 #[allow(clippy::too_many_arguments)]
-fn build_local_dev_policy_hint(
+fn build_local_dev_policy_hint_ctx(
     world: &WorldV2,
     polity_id: &str,
     planet: &PlanetNode,
@@ -2213,8 +2214,7 @@ fn build_local_dev_policy_hint(
     retention_bp: i64,
     cash: Milli,
     loyal: bool,
-    host: Option<&mut dyn crate::v2::policy_host::PolicyHost>,
-) -> Result<LocalDevPolicyHint, CoreError> {
+) -> serde_json::Value {
     let academy_level = civic_project_level(&planet.dev, ImperialProjectKind::ImperialAcademy);
     let at_war = world.polities.get(polity_id).is_some_and(|p| {
         p.diplomacy
@@ -2287,7 +2287,7 @@ fn build_local_dev_policy_hint(
         0
     };
 
-    let ctx = serde_json::json!({
+    serde_json::json!({
         "is_feudal": is_feudal,
         "retention_bp": retention_bp.clamp(0, 10_000),
         "cash_milli": cash.raw(),
@@ -2298,31 +2298,10 @@ fn build_local_dev_policy_hint(
         "has_unrest": has_unrest,
         "mineral_shortage_bp": mineral_shortage_bp,
         "food_shortage_bp": food_shortage_bp,
-    });
+    })
+}
 
-    let val = if let Some(policy_host) = host {
-        match policy_host.eval_json_policy(
-            "governance/vassal_governor.lua",
-            "evaluate_planet_plan",
-            &ctx,
-        )? {
-            Some(v) => v,
-            None => eval_world_lua_policy(
-                world,
-                "governance/vassal_governor.lua",
-                "evaluate_planet_plan",
-                &ctx,
-            )?,
-        }
-    } else {
-        eval_world_lua_policy(
-            world,
-            "governance/vassal_governor.lua",
-            "evaluate_planet_plan",
-            &ctx,
-        )?
-    };
-
+fn parse_local_dev_policy_hint(is_feudal: bool, val: &serde_json::Value) -> LocalDevPolicyHint {
     let (rec_focus, lua_hitech_focus) = val
         .get("recommended_focus")
         .and_then(|v| v.as_str())
@@ -2348,16 +2327,91 @@ fn build_local_dev_policy_hint(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-    Ok(LocalDevPolicyHint {
+    LocalDevPolicyHint {
         is_feudal,
         invest_budget_bp,
         prefer_academy,
         prefer_fortress,
         prefer_hitech,
         recommended_focus: rec_focus,
-    })
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_local_dev_policy_hint_with_data(
+    world: &WorldV2,
+    data: &Arc<CompiledV2Data>,
+    polity_id: &str,
+    planet: &PlanetNode,
+    is_feudal: bool,
+    retention_bp: i64,
+    cash: Milli,
+    loyal: bool,
+) -> Result<LocalDevPolicyHint, CoreError> {
+    let ctx = build_local_dev_policy_hint_ctx(
+        world,
+        polity_id,
+        planet,
+        is_feudal,
+        retention_bp,
+        cash,
+        loyal,
+    );
+    let val = eval_data_lua_policy(
+        data,
+        "governance/vassal_governor.lua",
+        "evaluate_planet_plan",
+        &ctx,
+    )?;
+    Ok(parse_local_dev_policy_hint(is_feudal, &val))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_local_dev_policy_hint(
+    world: &WorldV2,
+    polity_id: &str,
+    planet: &PlanetNode,
+    is_feudal: bool,
+    retention_bp: i64,
+    cash: Milli,
+    loyal: bool,
+    host: Option<&mut dyn crate::v2::policy_host::PolicyHost>,
+) -> Result<LocalDevPolicyHint, CoreError> {
+    let ctx = build_local_dev_policy_hint_ctx(
+        world,
+        polity_id,
+        planet,
+        is_feudal,
+        retention_bp,
+        cash,
+        loyal,
+    );
+    let val = if let Some(policy_host) = host {
+        match policy_host.eval_json_policy(
+            "governance/vassal_governor.lua",
+            "evaluate_planet_plan",
+            &ctx,
+        )? {
+            Some(v) => v,
+            None => eval_world_lua_policy(
+                world,
+                "governance/vassal_governor.lua",
+                "evaluate_planet_plan",
+                &ctx,
+            )?,
+        }
+    } else {
+        eval_world_lua_policy(
+            world,
+            "governance/vassal_governor.lua",
+            "evaluate_planet_plan",
+            &ctx,
+        )?
+    };
+    Ok(parse_local_dev_policy_hint(is_feudal, &val))
+}
+
+#[derive(Clone, Debug)]
 struct AutonomousDevChoice {
     working_reserve: Milli,
     maint_min: Milli,
@@ -2382,11 +2436,31 @@ fn evaluate_autonomous_dev_lua(
     loyal: bool,
     shield_on: bool,
 ) -> Result<AutonomousDevChoice, CoreError> {
+    evaluate_autonomous_dev_lua_with_data(
+        world,
+        &world.data_arc(),
+        polity_id,
+        planet,
+        policy,
+        loyal,
+        shield_on,
+    )
+}
+
+fn evaluate_autonomous_dev_lua_with_data(
+    world: &WorldV2,
+    data: &Arc<CompiledV2Data>,
+    polity_id: &str,
+    planet: &PlanetNode,
+    policy: LocalDevPolicyHint,
+    loyal: bool,
+    shield_on: bool,
+) -> Result<AutonomousDevChoice, CoreError> {
     let built_housing: i64 = PlanetDistrictKind::ALL
         .iter()
         .map(|&dk| {
             count_planned_or_built_district(&planet.dev, dk)
-                * district_spec_with_data(dk, world.data()).housing_persons
+                * district_spec_with_data(dk, data).housing_persons
         })
         .sum();
     let pop_persons = planet.population.max(0) * crate::v2::types::PERSONS_PER_POP;
@@ -2396,7 +2470,7 @@ fn evaluate_autonomous_dev_lua(
     let agri_cnt = count_planned_or_built_district(&planet.dev, PlanetDistrictKind::Agri);
     let total_used = used_districts(&planet.dev);
     let used_bldg = used_building_slots(&planet.dev);
-    let max_bldg = max_building_slots_with_data(&planet.dev, world.data());
+    let max_bldg = max_building_slots_with_data(&planet.dev, data);
 
     let mut min_deps = 0i64;
     let mut en_deps = 0i64;
@@ -2415,7 +2489,7 @@ fn evaluate_autonomous_dev_lua(
     }
     let price_prem = |res: &str| -> i64 {
         let cur = vic3_economy::domestic_price(world, polity_id, res).raw();
-        let base = vic3_economy::default_base_price_with_data(world.data(), res).raw().max(1);
+        let base = vic3_economy::default_base_price_with_data(data, res).raw().max(1);
         (((cur - base) * 10_000) / base) / 2
     };
 
@@ -2478,8 +2552,8 @@ fn evaluate_autonomous_dev_lua(
         "civic_next_levels": civic_next_levels,
     });
 
-    let val = eval_world_lua_policy(
-        world,
+    let val = eval_data_lua_policy(
+        data,
         "governance/vassal_governor.lua",
         "choose_autonomous_development",
         &ctx,
@@ -2640,6 +2714,31 @@ fn run_local_development_planner_with_policy(
     kickback_gov: Option<(&str, i64)>,
     policy: LocalDevPolicyHint,
 ) -> Result<LocalPlannerOutcome, CoreError> {
+    run_local_development_planner_with_policy_and_init(
+        world,
+        polity_id,
+        planet_id,
+        fund_account,
+        ruler_label,
+        loyal,
+        kickback_gov,
+        policy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local_development_planner_with_policy_and_init(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    fund_account: AccountId,
+    ruler_label: &str,
+    loyal: bool,
+    kickback_gov: Option<(&str, i64)>,
+    policy: LocalDevPolicyHint,
+    pre_init_choice: Option<AutonomousDevChoice>,
+) -> Result<LocalPlannerOutcome, CoreError> {
     let mut out = LocalPlannerOutcome::default();
     let Some(pl0) = world.galaxy.planets.get(planet_id).cloned() else {
         return Ok(out);
@@ -2659,8 +2758,14 @@ fn run_local_development_planner_with_policy(
 
     let now_month = world.clock.month_index() as u64;
     let shield_on = pl0.dev.industry_policy.anti_takeover_until_month > now_month;
-    let init_choice =
-        evaluate_autonomous_dev_lua(world, polity_id, &pl0, policy, loyal, shield_on)?;
+    let init_choice = match pre_init_choice {
+        Some(c) => c,
+        None => {
+            let pl_ready = world.galaxy.planets.get(planet_id).unwrap_or(&pl0);
+            evaluate_autonomous_dev_lua(world, polity_id, pl_ready, policy, loyal, shield_on)?
+        }
+    };
+    let mut planet_mutated = false;
     let working_reserve = init_choice.working_reserve;
     let initial_cash = world.ledger.balance(&fund_account);
     let monthly_invest_budget = initial_cash
@@ -2723,6 +2828,7 @@ fn run_local_development_planner_with_policy(
                     .max(init_choice.maint_min_gain_bp);
                 pl.infra_score_bp = (pl.infra_score_bp + gain).min(10_000);
             }
+            planet_mutated = true;
             out.maintenance_spent += maint;
             out.total_productive_spent += maint;
         }
@@ -2737,8 +2843,11 @@ fn run_local_development_planner_with_policy(
             break;
         }
         let u_dist = used_districts(&pl_cur.dev);
-        let step_choice =
-            evaluate_autonomous_dev_lua(world, polity_id, &pl_cur, policy, loyal, shield_on)?;
+        let step_choice = if planet_mutated {
+            evaluate_autonomous_dev_lua(world, polity_id, &pl_cur, policy, loyal, shield_on)?
+        } else {
+            init_choice.clone()
+        };
 
         if step_choice.want_building {
             let Some(bkind) = step_choice.chosen_building else {
@@ -2762,6 +2871,7 @@ fn run_local_development_planner_with_policy(
             )
             .is_ok()
             {
+                planet_mutated = true;
                 settle_kickback(world, &fund_account, kb, &mut out)?;
                 out.buildings_queued += 1;
                 out.total_productive_spent += bcost;
@@ -2795,6 +2905,7 @@ fn run_local_development_planner_with_policy(
             )
             .is_ok()
             {
+                planet_mutated = true;
                 settle_kickback(world, &fund_account, kb, &mut out)?;
                 out.districts_queued += 1;
                 out.total_productive_spent += dcost;
@@ -2820,8 +2931,11 @@ fn run_local_development_planner_with_policy(
 
     // Priority ③: Queue civic / starport infrastructure via Lua
     if pl_mid.dev.civic_queue.is_empty() {
-        let mid_choice =
-            evaluate_autonomous_dev_lua(world, polity_id, &pl_mid, policy, loyal, shield_on)?;
+        let mid_choice = if planet_mutated {
+            evaluate_autonomous_dev_lua(world, polity_id, &pl_mid, policy, loyal, shield_on)?
+        } else {
+            init_choice.clone()
+        };
         if let Some((proj, ccost)) = mid_choice.chosen_civic {
             let (need_tot, kb) = kickback_for(ccost);
             let next_dist_buf = if used_districts(&pl_mid.dev) < pl_mid.dev.max_districts {
@@ -2843,6 +2957,7 @@ fn run_local_development_planner_with_policy(
                 )
                 .is_ok()
             {
+                planet_mutated = true;
                 settle_kickback(world, &fund_account, kb, &mut out)?;
                 out.civic_queued += 1;
                 out.total_productive_spent += ccost;
@@ -2860,8 +2975,11 @@ fn run_local_development_planner_with_policy(
         let Some(pl_after) = world.galaxy.planets.get(planet_id).cloned() else {
             return Ok(out);
         };
-        let after_choice =
-            evaluate_autonomous_dev_lua(world, polity_id, &pl_after, policy, loyal, shield_on)?;
+        let after_choice = if planet_mutated {
+            evaluate_autonomous_dev_lua(world, polity_id, &pl_after, policy, loyal, shield_on)?
+        } else {
+            init_choice
+        };
         let pending_civic_reserve = if pl_after.dev.civic_queue.is_empty() {
             after_choice
                 .chosen_civic
@@ -2953,16 +3071,191 @@ pub fn run_vassal_and_governor_planet_ai_with_host(
     run_vassal_and_governor_planet_ai_inner(world, Some(host))
 }
 
+struct PrecomputedHouseAiPlan {
+    loyal: bool,
+    policy: LocalDevPolicyHint,
+    eff_focus: PlanetDevFocus,
+    distressed_sec: Option<FirmSector>,
+    fiscal: serde_json::Value,
+    pre_init_choice: Option<AutonomousDevChoice>,
+}
+
+struct PrecomputedGovAiPlan {
+    retention_bp: u16,
+    policy: LocalDevPolicyHint,
+    distressed_sec: Option<FirmSector>,
+    fiscal: serde_json::Value,
+    pre_init_choice: Option<AutonomousDevChoice>,
+}
+
 fn run_vassal_and_governor_planet_ai_inner(
     world: &mut WorldV2,
     mut host: Option<&mut dyn crate::v2::policy_host::PolicyHost>,
 ) -> Result<Vec<String>, CoreError> {
     let mut logs = Vec::new();
     let now_month = world.clock.month_index();
-    let default_fief_due_bp = world.data().vassal_governor.default_new_fief_due_bp;
+    let data_arc = world.data_arc();
+    let default_fief_due_bp = data_arc.vassal_governor.default_new_fief_due_bp;
+    let shield_months_cfg = world
+        .luts()
+        .rule_i64(
+            "/ma_and_antitrust/anti_takeover_shield_months",
+            data_arc.i64_at(
+                "/economy/macro_and_sectors/ma_and_antitrust/anti_takeover_shield_months",
+                6,
+            ),
+        )
+        .max(0) as u64;
+    let can_parallel_host = match host.as_ref() {
+        None => true,
+        Some(h) => h.data().bundle_hash == data_arc.bundle_hash,
+    };
+    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
 
     // 1. Noble House Fiscal & Autonomous DevelopmentPlanner AI (deterministic sorted HouseId order)
     let house_ids: Vec<String> = world.governance.houses.keys().cloned().collect();
+    let mut pre_houses: BTreeMap<String, Result<PrecomputedHouseAiPlan, CoreError>> =
+        BTreeMap::new();
+    if can_parallel_host {
+        let mut claimed_planets: BTreeSet<String> = BTreeSet::new();
+        let mut par_house_ids: Vec<String> = Vec::new();
+        for hid in &house_ids {
+            let Some(house) = world.governance.houses.get(hid) else {
+                continue;
+            };
+            if house.stance == HouseStance::Revolting {
+                continue;
+            }
+            let Some(planet) = world.galaxy.planets.get(&house.planet_id) else {
+                continue;
+            };
+            if planet.stage != ColonizationStage::Operational {
+                continue;
+            }
+            if claimed_planets.insert(house.planet_id.clone()) {
+                par_house_ids.push(hid.clone());
+            }
+        }
+        if par_house_ids.len() >= 2 {
+            let world_ref: &WorldV2 = &*world;
+            let eval_house = |hid: &String| -> (String, Result<PrecomputedHouseAiPlan, CoreError>) {
+                let res = daily_tok.run(|| -> Result<PrecomputedHouseAiPlan, CoreError> {
+                    let house = &world_ref.governance.houses[hid];
+                    let planet = &world_ref.galaxy.planets[&house.planet_id];
+                    let house_acc = AccountId::NobleHouse(hid.clone());
+                    let cash = world_ref.ledger.balance(&house_acc);
+                    let due_bp = world_ref
+                        .governance
+                        .planets
+                        .get(&house.planet_id)
+                        .and_then(|r| match r.governance {
+                            PlanetGovernance::FeudalFief { due_bp, .. } => Some(due_bp),
+                            _ => None,
+                        })
+                        .unwrap_or(default_fief_due_bp);
+                    let fief_retention_bp = 10_000i64 - i64::from(due_bp);
+                    let distressed_sec = planet
+                        .dev
+                        .firms
+                        .values()
+                        .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
+                        .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
+                        .map(|f| f.sector);
+                    let truly_distressed =
+                        planet.dev.firms.values().any(|f| f.distress_months >= 2);
+
+                    let loy_probe = eval_data_lua_policy(
+                        &data_arc,
+                        "governance/vassal_governor.lua",
+                        "evaluate_vassal_or_governor_fiscal",
+                        &serde_json::json!({
+                            "is_feudal": true,
+                            "loyalty_bp": house.loyalty_bp,
+                            "cash_milli": cash.raw(),
+                            "focus": focus_key(planet.dev.focus),
+                            "has_distressed_sector": distressed_sec.is_some(),
+                            "truly_distressed": truly_distressed,
+                            "employment_bp": planet.dev.economy.employment_bp,
+                            "cur_barrier_bp": planet.dev.industry_policy.import_barrier_bp,
+                            "local_price_premium_months": planet.dev.local_price_premium_months,
+                        }),
+                    )?;
+                    let loyal = loy_probe
+                        .get("loyal")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(house.loyalty_bp >= 4_500);
+                    let policy = build_local_dev_policy_hint_with_data(
+                        world_ref,
+                        &data_arc,
+                        &house.polity_id,
+                        planet,
+                        true,
+                        fief_retention_bp,
+                        cash,
+                        loyal,
+                    )?;
+                    let eff_focus = policy.recommended_focus.unwrap_or(planet.dev.focus);
+                    let fiscal = if eff_focus == planet.dev.focus {
+                        loy_probe
+                    } else {
+                        eval_data_lua_policy(
+                            &data_arc,
+                            "governance/vassal_governor.lua",
+                            "evaluate_vassal_or_governor_fiscal",
+                            &serde_json::json!({
+                                "is_feudal": true,
+                                "loyalty_bp": house.loyalty_bp,
+                                "cash_milli": cash.raw(),
+                                "focus": focus_key(eff_focus),
+                                "has_distressed_sector": distressed_sec.is_some(),
+                                "truly_distressed": truly_distressed,
+                                "employment_bp": planet.dev.economy.employment_bp,
+                                "cur_barrier_bp": planet.dev.industry_policy.import_barrier_bp,
+                                "local_price_premium_months": planet.dev.local_price_premium_months,
+                            }),
+                        )?
+                    };
+                    let shield_req = fiscal
+                        .get("shield_on")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let pre_init_choice = if planet.owner_polity.as_deref()
+                        == Some(house.polity_id.as_str())
+                        && planet.dev.firms.len() == FirmSector::ALL.len()
+                        && planet.endowment.mineral_grade_bp > 0
+                    {
+                        let mut pl_sim = planet.clone();
+                        if let Some(rec_focus) = policy.recommended_focus {
+                            pl_sim.dev.focus = rec_focus;
+                        }
+                        let eff_shield_on = shield_req && shield_months_cfg > 0;
+                        Some(evaluate_autonomous_dev_lua_with_data(
+                            world_ref,
+                            &data_arc,
+                            &house.polity_id,
+                            &pl_sim,
+                            policy,
+                            loyal,
+                            eff_shield_on,
+                        )?)
+                    } else {
+                        None
+                    };
+                    Ok(PrecomputedHouseAiPlan {
+                        loyal,
+                        policy,
+                        eff_focus,
+                        distressed_sec,
+                        fiscal,
+                        pre_init_choice,
+                    })
+                });
+                (hid.clone(), res)
+            };
+            pre_houses = par_house_ids.par_iter().map(eval_house).collect();
+        }
+    }
+
     for hid in house_ids {
         let Some(house) = world.governance.houses.get(&hid).cloned() else {
             continue;
@@ -2978,77 +3271,95 @@ fn run_vassal_and_governor_planet_ai_inner(
         }
 
         let house_acc = AccountId::NobleHouse(hid.clone());
-        let cash = world.ledger.balance(&house_acc);
-        let due_bp = world
-            .governance
-            .planets
-            .get(&house.planet_id)
-            .and_then(|r| match r.governance {
-                PlanetGovernance::FeudalFief { due_bp, .. } => Some(due_bp),
-                _ => None,
-            })
-            .unwrap_or(default_fief_due_bp);
-        let fief_retention_bp = 10_000i64 - i64::from(due_bp);
-        let distressed_sec = planet
-            .dev
-            .firms
-            .values()
-            .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
-            .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
-            .map(|f| f.sector);
-        let truly_distressed = planet.dev.firms.values().any(|f| f.distress_months >= 2);
+        let (loyal, policy, eff_focus, distressed_sec, fiscal, pre_init_choice) =
+            if let Some(pre_res) = pre_houses.remove(&hid) {
+                let p = pre_res?;
+                (
+                    p.loyal,
+                    p.policy,
+                    p.eff_focus,
+                    p.distressed_sec,
+                    p.fiscal,
+                    p.pre_init_choice,
+                )
+            } else {
+                let cash = world.ledger.balance(&house_acc);
+                let due_bp = world
+                    .governance
+                    .planets
+                    .get(&house.planet_id)
+                    .and_then(|r| match r.governance {
+                        PlanetGovernance::FeudalFief { due_bp, .. } => Some(due_bp),
+                        _ => None,
+                    })
+                    .unwrap_or(default_fief_due_bp);
+                let fief_retention_bp = 10_000i64 - i64::from(due_bp);
+                let distressed_sec = planet
+                    .dev
+                    .firms
+                    .values()
+                    .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
+                    .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
+                    .map(|f| f.sector);
+                let truly_distressed = planet.dev.firms.values().any(|f| f.distress_months >= 2);
 
-        let loy_probe = eval_world_lua_policy(
-            world,
-            "governance/vassal_governor.lua",
-            "evaluate_vassal_or_governor_fiscal",
-            &serde_json::json!({
-                "is_feudal": true,
-                "loyalty_bp": house.loyalty_bp,
-                "cash_milli": cash.raw(),
-                "focus": focus_key(planet.dev.focus),
-                "has_distressed_sector": distressed_sec.is_some(),
-                "truly_distressed": truly_distressed,
-                "employment_bp": planet.dev.economy.employment_bp,
-                "cur_barrier_bp": planet.dev.industry_policy.import_barrier_bp,
-                "local_price_premium_months": planet.dev.local_price_premium_months,
-            }),
-        )?;
-        let loyal = loy_probe
-            .get("loyal")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(house.loyalty_bp >= 4_500);
+                let loy_probe = eval_data_lua_policy(
+                    &data_arc,
+                    "governance/vassal_governor.lua",
+                    "evaluate_vassal_or_governor_fiscal",
+                    &serde_json::json!({
+                        "is_feudal": true,
+                        "loyalty_bp": house.loyalty_bp,
+                        "cash_milli": cash.raw(),
+                        "focus": focus_key(planet.dev.focus),
+                        "has_distressed_sector": distressed_sec.is_some(),
+                        "truly_distressed": truly_distressed,
+                        "employment_bp": planet.dev.economy.employment_bp,
+                        "cur_barrier_bp": planet.dev.industry_policy.import_barrier_bp,
+                        "local_price_premium_months": planet.dev.local_price_premium_months,
+                    }),
+                )?;
+                let loyal = loy_probe
+                    .get("loyal")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(house.loyalty_bp >= 4_500);
 
-        let policy = build_local_dev_policy_hint(
-            world,
-            &house.polity_id,
-            &planet,
-            true,
-            fief_retention_bp,
-            cash,
-            loyal,
-            match host.as_mut() {
-                Some(h) => Some(&mut **h),
-                None => None,
-            },
-        )?;
-        let eff_focus = policy.recommended_focus.unwrap_or(planet.dev.focus);
-        let fiscal = eval_world_lua_policy(
-            world,
-            "governance/vassal_governor.lua",
-            "evaluate_vassal_or_governor_fiscal",
-            &serde_json::json!({
-                "is_feudal": true,
-                "loyalty_bp": house.loyalty_bp,
-                "cash_milli": cash.raw(),
-                "focus": focus_key(eff_focus),
-                "has_distressed_sector": distressed_sec.is_some(),
-                "truly_distressed": truly_distressed,
-                "employment_bp": planet.dev.economy.employment_bp,
-                "cur_barrier_bp": planet.dev.industry_policy.import_barrier_bp,
-                "local_price_premium_months": planet.dev.local_price_premium_months,
-            }),
-        )?;
+                let policy = build_local_dev_policy_hint(
+                    world,
+                    &house.polity_id,
+                    &planet,
+                    true,
+                    fief_retention_bp,
+                    cash,
+                    loyal,
+                    match host.as_mut() {
+                        Some(h) => Some(&mut **h),
+                        None => None,
+                    },
+                )?;
+                let eff_focus = policy.recommended_focus.unwrap_or(planet.dev.focus);
+                let fiscal = if eff_focus == planet.dev.focus {
+                    loy_probe
+                } else {
+                    eval_data_lua_policy(
+                        &data_arc,
+                        "governance/vassal_governor.lua",
+                        "evaluate_vassal_or_governor_fiscal",
+                        &serde_json::json!({
+                            "is_feudal": true,
+                            "loyalty_bp": house.loyalty_bp,
+                            "cash_milli": cash.raw(),
+                            "focus": focus_key(eff_focus),
+                            "has_distressed_sector": distressed_sec.is_some(),
+                            "truly_distressed": truly_distressed,
+                            "employment_bp": planet.dev.economy.employment_bp,
+                            "cur_barrier_bp": planet.dev.industry_policy.import_barrier_bp,
+                            "local_price_premium_months": planet.dev.local_price_premium_months,
+                        }),
+                    )?
+                };
+                (loyal, policy, eff_focus, distressed_sec, fiscal, None)
+            };
 
         if let Some(pl) = world.galaxy.planets.get_mut(&house.planet_id) {
             if let Some(rec_focus) = policy.recommended_focus {
@@ -3109,7 +3420,7 @@ fn run_vassal_and_governor_planet_ai_inner(
             true,
         );
 
-        let planner_res = run_local_development_planner_with_policy(
+        let planner_res = run_local_development_planner_with_policy_and_init(
             world,
             &house.polity_id,
             &house.planet_id,
@@ -3118,6 +3429,7 @@ fn run_vassal_and_governor_planet_ai_inner(
             loyal,
             None,
             policy,
+            pre_init_choice,
         )?;
         let rem_cash = world.ledger.balance(&house_acc);
         if let Some(first_log) = planner_res.action_logs.first().cloned() {
@@ -3143,6 +3455,111 @@ fn run_vassal_and_governor_planet_ai_inner(
 
     // 2. Appointed Governor Fiscal & Autonomous DevelopmentPlanner AI (deterministic sorted CharId order)
     let gov_ids: Vec<String> = world.governance.governors.keys().cloned().collect();
+    let mut pre_govs: BTreeMap<String, Result<PrecomputedGovAiPlan, CoreError>> = BTreeMap::new();
+    if can_parallel_host {
+        let mut claimed_planets: BTreeSet<String> = BTreeSet::new();
+        let mut par_gov_ids: Vec<String> = Vec::new();
+        for gid in &gov_ids {
+            let Some(gov) = world.governance.governors.get(gid) else {
+                continue;
+            };
+            let Some(planet) = world.galaxy.planets.get(&gov.planet_id) else {
+                continue;
+            };
+            if planet.stage != ColonizationStage::Operational {
+                continue;
+            }
+            if claimed_planets.insert(gov.planet_id.clone()) {
+                par_gov_ids.push(gid.clone());
+            }
+        }
+        if par_gov_ids.len() >= 2 {
+            let world_ref: &WorldV2 = &*world;
+            let eval_gov = |gid: &String| -> (String, Result<PrecomputedGovAiPlan, CoreError>) {
+                let res = daily_tok.run(|| -> Result<PrecomputedGovAiPlan, CoreError> {
+                    let gov = &world_ref.governance.governors[gid];
+                    let planet = &world_ref.galaxy.planets[&gov.planet_id];
+                    let rem_term = gov.term_end_month.saturating_sub(now_month);
+                    let gov_acc = AccountId::LocalAdmin(gov.planet_id.clone());
+                    let retention_bp = world_ref
+                        .governance
+                        .planets
+                        .get(&gov.planet_id)
+                        .and_then(|r| match r.governance {
+                            PlanetGovernance::AppointedGov {
+                                local_retention_bp, ..
+                            } => Some(local_retention_bp),
+                            _ => None,
+                        })
+                        .unwrap_or(3_500);
+                    let gov_cash = world_ref.ledger.balance(&gov_acc);
+                    let policy = build_local_dev_policy_hint_with_data(
+                        world_ref,
+                        &data_arc,
+                        &gov.polity_id,
+                        planet,
+                        false,
+                        i64::from(retention_bp),
+                        gov_cash,
+                        true,
+                    )?;
+                    let eff_focus = policy.recommended_focus.unwrap_or(planet.dev.focus);
+                    let distressed_sec = planet
+                        .dev
+                        .firms
+                        .values()
+                        .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
+                        .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
+                        .map(|f| f.sector);
+                    let fiscal = eval_data_lua_policy(
+                        &data_arc,
+                        "governance/vassal_governor.lua",
+                        "evaluate_vassal_or_governor_fiscal",
+                        &serde_json::json!({
+                            "is_feudal": false,
+                            "retention_bp": retention_bp,
+                            "greed_bp": gov.greed_bp,
+                            "rem_term_months": rem_term,
+                            "lord_tenure_ema_milli": world_ref.governance.lord_tenure_ema_milli,
+                            "focus": focus_key(eff_focus),
+                            "has_distressed_sector": distressed_sec.is_some(),
+                        }),
+                    )?;
+                    let pre_init_choice = if planet.owner_polity.as_deref()
+                        == Some(gov.polity_id.as_str())
+                        && planet.dev.firms.len() == FirmSector::ALL.len()
+                        && planet.endowment.mineral_grade_bp > 0
+                    {
+                        let mut pl_sim = planet.clone();
+                        if let Some(rec_focus) = policy.recommended_focus {
+                            pl_sim.dev.focus = rec_focus;
+                        }
+                        Some(evaluate_autonomous_dev_lua_with_data(
+                            world_ref,
+                            &data_arc,
+                            &gov.polity_id,
+                            &pl_sim,
+                            policy,
+                            true,
+                            false,
+                        )?)
+                    } else {
+                        None
+                    };
+                    Ok(PrecomputedGovAiPlan {
+                        retention_bp,
+                        policy,
+                        distressed_sec,
+                        fiscal,
+                        pre_init_choice,
+                    })
+                });
+                (gid.clone(), res)
+            };
+            pre_govs = par_gov_ids.par_iter().map(eval_gov).collect();
+        }
+    }
+
     for gid in gov_ids {
         let Some(gov) = world.governance.governors.get(&gid).cloned() else {
             continue;
@@ -3153,56 +3570,69 @@ fn run_vassal_and_governor_planet_ai_inner(
         if planet.stage != ColonizationStage::Operational {
             continue;
         }
-        let rem_term = gov.term_end_month.saturating_sub(now_month);
         let gov_acc = AccountId::LocalAdmin(gov.planet_id.clone());
-        let retention_bp = world
-            .governance
-            .planets
-            .get(&gov.planet_id)
-            .and_then(|r| match r.governance {
-                PlanetGovernance::AppointedGov {
-                    local_retention_bp, ..
-                } => Some(local_retention_bp),
-                _ => None,
-            })
-            .unwrap_or(3_500);
-        let gov_cash = world.ledger.balance(&gov_acc);
-        let policy = build_local_dev_policy_hint(
-            world,
-            &gov.polity_id,
-            &planet,
-            false,
-            i64::from(retention_bp),
-            gov_cash,
-            true,
-            match host.as_mut() {
-                Some(h) => Some(&mut **h),
-                None => None,
-            },
-        )?;
-        let eff_focus = policy.recommended_focus.unwrap_or(planet.dev.focus);
-        let distressed_sec = planet
-            .dev
-            .firms
-            .values()
-            .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
-            .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
-            .map(|f| f.sector);
+        let (retention_bp, policy, distressed_sec, fiscal, pre_init_choice) =
+            if let Some(pre_res) = pre_govs.remove(&gid) {
+                let p = pre_res?;
+                (
+                    p.retention_bp,
+                    p.policy,
+                    p.distressed_sec,
+                    p.fiscal,
+                    p.pre_init_choice,
+                )
+            } else {
+                let rem_term = gov.term_end_month.saturating_sub(now_month);
+                let retention_bp = world
+                    .governance
+                    .planets
+                    .get(&gov.planet_id)
+                    .and_then(|r| match r.governance {
+                        PlanetGovernance::AppointedGov {
+                            local_retention_bp, ..
+                        } => Some(local_retention_bp),
+                        _ => None,
+                    })
+                    .unwrap_or(3_500);
+                let gov_cash = world.ledger.balance(&gov_acc);
+                let policy = build_local_dev_policy_hint(
+                    world,
+                    &gov.polity_id,
+                    &planet,
+                    false,
+                    i64::from(retention_bp),
+                    gov_cash,
+                    true,
+                    match host.as_mut() {
+                        Some(h) => Some(&mut **h),
+                        None => None,
+                    },
+                )?;
+                let eff_focus = policy.recommended_focus.unwrap_or(planet.dev.focus);
+                let distressed_sec = planet
+                    .dev
+                    .firms
+                    .values()
+                    .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
+                    .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
+                    .map(|f| f.sector);
 
-        let fiscal = eval_world_lua_policy(
-            world,
-            "governance/vassal_governor.lua",
-            "evaluate_vassal_or_governor_fiscal",
-            &serde_json::json!({
-                "is_feudal": false,
-                "retention_bp": retention_bp,
-                "greed_bp": gov.greed_bp,
-                "rem_term_months": rem_term,
-                "lord_tenure_ema_milli": world.governance.lord_tenure_ema_milli,
-                "focus": focus_key(eff_focus),
-                "has_distressed_sector": distressed_sec.is_some(),
-            }),
-        )?;
+                let fiscal = eval_data_lua_policy(
+                    &data_arc,
+                    "governance/vassal_governor.lua",
+                    "evaluate_vassal_or_governor_fiscal",
+                    &serde_json::json!({
+                        "is_feudal": false,
+                        "retention_bp": retention_bp,
+                        "greed_bp": gov.greed_bp,
+                        "rem_term_months": rem_term,
+                        "lord_tenure_ema_milli": world.governance.lord_tenure_ema_milli,
+                        "focus": focus_key(eff_focus),
+                        "has_distressed_sector": distressed_sec.is_some(),
+                    }),
+                )?;
+                (retention_bp, policy, distressed_sec, fiscal, None)
+            };
 
         let is_greedy_or_lame_duck = fiscal
             .get("is_greedy_or_lame_duck")
@@ -3271,7 +3701,7 @@ fn run_vassal_and_governor_planet_ai_inner(
         } else {
             None
         };
-        let planner_res = run_local_development_planner_with_policy(
+        let planner_res = run_local_development_planner_with_policy_and_init(
             world,
             &gov.polity_id,
             &gov.planet_id,
@@ -3280,6 +3710,7 @@ fn run_vassal_and_governor_planet_ai_inner(
             true,
             kb_arg,
             policy,
+            pre_init_choice,
         )?;
         let rem_cash = world.ledger.balance(&gov_acc);
         if let Some(first_log) = planner_res.action_logs.first().cloned() {

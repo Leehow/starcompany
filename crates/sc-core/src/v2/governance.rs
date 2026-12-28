@@ -1111,8 +1111,8 @@ pub fn refresh_capital_distances(world: &mut WorldV2) {
         .map(|(pid, p)| (pid.clone(), p.capital_system_id.clone()))
         .collect();
 
-    // Adaptive Parallel Map across polities (sequential when < 8 polities to avoid Rayon barrier cost).
-    const PAR_BFS_POLITY_THRESHOLD: usize = 8;
+    // Adaptive Parallel Map across polities (sequential when < 2 polities to avoid Rayon barrier cost).
+    const PAR_BFS_POLITY_THRESHOLD: usize = 2;
     let bfs_one = |(pid, cap_sys): &(String, String)| {
         let static_d = bfs_hop_distances(world, cap_sys, false);
         let open_d = bfs_hop_distances(world, cap_sys, true);
@@ -1123,6 +1123,7 @@ pub fn refresh_capital_distances(world: &mut WorldV2) {
             let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
             polity_caps
                 .par_iter()
+                .with_max_len(1)
                 .map(|pc| daily_tok.run(|| bfs_one(pc)))
                 .collect()
         } else {
@@ -3751,9 +3752,214 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     super::public_finance::remit_yard_tax(world)?;
 
     // 1. Unified Tax Waterfall across operational planets in deterministic PlanetId order.
+    //    Pre-evaluate per-planet read-only Lua tax/efficiency/skim policies in parallel across
+    //    operational planets (`>= 4` planets) before applying sequential ledger transfers.
+    struct PrecomputedPlanetGovEval {
+        waterfall: Value,
+        eta_bp: i64,
+        direct_admin_cost: Milli,
+        gov_skim_bp: i64,
+    }
+
     let planet_ids: Vec<String> = world.galaxy.planets.keys().cloned().collect();
     let h0 = world.rules_cfg.gov_olson_h0;
     let ema_milli = world.governance.lord_tenure_ema_milli;
+    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+
+    let mut running_domain_by_polity: BTreeMap<String, crate::v2::planetary::PolityDomainStats> =
+        BTreeMap::new();
+    for pid in world.polities.keys() {
+        if !crate::v2::wild_factions::is_non_civilized_polity(pid) {
+            running_domain_by_polity.insert(
+                pid.clone(),
+                crate::v2::planetary::compute_polity_domain_stats(world, pid),
+            );
+        }
+    }
+
+    let mut eligible_gov_planets: Vec<(String, u16)> = Vec::new();
+    for planet_id in &planet_ids {
+        let Some(planet) = world.galaxy.planets.get(planet_id) else {
+            continue;
+        };
+        if planet.stage != ColonizationStage::Operational {
+            continue;
+        }
+        let Some(ref pid) = planet.owner_polity else {
+            continue;
+        };
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+            continue;
+        }
+        let occupied = world
+            .galaxy
+            .systems
+            .get(&planet.system_id)
+            .and_then(|s| s.occupied_by.as_ref())
+            .is_some();
+        if occupied {
+            continue;
+        }
+        let Some(rec) = world.governance.planets.get(planet_id) else {
+            continue;
+        };
+        let exact_over_domain = running_domain_by_polity
+            .get(pid)
+            .map_or(0, |d| d.over_domain);
+        eligible_gov_planets.push((planet_id.clone(), exact_over_domain));
+
+        if let PlanetGovernance::Vacancy { since_month } = rec.governance {
+            if now_month >= since_month + 1 {
+                if let Some(ds) = running_domain_by_polity.get_mut(pid) {
+                    ds.direct_used = ds.direct_used.saturating_add(1);
+                    ds.over_domain = ds.direct_used.saturating_sub(ds.direct_limit);
+                }
+            }
+        }
+    }
+
+    let mut precomputed_gov_by_planet: BTreeMap<
+        String,
+        Result<PrecomputedPlanetGovEval, CoreError>,
+    > = {
+        let world_ref: &WorldV2 = &*world;
+        let eval_one_planet = |(planet_id, over_domain): &(String, u16)| -> (
+            String,
+            Result<PrecomputedPlanetGovEval, CoreError>,
+        ) {
+            let res = (|| -> Result<PrecomputedPlanetGovEval, CoreError> {
+                let planet = &world_ref.galaxy.planets[planet_id];
+                let pid = planet.owner_polity.as_ref().unwrap();
+                let rec_snapshot = &world_ref.governance.planets[planet_id];
+                let (_, poll_bp_u16, _, _) =
+                    crate::v2::planetary::effective_planet_tax(world_ref, pid, planet);
+                let has_admin_spire = crate::v2::planetary::civic_project_level(
+                    &planet.dev,
+                    crate::v2::types::ImperialProjectKind::AdminSpire,
+                ) > 0;
+                let turnover_pen = if rec_snapshot.turnover_penalty_months > 0 {
+                    cfg["revoke"]["turnover_penalty_bp"].as_i64().unwrap()
+                } else {
+                    0i64
+                };
+                let house = match &rec_snapshot.governance {
+                    PlanetGovernance::FeudalFief { house_id, .. } => {
+                        world_ref.governance.houses.get(house_id)
+                    }
+                    _ => None,
+                };
+                let mut ctx = json!({
+                    "pop": planet.population,
+                    "baseline_colony_pop": BASELINE_COLONY_POP,
+                    "household_wage_milli": planet.dev.economy.household_wage_income.raw(),
+                    "firms_empty": planet.dev.firms.is_empty(),
+                    "jobs_total": planet.dev.economy.jobs_total,
+                    "poll_bp": poll_bp_u16,
+                    "effective_hops": rec_snapshot.effective_hops
+                });
+                if let Some(h) = house {
+                    ctx["house_stance"] = json!(stance_key(h.stance));
+                    ctx["house_loyalty_bp"] = json!(h.loyalty_bp);
+                }
+                let waterfall = eval_data_lua_policy(
+                    &data,
+                    "governance/court_and_policy.lua",
+                    "evaluate_tax_waterfall_planet",
+                    &ctx,
+                )?;
+                let (eta_bp, direct_admin_cost, gov_skim_bp) = match &rec_snapshot.governance {
+                    PlanetGovernance::DirectRule => {
+                        let eta = crate::v2::planetary::direct_rule_efficiency_bp_with_data(
+                            &data,
+                            rec_snapshot.effective_hops,
+                            has_admin_spire,
+                            *over_domain,
+                            turnover_pen,
+                            &world_ref.rules_cfg,
+                        );
+                        let admin = crate::v2::planetary::direct_rule_admin_cost_with_data(
+                            &data,
+                            rec_snapshot.effective_hops,
+                            planet.population,
+                            has_admin_spire,
+                            *over_domain,
+                            &world_ref.rules_cfg,
+                        );
+                        (eta, admin, 0)
+                    }
+                    PlanetGovernance::FeudalFief { .. } => {
+                        let eta = crate::v2::planetary::feudal_efficiency_bp_with_data(
+                            &data,
+                            has_admin_spire,
+                            turnover_pen,
+                        );
+                        (eta, Milli::ZERO, 0)
+                    }
+                    PlanetGovernance::AppointedGov {
+                        gov_id,
+                        local_retention_bp,
+                        ..
+                    } => {
+                        let ability_bp = world_ref
+                            .governance
+                            .governors
+                            .get(gov_id)
+                            .map(|g| g.ability_bp)
+                            .unwrap_or(10_000);
+                        let eta = crate::v2::planetary::governor_efficiency_bp_with_data(
+                            &data,
+                            rec_snapshot.effective_hops,
+                            *local_retention_bp,
+                            ability_bp,
+                            has_admin_spire,
+                            *over_domain,
+                            turnover_pen,
+                            &world_ref.rules_cfg,
+                        );
+                        let s_bp = world_ref
+                            .governance
+                            .governors
+                            .get(gov_id)
+                            .map(|g| {
+                                compute_governor_skim_bp_with_data(
+                                    &data,
+                                    g,
+                                    rec_snapshot.effective_hops,
+                                    now_month,
+                                    ema_milli,
+                                    h0,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                cfg["olson_skim"]["fallback_skim_bp"].as_i64().unwrap()
+                            });
+                        (eta, Milli::ZERO, s_bp)
+                    }
+                    PlanetGovernance::Vacancy { .. } | PlanetGovernance::Revolt { .. } => {
+                        (0, Milli::ZERO, 0)
+                    }
+                };
+                Ok(PrecomputedPlanetGovEval {
+                    waterfall,
+                    eta_bp,
+                    direct_admin_cost,
+                    gov_skim_bp,
+                })
+            })();
+            (planet_id.clone(), res)
+        };
+        let entries: Vec<(String, Result<PrecomputedPlanetGovEval, CoreError>)> =
+            if eligible_gov_planets.len() >= 4 {
+                eligible_gov_planets
+                    .par_iter()
+                    .with_max_len(1)
+                    .map(|it| daily_tok.run(|| eval_one_planet(it)))
+                    .collect()
+            } else {
+                eligible_gov_planets.iter().map(eval_one_planet).collect()
+            };
+        entries.into_iter().collect()
+    };
 
     for planet_id in planet_ids {
         let Some(planet) = world.galaxy.planets.get(&planet_id).cloned() else {
@@ -3797,49 +4003,18 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         };
         // Read post-rent operating profit and tax liabilities.
         let planet = world.galaxy.planets[&planet_id].clone();
-        let (_, poll_bp_u16, _, _) =
-            crate::v2::planetary::effective_planet_tax(world, &pid, &planet);
         let city_tax_base = planet.dev.economy.city_consumption_tax;
         let corp_tax_base = planet.dev.economy.corporate_tax_total;
         let t_p = city_tax_base + corp_tax_base;
-        let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, &pid);
-        let has_admin_spire = crate::v2::planetary::civic_project_level(
-            &planet.dev,
-            crate::v2::types::ImperialProjectKind::AdminSpire,
-        ) > 0;
 
         let rec_snapshot = match world.governance.planets.get(&planet_id) {
             Some(r) => r.clone(),
             None => continue,
         };
-        let turnover_pen = if rec_snapshot.turnover_penalty_months > 0 {
-            cfg["revoke"]["turnover_penalty_bp"].as_i64().unwrap()
-        } else {
-            0i64
-        };
-        let house = match &rec_snapshot.governance {
-            PlanetGovernance::FeudalFief { house_id, .. } => world.governance.houses.get(house_id),
-            _ => None,
-        };
-        let mut ctx = json!({
-            "pop": planet.population,
-            "baseline_colony_pop": BASELINE_COLONY_POP,
-            "household_wage_milli": planet.dev.economy.household_wage_income.raw(),
-            "firms_empty": planet.dev.firms.is_empty(),
-            "jobs_total": planet.dev.economy.jobs_total,
-            "poll_bp": poll_bp_u16,
-            "effective_hops": rec_snapshot.effective_hops
-        });
-        if let Some(h) = house {
-            ctx["house_stance"] = json!(stance_key(h.stance));
-            ctx["house_loyalty_bp"] = json!(h.loyalty_bp);
-        }
-        let waterfall = eval_world_lua_policy(
-            world,
-            "governance/court_and_policy.lua",
-            "evaluate_tax_waterfall_planet",
-            &ctx,
-        )?;
+        let pre_eval = precomputed_gov_by_planet
+            .remove(&planet_id)
+            .expect("precomputed governance waterfall")?;
+        let waterfall = pre_eval.waterfall;
         let poll = Milli(waterfall["poll_milli"].as_i64().unwrap());
         let vacancy_bp = waterfall["vacancy_collection_bp"].as_i64().unwrap();
         let hh_acc = AccountId::Households(pid.clone());
@@ -3868,14 +4043,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 // Close distant DirectRule tax-haven loophole: firms & households pay FULL statutory due;
                 // Crown receives `eta` share (`-> Polity`) while `(1 - eta)` remote collection friction
                 // leaks back into local `Households` (never leaving untaxed windfall cash in `DomesticFirm`!).
-                let eta = crate::v2::planetary::direct_rule_efficiency_bp_with_data(
-                    &data,
-                    rec_snapshot.effective_hops,
-                    has_admin_spire,
-                    domain_stats.over_domain,
-                    turnover_pen,
-                    &world.rules_cfg,
-                );
+                let eta = pre_eval.eta_bp;
                 let city_due = city_tax_base.min(world.ledger.balance(&hh_acc));
                 let city_col = city_due.mul_bp_floor(eta);
                 let mut corp_col = Milli::ZERO;
@@ -3946,14 +4114,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     corp_full_paid += full_corp;
                 }
                 let collected = city_col + corp_col;
-                let admin_cost = crate::v2::planetary::direct_rule_admin_cost_with_data(
-                    &data,
-                    rec_snapshot.effective_hops,
-                    planet.population,
-                    has_admin_spire,
-                    domain_stats.over_domain,
-                    &world.rules_cfg,
-                );
+                let admin_cost = pre_eval.direct_admin_cost;
 
                 if !tax_postings.is_empty() {
                     world.ledger.commit_batch(tax_postings)?;
@@ -4006,11 +4167,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             }
             PlanetGovernance::FeudalFief { house_id, due_bp } => {
                 // Feudal Fiefs enjoy the highest local collection efficiency (92% base, 97% with AdminSpire, ZERO distance collapse!)
-                let eta = crate::v2::planetary::feudal_efficiency_bp_with_data(
-                    &data,
-                    has_admin_spire,
-                    turnover_pen,
-                );
+                let eta = pre_eval.eta_bp;
                 let city_col = city_tax_base
                     .mul_bp_floor(eta)
                     .min(world.ledger.balance(&hh_acc));
@@ -4148,25 +4305,10 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             } => {
                 // Governor efficiency scales strictly with local fiscal retention:
                 // 0% retained -> collapses to DirectRule; 65% retained -> approaches FeudalFief (just ~4% lower).
-                let ability_bp = world
-                    .governance
-                    .governors
-                    .get(&gov_id)
-                    .map(|g| g.ability_bp)
-                    .unwrap_or(10_000);
                 let ret_bp = local_retention_bp
                     .min(world.data().vassal_governor.governor_retention_max_bp)
                     as i64;
-                let eta = crate::v2::planetary::governor_efficiency_bp_with_data(
-                    &data,
-                    rec_snapshot.effective_hops,
-                    local_retention_bp,
-                    ability_bp,
-                    has_admin_spire,
-                    domain_stats.over_domain,
-                    turnover_pen,
-                    &world.rules_cfg,
-                );
+                let eta = pre_eval.eta_bp;
                 let city_col = city_tax_base
                     .mul_bp_floor(eta)
                     .min(world.ledger.balance(&hh_acc));
@@ -4228,21 +4370,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 }
                 let collected = city_col + corp_col + rent + head_tax;
 
-                let s_bp = world
-                    .governance
-                    .governors
-                    .get(&gov_id)
-                    .map(|g| {
-                        compute_governor_skim_bp_with_data(
-                            &data,
-                            g,
-                            rec_snapshot.effective_hops,
-                            now_month,
-                            ema_milli,
-                            h0,
-                        )
-                    })
-                    .unwrap_or(cfg["olson_skim"]["fallback_skim_bp"].as_i64().unwrap());
+                let s_bp = pre_eval.gov_skim_bp;
                 let local_retained = collected.mul_bp_floor(ret_bp);
                 let remittable = collected - local_retained;
                 let skim = remittable.mul_bp_floor(s_bp);
@@ -4421,16 +4549,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             PlanetGovernance::AppointedGov { .. } | PlanetGovernance::FeudalFief { .. } => continue,
             PlanetGovernance::Revolt { .. } => 0,
             PlanetGovernance::Vacancy { .. } => vacancy_bp,
-            PlanetGovernance::DirectRule => {
-                crate::v2::planetary::direct_rule_efficiency_bp_with_data(
-                    &data,
-                    rec_snapshot.effective_hops,
-                    has_admin_spire,
-                    domain_stats.over_domain,
-                    turnover_pen,
-                    &world.rules_cfg,
-                )
-            }
+            PlanetGovernance::DirectRule => pre_eval.eta_bp,
         };
         let levy = poll
             .mul_bp_floor(poll_eff)
@@ -4583,12 +4702,14 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     // 3. Noble House Lifecycle (24-36m handover, monthly drift, real Ledger reinvestment, escalation & anti-cascade).
     let house_ids: Vec<String> = world.governance.houses.keys().cloned().collect();
     let total_houses = house_ids.len().max(1);
-    let mut active_revolts = world
+    let init_active_revolts = world
         .governance
         .houses
         .values()
         .filter(|h| h.stance == HouseStance::Revolting)
         .count();
+    let mut active_revolts = init_active_revolts;
+    let init_last_revolt_month = world.governance.last_revolt_month;
     let decay_bp = world.rules_cfg.noble_loyalty_decay_bp;
     let min_ho = world
         .rules_cfg
@@ -4597,96 +4718,261 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     let max_ho = world.rules_cfg.noble_handover_max_months.max(min_ho);
     let tyranny_bp = world.governance.tyranny_bp;
 
-    for house_id in house_ids {
-        let Some(mut house) = world.governance.houses.get(&house_id).cloned() else {
-            continue;
-        };
-        let (eff_hops, due_bp) = world
-            .governance
-            .planets
-            .get(&house.planet_id)
-            .map(|r| {
-                let due = match r.governance {
-                    PlanetGovernance::FeudalFief { due_bp, .. } => due_bp,
-                    _ => cfg["noble_loyalty"]["due_pen_threshold_bp"]
+    struct PrecomputedHouseMonth {
+        house: NobleHouse,
+        eff_hops: u32,
+        due_bp: u16,
+        handover_log: Option<String>,
+        plan: Result<Value, CoreError>,
+    }
+
+    let mut precomputed_houses: BTreeMap<String, PrecomputedHouseMonth> = if house_ids.len() >= 2 {
+        let world_ref: &WorldV2 = &*world;
+        let eval_house = |house_id: &String| -> Option<(String, PrecomputedHouseMonth)> {
+            let mut house = world_ref.governance.houses.get(house_id)?.clone();
+            let (eff_hops, due_bp) = world_ref
+                .governance
+                .planets
+                .get(&house.planet_id)
+                .map(|r| {
+                    let due = match r.governance {
+                        PlanetGovernance::FeudalFief { due_bp, .. } => due_bp,
+                        _ => cfg["noble_loyalty"]["due_pen_threshold_bp"]
+                            .as_u64()
+                            .unwrap() as u16,
+                    };
+                    (r.effective_hops, due)
+                })
+                .unwrap_or((
+                    cfg["initial_gov_hops"].as_u64().unwrap() as u32,
+                    cfg["noble_loyalty"]["due_pen_threshold_bp"]
                         .as_u64()
                         .unwrap() as u16,
-                };
-                (r.effective_hops, due)
-            })
-            .unwrap_or((
-                cfg["initial_gov_hops"].as_u64().unwrap() as u32,
-                cfg["noble_loyalty"]["due_pen_threshold_bp"]
-                    .as_u64()
-                    .unwrap() as u16,
-            ));
+                ));
 
-        // 3a. Deterministic generational handover (24-36m)
-        if now_month >= house.next_handover_month {
-            house.generation = house.generation.saturating_add(1);
-            house.handovers_completed = house.handovers_completed.saturating_add(1);
-            let mut rng = DetRng::from_parts(
-                &world.rng_secret,
-                "noble_handover",
-                fnv1a64(house_id.as_bytes()) ^ (house.generation as u64),
-            );
-            let interval = rng.range_u64(min_ho as u64, max_ho as u64) as u32;
-            house.next_handover_month = now_month + interval;
-            house.head_name = format!("第{}代家督·{}", house.generation + 1, house.name);
-            house.appease_count = house.appease_count.saturating_sub(1);
+            let mut handover_log = None;
+            if now_month >= house.next_handover_month {
+                house.generation = house.generation.saturating_add(1);
+                house.handovers_completed = house.handovers_completed.saturating_add(1);
+                let mut rng = DetRng::from_parts(
+                    &world_ref.rng_secret,
+                    "noble_handover",
+                    fnv1a64(house_id.as_bytes()) ^ (house.generation as u64),
+                );
+                let interval = rng.range_u64(min_ho as u64, max_ho as u64) as u32;
+                house.next_handover_month = now_month + interval;
+                house.head_name = format!("第{}代家督·{}", house.generation + 1, house.name);
+                house.appease_count = house.appease_count.saturating_sub(1);
 
-            let l_target = compute_noble_target_loyalty_with_data(
+                let l_target = compute_noble_target_loyalty_with_data(
+                    &data,
+                    decay_bp,
+                    house.generation,
+                    eff_hops,
+                    due_bp,
+                    house.honors_bp,
+                    tyranny_bp,
+                );
+                house.loyalty_bp = house.loyalty_bp.min(l_target);
+                handover_log = Some(format!(
+                    "贵族 {} 完成第 {} 代家督交棒，忠诚阶跃至 {} bp（目标 {} bp）",
+                    house.name,
+                    house.generation + 1,
+                    house.loyalty_bp,
+                    l_target
+                ));
+            }
+
+            let house_acc = AccountId::NobleHouse(house_id.clone());
+            let deadline = match house.stance {
+                HouseStance::Ultimatum { deadline_month } => deadline_month,
+                _ => 0,
+            };
+            let mut ctx = json!({
+                "decay_bp": decay_bp,
+                "generation": house.generation,
+                "effective_hops": eff_hops,
+                "due_bp": due_bp,
+                "honors_bp": house.honors_bp,
+                "tyranny_bp": tyranny_bp,
+                "loyalty_bp": house.loyalty_bp,
+                "balance_milli": world_ref.ledger.balance(&house_acc).raw(),
+                "last_monthly_retention_milli": house.last_monthly_retention.raw(),
+                "has_open_deal": world_ref.governance.active_house_deals.iter().any(|d| d.house_id == *house_id),
+                "is_player_polity": house.polity_id == world_ref.player_polity_id,
+                "now_month": now_month,
+                "stance": stance_key(house.stance),
+                "defiant_months": house.defiant_months,
+                "deadline_month": deadline,
+                "total_houses": total_houses,
+                "active_revolts": init_active_revolts
+            });
+            if let Some(last) = init_last_revolt_month {
+                ctx["last_revolt_month"] = json!(last);
+            }
+            let plan = eval_data_lua_policy(
                 &data,
-                decay_bp,
-                house.generation,
-                eff_hops,
-                due_bp,
-                house.honors_bp,
-                tyranny_bp,
+                "governance/court_and_policy.lua",
+                "evaluate_noble_house_monthly",
+                &ctx,
             );
-            house.loyalty_bp = house.loyalty_bp.min(l_target);
-            logs.push(format!(
-                "贵族 {} 完成第 {} 代家督交棒，忠诚阶跃至 {} bp（目标 {} bp）",
-                house.name,
-                house.generation + 1,
-                house.loyalty_bp,
-                l_target
-            ));
-        }
-
-        let house_acc = AccountId::NobleHouse(house_id.clone());
-        let deadline = match house.stance {
-            HouseStance::Ultimatum { deadline_month } => deadline_month,
-            _ => 0,
+            Some((
+                house_id.clone(),
+                PrecomputedHouseMonth {
+                    house,
+                    eff_hops,
+                    due_bp,
+                    handover_log,
+                    plan,
+                },
+            ))
         };
-        let mut ctx = json!({
-            "decay_bp": decay_bp,
-            "generation": house.generation,
-            "effective_hops": eff_hops,
-            "due_bp": due_bp,
-            "honors_bp": house.honors_bp,
-            "tyranny_bp": tyranny_bp,
-            "loyalty_bp": house.loyalty_bp,
-            "balance_milli": world.ledger.balance(&house_acc).raw(),
-            "last_monthly_retention_milli": house.last_monthly_retention.raw(),
-            "has_open_deal": world.governance.active_house_deals.iter().any(|d| d.house_id == house_id),
-            "is_player_polity": house.polity_id == world.player_polity_id,
-            "now_month": now_month,
-            "stance": stance_key(house.stance),
-            "defiant_months": house.defiant_months,
-            "deadline_month": deadline,
-            "total_houses": total_houses,
-            "active_revolts": active_revolts
-        });
-        if let Some(last) = world.governance.last_revolt_month {
-            ctx["last_revolt_month"] = json!(last);
-        }
-        let plan = eval_world_lua_policy(
-            world,
-            "governance/court_and_policy.lua",
-            "evaluate_noble_house_monthly",
-            &ctx,
-        )?;
+        let entries: Vec<(String, PrecomputedHouseMonth)> = house_ids
+            .par_iter()
+            .with_max_len(1)
+            .filter_map(|hid| daily_tok.run(|| eval_house(hid)))
+            .collect();
+        entries.into_iter().collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    for house_id in house_ids {
+        let house_acc = AccountId::NobleHouse(house_id.clone());
+        let (mut house, plan) = if let Some(pre) = precomputed_houses.remove(&house_id) {
+            if let Some(hlog) = pre.handover_log {
+                logs.push(hlog);
+            }
+            let plan = if active_revolts == init_active_revolts
+                && world.governance.last_revolt_month == init_last_revolt_month
+            {
+                pre.plan?
+            } else {
+                let deadline = match pre.house.stance {
+                    HouseStance::Ultimatum { deadline_month } => deadline_month,
+                    _ => 0,
+                };
+                let mut ctx = json!({
+                    "decay_bp": decay_bp,
+                    "generation": pre.house.generation,
+                    "effective_hops": pre.eff_hops,
+                    "due_bp": pre.due_bp,
+                    "honors_bp": pre.house.honors_bp,
+                    "tyranny_bp": tyranny_bp,
+                    "loyalty_bp": pre.house.loyalty_bp,
+                    "balance_milli": world.ledger.balance(&house_acc).raw(),
+                    "last_monthly_retention_milli": pre.house.last_monthly_retention.raw(),
+                    "has_open_deal": world.governance.active_house_deals.iter().any(|d| d.house_id == house_id),
+                    "is_player_polity": pre.house.polity_id == world.player_polity_id,
+                    "now_month": now_month,
+                    "stance": stance_key(pre.house.stance),
+                    "defiant_months": pre.house.defiant_months,
+                    "deadline_month": deadline,
+                    "total_houses": total_houses,
+                    "active_revolts": active_revolts
+                });
+                if let Some(last) = world.governance.last_revolt_month {
+                    ctx["last_revolt_month"] = json!(last);
+                }
+                eval_data_lua_policy(
+                    &data,
+                    "governance/court_and_policy.lua",
+                    "evaluate_noble_house_monthly",
+                    &ctx,
+                )?
+            };
+            (pre.house, plan)
+        } else {
+            let Some(mut house) = world.governance.houses.get(&house_id).cloned() else {
+                continue;
+            };
+            let (eff_hops, due_bp) = world
+                .governance
+                .planets
+                .get(&house.planet_id)
+                .map(|r| {
+                    let due = match r.governance {
+                        PlanetGovernance::FeudalFief { due_bp, .. } => due_bp,
+                        _ => cfg["noble_loyalty"]["due_pen_threshold_bp"]
+                            .as_u64()
+                            .unwrap() as u16,
+                    };
+                    (r.effective_hops, due)
+                })
+                .unwrap_or((
+                    cfg["initial_gov_hops"].as_u64().unwrap() as u32,
+                    cfg["noble_loyalty"]["due_pen_threshold_bp"]
+                        .as_u64()
+                        .unwrap() as u16,
+                ));
+
+            // 3a. Deterministic generational handover (24-36m)
+            if now_month >= house.next_handover_month {
+                house.generation = house.generation.saturating_add(1);
+                house.handovers_completed = house.handovers_completed.saturating_add(1);
+                let mut rng = DetRng::from_parts(
+                    &world.rng_secret,
+                    "noble_handover",
+                    fnv1a64(house_id.as_bytes()) ^ (house.generation as u64),
+                );
+                let interval = rng.range_u64(min_ho as u64, max_ho as u64) as u32;
+                house.next_handover_month = now_month + interval;
+                house.head_name = format!("第{}代家督·{}", house.generation + 1, house.name);
+                house.appease_count = house.appease_count.saturating_sub(1);
+
+                let l_target = compute_noble_target_loyalty_with_data(
+                    &data,
+                    decay_bp,
+                    house.generation,
+                    eff_hops,
+                    due_bp,
+                    house.honors_bp,
+                    tyranny_bp,
+                );
+                house.loyalty_bp = house.loyalty_bp.min(l_target);
+                logs.push(format!(
+                    "贵族 {} 完成第 {} 代家督交棒，忠诚阶跃至 {} bp（目标 {} bp）",
+                    house.name,
+                    house.generation + 1,
+                    house.loyalty_bp,
+                    l_target
+                ));
+            }
+
+            let deadline = match house.stance {
+                HouseStance::Ultimatum { deadline_month } => deadline_month,
+                _ => 0,
+            };
+            let mut ctx = json!({
+                "decay_bp": decay_bp,
+                "generation": house.generation,
+                "effective_hops": eff_hops,
+                "due_bp": due_bp,
+                "honors_bp": house.honors_bp,
+                "tyranny_bp": tyranny_bp,
+                "loyalty_bp": house.loyalty_bp,
+                "balance_milli": world.ledger.balance(&house_acc).raw(),
+                "last_monthly_retention_milli": house.last_monthly_retention.raw(),
+                "has_open_deal": world.governance.active_house_deals.iter().any(|d| d.house_id == house_id),
+                "is_player_polity": house.polity_id == world.player_polity_id,
+                "now_month": now_month,
+                "stance": stance_key(house.stance),
+                "defiant_months": house.defiant_months,
+                "deadline_month": deadline,
+                "total_houses": total_houses,
+                "active_revolts": active_revolts
+            });
+            if let Some(last) = world.governance.last_revolt_month {
+                ctx["last_revolt_month"] = json!(last);
+            }
+            let plan = eval_data_lua_policy(
+                &data,
+                "governance/court_and_policy.lua",
+                "evaluate_noble_house_monthly",
+                &ctx,
+            )?;
+            (house, plan)
+        };
         house.loyalty_bp = plan["loyalty_bp"].as_i64().unwrap() as i32;
         let upkeep = Milli(plan["militia_upkeep_milli"].as_i64().unwrap());
         if upkeep > Milli::ZERO {

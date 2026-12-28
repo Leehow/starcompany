@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -31,7 +32,7 @@ use crate::v2::ship::boarding_graph::{
 
 use crate::v2::ship::layout::{
     DeckHitTelemetryEvent, Dir6, ExternalMountKind, FaceId, FixedCompartment,
-    HullArchitectureStyle, PowerHeatGear, SpaceBayShell,
+    HullArchitectureStyle, PowerHeatGear, ShipDeckRuntimeState, SpaceBayShell,
 };
 use crate::v2::ship_blocks::{
     resolve_ship_macro_state, BlockChassisTier, FitOutKind,
@@ -88,9 +89,14 @@ fn bd_static_i64(rel_ptr: &str, default_val: i64) -> i64 {
 }
 
 #[inline]
-fn bd_world_i64(world: &WorldV2, rel_ptr: &str, default_val: i64) -> i64 {
-    if let Some(luts) = world.try_luts() {
-        if let Some(v) = luts
+fn bd_bundle_i64(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    rel_ptr: &str,
+    default_val: i64,
+) -> i64 {
+    if let Some(l) = luts {
+        if let Some(v) = l
             .baked_rules
             .pointer(&format!("/boarding/{rel_ptr}"))
             .and_then(|v| v.as_i64())
@@ -98,12 +104,390 @@ fn bd_world_i64(world: &WorldV2, rel_ptr: &str, default_val: i64) -> i64 {
             return v;
         }
     }
-    world
-        .data()
-        .merged_json_root
+    data.merged_json_root
         .pointer(&format!("/combat/boarding_and_ground/{rel_ptr}"))
         .and_then(|v| v.as_i64())
         .unwrap_or(default_val)
+}
+
+#[inline]
+fn bd_world_i64(world: &WorldV2, rel_ptr: &str, default_val: i64) -> i64 {
+    bd_bundle_i64(world.data(), world.try_luts(), rel_ptr, default_val)
+}
+
+#[derive(Clone, Copy)]
+struct BoardingDailyParams {
+    empty_adv_bp: u32,
+    empty_def_bp: u32,
+    empty_collat_bp: u32,
+    open_adv_bp: u32,
+    open_def_bp: u32,
+    open_prom_collat_bp: u32,
+    open_civ_collat_bp: u32,
+    honey_barracks_adv_bp: u32,
+    honey_barracks_def_bp: u32,
+    honey_adv_bp: u32,
+    honey_def_bp: u32,
+    honey_hab_collat_bp: u32,
+    honey_civ_collat_bp: u32,
+    citadel_adv_bp: u32,
+    citadel_def_bp: u32,
+    citadel_collat_bp: u32,
+    ext_pd_adv_bp: u32,
+    ext_pd_def_bp: u32,
+    ext_adv_bp: u32,
+    ext_def_bp: u32,
+    stern_adv_bp: u32,
+    stern_def_bp: u32,
+    stern_collat_bp: u32,
+    esc_start_day: u32,
+    esc_per_day: i128,
+    esc_cap: i128,
+    unc_core_gain: u16,
+    unc_open_gain: u16,
+    unc_def_rec: u16,
+    fr_open: i64,
+    fr_flank: i64,
+    fr_core: i64,
+    fr_honey: i64,
+    fr_std: i64,
+    att_prob_bp: i128,
+    att_known_bp: i128,
+    att_spear_bp: i128,
+    def_open_bp: i128,
+    def_flank_bp: i128,
+    def_enc_bp: i128,
+    def_doc_bonus: i128,
+    hosp_mort_bp: i128,
+    vac_breach_bp: i128,
+    vac_unseal_bp: i128,
+    prog_base_k: i128,
+    spd_open: i128,
+    spd_flank: i128,
+    spd_enc: i128,
+    k_min: i128,
+    k_max: i128,
+    mw_open: i128,
+    mw_tight: i128,
+    post_att_gain: i128,
+    post_def_rec: i128,
+    enc_min_delta: i128,
+    rout_loss_pct: i64,
+    wear_breach: u16,
+    wear_std: u16,
+    open_civ_bp: i128,
+    hold_days_throne: u8,
+    hold_days_open_hull: u8,
+    hold_days_standard: u8,
+    stall_days_limit: u8,
+}
+
+impl BoardingDailyParams {
+    fn from_bundle(
+        data: &sc_v2_data::types::CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let k_min_i64 = bd_bundle_i64(data, luts, "corridor_combat/k_min_bp", 1_200);
+        let k_max_i64 = bd_bundle_i64(data, luts, "corridor_combat/k_max_bp", 10_000).max(k_min_i64);
+        Self {
+            empty_adv_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/empty_corridor/advance_rate_bp",
+                22_000,
+            ) as u32,
+            empty_def_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/empty_corridor/defender_combat_mult_bp",
+                5_500,
+            ) as u32,
+            empty_collat_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/empty_corridor/civilian_collateral_bp",
+                0,
+            ) as u32,
+            open_adv_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/open_mega_bay/advance_rate_bp",
+                17_000,
+            ) as u32,
+            open_def_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/open_mega_bay/defender_combat_mult_bp",
+                7_500,
+            ) as u32,
+            open_prom_collat_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/open_mega_bay/promenade_collateral_bp",
+                3_400,
+            ) as u32,
+            open_civ_collat_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/open_mega_bay/civilian_collateral_bp",
+                600,
+            ) as u32,
+            honey_barracks_adv_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/honeycomb_cell_deck/barracks_advance_rate_bp",
+                3_000,
+            ) as u32,
+            honey_barracks_def_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/honeycomb_cell_deck/barracks_defender_mult_bp",
+                21_500,
+            ) as u32,
+            honey_adv_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/honeycomb_cell_deck/advance_rate_bp",
+                4_500,
+            ) as u32,
+            honey_def_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/honeycomb_cell_deck/defender_combat_mult_bp",
+                16_500,
+            ) as u32,
+            honey_hab_collat_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/honeycomb_cell_deck/habitat_collateral_bp",
+                350,
+            ) as u32,
+            honey_civ_collat_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/honeycomb_cell_deck/civilian_collateral_bp",
+                150,
+            ) as u32,
+            citadel_adv_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/armored_citadel_vault/advance_rate_bp",
+                5_500,
+            ) as u32,
+            citadel_def_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/armored_citadel_vault/defender_combat_mult_bp",
+                15_000,
+            ) as u32,
+            citadel_collat_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/armored_citadel_vault/civilian_collateral_bp",
+                0,
+            ) as u32,
+            ext_pd_adv_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/exterior_aperture_bay/pd_advance_rate_bp",
+                8_500,
+            ) as u32,
+            ext_pd_def_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/exterior_aperture_bay/pd_defender_mult_bp",
+                11_500,
+            ) as u32,
+            ext_adv_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/exterior_aperture_bay/advance_rate_bp",
+                10_000,
+            ) as u32,
+            ext_def_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/exterior_aperture_bay/defender_combat_mult_bp",
+                10_000,
+            ) as u32,
+            stern_adv_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/stern_nozzle_bay/advance_rate_bp",
+                10_000,
+            ) as u32,
+            stern_def_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/stern_nozzle_bay/defender_combat_mult_bp",
+                10_000,
+            ) as u32,
+            stern_collat_bp: bd_bundle_i64(
+                data,
+                luts,
+                "compartment_topology/shell_profiles/stern_nozzle_bay/civilian_collateral_bp",
+                0,
+            ) as u32,
+            esc_start_day: bd_bundle_i64(data, luts, "corridor_combat/escalation_start_day", 15)
+                .max(0) as u32,
+            esc_per_day: bd_bundle_i64(data, luts, "corridor_combat/escalation_per_day_bp", 800)
+                as i128,
+            esc_cap: bd_bundle_i64(data, luts, "corridor_combat/escalation_cap_bp", 15_000) as i128,
+            unc_core_gain: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/uncontested_enclosed_core_gain_bp",
+                5_500,
+            ) as u16,
+            unc_open_gain: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/uncontested_open_gain_bp",
+                10_000,
+            ) as u16,
+            unc_def_rec: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/uncontested_def_recover_bp",
+                5_000,
+            ) as u16,
+            fr_open: bd_bundle_i64(data, luts, "corridor_combat/frontage_open_mega_bay", 24),
+            fr_flank: bd_bundle_i64(data, luts, "corridor_combat/frontage_atrium_flanked", 16),
+            fr_core: bd_bundle_i64(data, luts, "corridor_combat/frontage_core_citadel", 5),
+            fr_honey: bd_bundle_i64(data, luts, "corridor_combat/frontage_honeycomb", 6),
+            fr_std: bd_bundle_i64(data, luts, "corridor_combat/frontage_standard", 8),
+            att_prob_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/probing_unknown_att_mult_bp",
+                8_500,
+            ) as i128,
+            att_known_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/known_cell_att_mult_bp",
+                11_500,
+            ) as i128,
+            att_spear_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/spearhead_att_mult_bp",
+                10_500,
+            ) as i128,
+            def_open_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/open_mega_bay_def_mult_bp",
+                7_200,
+            ) as i128,
+            def_flank_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/flanked_atrium_def_mult_bp",
+                6_500,
+            ) as i128,
+            def_enc_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/encircled_def_mult_bp",
+                5_500,
+            ) as i128,
+            def_doc_bonus: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/doctrine_def_bonus_bp",
+                1_000,
+            ) as i128,
+            hosp_mort_bp: bd_bundle_i64(
+                data,
+                luts,
+                "shuttle_and_pd/hospital_mortality_mult_bp",
+                6_000,
+            ) as i128,
+            vac_breach_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/vacuum_breacher_loss_bp",
+                150,
+            ) as i128,
+            vac_unseal_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/vacuum_unsealed_loss_bp",
+                300,
+            ) as i128,
+            prog_base_k: bd_bundle_i64(data, luts, "corridor_combat/progress_base_k", 2_800)
+                as i128,
+            spd_open: bd_bundle_i64(data, luts, "corridor_combat/open_bay_speed_bp", 19_000)
+                as i128,
+            spd_flank: bd_bundle_i64(data, luts, "corridor_combat/flanked_atrium_speed_bp", 17_500)
+                as i128,
+            spd_enc: bd_bundle_i64(data, luts, "corridor_combat/encircled_speed_bp", 15_000)
+                as i128,
+            k_min: k_min_i64 as i128,
+            k_max: k_max_i64 as i128,
+            mw_open: bd_bundle_i64(data, luts, "corridor_combat/manpower_weight_open", 26) as i128,
+            mw_tight: bd_bundle_i64(data, luts, "corridor_combat/manpower_weight_tight", 12)
+                as i128,
+            post_att_gain: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/post_combat_att_clear_gain_bp",
+                5_500,
+            ) as i128,
+            post_def_rec: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/post_combat_def_clear_recover_bp",
+                3_500,
+            ) as i128,
+            enc_min_delta: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/encircled_min_delta_bp",
+                4_500,
+            ) as i128,
+            rout_loss_pct: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/open_mega_bay_rout_loss_pct",
+                20,
+            ),
+            wear_breach: bd_bundle_i64(data, luts, "corridor_combat/breacher_fort_wear_bp", 2_400)
+                as u16,
+            wear_std: bd_bundle_i64(data, luts, "corridor_combat/standard_fort_wear_bp", 1_200)
+                as u16,
+            open_civ_bp: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/open_bay_collateral_civ_bp",
+                140,
+            ) as i128,
+            hold_days_throne: bd_bundle_i64(data, luts, "corridor_combat/hold_days_throne", 1)
+                .max(1) as u8,
+            hold_days_open_hull: bd_bundle_i64(
+                data,
+                luts,
+                "corridor_combat/hold_days_open_hull",
+                2,
+            )
+            .max(1) as u8,
+            hold_days_standard: bd_bundle_i64(data, luts, "corridor_combat/hold_days_standard", 3)
+                .max(1) as u8,
+            stall_days_limit: bd_bundle_i64(data, luts, "corridor_combat/stall_days_limit", 15)
+                .max(1) as u8,
+        }
+    }
+
+    #[inline]
+    fn from_world(world: &WorldV2) -> std::sync::Arc<Self> {
+        use super::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<BoardingDailyParams>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        LAST.with(|cached| DerivedRules::load(cached, world, Self::from_bundle))
+    }
 }
 
 // ============================= 1. Persistent Campaign State =============================
@@ -979,6 +1363,15 @@ fn resolve_ship_macro_layout_no_lua(
 }
 
 fn build_ship_topology(world: &WorldV2, ship_id: &str) -> Option<ResolvedShipTopology> {
+    let params = BoardingDailyParams::from_world(world);
+    build_ship_topology_with_params(world, &params, ship_id)
+}
+
+fn build_ship_topology_with_params(
+    world: &WorldV2,
+    params: &BoardingDailyParams,
+    ship_id: &str,
+) -> Option<ResolvedShipTopology> {
     let (layout, eval) = resolve_ship_macro_layout_no_lua(world, ship_id)?;
     let chassis = layout.chassis;
     let catalog = crate::v2::ship_blocks::chassis_cell_catalog_with_data(world.data(), chassis);
@@ -1058,68 +1451,40 @@ fn build_ship_topology(world: &WorldV2, ship_id: &str) -> Option<ResolvedShipTop
 
         // Architectural corridor combat parameters driven by `boarding_and_ground.json` / `baked_combat.lua`:
         let (advance_rate_bp, defender_combat_mult_bp, civilian_collateral_bp) = match shell {
-            None => (
-                bd_world_i64(world, "compartment_topology/shell_profiles/empty_corridor/advance_rate_bp", 22_000) as u32,
-                bd_world_i64(world, "compartment_topology/shell_profiles/empty_corridor/defender_combat_mult_bp", 5_500) as u32,
-                bd_world_i64(world, "compartment_topology/shell_profiles/empty_corridor/civilian_collateral_bp", 0) as u32,
-            ),
+            None => (params.empty_adv_bp, params.empty_def_bp, params.empty_collat_bp),
             Some(HullShellKind::OpenMegaBay) => {
                 let collat = if fitout == Some(FitOutKind::StarCommercialPromenade) {
-                    bd_world_i64(world, "compartment_topology/shell_profiles/open_mega_bay/promenade_collateral_bp", 3_400) as u32
+                    params.open_prom_collat_bp
                 } else {
-                    bd_world_i64(world, "compartment_topology/shell_profiles/open_mega_bay/civilian_collateral_bp", 600) as u32
+                    params.open_civ_collat_bp
                 };
-                (
-                    bd_world_i64(world, "compartment_topology/shell_profiles/open_mega_bay/advance_rate_bp", 17_000) as u32,
-                    bd_world_i64(world, "compartment_topology/shell_profiles/open_mega_bay/defender_combat_mult_bp", 7_500) as u32,
-                    collat,
-                )
+                (params.open_adv_bp, params.open_def_bp, collat)
             }
             Some(HullShellKind::HoneycombCellDeck) => {
                 if fitout == Some(FitOutKind::HeavyMarineBarracks) {
-                    (
-                        bd_world_i64(world, "compartment_topology/shell_profiles/honeycomb_cell_deck/barracks_advance_rate_bp", 3_000) as u32,
-                        bd_world_i64(world, "compartment_topology/shell_profiles/honeycomb_cell_deck/barracks_defender_mult_bp", 21_500) as u32,
-                        0,
-                    )
+                    (params.honey_barracks_adv_bp, params.honey_barracks_def_bp, 0)
                 } else if fitout == Some(FitOutKind::CivilianHabitatCity) {
-                    (
-                        bd_world_i64(world, "compartment_topology/shell_profiles/honeycomb_cell_deck/advance_rate_bp", 4_500) as u32,
-                        bd_world_i64(world, "compartment_topology/shell_profiles/honeycomb_cell_deck/defender_combat_mult_bp", 16_500) as u32,
-                        bd_world_i64(world, "compartment_topology/shell_profiles/honeycomb_cell_deck/habitat_collateral_bp", 350) as u32,
-                    )
+                    (params.honey_adv_bp, params.honey_def_bp, params.honey_hab_collat_bp)
                 } else {
-                    (
-                        bd_world_i64(world, "compartment_topology/shell_profiles/honeycomb_cell_deck/advance_rate_bp", 4_500) as u32,
-                        bd_world_i64(world, "compartment_topology/shell_profiles/honeycomb_cell_deck/defender_combat_mult_bp", 16_500) as u32,
-                        bd_world_i64(world, "compartment_topology/shell_profiles/honeycomb_cell_deck/civilian_collateral_bp", 150) as u32,
-                    )
+                    (params.honey_adv_bp, params.honey_def_bp, params.honey_civ_collat_bp)
                 }
             }
             Some(HullShellKind::ArmoredCitadelVault) => (
-                bd_world_i64(world, "compartment_topology/shell_profiles/armored_citadel_vault/advance_rate_bp", 5_500) as u32,
-                bd_world_i64(world, "compartment_topology/shell_profiles/armored_citadel_vault/defender_combat_mult_bp", 15_000) as u32,
-                bd_world_i64(world, "compartment_topology/shell_profiles/armored_citadel_vault/civilian_collateral_bp", 0) as u32,
+                params.citadel_adv_bp,
+                params.citadel_def_bp,
+                params.citadel_collat_bp,
             ),
             Some(HullShellKind::ExteriorApertureBay) => {
                 if fitout == Some(FitOutKind::PointDefenseArray) {
-                    (
-                        bd_world_i64(world, "compartment_topology/shell_profiles/exterior_aperture_bay/pd_advance_rate_bp", 8_500) as u32,
-                        bd_world_i64(world, "compartment_topology/shell_profiles/exterior_aperture_bay/pd_defender_mult_bp", 11_500) as u32,
-                        0,
-                    )
+                    (params.ext_pd_adv_bp, params.ext_pd_def_bp, 0)
                 } else {
-                    (
-                        bd_world_i64(world, "compartment_topology/shell_profiles/exterior_aperture_bay/advance_rate_bp", 10_000) as u32,
-                        bd_world_i64(world, "compartment_topology/shell_profiles/exterior_aperture_bay/defender_combat_mult_bp", 10_000) as u32,
-                        0,
-                    )
+                    (params.ext_adv_bp, params.ext_def_bp, 0)
                 }
             }
             Some(HullShellKind::SternNozzleBay) => (
-                bd_world_i64(world, "compartment_topology/shell_profiles/stern_nozzle_bay/advance_rate_bp", 10_000) as u32,
-                bd_world_i64(world, "compartment_topology/shell_profiles/stern_nozzle_bay/defender_combat_mult_bp", 10_000) as u32,
-                bd_world_i64(world, "compartment_topology/shell_profiles/stern_nozzle_bay/civilian_collateral_bp", 0) as u32,
+                params.stern_adv_bp,
+                params.stern_def_bp,
+                params.stern_collat_bp,
             ),
         };
 
@@ -1880,10 +2245,8 @@ fn build_system_escort_pd_pools(world: &WorldV2) -> BTreeMap<(SystemId, PolityId
     pools
 }
 
-fn ship_has_active_hospital(world: &WorldV2, ship_id: &str, seized_cells: Option<&BTreeSet<u8>>) -> bool {
-    let Some(graph) = resolve_ship_boarding_graph(world, ship_id) else {
-        return false;
-    };
+#[inline]
+fn graph_has_active_hospital(graph: &BoardingGraph, seized_cells: Option<&BTreeSet<u8>>) -> bool {
     let mut m = graph.hospital_mask & graph.valid_cells_mask;
     while m != 0 {
         let cid = m.trailing_zeros() as u8;
@@ -1893,6 +2256,13 @@ fn ship_has_active_hospital(world: &WorldV2, ship_id: &str, seized_cells: Option
         }
     }
     false
+}
+
+fn ship_has_active_hospital(world: &WorldV2, ship_id: &str, seized_cells: Option<&BTreeSet<u8>>) -> bool {
+    let Some(graph) = resolve_ship_boarding_graph(world, ship_id) else {
+        return false;
+    };
+    graph_has_active_hospital(&graph, seized_cells)
 }
 
 /// Distribute `slices` across weighted target cells deterministically (`0` drift: exact sum conservation!).
@@ -4767,53 +5137,104 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
 
     // 3. Step all active 3D spatial boarding campaigns in deterministic ShipId order
     let boarded_ship_ids: Vec<ShipId> = world.assets.active_boardings.keys().cloned().collect();
-    for target_sid in boarded_ship_ids {
-        // Prune cleanly via `conclude_boarding_on_ship_destroyed` if target hull was destroyed externally (`0` drift!)
-        let target_alive = world
-            .assets
-            .ships
-            .get(&target_sid)
-            .is_some_and(|s| s.hp_milli > 0);
-        if !target_alive {
-            if let Some(msg) = conclude_boarding_on_ship_destroyed(world, &target_sid, "外部战损沉毁")
-            {
-                notes.push(msg);
-            }
-            continue;
-        }
+    if !boarded_ship_ids.is_empty() {
+        let bd_params = BoardingDailyParams::from_world(world);
+        let rules_data = world.data_arc();
+        let rules_luts = world
+            .runtime_luts
+            .clone()
+            .expect("WorldV2.runtime_luts must be bound");
+        const PAR_BOARDING_SNAP_THRESHOLD: usize = 16;
+        let prebuilt_snaps: Vec<(ShipId, PrebuiltBoardingCampaignSnap)> =
+            if boarded_ship_ids.len() >= PAR_BOARDING_SNAP_THRESHOLD {
+                let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+                boarded_ship_ids
+                    .par_iter()
+                    .with_max_len(1)
+                    .map(|sid| {
+                        daily_tok.run(|| {
+                            (
+                                sid.clone(),
+                                build_boarding_campaign_snap(
+                                    &*world,
+                                    &rules_data,
+                                    &rules_luts,
+                                    &bd_params,
+                                    sid,
+                                ),
+                            )
+                        })
+                    })
+                    .collect()
+            } else {
+                boarded_ship_ids
+                    .iter()
+                    .map(|sid| {
+                        (
+                            sid.clone(),
+                            build_boarding_campaign_snap(
+                                &*world,
+                                &rules_data,
+                                &rules_luts,
+                                &bd_params,
+                                sid,
+                            ),
+                        )
+                    })
+                    .collect()
+            };
 
-        // Emit deferred keyframe alert into daily tick events so RoomActor auto-slows >1x clock to 1x!
-        let alert_info = world
-            .assets
-            .active_boardings
-            .get_mut(&target_sid)
-            .and_then(|camp| {
-                if camp.keyframe_alert_pending {
-                    camp.keyframe_alert_pending = false;
-                    Some(camp.seized_cells.len())
-                } else {
-                    None
-                }
-            });
-        if let Some(seized_len) = alert_info {
-            let t_name = world
+        for (target_sid, snap) in prebuilt_snaps {
+            // Prune cleanly via `conclude_boarding_on_ship_destroyed` if target hull was destroyed externally (`0` drift!)
+            let target_alive = world
                 .assets
                 .ships
                 .get(&target_sid)
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| target_sid.clone());
-            let total_c = resolve_ship_boarding_graph(world, &target_sid)
-                .map(|g| g.cell_count)
-                .unwrap_or(12);
-            notes.push(format!(
-                "【跳帮警报】「{t_name}」舰内多甲板红蓝巷战持续激战中（已夺 {seized_len}/{total_c} 舱段）！"
-            ));
-        }
+                .is_some_and(|s| s.hp_milli > 0);
+            if !target_alive {
+                if let Some(msg) =
+                    conclude_boarding_on_ship_destroyed(world, &target_sid, "外部战损沉毁")
+                {
+                    notes.push(msg);
+                }
+                continue;
+            }
 
-        if let Some(step_note) =
-            advance_single_boarding_campaign_day(world, &target_sid, &mut shared_sys_escort_pd)?
-        {
-            notes.push(step_note);
+            // Emit deferred keyframe alert into daily tick events so RoomActor auto-slows >1x clock to 1x!
+            let alert_info = world
+                .assets
+                .active_boardings
+                .get_mut(&target_sid)
+                .and_then(|camp| {
+                    if camp.keyframe_alert_pending {
+                        camp.keyframe_alert_pending = false;
+                        Some(camp.seized_cells.len())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(seized_len) = alert_info {
+                let t_name = world
+                    .assets
+                    .ships
+                    .get(&target_sid)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| target_sid.clone());
+                let total_c = snap.graph.as_ref().map(|g| g.cell_count).unwrap_or(12);
+                notes.push(format!(
+                    "【跳帮警报】「{t_name}」舰内多甲板红蓝巷战持续激战中（已夺 {seized_len}/{total_c} 舱段）！"
+                ));
+            }
+
+            if let Some(step_note) = advance_single_boarding_campaign_day_with_snap(
+                world,
+                &target_sid,
+                &mut shared_sys_escort_pd,
+                snap,
+                &bd_params,
+            )? {
+                notes.push(step_note);
+            }
         }
     }
 
@@ -5191,27 +5612,45 @@ fn plan_tactical_ai_boarding_launches(
 ) -> Vec<(PolityId, FleetId, ShipId, BoardingMissionPlan)> {
     let bt_cfg = &world.data().combat_formulas.boarding_tactics;
     // Fast O(stationary_fleets) pre-filter: find systems where >= 2 mutually warring boardable polities are co-located!
-    // On ~97% of simulation days this returns immediately with ZERO `world.assets.ships` scans!
-    let mut sys_present_polities: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // On ~97% of simulation days this returns immediately with ZERO `world.assets.ships` scans and ZERO inner heap sets!
+    enum SysPresentPolities<'a> {
+        One(&'a str),
+        Multi(Vec<&'a str>),
+    }
+    let mut sys_present_polities: BTreeMap<&str, SysPresentPolities<'_>> = BTreeMap::new();
     for (pid, pol) in &world.polities {
         if pol.defeated || !faction_combat_capabilities(pid).can_be_boarded {
             continue;
         }
+        let pid_s = pid.as_str();
         for flt in pol.fleets.values() {
             if flt.travel_days_left == 0 && !flt.ship_ids.is_empty() {
-                sys_present_polities
-                    .entry(flt.system_id.as_str())
-                    .or_default()
-                    .insert(pid.as_str());
+                match sys_present_polities.get_mut(flt.system_id.as_str()) {
+                    None => {
+                        sys_present_polities
+                            .insert(flt.system_id.as_str(), SysPresentPolities::One(pid_s));
+                    }
+                    Some(entry) => match entry {
+                        SysPresentPolities::One(first) => {
+                            if *first != pid_s {
+                                *entry = SysPresentPolities::Multi(vec![*first, pid_s]);
+                            }
+                        }
+                        SysPresentPolities::Multi(vec) => {
+                            if !vec.contains(&pid_s) {
+                                vec.push(pid_s);
+                            }
+                        }
+                    },
+                }
             }
         }
     }
     let mut contested_systems: BTreeSet<&str> = BTreeSet::new();
-    for (sys_id, pids) in &sys_present_polities {
-        if pids.len() < 2 {
+    for (sys_id, entry) in &sys_present_polities {
+        let SysPresentPolities::Multi(pid_list) = entry else {
             continue;
-        }
-        let pid_list: Vec<&str> = pids.iter().copied().collect();
+        };
         'pair: for i in 0..pid_list.len() {
             for j in (i + 1)..pid_list.len() {
                 if polities_at_war(world, pid_list[i], pid_list[j]) {
@@ -5790,22 +6229,95 @@ fn execute_sabotage_payload(
     (detail, ship_destroyed)
 }
 
-fn advance_single_boarding_campaign_day(
+struct PrebuiltBoardingCampaignSnap {
+    graph: Option<BoardingGraph>,
+    legacy_topo: Option<ResolvedShipTopology>,
+    recomputed_deck_rt: Option<ShipDeckRuntimeState>,
+}
+
+fn build_boarding_campaign_snap(
+    world: &WorldV2,
+    rules_data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    rules_luts: &sc_v2_data::ops::lut::BakedLutBank,
+    bd_params: &BoardingDailyParams,
+    target_ship_id: &str,
+) -> PrebuiltBoardingCampaignSnap {
+    let target_alive = world
+        .assets
+        .ships
+        .get(target_ship_id)
+        .is_some_and(|s| s.hp_milli > 0);
+    if !target_alive {
+        return PrebuiltBoardingCampaignSnap {
+            graph: None,
+            legacy_topo: None,
+            recomputed_deck_rt: None,
+        };
+    }
+
+    let (graph, legacy_topo) = if let Some(rt) = world.assets.ship_deck_states.get(target_ship_id) {
+        let g = crate::v2::ship::build_boarding_graph_from_deck_layout_with_data(
+            rules_data,
+            &rt.layout,
+        );
+        let topo = if g.open_bay_mask != 0 {
+            build_ship_topology_with_params(world, bd_params, target_ship_id)
+        } else {
+            None
+        };
+        (Some(g), topo)
+    } else {
+        let topo = build_ship_topology_with_params(world, bd_params, target_ship_id);
+        let g = topo
+            .as_ref()
+            .map(|t| build_boarding_graph_from_legacy_topology(rules_data, t));
+        (g, topo)
+    };
+
+    let recomputed_deck_rt = if graph.is_some() {
+        world
+            .assets
+            .ship_deck_states
+            .get(target_ship_id)
+            .filter(|rt| rt.dirty_networks)
+            .map(|rt| {
+                let mut next_rt = rt.clone();
+                crate::v2::ship::recompute_end_of_round_systems_with_data(
+                    rules_data,
+                    rules_luts,
+                    &mut next_rt,
+                );
+                next_rt
+            })
+    } else {
+        None
+    };
+
+    PrebuiltBoardingCampaignSnap {
+        graph,
+        legacy_topo,
+        recomputed_deck_rt,
+    }
+}
+
+fn advance_single_boarding_campaign_day_with_snap(
     world: &mut WorldV2,
     target_ship_id: &str,
     shared_sys_escort_pd: &mut BTreeMap<(SystemId, PolityId), i64>,
+    mut snap: PrebuiltBoardingCampaignSnap,
+    bd_params: &BoardingDailyParams,
 ) -> Result<Option<String>, CoreError> {
     let rules_data = world.data_arc();
     let rules_luts = world.runtime_luts.clone().expect("bound simulation LUTs");
     let Some(mut camp) = world.assets.active_boardings.get(target_ship_id).cloned() else {
         return Ok(None);
     };
-    let Some(graph) = resolve_ship_boarding_graph(world, target_ship_id) else {
+    let Some(graph) = snap.graph.take() else {
         world.assets.active_boardings.remove(target_ship_id);
         let msg = conclude_boarding_repatriate_only(world, camp, "目标舰拓扑不可用，跳帮部队撤离归建。");
         return Ok(Some(msg));
     };
-    let legacy_topo = build_ship_topology(world, target_ship_id);
+    let legacy_topo = snap.legacy_topo.take();
 
     let Some(cur_target_sys) = ship_system_id(world, target_ship_id) else {
         world.assets.active_boardings.remove(target_ship_id);
@@ -5877,7 +6389,15 @@ fn advance_single_boarding_campaign_day(
     // --- Phase 0: Power, Deck State, Cooldowns, Suppression Cap & Arriving Batch-Merged Waves ---
     if let Some(rt) = world.assets.ship_deck_states.get_mut(target_ship_id) {
         if rt.dirty_networks {
-            crate::v2::ship::recompute_end_of_round_systems_with_data(&rules_data, &rules_luts, rt);
+            if let Some(pre_rt) = snap.recomputed_deck_rt.take() {
+                *rt = pre_rt;
+            } else {
+                crate::v2::ship::recompute_end_of_round_systems_with_data(
+                    &rules_data,
+                    &rules_luts,
+                    rt,
+                );
+            }
         }
     }
     camp.days_elapsed = camp.days_elapsed.saturating_add(1);
@@ -6647,8 +7167,7 @@ fn advance_single_boarding_campaign_day(
 
     // --- Phase 2: Simultaneous Per-Cell Combat via `effective_defense()` + `resolve_front_round_with_data()` ---
     let data = ground_warfare::world_data_arc(world);
-    let def_has_active_hospital =
-        ship_has_active_hospital(world, target_ship_id, Some(&camp.seized_cells));
+    let def_has_active_hospital = graph_has_active_hospital(&graph, Some(&camp.seized_cells));
     let att_doc = world
         .governance
         .ground_warfare
@@ -6687,44 +7206,44 @@ fn advance_single_boarding_campaign_day(
         .into_iter()
         .collect();
 
-    let esc_start_day = bd_world_i64(world, "corridor_combat/escalation_start_day", 15).max(0) as u32;
-    let esc_per_day = bd_world_i64(world, "corridor_combat/escalation_per_day_bp", 800) as i128;
-    let esc_cap = bd_world_i64(world, "corridor_combat/escalation_cap_bp", 15_000) as i128;
+    let esc_start_day = bd_params.esc_start_day;
+    let esc_per_day = bd_params.esc_per_day;
+    let esc_cap = bd_params.esc_cap;
     let esc_bp: i128 =
         10_000 + ((camp.days_elapsed.saturating_sub(esc_start_day) as i128) * esc_per_day).min(esc_cap);
-    let unc_core_gain = bd_world_i64(world, "corridor_combat/uncontested_enclosed_core_gain_bp", 5_500) as u16;
-    let unc_open_gain = bd_world_i64(world, "corridor_combat/uncontested_open_gain_bp", 10_000) as u16;
-    let unc_def_rec = bd_world_i64(world, "corridor_combat/uncontested_def_recover_bp", 5_000) as u16;
-    let fr_open = bd_world_i64(world, "corridor_combat/frontage_open_mega_bay", 24);
-    let fr_flank = bd_world_i64(world, "corridor_combat/frontage_atrium_flanked", 16);
-    let fr_core = bd_world_i64(world, "corridor_combat/frontage_core_citadel", 5);
-    let fr_honey = bd_world_i64(world, "corridor_combat/frontage_honeycomb", 6);
-    let fr_std = bd_world_i64(world, "corridor_combat/frontage_standard", 8);
-    let att_prob_bp = bd_world_i64(world, "corridor_combat/probing_unknown_att_mult_bp", 8_500) as i128;
-    let att_known_bp = bd_world_i64(world, "corridor_combat/known_cell_att_mult_bp", 11_500) as i128;
-    let att_spear_bp = bd_world_i64(world, "corridor_combat/spearhead_att_mult_bp", 10_500) as i128;
-    let def_open_bp = bd_world_i64(world, "corridor_combat/open_mega_bay_def_mult_bp", 7_200) as i128;
-    let def_flank_bp = bd_world_i64(world, "corridor_combat/flanked_atrium_def_mult_bp", 6_500) as i128;
-    let def_enc_bp = bd_world_i64(world, "corridor_combat/encircled_def_mult_bp", 5_500) as i128;
-    let def_doc_bonus = bd_world_i64(world, "corridor_combat/doctrine_def_bonus_bp", 1_000) as i128;
-    let hosp_mort_bp = bd_world_i64(world, "shuttle_and_pd/hospital_mortality_mult_bp", 6_000) as i128;
-    let vac_breach_bp = bd_world_i64(world, "corridor_combat/vacuum_breacher_loss_bp", 150) as i128;
-    let vac_unseal_bp = bd_world_i64(world, "corridor_combat/vacuum_unsealed_loss_bp", 300) as i128;
-    let prog_base_k = bd_world_i64(world, "corridor_combat/progress_base_k", 2_800) as i128;
-    let spd_open = bd_world_i64(world, "corridor_combat/open_bay_speed_bp", 19_000) as i128;
-    let spd_flank = bd_world_i64(world, "corridor_combat/flanked_atrium_speed_bp", 17_500) as i128;
-    let spd_enc = bd_world_i64(world, "corridor_combat/encircled_speed_bp", 15_000) as i128;
-    let k_min = bd_world_i64(world, "corridor_combat/k_min_bp", 1_200) as i128;
-    let k_max = bd_world_i64(world, "corridor_combat/k_max_bp", 10_000).max(k_min as i64) as i128;
-    let mw_open = bd_world_i64(world, "corridor_combat/manpower_weight_open", 26) as i128;
-    let mw_tight = bd_world_i64(world, "corridor_combat/manpower_weight_tight", 12) as i128;
-    let post_att_gain = bd_world_i64(world, "corridor_combat/post_combat_att_clear_gain_bp", 5_500) as i128;
-    let post_def_rec = bd_world_i64(world, "corridor_combat/post_combat_def_clear_recover_bp", 3_500) as i128;
-    let enc_min_delta = bd_world_i64(world, "corridor_combat/encircled_min_delta_bp", 4_500) as i128;
-    let rout_loss_pct = bd_world_i64(world, "corridor_combat/open_mega_bay_rout_loss_pct", 20);
-    let wear_breach = bd_world_i64(world, "corridor_combat/breacher_fort_wear_bp", 2_400) as u16;
-    let wear_std = bd_world_i64(world, "corridor_combat/standard_fort_wear_bp", 1_200) as u16;
-    let open_civ_bp = bd_world_i64(world, "corridor_combat/open_bay_collateral_civ_bp", 140) as i128;
+    let unc_core_gain = bd_params.unc_core_gain;
+    let unc_open_gain = bd_params.unc_open_gain;
+    let unc_def_rec = bd_params.unc_def_rec;
+    let fr_open = bd_params.fr_open;
+    let fr_flank = bd_params.fr_flank;
+    let fr_core = bd_params.fr_core;
+    let fr_honey = bd_params.fr_honey;
+    let fr_std = bd_params.fr_std;
+    let att_prob_bp = bd_params.att_prob_bp;
+    let att_known_bp = bd_params.att_known_bp;
+    let att_spear_bp = bd_params.att_spear_bp;
+    let def_open_bp = bd_params.def_open_bp;
+    let def_flank_bp = bd_params.def_flank_bp;
+    let def_enc_bp = bd_params.def_enc_bp;
+    let def_doc_bonus = bd_params.def_doc_bonus;
+    let hosp_mort_bp = bd_params.hosp_mort_bp;
+    let vac_breach_bp = bd_params.vac_breach_bp;
+    let vac_unseal_bp = bd_params.vac_unseal_bp;
+    let prog_base_k = bd_params.prog_base_k;
+    let spd_open = bd_params.spd_open;
+    let spd_flank = bd_params.spd_flank;
+    let spd_enc = bd_params.spd_enc;
+    let k_min = bd_params.k_min;
+    let k_max = bd_params.k_max;
+    let mw_open = bd_params.mw_open;
+    let mw_tight = bd_params.mw_tight;
+    let post_att_gain = bd_params.post_att_gain;
+    let post_def_rec = bd_params.post_def_rec;
+    let enc_min_delta = bd_params.enc_min_delta;
+    let rout_loss_pct = bd_params.rout_loss_pct;
+    let wear_breach = bd_params.wear_breach;
+    let wear_std = bd_params.wear_std;
+    let open_civ_bp = bd_params.open_civ_bp;
     let mut newly_discovered_mask = 0u64;
     let mut retreating_defenders: Vec<(u8, Vec<OwnedGroundSlice>)> = Vec::new();
     let mut defense_wear_cells: Vec<(u8, bool)> = Vec::new();
@@ -7698,11 +8217,11 @@ fn advance_single_boarding_campaign_day(
         && graph.warboss_throne_mask != 0
         && (seized_mask & graph.warboss_throne_mask) == graph.warboss_throne_mask;
     let hold_days_req = if ironfang_throne_held {
-        bd_world_i64(world, "corridor_combat/hold_days_throne", 1).max(1) as u8
+        bd_params.hold_days_throne
     } else if graph.open_bay_mask.count_ones() >= 5 && graph.honeycomb_mask == 0 {
-        bd_world_i64(world, "corridor_combat/hold_days_open_hull", 2).max(1) as u8
+        bd_params.hold_days_open_hull
     } else {
-        bd_world_i64(world, "corridor_combat/hold_days_standard", 3).max(1) as u8
+        bd_params.hold_days_standard
     };
     if matches!(camp.mission_plan, BoardingMissionPlan::CaptureHull)
         && can_capture_this_hull
@@ -7764,7 +8283,7 @@ fn advance_single_boarding_campaign_day(
 
     // Terminal 6: HardCapTimeout (non-resetting tier cap `15/25/35/50d` OR `stall_days >= stall_days_limit`)
     let cap_days = camp.max_duration_days.max(15) as u32;
-    let stall_limit = bd_world_i64(world, "corridor_combat/stall_days_limit", 15).max(1) as u8;
+    let stall_limit = bd_params.stall_days_limit;
     if camp.days_elapsed >= cap_days || camp.stall_days >= stall_limit {
         world.assets.active_boardings.remove(target_ship_id);
         let t_name = world
