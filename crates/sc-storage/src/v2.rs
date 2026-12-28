@@ -434,6 +434,138 @@ impl V2Store {
         Ok(())
     }
 
+    /// Check whether `(room_id, epoch_seq)` already has a recorded row in `v2_room_epochs`.
+    pub fn has_room_epoch(&self, room_id: &str, epoch_seq: u64) -> Result<bool, StorageError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM v2_room_epochs WHERE room_id = ?1 AND epoch_seq = ?2",
+                params![room_id, epoch_seq as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Atomically undo a Phase-1 staged hot-reload epoch in ONE `IMMEDIATE` transaction:
+    /// restores `v2_live_state` to `prev_world`, deletes any rejected `v2_room_epochs` row (`epoch_seq > prev_epoch_seq`),
+    /// restores or cleans `prev_epoch_seq` depending on `prev_had_target_epoch_row`, and purges any
+    /// unreferenced `rejected_bundle_hash` from `v2_bundle_blobs`.
+    pub fn rollback_staged_reload_atomic(
+        &mut self,
+        prev_world: &WorldV2,
+        room_name: &str,
+        prev_bundle: &sc_v2_data::types::CompiledV2Data,
+        prev_had_target_epoch_row: bool,
+        rejected_epoch_seq: u64,
+        rejected_bundle_hash: &str,
+    ) -> Result<(), StorageError> {
+        let ts = now_iso();
+        let state_json = serde_json::to_string(prev_world)?;
+        let prev_epoch_seq = prev_world.script_epoch.max(1) as i64;
+        let rej_seq = rejected_epoch_seq.max(1) as i64;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO v2_rooms(room_id, name, map_seed, schema_version, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(room_id) DO UPDATE SET
+                name = excluded.name,
+                map_seed = excluded.map_seed,
+                schema_version = excluded.schema_version,
+                updated_at = excluded.updated_at",
+            params![
+                prev_world.room_id,
+                room_name,
+                prev_world.map_seed,
+                i64::from(prev_world.schema_version),
+                ts,
+                ts,
+            ],
+        )?;
+
+        if rej_seq > prev_epoch_seq {
+            tx.execute(
+                "DELETE FROM v2_room_epochs WHERE room_id = ?1 AND epoch_seq >= ?2",
+                params![prev_world.room_id, rej_seq],
+            )?;
+        }
+
+        if prev_had_target_epoch_row {
+            let archive_blob = prev_bundle.to_archive_blob();
+            let blob_json = serde_json::to_string(&archive_blob)?;
+            let mod_stack_json = serde_json::to_string(&prev_bundle.mod_stack)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO v2_bundle_blobs(bundle_hash, compression, blob_json, created_at)
+                 VALUES(?1, 'none', ?2, ?3)",
+                params![prev_bundle.bundle_hash, blob_json, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO v2_room_epochs(
+                    room_id, epoch_seq, effective_day, bundle_hash, data_hash, script_hash, mod_stack_json, created_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(room_id, epoch_seq) DO UPDATE SET
+                    effective_day = excluded.effective_day,
+                    bundle_hash = excluded.bundle_hash,
+                    data_hash = excluded.data_hash,
+                    script_hash = excluded.script_hash,
+                    mod_stack_json = excluded.mod_stack_json",
+                params![
+                    prev_world.room_id,
+                    prev_epoch_seq,
+                    prev_world.clock.day as i64,
+                    prev_bundle.bundle_hash,
+                    prev_bundle.data_hash,
+                    prev_bundle.script_hash,
+                    mod_stack_json,
+                    ts,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM v2_room_epochs WHERE room_id = ?1 AND epoch_seq = ?2",
+                params![prev_world.room_id, prev_epoch_seq],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO v2_live_state(room_id, day, last_applied_seq, checkpoint_seq, state_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(room_id) DO UPDATE SET
+                day = excluded.day,
+                last_applied_seq = excluded.last_applied_seq,
+                checkpoint_seq = v2_live_state.checkpoint_seq + 1,
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at",
+            params![
+                prev_world.room_id,
+                prev_world.clock.day as i64,
+                prev_world.last_applied_seq as i64,
+                1i64,
+                state_json,
+                ts,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM v2_bundle_blobs
+             WHERE bundle_hash = ?1
+               AND NOT EXISTS (SELECT 1 FROM v2_room_epochs WHERE bundle_hash = ?1)",
+            params![rejected_bundle_hash],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn exec_raw_sql_for_test(&self, sql: &str) -> Result<(), StorageError> {
+        self.conn.execute_batch(sql)?;
+        Ok(())
+    }
+
     /// Load a deduplicated content-addressed bundle archive blob by its SHA-256 `bundle_hash`.
     pub fn load_bundle_blob(
         &self,

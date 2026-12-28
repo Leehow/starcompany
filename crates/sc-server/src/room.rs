@@ -536,13 +536,9 @@ pub enum RoomMsg {
         weights: V2AiWeights,
         data: Arc<CompiledV2Data>,
         luts: Arc<BakedLutBank>,
-        coord: Arc<std::sync::Mutex<ReloadBatchCoord>>,
-        reply: std::sync::mpsc::SyncSender<Result<PreviousRoomBundle, String>>,
-    },
-    RollbackUpdateRules {
-        failed_rev: u64,
-        prev: PreviousRoomBundle,
-        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+        prep_reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+        decision_rx: std::sync::mpsc::Receiver<bool>,
+        done_reply: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     QuoteShipBuild {
         corp_id: String,
@@ -566,20 +562,10 @@ pub enum RoomMsg {
 }
 
 type PreviewBundle = (Arc<CompiledV2Data>, Arc<BakedLutBank>);
-type PreviousRoomBundle = (
-    V2RulesConfig,
-    V2AiWeights,
-    Arc<CompiledV2Data>,
-    Arc<BakedLutBank>,
-);
-
-#[derive(Debug, Default)]
-pub struct ReloadBatchCoord {
-    aborted: bool,
-}
 
 struct RoomSharedSnapshot {
     preview_bundle: PreviewBundle,
+    lua_revision: u64,
     day: u64,
     date: String,
     month_index: u32,
@@ -847,6 +833,7 @@ impl RoomManager {
 
         let shared = Arc::new(RwLock::new(RoomSharedSnapshot {
             preview_bundle: (world.data_arc(), world.runtime_luts.clone().expect("bound preview")),
+            lua_revision: world.rules_cfg.lua_revision,
             day: world.clock.day,
             date: world.clock.format_date(),
             month_index: world.clock.month_index(),
@@ -1315,104 +1302,109 @@ impl RoomManager {
 
         let max_room_rev = room_handles
             .iter()
-            .filter_map(|(_, h)| {
-                h.shared
-                    .read()
-                    .ok()
-                    .and_then(|s| s.lord_view.get("lua_revision").and_then(Value::as_u64))
-            })
+            .filter_map(|(_, h)| h.shared.read().ok().map(|s| s.lua_revision))
             .max()
             .unwrap_or(0);
         let next_rev = prev_cache.revision.max(max_room_rev) + 1;
         rules.lua_revision = next_rev;
 
-        let coord = Arc::new(std::sync::Mutex::new(ReloadBatchCoord::default()));
-        let mut pending_acks = Vec::with_capacity(room_handles.len());
-        let mut send_err: Option<String> = None;
+        let mut dispatched: Vec<(
+            String,
+            std::sync::mpsc::SyncSender<bool>,
+            std::sync::mpsc::Receiver<Result<(), String>>,
+            std::sync::mpsc::Receiver<Result<(), String>>,
+        )> = Vec::with_capacity(room_handles.len());
+        let mut prep_err: Option<String> = None;
+
         for (rid, handle) in &room_handles {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let (prep_tx, prep_rx) = std::sync::mpsc::sync_channel(1);
+            let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel(1);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
             match handle.send(RoomMsg::UpdateRules {
                 rules: rules.clone(),
                 weights: weights.clone(),
                 data: staged_data.clone(),
                 luts: staged_luts.clone(),
-                coord: Arc::clone(&coord),
-                reply: tx,
+                prep_reply: prep_tx,
+                decision_rx: dec_rx,
+                done_reply: done_tx,
             }) {
-                Ok(()) => pending_acks.push((rid.clone(), handle.clone(), rx)),
+                Ok(()) => dispatched.push((rid.clone(), dec_tx, prep_rx, done_rx)),
                 Err(e) => {
-                    if let Ok(mut g) = coord.lock() {
-                        g.aborted = true;
-                    }
-                    send_err = Some(format!("房间 {rid} 投递热重载消息失败: {e}"));
+                    prep_err = Some(format!("房间 {rid} 投递热重载消息失败: {e}"));
                     break;
                 }
             }
         }
 
-        let mut applied_rooms: Vec<(String, RoomHandle, PreviousRoomBundle)> = Vec::new();
-        let mut timed_out_rooms: Vec<(
+        // Barrier Phase 1: Wait for every dispatched room to stage & persist WITHOUT publishing or resuming!
+        let mut prepared: Vec<(
             String,
-            RoomHandle,
-            std::sync::mpsc::Receiver<Result<PreviousRoomBundle, String>>,
-        )> = Vec::new();
-        let mut ack_err: Option<String> = send_err;
-        for (rid, handle, rx) in pending_acks {
-            match rx.recv_timeout(std::time::Duration::from_secs(15)) {
-                Ok(Ok(prev_room)) => applied_rooms.push((rid, handle, prev_room)),
+            std::sync::mpsc::SyncSender<bool>,
+            std::sync::mpsc::Receiver<Result<(), String>>,
+        )> = Vec::with_capacity(dispatched.len());
+        for (rid, dec_tx, prep_rx, done_rx) in dispatched {
+            match prep_rx.recv_timeout(std::time::Duration::from_secs(15)) {
+                Ok(Ok(())) => prepared.push((rid, dec_tx, done_rx)),
                 Ok(Err(err)) => {
-                    if let Ok(mut g) = coord.lock() {
-                        g.aborted = true;
+                    if prep_err.is_none() {
+                        prep_err = Some(format!("房间 {rid} 准备或持久化热重载失败: {err}"));
                     }
-                    if ack_err.is_none() {
-                        ack_err = Some(format!("房间 {rid} 应用或持久化热重载失败: {err}"));
-                    }
+                    drop(dec_tx);
                 }
                 Err(err) => {
-                    if let Ok(mut g) = coord.lock() {
-                        g.aborted = true;
+                    if prep_err.is_none() {
+                        prep_err = Some(format!("房间 {rid} 准备热重载超时或断开: {err}"));
                     }
-                    if ack_err.is_none() {
-                        ack_err = Some(format!("房间 {rid} 确认热重载超时或断开: {err}"));
-                    }
-                    timed_out_rooms.push((rid, handle, rx));
+                    // Signal abort and drop sender so any late Phase-1 completion immediately self-aborts
+                    // and purges its tentative SQLite epoch before ever resuming!
+                    let _ = dec_tx.send(false);
+                    drop(dec_tx);
                 }
             }
         }
 
-        if let Some(mut err) = ack_err {
-            if let Ok(mut g) = coord.lock() {
-                g.aborted = true;
+        // Barrier Phase 2: Atomic Commit (only if ALL rooms prepared) or Synchronous Abort & Purge!
+        if let Some(mut err) = prep_err {
+            let mut abort_waiters = Vec::with_capacity(prepared.len());
+            for (rid, dec_tx, done_rx) in prepared {
+                let _ = dec_tx.send(false);
+                drop(dec_tx);
+                abort_waiters.push((rid, done_rx));
             }
-            // Linearized drain: any room that committed before `g.aborted = true` placed `Ok(prev_room)`
-            // into its bounded channel while holding `coord.lock()`, so `try_recv()` is guaranteed to see it;
-            // any room acquiring `coord.lock()` afterwards observes `g.aborted == true` and self-rolls-back!
-            for (rid, handle, rx) in timed_out_rooms {
-                if let Ok(Ok(prev_room)) = rx.try_recv() {
-                    applied_rooms.push((rid, handle, prev_room));
-                }
-            }
-            // Roll back every room that applied `next_rev` to its OWN exact pre-reload bundle (`M3`)!
             let mut rb_failures: Vec<String> = Vec::new();
-            for (rid, handle, prev_room) in applied_rooms {
-                let (rb_tx, rb_rx) = std::sync::mpsc::sync_channel(1);
-                match handle.send(RoomMsg::RollbackUpdateRules {
-                    failed_rev: next_rev,
-                    prev: prev_room,
-                    reply: rb_tx,
-                }) {
-                    Ok(()) => match rb_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                        Ok(Ok(())) => {}
-                        Ok(Err(rb_e)) => rb_failures.push(format!("{rid}: {rb_e}")),
-                        Err(rb_e) => rb_failures.push(format!("{rid}: 回滚确认超时 ({rb_e})")),
-                    },
-                    Err(rb_e) => rb_failures.push(format!("{rid}: 回滚投递失败 ({rb_e})")),
+            for (rid, done_rx) in abort_waiters {
+                match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(rb_e)) => rb_failures.push(format!("{rid}: {rb_e}")),
+                    Err(rb_e) => rb_failures.push(format!("{rid}: 中止回滚确认超时 ({rb_e})")),
                 }
             }
             if !rb_failures.is_empty() {
-                err.push_str(&format!("；兄弟房间回滚异常：[{}]", rb_failures.join(", ")));
+                err.push_str(&format!("；兄弟房间中止清理异常：[{}]", rb_failures.join(", ")));
             }
             return Err(err);
+        }
+
+        let mut commit_waiters = Vec::with_capacity(prepared.len());
+        for (rid, dec_tx, done_rx) in prepared {
+            let _ = dec_tx.send(true);
+            drop(dec_tx);
+            commit_waiters.push((rid, done_rx));
+        }
+        let mut commit_failures: Vec<String> = Vec::new();
+        for (rid, done_rx) in commit_waiters {
+            match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(Ok(())) => {}
+                Ok(Err(ce)) => commit_failures.push(format!("{rid}: {ce}")),
+                Err(ce) => commit_failures.push(format!("{rid}: 提交发布超时 ({ce})")),
+            }
+        }
+        if !commit_failures.is_empty() {
+            return Err(format!(
+                "热重载二阶段发布异常：[{}]",
+                commit_failures.join(", ")
+            ));
         }
 
         {
@@ -1443,6 +1435,7 @@ impl RoomManager {
             Ok(json!({
                 "room_id": handle.room_id,
                 "rev": snap.lord_rev,
+                "lua_revision": snap.lua_revision,
                 "day": snap.day,
                 "date": snap.date,
                 "month_index": snap.month_index,
@@ -1455,6 +1448,7 @@ impl RoomManager {
             Ok(json!({
                 "room_id": handle.room_id,
                 "rev": snap.corp_rev,
+                "lua_revision": snap.lua_revision,
                 "day": snap.day,
                 "date": snap.date,
                 "month_index": snap.month_index,
@@ -2298,6 +2292,7 @@ impl RoomActor {
         };
 
         if let Ok(mut snap) = self.shared.write() {
+            snap.lua_revision = self.world.rules_cfg.lua_revision;
             snap.day = day;
             snap.date = date;
             snap.month_index = month_index;
@@ -3009,25 +3004,22 @@ impl RoomActor {
                 weights,
                 data,
                 luts,
-                coord,
-                reply,
+                prep_reply,
+                decision_rx,
+                done_reply,
             } => {
-                if coord.lock().map(|g| g.aborted).unwrap_or(true) {
-                    let _ = reply.send(Err("热重载批次已中止".to_string()));
+                if matches!(
+                    decision_rx.try_recv(),
+                    Ok(false) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+                ) {
+                    let _ = prep_reply.send(Err("热重载批次已中止".to_string()));
                     return true;
                 }
                 let rev = rules.lua_revision;
-                let prev_bundle: PreviousRoomBundle = (
-                    self.world.rules_cfg.clone(),
-                    self.ai_weights.clone(),
-                    self.world.data_arc(),
-                    self.world
-                        .runtime_luts
-                        .clone()
-                        .unwrap_or_else(sc_core::v2::policy_host::official_base_luts),
-                );
                 if rev < self.world.rules_cfg.lua_revision {
-                    let _ = reply.send(Ok(prev_bundle));
+                    let _ = prep_reply.send(Ok(()));
+                    let _ = decision_rx.recv_timeout(Duration::from_secs(30));
+                    let _ = done_reply.send(Ok(()));
                     return true;
                 }
                 let new_host = match V2LuaPolicyHost::from_compiled_with_luts(
@@ -3041,20 +3033,34 @@ impl RoomActor {
                             self.room_id
                         );
                         eprintln!("{msg}");
-                        let _ = reply.send(Err(msg));
+                        let _ = prep_reply.send(Err(msg));
                         return true;
                     }
                 };
                 let prev_world = self.world.clone();
                 let prev_weights = self.ai_weights.clone();
+                let prev_bundle_data = self.world.data_arc();
+                let prev_epoch_seq = prev_world.script_epoch.max(1);
+                let prev_had_epoch_row = match self.store.has_room_epoch(&self.room_id, prev_epoch_seq) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let msg = format!(
+                            "[room:{}] failed reading v2_room_epochs before hot-reload: {err}",
+                            self.room_id
+                        );
+                        eprintln!("{msg}");
+                        let _ = prep_reply.send(Err(msg));
+                        return true;
+                    }
+                };
+
+                // Phase 1 (Prepare): stage in memory & SQLite WITHOUT swapping `policy_host`,
+                // WITHOUT updating `shared` / WebSocket subscribers, and WITHOUT resuming actor processing!
                 update_runtime_bundle_v2(&mut self.world, data.clone(), luts, rules);
                 self.ai_weights = weights;
-                if coord.lock().map(|g| g.aborted).unwrap_or(true) {
-                    self.world = prev_world;
-                    self.ai_weights = prev_weights;
-                    let _ = reply.send(Err("热重载批次在落盘前已中止".to_string()));
-                    return true;
-                }
+                let staged_epoch_seq = self.world.script_epoch.max(1);
+                let staged_bundle_hash = data.bundle_hash.clone();
+
                 if let Err(err) = self
                     .store
                     .save_live_state_with_bundle_atomic(&self.world, &self.room_name, &data)
@@ -3066,113 +3072,48 @@ impl RoomActor {
                         self.room_id
                     );
                     eprintln!("{msg}");
-                    let _ = reply.send(Err(msg));
+                    let _ = prep_reply.send(Err(msg));
                     return true;
                 }
-                if coord.lock().map(|g| g.aborted).unwrap_or(true) {
-                    self.world = prev_world;
-                    self.ai_weights = prev_weights;
-                    let rb_err = self
-                        .store
-                        .save_live_state_with_bundle_atomic(
-                            &self.world,
-                            &self.room_name,
-                            &prev_bundle.2,
-                        )
-                        .err();
-                    let msg = match rb_err {
-                        Some(e) => format!("热重载批次已中止，且自回滚落盘失败: {e}"),
-                        None => "热重载批次已中止并已完成自回滚".to_string(),
-                    };
-                    let _ = reply.send(Err(msg));
-                    return true;
-                }
-                self.policy_host = new_host;
-                self.broadcast_seat_updates(Vec::new(), false);
-                // Strictly linearize final ack vs coordinator timeout/abort under `coord.lock()`.
-                let committed = match coord.lock() {
-                    Ok(g) if !g.aborted => {
-                        let _ = reply.send(Ok(prev_bundle.clone()));
-                        true
-                    }
-                    _ => false,
-                };
-                if !committed {
-                    self.world = prev_world;
-                    self.ai_weights = prev_weights;
-                    if let Ok(prev_host) = V2LuaPolicyHost::from_compiled_with_luts(
-                        prev_bundle.2.clone(),
-                        prev_bundle.3.clone(),
-                    ) {
-                        self.policy_host = prev_host;
-                    }
-                    let rb_err = self
-                        .store
-                        .save_live_state_with_bundle_atomic(
-                            &self.world,
-                            &self.room_name,
-                            &prev_bundle.2,
-                        )
-                        .err();
-                    self.broadcast_seat_updates(Vec::new(), false);
-                    let msg = match rb_err {
-                        Some(e) => format!("热重载批次已中止，且自回滚落盘失败: {e}"),
-                        None => "热重载批次已中止并已完成自回滚".to_string(),
-                    };
-                    let _ = reply.send(Err(msg));
-                    return true;
-                }
-                let msg = ServerWsMsg::LuaReloaded { revision: rev };
-                self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
-                self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
-            }
 
-            RoomMsg::RollbackUpdateRules {
-                failed_rev,
-                prev: (prev_rules, prev_weights, prev_data, prev_luts),
-                reply,
-            } => {
-                if self.world.rules_cfg.lua_revision != failed_rev {
-                    let _ = reply.send(Ok(()));
-                    return true;
-                }
-                let restored_host = match V2LuaPolicyHost::from_compiled_with_luts(
-                    prev_data.clone(),
-                    prev_luts.clone(),
-                ) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        let _ = reply.send(Err(format!("回滚宿主重建失败: {err}")));
-                        return true;
-                    }
+                // Hold barrier inside `UpdateRules` until coordinator decides across ALL sibling rooms:
+                // zero commands and zero ticks can run under tentative rules!
+                let should_commit = if prep_reply.send(Ok(())).is_err() {
+                    false
+                } else {
+                    matches!(decision_rx.recv_timeout(Duration::from_secs(30)), Ok(true))
                 };
-                let cur_world = self.world.clone();
-                let cur_weights = self.ai_weights.clone();
-                let restored_rev = prev_rules.lua_revision;
-                update_runtime_bundle_v2(
-                    &mut self.world,
-                    prev_data.clone(),
-                    prev_luts,
-                    prev_rules,
-                );
-                self.ai_weights = prev_weights;
-                if let Err(err) = self
-                    .store
-                    .save_live_state_with_bundle_atomic(&self.world, &self.room_name, &prev_data)
-                {
-                    self.world = cur_world;
-                    self.ai_weights = cur_weights;
-                    let _ = reply.send(Err(format!("回滚持久化失败: {err}")));
-                    return true;
+
+                if should_commit {
+                    self.policy_host = new_host;
+                    self.broadcast_seat_updates(Vec::new(), false);
+                    let msg = ServerWsMsg::LuaReloaded { revision: rev };
+                    self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
+                    self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
+                    let _ = done_reply.send(Ok(()));
+                } else {
+                    // Exact pre-reload restoration (`script_epoch` and `law_epoch` untouched!)
+                    // + atomic SQLite purge of the rejected epoch & unreferenced archive blob.
+                    self.world = prev_world;
+                    self.ai_weights = prev_weights;
+                    let res = self
+                        .store
+                        .rollback_staged_reload_atomic(
+                            &self.world,
+                            &self.room_name,
+                            &prev_bundle_data,
+                            prev_had_epoch_row,
+                            staged_epoch_seq,
+                            &staged_bundle_hash,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "[room:{}] failed to purge aborted hot-reload epoch from SQLite: {e}",
+                                self.room_id
+                            )
+                        });
+                    let _ = done_reply.send(res);
                 }
-                self.policy_host = restored_host;
-                let msg = ServerWsMsg::LuaReloaded {
-                    revision: restored_rev,
-                };
-                self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
-                self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
-                self.broadcast_seat_updates(Vec::new(), false);
-                let _ = reply.send(Ok(()));
             }
 
             RoomMsg::QuoteShipBuild {
@@ -3478,6 +3419,7 @@ mod tests {
         let init_clock = clock_ctrl.snapshot(false, false, None, false);
         let shared = Arc::new(RwLock::new(RoomSharedSnapshot {
             preview_bundle: (world.data_arc(), world.runtime_luts.clone().expect("bound preview")),
+            lua_revision: world.rules_cfg.lua_revision,
             day: 0,
             date: world.clock.format_date(),
             month_index: 0,
@@ -3844,6 +3786,7 @@ mod tests {
         let init_clock = clock_ctrl.snapshot(false, false, None, false);
         let shared = Arc::new(RwLock::new(RoomSharedSnapshot {
             preview_bundle: (world.data_arc(), world.runtime_luts.clone().expect("bound preview")),
+            lua_revision: world.rules_cfg.lua_revision,
             day: 0,
             date: world.clock.format_date(),
             month_index: 0,
@@ -4190,6 +4133,193 @@ mod tests {
             "archived epoch replay across month boundary must be bit-for-bit identical"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+
+    #[tokio::test]
+    async fn multi_room_barrier_2pc_purges_rejected_sqlite_epoch_and_preserves_monotonic_epochs() {
+        let tag = generate_secret_hex(8);
+        let tmp_ws = std::env::temp_dir().join(format!("sc_2pc_hotreload_ws_{tag}"));
+        let tmp_db = std::env::temp_dir().join(format!("sc_2pc_hotreload_{tag}.sqlite"));
+
+        let repo_scripts = test_scripts_dir();
+        let repo_root = repo_scripts.parent().unwrap();
+        copy_dir_recursive_for_test(
+            &repo_root.join("data").join("v2"),
+            &tmp_ws.join("data").join("v2"),
+        )
+        .expect("copy data/v2");
+        copy_dir_recursive_for_test(
+            &repo_root.join("scripts").join("v2"),
+            &tmp_ws.join("scripts").join("v2"),
+        )
+        .expect("copy scripts/v2");
+
+        let ws_scripts = tmp_ws.join("scripts");
+        let rules_path = tmp_ws.join("data/v2/rules/core_rules.json");
+        let cosmos_eval_path = tmp_ws.join("scripts/v2/cosmos/eval.lua");
+        let clean_rules = std::fs::read_to_string(&rules_path).unwrap();
+        let clean_eval = std::fs::read_to_string(&cosmos_eval_path).unwrap();
+
+        let mgr = RoomManager::new(tmp_db.clone(), ws_scripts);
+        let r1 = mgr
+            .create_room(CreateRoomReq {
+                name: "2PC房间A".into(),
+                map_seed: Some("2pc_room_a".into()),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+                lord_name: "皇室A".into(),
+                corp_name: "巨企A".into(),
+                lord_is_ai: true,
+                corp_is_ai: true,
+                lord_tutorial: false,
+                clock_mode: ClockMode::CoopFlexible,
+            })
+            .expect("create room A");
+        let r2 = mgr
+            .create_room(CreateRoomReq {
+                name: "2PC房间B".into(),
+                map_seed: Some("2pc_room_b".into()),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+                lord_name: "皇室B".into(),
+                corp_name: "巨企B".into(),
+                lord_is_ai: true,
+                corp_is_ai: true,
+                lord_tutorial: false,
+                clock_mode: ClockMode::CoopFlexible,
+            })
+            .expect("create room B");
+
+        // Determine lexicographically later room so the earlier room COMPLETES Phase-1 SQLite write
+        // before the later room hits the injected SQLite failure!
+        let (first_room, second_room) = if r1.room_id < r2.room_id {
+            (&r1, &r2)
+        } else {
+            (&r2, &r1)
+        };
+
+        // 1. Valid hot-reload #1 -> advances both rooms cleanly to rev 2 / script_epoch 2.
+        let mut doc1: Value = serde_json::from_str(&clean_rules).unwrap();
+        doc1["procurement_horizon_days"] = json!(365);
+        std::fs::write(&rules_path, serde_json::to_string_pretty(&doc1).unwrap()).unwrap();
+        let rev2 = mgr.reload_lua_all().expect("first valid reload");
+        assert_eq!(rev2, 2);
+
+        let pre_law_epoch = {
+            let store = V2Store::open(&tmp_db).unwrap();
+            let w_first = store.load_live_state(&first_room.room_id).unwrap().unwrap();
+            assert_eq!(w_first.script_epoch, 2);
+            assert_eq!(store.list_room_epochs(&first_room.room_id).unwrap().len(), 2);
+            w_first.law_epoch
+        };
+
+        // 2. Inject a SQLite trigger rejecting epoch 3 ONLY on `second_room`, AND mutate BOTH
+        // `core_rules.json` AND `cosmos/eval.lua` (which would increment `law_epoch` if not rolled back!).
+        {
+            let store = V2Store::open(&tmp_db).unwrap();
+            store
+                .exec_raw_sql_for_test(&format!(
+                    "CREATE TRIGGER fail_second_room_epoch3
+                     BEFORE INSERT ON v2_room_epochs
+                     WHEN NEW.room_id = '{}' AND NEW.epoch_seq = 3
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected_second_room_sqlite_fault');
+                     END;",
+                    second_room.room_id
+                ))
+                .unwrap();
+        }
+        doc1["procurement_horizon_days"] = json!(370);
+        std::fs::write(&rules_path, serde_json::to_string_pretty(&doc1).unwrap()).unwrap();
+        std::fs::write(&cosmos_eval_path, format!("{clean_eval}\n-- epoch3_rejected_comment\n"))
+            .unwrap();
+        let rejected_bundle_hash = CompiledV2Data::load_from_dirs(
+            &tmp_ws.join("data/v2"),
+            &tmp_ws.join("scripts/v2"),
+            &[],
+        )
+        .unwrap()
+        .bundle_hash
+        .clone();
+
+        let err = mgr
+            .reload_lua_all()
+            .expect_err("reload must fail when second room fails Phase-1 persistence");
+        assert!(
+            err.contains("injected_second_room_sqlite_fault"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(mgr.lua_revision(), 2);
+
+        // Verify `first_room` NEVER exposed rev 3, NEVER incremented `script_epoch` or `law_epoch`,
+        // and purged epoch 3 + unreferenced `rejected_bundle_hash` from SQLite!
+        let snap_first = mgr
+            .get_seat_snapshot(&first_room.room_id, &first_room.lord_token)
+            .unwrap();
+        assert_eq!(snap_first["lua_revision"].as_u64(), Some(2));
+        {
+            let store = V2Store::open(&tmp_db).unwrap();
+            let epochs_first = store.list_room_epochs(&first_room.room_id).unwrap();
+            let epochs_second = store.list_room_epochs(&second_room.room_id).unwrap();
+            assert_eq!(
+                epochs_first.iter().map(|e| e.0).collect::<Vec<_>>(),
+                vec![1, 2],
+                "rejected epoch 3 must be purged from first_room SQLite v2_room_epochs"
+            );
+            assert_eq!(
+                epochs_second.iter().map(|e| e.0).collect::<Vec<_>>(),
+                vec![1, 2],
+            );
+            assert!(
+                store.load_bundle_blob(&rejected_bundle_hash).unwrap().is_none(),
+                "unreferenced rejected bundle blob must be purged from v2_bundle_blobs"
+            );
+            let w_first = store.load_live_state(&first_room.room_id).unwrap().unwrap();
+            assert_eq!(w_first.script_epoch, 2, "script_epoch must not double-increment");
+            assert_eq!(w_first.law_epoch, pre_law_epoch, "law_epoch must not increment on aborted reload");
+            assert_eq!(w_first.rules_cfg.lua_revision, 2);
+
+            store
+                .exec_raw_sql_for_test("DROP TRIGGER fail_second_room_epoch3;")
+                .unwrap();
+        }
+
+        // 3. Subsequent valid reload succeeds cleanly at epoch 3 (zero gap in epoch_seq!).
+        std::fs::write(&cosmos_eval_path, &clean_eval).unwrap();
+        doc1["procurement_horizon_days"] = json!(375);
+        std::fs::write(&rules_path, serde_json::to_string_pretty(&doc1).unwrap()).unwrap();
+        let rev3 = mgr.reload_lua_all().expect("subsequent valid reload");
+        assert_eq!(rev3, 3);
+        {
+            let store = V2Store::open(&tmp_db).unwrap();
+            assert_eq!(
+                store
+                    .list_room_epochs(&first_room.room_id)
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.0)
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+            assert_eq!(
+                store
+                    .list_room_epochs(&second_room.room_id)
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.0)
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+        }
+
+        drop(mgr);
+        std::thread::sleep(Duration::from_millis(40));
         let _ = std::fs::remove_dir_all(&tmp_ws);
         let _ = std::fs::remove_file(&tmp_db);
         let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
