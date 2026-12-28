@@ -95,6 +95,15 @@ pub struct Ledger {
     pub external_reports: Vec<ExternalFlowReport>,
 }
 
+/// Render amounts in diagnostics without converting the ledger balance to a float.
+pub(super) fn fmt_amount(value: Milli, digits: u32) -> String {
+    let scale = 10_u64.pow(digits);
+    let divisor = 1_000 / scale;
+    let units = (value.raw().unsigned_abs() + divisor / 2) / divisor;
+    let sign = if value.raw() < 0 { "-" } else { "" };
+    format!("{sign}{}.{:0width$}", units / scale, units % scale, width = digits as usize)
+}
+
 impl Ledger {
     pub fn new() -> Self {
         Self::default()
@@ -147,10 +156,10 @@ impl Ledger {
             let have = self.balance(&from);
             if have.raw() < amount.raw() {
                 return Err(CoreError::InvalidAction(format!(
-                    "账户余额不足: {:?} 仅有 {:.2}，需 {:.2}",
+                    "账户余额不足: {:?} 仅有 {}，需 {}",
                     from,
-                    have.to_f64(),
-                    amount.to_f64()
+                    fmt_amount(have, 2),
+                    fmt_amount(amount, 2)
                 )));
             }
         }
@@ -246,10 +255,10 @@ impl Ledger {
                 .unwrap_or_else(|| self.balance(&p.from).raw());
             if !matches!(p.from, AccountId::External) && from_have < p.amount.raw() {
                 return Err(CoreError::InvalidAction(format!(
-                    "账户余额不足: {:?} 仅有 {:.2}，需 {:.2}",
+                    "账户余额不足: {:?} 仅有 {}，需 {}",
                     p.from,
-                    Milli(from_have).to_f64(),
-                    p.amount.to_f64()
+                    fmt_amount(Milli(from_have), 2),
+                    fmt_amount(p.amount, 2)
                 )));
             }
             let from_next = (from_have as i128)
@@ -280,9 +289,9 @@ impl Ledger {
         let bal = self.balance(acc);
         if bal.raw() != 0 {
             return Err(CoreError::InvalidAction(format!(
-                "违反 I4：关闭账户 {:?} 前余额必须归零，当前剩余 {:.2}",
+                "违反 I4：关闭账户 {:?} 前余额必须归零，当前剩余 {}",
                 acc,
-                bal.to_f64()
+                fmt_amount(bal, 2)
             )));
         }
         self.balances.remove(acc);
@@ -508,11 +517,11 @@ impl AssetRegistry {
         let cur = self.stocks.get(&key).copied().unwrap_or(Milli::ZERO);
         if cur.raw() < qty.raw() {
             return Err(CoreError::InvalidAction(format!(
-                "库存不足: {} 在 {:?} 仅有 {:.2}，需 {:.2}",
+                "库存不足: {} 在 {:?} 仅有 {}，需 {}",
                 item.item_id,
                 location,
-                cur.to_f64(),
-                qty.to_f64()
+                fmt_amount(cur, 2),
+                fmt_amount(qty, 2)
             )));
         }
         // Moving average; the last withdrawal absorbs any rounding remainder.
@@ -548,10 +557,10 @@ impl AssetRegistry {
         let available = self.total_owner_stock(owner, &item.item_id);
         if available.raw() < qty.raw() {
             return Err(CoreError::InvalidAction(format!(
-                "总库存不足: {} 仅有 {:.2}，需 {:.2}",
+                "总库存不足: {} 仅有 {}，需 {}",
                 item.item_id,
-                available.to_f64(),
-                qty.to_f64()
+                fmt_amount(available, 2),
+                fmt_amount(qty, 2)
             )));
         }
         let mut remaining = qty;

@@ -471,6 +471,17 @@ impl V2Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    // The room owns archived epochs and legacy saves without a hash. Defer their
+    // migration until the room has bound the corresponding data and baked rules.
+    fn decode_world(json: &str) -> Result<WorldV2, StorageError> {
+        let mut world: WorldV2 = serde_json::from_str(json)?;
+        if world.bundle_hash == sc_v2_data::types::CompiledV2Data::official_base_static().bundle_hash {
+            world.bind_official_base();
+            sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
+        }
+        Ok(world)
+    }
+
     /// Load the latest exact live world state persisted for a room (day- and command-accurate).
     pub fn load_live_state(&self, room_id: &str) -> Result<Option<WorldV2>, StorageError> {
         let raw: Option<String> = self
@@ -482,12 +493,7 @@ impl V2Store {
             )
             .optional()?;
         match raw {
-            Some(json) => {
-                let mut world: WorldV2 = serde_json::from_str(&json)?;
-                world.bind_official_base();
-                sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
-                Ok(Some(world))
-            }
+            Some(json) => Self::decode_world(&json).map(Some),
             None => Ok(None),
         }
     }
@@ -564,12 +570,7 @@ impl V2Store {
             )
             .optional()?;
         match raw {
-            Some(json) => {
-                let mut world: WorldV2 = serde_json::from_str(&json)?;
-                world.bind_official_base();
-                sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
-                Ok(Some(world))
-            }
+            Some(json) => Self::decode_world(&json).map(Some),
             None => Ok(None),
         }
     }
@@ -590,12 +591,7 @@ impl V2Store {
             )
             .optional()?;
         match raw {
-            Some(json) => {
-                let mut world: WorldV2 = serde_json::from_str(&json)?;
-                world.bind_official_base();
-                sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
-                Ok(Some(world))
-            }
+            Some(json) => Self::decode_world(&json).map(Some),
             None => Ok(None),
         }
     }
@@ -618,12 +614,7 @@ impl V2Store {
             )
             .optional()?;
         match raw {
-            Some(json) => {
-                let mut world: WorldV2 = serde_json::from_str(&json)?;
-                world.bind_official_base();
-                sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
-                Ok(Some(world))
-            }
+            Some(json) => Self::decode_world(&json).map(Some),
             None => self.load_latest_snapshot(room_id),
         }
     }

@@ -328,6 +328,16 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
         ));
     }
 
+    if let Some(ui_ext) = view
+        .get("ui_ext")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        if let Ok(compact) = serde_json::to_string(ui_ext) {
+            out.push_str(&format!("[UI-EXT] {compact}\n"));
+        }
+    }
+
     // Actionable alerts for Agents
     if role == "lord" {
         if let Some(ag) = view.get("survey_agency").filter(|v| !v.is_null()) {

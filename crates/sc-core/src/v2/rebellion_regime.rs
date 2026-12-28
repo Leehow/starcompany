@@ -14,7 +14,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::v2::policy_host::eval_world_lua_policy;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+fn regime_rules(world: &WorldV2) -> &Value {
+    world
+        .data()
+        .merged_json_root
+        .pointer("/world/voyagers_blindbox_rebellion/rebellion_parliament")
+        .expect("rebellion rules")
+}
+
+fn pact_policy(world: &WorldV2, ctx: Value) -> Result<Value, CoreError> {
+    eval_world_lua_policy(
+        world,
+        "world/parliament_rebellion.lua",
+        "evaluate_closed_loop_and_pact",
+        &ctx,
+    )
+}
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
@@ -47,7 +66,9 @@ pub const PEACE_PETITION_HIGH_FATIGUE_BP: i64 = 5_500;
 
 // ============================= 1. Polity Regime & Parliament Model =============================
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RegimeKind {
     #[default]
@@ -150,7 +171,13 @@ pub struct ParliamentState {
 
 impl Default for ParliamentState {
     fn default() -> Self {
-        let feudal_pref = sc_v2_data::types::CompiledV2Data::official_base_static()
+        Self::with_data(&sc_v2_data::types::CompiledV2Data::official_base())
+    }
+}
+
+impl ParliamentState {
+    fn with_data(data: &sc_v2_data::types::CompiledV2Data) -> Self {
+        let feudal_pref = data
             .world_systems
             .rebellion_parliament
             .feudal_imperial_yard_preference_bp;
@@ -181,13 +208,19 @@ pub struct PolityRegimeState {
 
 impl Default for PolityRegimeState {
     fn default() -> Self {
+        Self::with_data(&sc_v2_data::types::CompiledV2Data::official_base())
+    }
+}
+
+impl PolityRegimeState {
+    fn with_data(data: &sc_v2_data::types::CompiledV2Data) -> Self {
         Self {
             regime: RegimeKind::FeudalEmpire,
             dynasty_name: "正统皇室".to_string(),
             legitimacy_crisis: false,
             transition_count: 0,
             last_transition_summary_zh: String::new(),
-            parliament: ParliamentState::default(),
+            parliament: ParliamentState::with_data(data),
             last_secession_month: None,
         }
     }
@@ -515,6 +548,15 @@ pub fn evaluate_polity_politics_with_host(
     polity_id: &str,
     host: &mut dyn crate::v2::policy_host::PolicyHost,
 ) -> Option<serde_json::Value> {
+    host.eval_json_policy(
+        "world/parliament_rebellion.lua",
+        "evaluate_polity_politics",
+        &politics_snapshot(world, polity_id)?,
+    )
+    .ok()?
+}
+
+fn politics_snapshot(world: &WorldV2, polity_id: &str) -> Option<Value> {
     if !world.polities.contains_key(polity_id) {
         return None;
     }
@@ -677,15 +719,11 @@ pub fn evaluate_polity_politics_with_host(
         "governor_member_count": governor_member_count,
         "noble_member_count": noble_member_count,
     });
-    host.eval_json_policy(
-        "world/parliament_rebellion.lua",
-        "evaluate_polity_politics",
-        &ctx,
-    )
-    .ok()?
+    Some(ctx)
 }
 
 pub fn ensure_polity_regime_initialized(world: &mut WorldV2, polity_id: &str) {
+    let data = world.data_arc();
     let default_dynasty = world
         .polities
         .get(polity_id)
@@ -697,13 +735,8 @@ pub fn ensure_polity_regime_initialized(world: &mut WorldV2, polity_id: &str) {
         .polities
         .entry(polity_id.to_string())
         .or_insert_with(|| PolityRegimeState {
-            regime: RegimeKind::FeudalEmpire,
             dynasty_name: default_dynasty,
-            legitimacy_crisis: false,
-            transition_count: 0,
-            last_transition_summary_zh: String::new(),
-            parliament: ParliamentState::default(),
-            last_secession_month: None,
+            ..PolityRegimeState::with_data(&data)
         });
 }
 
@@ -797,6 +830,17 @@ pub fn record_governor_shipyard_shutdown(
     if planet.owner_polity.as_deref() != Some(polity_id) {
         return Err(CoreError::InvalidAction("无权管制非本国星球船厂".into()));
     }
+    let decision = eval_world_lua_policy(
+        world,
+        "world/parliament_rebellion.lua",
+        "evaluate_command_grievance",
+        &json!({
+            "cmd_kind": "shutdown_yard",
+            "shutdown": shutdown
+        }),
+    )?;
+    let delta = decision["delta_bp"].as_i64().unwrap() as i32;
+    let reason = decision["reason_zh"].as_str().unwrap();
     if shutdown {
         let inserted = world
             .governance
@@ -804,7 +848,7 @@ pub fn record_governor_shipyard_shutdown(
             .shutdown_governor_shipyards
             .insert(planet_id.to_string());
         if inserted {
-            bump_planet_grievance(world, planet_id, 1_800, "皇室强行查封关停地方总督船厂");
+            bump_planet_grievance(world, planet_id, delta, reason);
         }
     } else if world
         .governance
@@ -812,7 +856,7 @@ pub fn record_governor_shipyard_shutdown(
         .shutdown_governor_shipyards
         .remove(planet_id)
     {
-        bump_planet_grievance(world, planet_id, -600, "");
+        bump_planet_grievance(world, planet_id, delta, reason);
     }
     refresh_polity_pacts_checklist(world, polity_id);
     Ok(())
@@ -822,37 +866,90 @@ pub fn record_governor_shipyard_shutdown(
 /// `SetGovernorRetention`, `EnfeoffNoble`, `AppeaseHouse`, `SetPollTaxTier`, `SetSectorTax`,
 /// `SetPlanetTax`, `SetCorpTaxRate`, `IssueRequisition`).
 pub fn on_lord_command_applied(world: &mut WorldV2, polity_id: &str, cmd: &SeatCommand) {
-    match cmd {
-        SeatCommand::EnfeoffNoble {
-            planet_id, due_bp, ..
-        } => {
-            if *due_bp > 3_800 {
-                if let Some(PlanetGovernance::FeudalFief { house_id, .. }) = world
-                    .governance
-                    .planets
-                    .get(planet_id)
-                    .map(|r| r.governance.clone())
-                {
-                    let bump = 500 + ((*due_bp - 3_800) as i32) / 3;
-                    bump_house_grievance(world, &house_id, bump, "苛刻分封贡赋率(>38%)");
-                }
-            }
+    let ctx = match cmd {
+        SeatCommand::EnfeoffNoble { due_bp, .. } => {
+            json!({
+                "cmd_kind": "enfeoff_noble",
+                "due_bp": due_bp
+            })
         }
         SeatCommand::SetGovernorRetention {
-            planet_id,
-            local_retention_bp,
+            local_retention_bp, ..
+        } => json!({
+            "cmd_kind": "set_governor_retention",
+            "local_retention_bp": local_retention_bp
+        }),
+        SeatCommand::RevokeHouse { .. } => json!({ "cmd_kind": "revoke_house" }),
+        SeatCommand::DismissGovernor { .. } => json!({ "cmd_kind": "dismiss_governor" }),
+        SeatCommand::AppeaseHouse { gift, .. } => {
+            json!({
+                "cmd_kind": "appease_house",
+                "gift_milli": gift.raw()
+            })
+        }
+        SeatCommand::SetPollTaxTier { tier } => json!({
+            "cmd_kind": "set_poll_tax_tier",
+            "tier": tier
+        }),
+        SeatCommand::SetSectorTax {
+            tax_bp, planet_id, ..
         } => {
-            if *local_retention_bp < 1_500 {
-                let bump = 700 + ((1_500 - *local_retention_bp) as i32) / 2;
-                bump_planet_grievance(world, planet_id, bump, "地方财政留存遭压榨(<15%)");
-            } else if *local_retention_bp >= 4_000 {
-                bump_planet_grievance(world, planet_id, -550, "");
-            } else if *local_retention_bp >= 3_500 {
-                bump_planet_grievance(world, planet_id, -450, "");
+            json!({
+                "cmd_kind": "set_sector_tax",
+                "tax_bp": tax_bp,
+                "single_planet": planet_id.is_some()
+            })
+        }
+        SeatCommand::SetPlanetTax {
+            industry_tax_bp,
+            poll_tax_tier,
+            ..
+        } => {
+            json!({
+                "cmd_kind": "set_planet_tax",
+                "industry_tax_bp": industry_tax_bp,
+                "tier": poll_tax_tier
+            })
+        }
+        SeatCommand::SetCorpTaxRate { new_tax_bp } => {
+            json!({
+                "cmd_kind": "set_corp_tax_rate",
+                "new_tax_bp": new_tax_bp
+            })
+        }
+        SeatCommand::IssueRequisition { .. } => json!({ "cmd_kind": "issue_requisition" }),
+        _ => return,
+    };
+    let decision = eval_world_lua_policy(
+        world,
+        "world/parliament_rebellion.lua",
+        "evaluate_command_grievance",
+        &ctx,
+    )
+    .expect("command grievance");
+    let delta = decision["delta_bp"].as_i64().unwrap() as i32;
+    let reason = decision["reason_zh"].as_str().unwrap();
+    let peer_delta = decision["peer_delta_bp"].as_i64().unwrap_or_default() as i32;
+    let peer_reason = decision["peer_reason_zh"].as_str().unwrap_or_default();
+    if delta == 0 && peer_delta == 0 {
+        return;
+    }
+    match cmd {
+        SeatCommand::EnfeoffNoble { planet_id, .. } => {
+            if let Some(PlanetGovernance::FeudalFief { house_id, .. }) = world
+                .governance
+                .planets
+                .get(planet_id)
+                .map(|r| r.governance.clone())
+            {
+                bump_house_grievance(world, &house_id, delta, reason);
             }
         }
+        SeatCommand::SetGovernorRetention { planet_id, .. } => {
+            bump_planet_grievance(world, planet_id, delta, reason)
+        }
         SeatCommand::RevokeHouse { house_id } => {
-            bump_house_grievance(world, house_id, 3_500, "皇室下诏削藩夺爵");
+            bump_house_grievance(world, house_id, delta, reason);
             let other_hids: Vec<String> = world
                 .governance
                 .houses
@@ -861,11 +958,11 @@ pub fn on_lord_command_applied(world: &mut WorldV2, polity_id: &str, cmd: &SeatC
                 .map(|h| h.id.clone())
                 .collect();
             for hid in other_hids {
-                bump_house_grievance(world, &hid, 1_800, "兔死狐悲：皇室单方削藩毁约");
+                bump_house_grievance(world, &hid, peer_delta, peer_reason);
             }
         }
         SeatCommand::DismissGovernor { planet_id } => {
-            bump_planet_grievance(world, planet_id, 1_100, "皇室任意罢免在任流官总督");
+            bump_planet_grievance(world, planet_id, delta, reason);
             let fellow_pids: Vec<String> = world
                 .governance
                 .planets
@@ -883,61 +980,20 @@ pub fn on_lord_command_applied(world: &mut WorldV2, polity_id: &str, cmd: &SeatC
                 .map(|(pid, _)| pid.clone())
                 .collect();
             for pid in fellow_pids {
-                bump_planet_grievance(world, &pid, 450, "流官群体寒心：总督遭无过罢免");
+                bump_planet_grievance(world, &pid, peer_delta, peer_reason);
             }
         }
-        SeatCommand::AppeaseHouse { house_id, gift } => {
-            let relief = ((gift.raw() / 100_000) as i32 * 250).clamp(350, 1_600);
-            bump_house_grievance(world, house_id, -relief, "");
-        }
-        SeatCommand::SetPollTaxTier { tier } => {
-            if matches!(tier, PollTaxTier::High | PollTaxTier::VeryHigh) {
-                let bump = if *tier == PollTaxTier::VeryHigh {
-                    700
-                } else {
-                    350
-                };
-                apply_polity_wide_tax_grievance(world, polity_id, bump, "帝国强征重度人头税");
-            }
+        SeatCommand::AppeaseHouse { house_id, .. } => {
+            bump_house_grievance(world, house_id, delta, reason)
         }
         SeatCommand::SetSectorTax {
-            tax_bp, planet_id, ..
-        } => {
-            if *tax_bp > 2_800 {
-                let bump = 300 + ((*tax_bp - 2_800) as i32) / 4;
-                if let Some(pid) = planet_id {
-                    bump_planet_or_house_on_planet(world, pid, bump, "重征属地行业企业苛税");
-                } else {
-                    apply_polity_wide_tax_grievance(world, polity_id, bump, "全国大幅加征行业企业税");
-                }
-            }
-        }
-        SeatCommand::SetPlanetTax {
-            planet_id,
-            poll_tax_tier,
-            industry_tax_bp,
+            planet_id: Some(pid),
             ..
-        } => {
-            if *industry_tax_bp > 2_800
-                || matches!(poll_tax_tier, PollTaxTier::High | PollTaxTier::VeryHigh)
-            {
-                bump_planet_or_house_on_planet(world, planet_id, 550, "单星苛税盘剥法令");
-            }
         }
-        SeatCommand::SetCorpTaxRate { new_tax_bp } => {
-            if *new_tax_bp >= 3_000 {
-                apply_polity_wide_tax_grievance(
-                    world,
-                    polity_id,
-                    350,
-                    "单方颁布惩罚性特许重税诏令",
-                );
-            }
+        | SeatCommand::SetPlanetTax { planet_id: pid, .. } => {
+            bump_planet_or_house_on_planet(world, pid, delta, reason)
         }
-        SeatCommand::IssueRequisition { .. } => {
-            apply_polity_wide_tax_grievance(world, polity_id, 400, "皇室强制军工征用令冲击产权");
-        }
-        _ => {}
+        _ => apply_polity_wide_tax_grievance(world, polity_id, delta, reason),
     }
 }
 
@@ -1032,15 +1088,21 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
     };
 
     // Do not stack duplicate pending petitions for the same polity & war target.
-    let already_pending = world.governance.regime_book.peace_petitions.iter().any(|p| {
-        p.polity_id == polity_id
-            && p.war_target_polity == war_target
-            && p.status == PeacePetitionStatus::Pending
-    });
+    let already_pending = world
+        .governance
+        .regime_book
+        .peace_petitions
+        .iter()
+        .any(|p| {
+            p.polity_id == polity_id
+                && p.war_target_polity == war_target
+                && p.status == PeacePetitionStatus::Pending
+        });
     if already_pending {
         return notes;
     }
 
+    let rules = pact_policy(world, json!({ "op": "petition_rules" })).expect("petition policy");
     let now_month = world.clock.month_index();
     let war_key = format!("{polity_id}:{war_target}");
     if let Some(&last_m) = world
@@ -1049,14 +1111,12 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
         .last_petition_month_by_war
         .get(&war_key)
     {
-        if now_month < last_m.saturating_add(3) {
+        if now_month < last_m.saturating_add(rules["cooldown_months"].as_u64().unwrap() as u32) {
             return notes;
         }
     }
 
-    let rcfg = world.data().world_systems.rebellion_parliament.clone();
-    let low_support_bp = rcfg.peace_petition_low_support_bp;
-    let high_fatigue_bp = rcfg.peace_petition_high_fatigue_bp;
+    let low_support_bp = rules["low_support_bp"].as_i64().unwrap();
     let support_bp = super::policy::support_bp(world, polity_id);
     let mob_planets = world
         .ledger
@@ -1097,12 +1157,12 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
                     .houses
                     .get(house_id)
                     .map(|h| h.loyalty_bp)
-                    .unwrap_or(7_000);
-                if g >= 1_200
-                    || fat >= 4_500
+                    .unwrap_or(i32::MAX);
+                if g >= rules["sig_grievance_bp"].as_i64().unwrap() as u16
+                    || fat >= rules["sig_fatigue_bp"].as_i64().unwrap()
                     || support_bp < low_support_bp
-                    || *due_bp > 3_500
-                    || h_loy < 6_500
+                    || *due_bp > rules["sig_fief_due_bp"].as_i64().unwrap() as u16
+                    || h_loy < rules["sig_fief_loyalty_bp"].as_i64().unwrap() as i32
                 {
                     candidate_planets.insert(pl_id.clone());
                     candidate_houses.insert(house_id.clone());
@@ -1119,10 +1179,10 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
                     .get(pl_id)
                     .copied()
                     .unwrap_or(0);
-                if g >= 1_200
-                    || fat >= 4_500
+                if g >= rules["sig_grievance_bp"].as_i64().unwrap() as u16
+                    || fat >= rules["sig_fatigue_bp"].as_i64().unwrap()
                     || support_bp < low_support_bp
-                    || *local_retention_bp < 2_000
+                    || *local_retention_bp < rules["sig_gov_ret_bp"].as_i64().unwrap() as u16
                 {
                     candidate_planets.insert(pl_id.clone());
                 }
@@ -1131,7 +1191,18 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
         }
     }
 
-    let triggered = support_bp < low_support_bp || max_vassal_gov_fatigue_bp >= high_fatigue_bp;
+    let politics = eval_world_lua_policy(
+        world,
+        "world/parliament_rebellion.lua",
+        "evaluate_polity_politics",
+        &json!({
+            "at_war": true,
+            "war_support_bp": support_bp,
+            "max_planet_fatigue_bp": max_vassal_gov_fatigue_bp
+        }),
+    )
+    .expect("peace petition trigger");
+    let triggered = politics["trigger_peace_petition"] == true;
     if !triggered || (candidate_planets.is_empty() && candidate_houses.is_empty()) {
         return notes;
     }
@@ -1142,7 +1213,7 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
         .get(&war_target)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| war_target.clone());
-    let expires_day = world.clock.day + 30;
+    let expires_day = world.clock.day + rules["expiry_days"].as_u64().unwrap();
     let sig_count = candidate_planets.len().max(candidate_houses.len());
 
     world
@@ -1187,7 +1258,9 @@ pub fn respond_peace_petition(
         .peace_petitions
         .iter()
         .position(|p| p.petition_id == petition_id && p.polity_id == polity_id)
-        .ok_or_else(|| CoreError::InvalidAction(format!("找不到待批复的《停战请愿书》: {petition_id}")))?;
+        .ok_or_else(|| {
+            CoreError::InvalidAction(format!("找不到待批复的《停战请愿书》: {petition_id}"))
+        })?;
 
     let pet = world.governance.regime_book.peace_petitions[idx].clone();
     if pet.status != PeacePetitionStatus::Pending {
@@ -1199,7 +1272,10 @@ pub fn respond_peace_petition(
 
     ensure_polity_regime_initialized(world, polity_id);
 
+    let rules = pact_policy(world, json!({ "op": "petition_rules" }))?;
     if accept {
+        let relief = rules["accept_relief_bp"].as_i64().unwrap() as i32;
+        let loyalty_add = rules["accept_loyalty_add_bp"].as_i64().unwrap() as i32;
         world.governance.regime_book.peace_petitions[idx].status = PeacePetitionStatus::Accepted;
         let still_at_war = world
             .polities
@@ -1213,13 +1289,13 @@ pub fn respond_peace_petition(
         };
 
         for hid in &pet.signatory_houses {
-            bump_house_grievance(world, hid, -1_200, "");
+            bump_house_grievance(world, hid, -relief, "");
             if let Some(h) = world.governance.houses.get_mut(hid) {
-                h.loyalty_bp = (h.loyalty_bp + 600).min(10_000);
+                h.loyalty_bp = (h.loyalty_bp + loyalty_add).min(10_000);
             }
         }
         for pid in &pet.signatory_planets {
-            bump_planet_grievance(world, pid, -1_200, "");
+            bump_planet_grievance(world, pid, -relief, "");
         }
         if let Some(st) = world.governance.regime_book.polities.get_mut(polity_id) {
             st.legitimacy_crisis = false;
@@ -1227,10 +1303,19 @@ pub fn respond_peace_petition(
         refresh_polity_pacts_checklist(world, polity_id);
 
         Ok(format!(
-            "已准奏《停战请愿书》({petition_id})：{peace_note}；联署贵族与总督不满度回落 -1200 bp"
+            "已准奏《停战请愿书》({petition_id})：{peace_note}；联署贵族与总督不满度回落 -{relief} bp"
         ))
     } else {
-        apply_petition_rejection_penalty(world, polity_id, idx, false)
+        let message = apply_petition_rejection_penalty(
+            world,
+            polity_id,
+            idx,
+            false,
+            rules["reject_grievance_bp"].as_i64().unwrap() as i32,
+            rules["reject_loyalty_hit_bp"].as_i64().unwrap() as i32,
+        )?;
+        update_underground_pacts_for_polity(world, polity_id);
+        Ok(message)
     }
 }
 
@@ -1239,6 +1324,8 @@ fn apply_petition_rejection_penalty(
     polity_id: &str,
     idx: usize,
     expired_ignored: bool,
+    grievance: i32,
+    hit: i32,
 ) -> Result<String, CoreError> {
     world.governance.regime_book.peace_petitions[idx].status = if expired_ignored {
         PeacePetitionStatus::ExpiredIgnored
@@ -1257,17 +1344,14 @@ fn apply_petition_rejection_penalty(
         "强行驳回《停战请愿书》一意孤行"
     };
     for hid in &pet.signatory_houses {
-        bump_house_grievance(world, hid, 2_400, reason);
+        bump_house_grievance(world, hid, grievance, reason);
         if let Some(h) = world.governance.houses.get_mut(hid) {
-            h.loyalty_bp = (h.loyalty_bp - 1_200).max(0);
+            h.loyalty_bp = (h.loyalty_bp - hit).max(0);
         }
     }
     for pid in &pet.signatory_planets {
-        bump_planet_grievance(world, pid, 2_400, reason);
+        bump_planet_grievance(world, pid, grievance, reason);
     }
-
-    // Re-evaluate underground pact linkage immediately when a petition is rejected!
-    update_underground_pacts_for_polity(world, polity_id);
 
     let action_zh = if expired_ignored {
         "逾期未批视同驳回"
@@ -1275,7 +1359,7 @@ fn apply_petition_rejection_penalty(
         "强行驳回"
     };
     Ok(format!(
-        "【正统性危机】已{action_zh}《停战请愿书》({})：联署诸侯与总督不满度暴涨 +2400 bp，朝野陷入正统性危机！",
+        "【正统性危机】已{action_zh}《停战请愿书》({})：联署诸侯与总督不满度暴涨 +{grievance} bp，朝野陷入正统性危机！",
         pet.petition_id
     ))
 }
@@ -1289,6 +1373,7 @@ pub fn evaluate_closed_loop_status(
     member_planets: &BTreeSet<PlanetId>,
     member_houses: &BTreeSet<HouseId>,
 ) -> ClosedLoopStatus {
+    let cl = &regime_rules(world)["closed_loop"];
     let mut mining_units: u32 = 0;
     let mut energy_units: u32 = 0;
     let mut agri_units: u32 = 0;
@@ -1345,7 +1430,8 @@ pub fn evaluate_closed_loop_status(
         energy_units += d_energy;
         agri_units += d_agri;
 
-        let foundry_cnt = super::planetary::count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry);
+        let foundry_cnt =
+            super::planetary::count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry);
         let hitech_cnt = super::planetary::count_building(&pl.dev, PlanetBuildingKind::HiTechFab);
         let fortress_cnt =
             super::planetary::count_building(&pl.dev, PlanetBuildingKind::PlanetaryFortress);
@@ -1357,14 +1443,26 @@ pub fn evaluate_closed_loop_status(
             .dev
             .firms
             .get(&FirmSector::HeavyAlloy)
-            .filter(|f| !f.suspended && f.level >= 2)
+            .filter(|f| {
+                !f.suspended
+                    && f.level
+                        >= regime_rules(world)["closed_loop"]["min_firm_level"]
+                            .as_u64()
+                            .unwrap() as u16
+            })
             .map(|f| u32::from(f.level - 1))
             .unwrap_or(0);
         let hitech_firm_lvl = pl
             .dev
             .firms
             .get(&FirmSector::HiTech)
-            .filter(|f| !f.suspended && f.level >= 2)
+            .filter(|f| {
+                !f.suspended
+                    && f.level
+                        >= regime_rules(world)["closed_loop"]["min_firm_level"]
+                            .as_u64()
+                            .unwrap() as u16
+            })
             .map(|f| u32::from(f.level - 1))
             .unwrap_or(0);
 
@@ -1392,10 +1490,17 @@ pub fn evaluate_closed_loop_status(
                 world.governance.planets.get(pl_id).map(|r| &r.governance),
                 Some(PlanetGovernance::FeudalFief { .. })
             );
-            let has_orbital_yard = hub_lvl > 0 && (foundry_cnt > 0 || total_districts >= 5);
-            let has_heavy_yard =
-                total_districts >= 6 && d_city >= 2 && foundry_cnt > 0 && hitech_cnt > 0;
-            let has_fief_yard = is_fief && foundry_cnt > 0 && (d_city >= 2 || hub_lvl > 0);
+            let has_orbital_yard = hub_lvl > 0
+                && (foundry_cnt > 0
+                    || total_districts >= cl["orbital_min_districts"].as_u64().unwrap() as u32);
+            let has_heavy_yard = total_districts
+                >= cl["heavy_min_districts"].as_u64().unwrap() as u32
+                && d_city >= cl["yard_min_cities"].as_u64().unwrap() as u32
+                && foundry_cnt > 0
+                && hitech_cnt > 0;
+            let has_fief_yard = is_fief
+                && foundry_cnt > 0
+                && (d_city >= cl["yard_min_cities"].as_u64().unwrap() as u32 || hub_lvl > 0);
             if has_real_regional_yard || has_orbital_yard || has_heavy_yard || has_fief_yard {
                 active_shipyards += 1;
             }
@@ -1407,8 +1512,11 @@ pub fn evaluate_closed_loop_status(
             .and_then(|pol| pol.pop_pools.get(pl_id))
         {
             trained_personnel += pool.naval_reserve_persons + pool.assigned_ship_persons;
-            if fortress_cnt > 0 && pool.civilian_persons >= 200 {
-                trained_personnel += i64::from(fortress_cnt) * 80;
+            if fortress_cnt > 0
+                && pool.civilian_persons >= cl["fortress_min_civ_persons"].as_i64().unwrap()
+            {
+                trained_personnel +=
+                    i64::from(fortress_cnt) * cl["fortress_personnel_bonus"].as_i64().unwrap();
             }
         }
     }
@@ -1445,19 +1553,6 @@ pub fn evaluate_closed_loop_status(
         }
     }
 
-    if mining_units == 0 && stock_minerals >= Milli::from_int(60) {
-        mining_units = 1;
-    }
-    if energy_units == 0 && stock_energy >= Milli::from_int(60) {
-        energy_units = 1;
-    }
-    if agri_units == 0 && stock_food >= Milli::from_int(60) {
-        agri_units = 1;
-    }
-    if precision_units == 0 && alloy_units > 0 && stock_precision >= Milli::from_int(60) {
-        precision_units = 1;
-    }
-
     // Pillar 4: Real warships owned by member houses OR provincial fleets stationed in member non-capital systems.
     let mut combat_ships: u32 = 0;
     if let Some(pol) = world.polities.get(polity_id) {
@@ -1491,10 +1586,29 @@ pub fn evaluate_closed_loop_status(
         }
     }
 
-    let has_raw_subsistence = mining_units > 0 && energy_units > 0 && agri_units > 0;
-    let has_refined_industry = alloy_units > 0 && precision_units > 0;
-    let has_shipbuilding_capacity = active_shipyards > 0;
-    let has_armed_forces = trained_personnel >= 160 && combat_ships >= 1;
+    let status = pact_policy(
+        world,
+        json!({
+            "op": "closed_loop",
+            "mining_units": mining_units,
+            "energy_units": energy_units,
+            "agri_units": agri_units,
+            "alloy_units": alloy_units,
+            "precision_units": precision_units,
+            "active_shipyards": active_shipyards,
+            "trained_personnel": trained_personnel,
+            "combat_ships": combat_ships,
+            "stock_minerals_milli": stock_minerals.raw(),
+            "stock_food_milli": stock_food.raw(),
+            "stock_energy_milli": stock_energy.raw(),
+            "stock_precision_milli": stock_precision.raw()
+        }),
+    )
+    .expect("closed loop");
+    let has_raw_subsistence = status["has_raw_subsistence"] == true;
+    let has_refined_industry = status["has_refined_industry"] == true;
+    let has_shipbuilding_capacity = status["has_shipbuilding_capacity"] == true;
+    let has_armed_forces = status["has_armed_forces"] == true;
 
     let mut missing_pillars_zh = Vec::new();
     if !has_raw_subsistence {
@@ -1515,14 +1629,14 @@ pub fn evaluate_closed_loop_status(
         has_refined_industry,
         has_shipbuilding_capacity,
         has_armed_forces,
-        mining_units,
-        energy_units,
-        agri_units,
-        alloy_units,
-        precision_units,
-        active_shipyards,
-        trained_personnel,
-        combat_ships,
+        mining_units: status["mining_units"].as_i64().unwrap() as u32,
+        energy_units: status["energy_units"].as_i64().unwrap() as u32,
+        agri_units: status["agri_units"].as_i64().unwrap() as u32,
+        alloy_units: status["alloy_units"].as_i64().unwrap() as u32,
+        precision_units: status["precision_units"].as_i64().unwrap() as u32,
+        active_shipyards: status["active_shipyards"].as_i64().unwrap() as u32,
+        trained_personnel: status["trained_personnel"].as_i64().unwrap(),
+        combat_ships: status["combat_ships"].as_i64().unwrap() as u32,
         missing_pillars_zh,
     }
 }
@@ -1548,13 +1662,15 @@ pub fn refresh_polity_pacts_checklist(world: &mut WorldV2, polity_id: &str) {
             let p = &world.governance.regime_book.underground_pacts[&pid];
             (p.member_planets.clone(), p.member_houses.clone())
         };
-        if planets.len() < 2 {
-            if let Some(p) = world
-                .governance
-                .regime_book
-                .underground_pacts
-                .get_mut(&pid)
-            {
+        if planets.len()
+            < world
+                .data()
+                .world_systems
+                .rebellion_parliament
+                .rebellion_min_members
+                .max(1)
+        {
+            if let Some(p) = world.governance.regime_book.underground_pacts.get_mut(&pid) {
                 p.stage = UndergroundPactStage::Dismantled;
             }
             continue;
@@ -1588,10 +1704,9 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
     let mut dissatisfied_planets: BTreeSet<PlanetId> = BTreeSet::new();
     let mut dissatisfied_houses: BTreeSet<HouseId> = BTreeSet::new();
 
-    let rcfg = world.data().world_systems.rebellion_parliament.clone();
-    let join_thresh_bp = rcfg.pact_join_grievance_threshold_bp;
-    let min_members = rcfg.rebellion_min_members.max(1);
-    let rep_reform_gov_share_bp = rcfg.republic_reform_gov_share_bp.clamp(0, 10_000);
+    let join_thresh_bp = regime_rules(world)["pact_join_grievance_threshold_bp"]
+        .as_u64()
+        .unwrap() as u16;
 
     for (pl_id, rec) in &world.governance.planets {
         if pl_id == &cap_planet_id {
@@ -1652,83 +1767,34 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
 
     // An UndergroundPact ("地下同盟") is strictly a multi-province / multi-fief coalition
     // requiring at least `rebellion_min_members` dissatisfied non-capital operational provinces/fiefs!
-    if dissatisfied_planets.len() < min_members {
-        if let Some(eid) = existing_id {
-            if let Some(p) = world.governance.regime_book.underground_pacts.get_mut(&eid) {
-                p.stage = UndergroundPactStage::Dismantled;
-            }
-        }
-        return;
-    }
-
-    // Choose leader_kind deterministically by comparing Noble weight vs Governor coalition weight!
-    let mut best_noble: Option<(i64, HouseId)> = None;
-    let mut noble_total_weight: i64 = 0;
-    let mut best_gov: Option<(i64, PlanetId)> = None;
-    let mut gov_total_weight: i64 = 0;
-    let mut min_hops: u32 = u32::MAX;
-
-    for pl_id in &dissatisfied_planets {
-        let pop = world
-            .galaxy
-            .planets
-            .get(pl_id)
-            .map(|p| p.population.max(100))
-            .unwrap_or(100);
-        let hops = world
-            .governance
-            .planets
-            .get(pl_id)
-            .map(|r| r.effective_hops)
-            .unwrap_or(2);
-        min_hops = min_hops.min(hops);
-
-        match world.governance.planets.get(pl_id).map(|r| &r.governance) {
-            Some(PlanetGovernance::FeudalFief { house_id, .. }) => {
-                let g = world
-                    .governance
-                    .regime_book
-                    .house_grievance_bp
-                    .get(house_id)
-                    .copied()
-                    .unwrap_or(0) as i64;
-                let w = pop + g;
-                noble_total_weight += w;
-                if best_noble.as_ref().is_none_or(|(bw, _)| w > *bw) {
-                    best_noble = Some((w, house_id.clone()));
-                }
-            }
-            Some(PlanetGovernance::AppointedGov { .. }) => {
-                let g = world
-                    .governance
-                    .regime_book
-                    .planet_grievance_bp
-                    .get(pl_id)
-                    .copied()
-                    .unwrap_or(0) as i64;
-                let w = (pop * 3) / 2 + g + 1_200;
-                gov_total_weight += w;
-                if best_gov.as_ref().is_none_or(|(bw, _)| w > *bw) {
-                    best_gov = Some((w, pl_id.clone()));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let total_coalition_weight = i128::from(gov_total_weight) + i128::from(noble_total_weight);
-    let gov_reaches_reform_share = total_coalition_weight > 0
-        && i128::from(gov_total_weight) * 10_000
-            >= total_coalition_weight * i128::from(rep_reform_gov_share_bp);
-    let leader_kind = if gov_reaches_reform_share && best_gov.is_some() {
-        PactLeaderKind::GovernorCoalition(best_gov.unwrap().1)
-    } else if let Some((_, hid)) = best_noble {
-        PactLeaderKind::NobleLeader(hid)
-    } else {
-        PactLeaderKind::GovernorCoalition(dissatisfied_planets.iter().next().unwrap().clone())
-    };
-
-    // Count total operational planets in polity to classify frontier Secession vs core/majority Usurpation.
+    let members: Vec<_> = dissatisfied_planets
+        .iter()
+        .map(|pid| {
+            let rec = &world.governance.planets[pid];
+            let (hid, g) = match &rec.governance {
+                PlanetGovernance::FeudalFief { house_id, .. } => (
+                    house_id.as_str(),
+                    world
+                        .governance
+                        .regime_book
+                        .house_grievance_bp
+                        .get(house_id),
+                ),
+                _ => (
+                    "",
+                    world.governance.regime_book.planet_grievance_bp.get(pid),
+                ),
+            };
+            json!({
+                "planet_id": pid,
+                "house_id": hid,
+                "is_feudal": !hid.is_empty(),
+                "population": world.galaxy.planets[pid].population,
+                "effective_hops": rec.effective_hops,
+                "grievance_bp": g.copied().unwrap_or_default()
+            })
+        })
+        .collect();
     let total_op_planets = world
         .galaxy
         .planets
@@ -1739,9 +1805,6 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
         })
         .count()
         .max(1);
-    let non_cap_planets = total_op_planets.saturating_sub(1).max(1);
-    let coalition_share_bp = ((dissatisfied_planets.len() * 10_000) / non_cap_planets) as u16;
-
     let living_human_polities = world
         .polities
         .iter()
@@ -1755,19 +1818,38 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
                     .contains_key(*pid)
         })
         .count();
+    let solve = pact_policy(
+        world,
+        json!({
+            "op": "pact_solve",
+            "members": members,
+            "total_op_planets": total_op_planets,
+            "living_human_polities": living_human_polities,
+            "is_republic": regime==RegimeKind::ParliamentaryRepublic
+        }),
+    )
+    .expect("pact solver");
+    if solve["valid"] != true {
+        if let Some(eid) = existing_id {
+            if let Some(p) = world.governance.regime_book.underground_pacts.get_mut(&eid) {
+                p.stage = UndergroundPactStage::Dismantled;
+            }
+        }
+        return;
+    }
 
-    let goal = if total_op_planets <= 3
-        || (living_human_polities >= 11 && regime == RegimeKind::FeudalEmpire)
-    {
-        PactWarGoal::Usurpation
-    } else if regime == RegimeKind::ParliamentaryRepublic {
-        PactWarGoal::Secession
-    } else if min_hops >= 3 && coalition_share_bp <= 7_000 {
+    let leader_id = solve["leader_id"].as_str().unwrap().to_owned();
+    let leader_kind = if solve["leader_kind"] == "noble_leader" {
+        PactLeaderKind::NobleLeader(leader_id)
+    } else {
+        PactLeaderKind::GovernorCoalition(leader_id)
+    };
+    let goal = if solve["goal"] == "secession" {
         PactWarGoal::Secession
     } else {
         PactWarGoal::Usurpation
     };
-
+    let secrecy_bp = solve["secrecy_bp"].as_u64().unwrap() as u16;
     let checklist = evaluate_closed_loop_status(
         world,
         polity_id,
@@ -1788,13 +1870,10 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
             pact.goal = goal;
             pact.stage = stage;
             pact.closed_loop_checklist = checklist;
-            let member_pen = ((pact.member_planets.len() as u16).saturating_sub(1)) * 350;
-            pact.secrecy_bp = 8_000u16.saturating_sub(member_pen).max(3_500);
+            pact.secrecy_bp = secrecy_bp;
         }
     } else {
         let pact_id = world.ids.alloc("pact");
-        let member_pen = ((dissatisfied_planets.len() as u16).saturating_sub(1)) * 350;
-        let secrecy_bp = 8_000u16.saturating_sub(member_pen).max(3_500);
         let now_month = world.clock.month_index();
         world.governance.regime_book.underground_pacts.insert(
             pact_id.clone(),
@@ -1843,14 +1922,17 @@ pub fn on_audit_planet_for_pacts(
         .map(|(id, _)| id.clone())?;
 
     let secrecy_bp = world.governance.regime_book.underground_pacts[&target_pact_id].secrecy_bp;
-    // Budget >= 150 Cr guarantees breakthrough (`10_000 bp`); smaller budgets scale deterministically.
-    let budget_power_bp = ((budget.raw() as i128 * 10_000) / 150_000).clamp(2_000, 10_000) as u16;
-    let effective_chance_bp = if budget_power_bp >= 10_000 {
-        10_000
-    } else {
-        (budget_power_bp as u32 + u32::from(10_000u16.saturating_sub(secrecy_bp)) / 2)
-            .min(10_000) as u16
-    };
+    let effective_chance_bp = pact_policy(
+        world,
+        json!({
+            "op": "audit_detect",
+            "budget_milli": budget.raw(),
+            "secrecy_bp": secrecy_bp
+        }),
+    )
+    .expect("audit detection")["effective_chance_bp"]
+        .as_u64()
+        .unwrap() as u16;
 
     let salt = fnv1a64(planet_id.as_bytes()) ^ world.clock.day;
     let mut rng = DetRng::from_parts(&world.rng_secret, "audit_pact_detect", salt);
@@ -1877,10 +1959,7 @@ pub fn on_audit_planet_for_pacts(
 
 // ============================= 7. Secession & Usurpation Execution =============================
 
-fn make_domestic_market_book_from_parent(
-    world: &WorldV2,
-    parent_polity_id: &str,
-) -> MarketBook {
+fn make_domestic_market_book_from_parent(world: &WorldV2, parent_polity_id: &str) -> MarketBook {
     let mut prices = BTreeMap::new();
     let mut base_prices = BTreeMap::new();
     let mut monthly_supply = BTreeMap::new();
@@ -1914,18 +1993,6 @@ fn make_domestic_market_book_from_parent(
     }
 }
 
-fn fleet_combat_power(world: &WorldV2, flt: &FleetV2) -> i64 {
-    let mut power: i64 = 0;
-    for sid in &flt.ship_ids {
-        if let Some(s) = world.assets.ships.get(sid) {
-            if s.crew_assigned >= s.specs.crew_min {
-                power += s.hp_milli / 1_000 + s.specs.firepower_milli / 100;
-            }
-        }
-    }
-    power
-}
-
 /// Trigger any `ClosedLoopReady` underground pacts for `polity_id`.
 /// - `PactWarGoal::Secession`: executes Trajectory A (`execute_pact_secession`), spawning a full
 ///   independent sovereign `Polity` with 0 SFC drift and 0 natural-person drift.
@@ -1949,6 +2016,11 @@ pub fn trigger_ready_underground_pacts(
         .map(|(id, _)| id.clone())
         .collect();
 
+    if ready_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rules = pact_policy(world, json!({ "op": "mobilization" }))?;
+    let cooldown = rules["post_secession_cooldown_months"].as_u64().unwrap() as u32;
     let min_members = world
         .data()
         .world_systems
@@ -2015,9 +2087,7 @@ pub fn trigger_ready_underground_pacts(
             .polities
             .get(polity_id)
             .and_then(|st| st.last_secession_month)
-            .is_some_and(|last_m| {
-                now_month < last_m.saturating_add(POST_SECESSION_COOLDOWN_MONTHS)
-            });
+            .is_some_and(|last_m| now_month < last_m.saturating_add(cooldown));
         let living_human_polities = world
             .polities
             .iter()
@@ -2032,88 +2102,63 @@ pub fn trigger_ready_underground_pacts(
             })
             .count();
 
-        match goal {
-            PactWarGoal::Secession => {
-                // Existential Void Swarm Secession Pause, micro-state floor (`<= 3` operational planets),
-                // 48-month post-secession cooldown, and galaxy fragmentation ceiling (`>= 11` living polities):
-                if swarm_brood_active
-                    || op_planet_count <= 3
-                    || secession_cooldown_active
-                    || living_human_polities >= 11
+        let (capital_ships, coalition_ships) =
+            capital_and_coalition_ships(world, polity_id, &planets, &houses);
+        let outbreak = pact_policy(
+            world,
+            json!({
+                "op": "outbreak",
+                "is_secession": goal == PactWarGoal::Secession,
+                "ai_governor_pact": is_ai_feudal && matches!(leader_kind, PactLeaderKind::GovernorCoalition(_)),
+                "swarm_active": swarm_brood_active,
+                "cooldown_active": secession_cooldown_active,
+                "total_op_planets": op_planet_count,
+                "living_human_polities": living_human_polities,
+                "member_count": planets.len(),
+                "capital_ships": capital_ships,
+                "coalition_ships": coalition_ships
+            }),
+        )?;
+        match outbreak["action"].as_str() {
+            Some("transition") => {
+                if let Some(pact) = world
+                    .governance
+                    .regime_book
+                    .underground_pacts
+                    .get_mut(&pact_id)
                 {
-                    if is_ai_feudal && matches!(leader_kind, PactLeaderKind::GovernorCoalition(_)) {
-                        if let Some(p) = world
-                            .governance
-                            .regime_book
-                            .underground_pacts
-                            .get_mut(&pact_id)
-                        {
-                            p.stage = UndergroundPactStage::Triggered;
-                            p.detected_by_lord = true;
-                            p.secrecy_bp = 0;
-                        }
-                        let msg = execute_usurpation_regime_transition(
-                            world,
-                            polity_id,
-                            &leader_kind,
-                            None,
-                        )?;
-                        notes.push(msg);
-                    }
-                    // Otherwise defer armed secession cleanly (keep pact at `ClosedLoopReady`).
-                    continue;
+                    pact.stage = UndergroundPactStage::Triggered;
+                    pact.detected_by_lord = true;
+                    pact.secrecy_bp = 0;
                 }
-                let msg = execute_pact_secession(world, polity_id, &pact_id, false)?;
-                notes.push(msg);
+                notes.push(execute_usurpation_regime_transition(
+                    world,
+                    polity_id,
+                    &leader_kind,
+                    None,
+                )?);
             }
-            PactWarGoal::Usurpation => {
-                let (cap_power, coalition_power) =
-                    compute_capital_vs_coalition_power(world, polity_id, &planets, &houses);
-                let ai_constitutional_concession = is_ai_feudal
-                    && matches!(leader_kind, PactLeaderKind::GovernorCoalition(_))
-                    && ((coalition_power as i128) * 10_000 >= (cap_power.max(1) as i128) * 6_000
-                        || planets.len() >= min_members);
-                if coalition_power > cap_power || ai_constitutional_concession {
-                    if let Some(p) = world
-                        .governance
-                        .regime_book
-                        .underground_pacts
-                        .get_mut(&pact_id)
-                    {
-                        p.stage = UndergroundPactStage::Triggered;
-                        p.detected_by_lord = true;
-                        p.secrecy_bp = 0;
-                    }
-                    let msg = execute_usurpation_regime_transition(
-                        world,
-                        polity_id,
-                        &leader_kind,
-                        None,
-                    )?;
-                    notes.push(msg);
-                } else {
-                    if swarm_brood_active || op_planet_count <= 3 || secession_cooldown_active {
-                        // Defer armed civil-war march during active Void Swarm invasion, on tiny micro-states,
-                        // or within the 48-month post-secession cooldown.
-                        continue;
-                    }
-                    let msg = execute_pact_secession(world, polity_id, &pact_id, true)?;
-                    notes.push(msg);
-                }
+            Some("secede") => {
+                notes.push(execute_pact_secession(world, polity_id, &pact_id, false)?)
             }
+            Some("civil_war") => {
+                notes.push(execute_pact_secession(world, polity_id, &pact_id, true)?)
+            }
+            Some("defer") => continue,
+            _ => return Err(CoreError::InvalidAction("无效的地下同盟决策".into())),
         }
     }
     Ok(notes)
 }
 
-fn compute_capital_vs_coalition_power(
+fn capital_and_coalition_ships(
     world: &WorldV2,
     polity_id: &str,
     member_planets: &BTreeSet<PlanetId>,
     member_houses: &BTreeSet<HouseId>,
-) -> (i64, i64) {
+) -> (Vec<[i64; 2]>, Vec<[i64; 2]>) {
     let Some(pol) = world.polities.get(polity_id) else {
-        return (0, 0);
+        return (Vec::new(), Vec::new());
     };
     let cap_sys = &pol.capital_system_id;
     let member_systems: BTreeSet<String> = member_planets
@@ -2121,22 +2166,28 @@ fn compute_capital_vs_coalition_power(
         .filter_map(|pid| world.galaxy.planets.get(pid).map(|p| p.system_id.clone()))
         .collect();
 
-    let mut cap_power: i64 = 0;
-    let mut coalition_power: i64 = 0;
+    let mut capital = Vec::new();
+    let mut coalition = Vec::new();
     for flt in pol.fleets.values() {
-        let pwr = fleet_combat_power(world, flt);
         let is_coalition = if let Some(ref hid) = flt.owner_house {
             member_houses.contains(hid)
         } else {
             flt.system_id != *cap_sys && member_systems.contains(&flt.system_id)
         };
-        if is_coalition {
-            coalition_power += pwr;
+        let ships = if is_coalition {
+            &mut coalition
         } else if flt.system_id == *cap_sys {
-            cap_power += pwr;
-        }
+            &mut capital
+        } else {
+            continue;
+        };
+        ships.extend(flt.ship_ids.iter().filter_map(|id| {
+            let ship = world.assets.ships.get(id)?;
+            (ship.crew_assigned >= ship.specs.crew_min)
+                .then_some([ship.hp_milli, ship.specs.firepower_milli])
+        }));
     }
-    (cap_power, coalition_power)
+    (capital, coalition)
 }
 
 /// Trajectory A (`Secession` = `裂土独立`, or `is_civil_war_march = true` provisional rebel polity):
@@ -2259,11 +2310,15 @@ pub fn execute_pact_secession(
             }
         }
     }
-    let pop_share_bp = if parent_total_pop > 0 {
-        ((seceding_pop * 10_000) / parent_total_pop).clamp(800, 6_500) as i64
-    } else {
-        1_500
-    };
+    let split = pact_policy(
+        world,
+        json!({
+            "op": "secession",
+            "parent_pop": parent_total_pop as i64,
+            "seceding_pop": seceding_pop as i64
+        }),
+    )?;
+    let pop_share_bp = split["pop_share_bp"].as_i64().unwrap();
 
     // 1. SFC Ledger Transfers (`0` External flow!):
     //    - Proportional Households wealth split (`Households(parent) -> Households(new)`)
@@ -2301,7 +2356,7 @@ pub fn execute_pact_secession(
     let parent_pol_bal = world
         .ledger
         .balance(&AccountId::Polity(parent_polity_id.to_string()));
-    let pol_seized = parent_pol_bal.mul_bp_floor((pop_share_bp / 3).clamp(300, 2_000));
+    let pol_seized = parent_pol_bal.mul_bp_floor(split["treasury_bp"].as_i64().unwrap());
     if pol_seized.raw() > 0 {
         world.ledger.transfer(
             AccountId::Polity(parent_polity_id.to_string()),
@@ -2316,7 +2371,7 @@ pub fn execute_pact_secession(
     for pl_id in &seceding_planets {
         let local_acc = AccountId::LocalAdmin(pl_id.clone());
         let lbal = world.ledger.balance(&local_acc);
-        let contrib = lbal.mul_bp_floor(4_000);
+        let contrib = lbal.mul_bp_floor(split["local_bp"].as_i64().unwrap());
         if contrib.raw() > 0 {
             world.ledger.transfer(
                 local_acc,
@@ -2338,18 +2393,14 @@ pub fn execute_pact_secession(
     }
     for sys_id in &seceding_systems {
         // Transfer system ownership if all operational planets in that system now belong to `new_polity_id`.
-        let all_new = world
-            .galaxy
-            .systems
-            .get(sys_id)
-            .is_some_and(|sys| {
-                sys.planet_ids.iter().all(|pid| {
-                    world.galaxy.planets.get(pid).is_none_or(|p| {
-                        p.stage != ColonizationStage::Operational
-                            || p.owner_polity.as_deref() == Some(new_polity_id.as_str())
-                    })
+        let all_new = world.galaxy.systems.get(sys_id).is_some_and(|sys| {
+            sys.planet_ids.iter().all(|pid| {
+                world.galaxy.planets.get(pid).is_none_or(|p| {
+                    p.stage != ColonizationStage::Operational
+                        || p.owner_polity.as_deref() == Some(new_polity_id.as_str())
                 })
-            });
+            })
+        });
         if all_new {
             if let Some(sys) = world.galaxy.systems.get_mut(sys_id) {
                 sys.owner_polity = Some(new_polity_id.clone());
@@ -2386,14 +2437,14 @@ pub fn execute_pact_secession(
         if seceding_planets.contains(&house.planet_id) {
             house.polity_id = new_polity_id.clone();
             house.stance = HouseStance::Loyal;
-            house.loyalty_bp = 8_500;
+            house.loyalty_bp = split["loyalty_bp"].as_i64().unwrap() as i32;
             transferred_houses.insert(hid.clone());
         }
     }
     for gov in world.governance.governors.values_mut() {
         if seceding_planets.contains(&gov.planet_id) {
             gov.polity_id = new_polity_id.clone();
-            gov.loyalty_bp = 8_500;
+            gov.loyalty_bp = split["loyalty_bp"].as_i64().unwrap() as i32;
         }
     }
 
@@ -2419,7 +2470,7 @@ pub fn execute_pact_secession(
                 flt.owner_polity = new_polity_id.clone();
                 if is_civil_war_march {
                     flt.route = vec![parent_cap_sys.clone()];
-                    flt.travel_days_left = 3;
+                    flt.travel_days_left = split["travel_days"].as_i64().unwrap() as u32;
                 } else {
                     flt.route.clear();
                     flt.travel_days_left = 0;
@@ -2557,7 +2608,7 @@ pub fn execute_pact_secession(
             capital_system_id: new_cap_sys_id,
             capital_planet_id: new_cap_planet_id,
             war_bonds_issued: Milli::ZERO,
-            war_bond_cap: Milli::from_int(5_000),
+            war_bond_cap: Milli::from_int(split["war_bond_cap_cr"].as_i64().unwrap()),
             fiscal: new_fiscal,
             diplomacy: new_diplomacy,
             pop_pools: new_pop_pools,
@@ -2585,6 +2636,7 @@ pub fn execute_pact_secession(
             "独立建国制宪议会确立议会共和制",
         )?;
     } else {
+        let parliament = ParliamentState::with_data(world.data());
         world.governance.regime_book.polities.insert(
             new_polity_id.clone(),
             PolityRegimeState {
@@ -2593,16 +2645,26 @@ pub fn execute_pact_secession(
                 legitimacy_crisis: false,
                 transition_count: 1,
                 last_transition_summary_zh: "裂土自立开国".to_string(),
-                parliament: ParliamentState::default(),
+                parliament,
                 last_secession_month: Some(secession_month),
             },
         );
     }
     ensure_polity_regime_initialized(world, parent_polity_id);
-    if let Some(parent_st) = world.governance.regime_book.polities.get_mut(parent_polity_id) {
+    if let Some(parent_st) = world
+        .governance
+        .regime_book
+        .polities
+        .get_mut(parent_polity_id)
+    {
         parent_st.last_secession_month = Some(secession_month);
     }
-    if let Some(child_st) = world.governance.regime_book.polities.get_mut(&new_polity_id) {
+    if let Some(child_st) = world
+        .governance
+        .regime_book
+        .polities
+        .get_mut(&new_polity_id)
+    {
         child_st.last_secession_month = Some(secession_month);
     }
 
@@ -2622,7 +2684,11 @@ pub fn execute_pact_secession(
 
     // Clear grievances on departed planets/houses and mark pact Triggered!
     for pl_id in &seceding_planets {
-        world.governance.regime_book.planet_grievance_bp.remove(pl_id);
+        world
+            .governance
+            .regime_book
+            .planet_grievance_bp
+            .remove(pl_id);
         world
             .governance
             .regime_book
@@ -2684,6 +2750,30 @@ pub fn execute_usurpation_regime_transition(
     leader_kind: &PactLeaderKind,
     override_house_name: Option<String>,
 ) -> Result<String, CoreError> {
+    let summary = apply_usurpation(world, polity_id, leader_kind, override_house_name)?;
+    if matches!(leader_kind, PactLeaderKind::GovernorCoalition(_)) {
+        recompute_parliament_apportionment(world, polity_id);
+    }
+    Ok(summary)
+}
+
+fn apply_usurpation(
+    world: &mut WorldV2,
+    polity_id: &str,
+    leader_kind: &PactLeaderKind,
+    override_house_name: Option<String>,
+) -> Result<String, CoreError> {
+    let due_cut = world
+        .luts()
+        .rule_i64("/rebellion_daily/usurpation_due_concession_bp", 0) as u16;
+    let min_due = world
+        .luts()
+        .rule_i64("/rebellion_daily/usurpation_min_due_bp", 0) as u16;
+    let transition = world
+        .luts()
+        .rule_at("/rebellion_daily/transition")
+        .unwrap()
+        .clone();
     ensure_polity_regime_initialized(world, polity_id);
 
     match leader_kind {
@@ -2710,7 +2800,7 @@ pub fn execute_usurpation_regime_transition(
                     continue;
                 }
                 if let PlanetGovernance::FeudalFief { due_bp, .. } = &mut rec.governance {
-                    *due_bp = due_bp.saturating_sub(800).max(1_500);
+                    *due_bp = due_bp.saturating_sub(due_cut).max(min_due);
                 }
             }
             let hids: Vec<String> = world
@@ -2723,9 +2813,12 @@ pub fn execute_usurpation_regime_transition(
             for hid in hids {
                 if let Some(h) = world.governance.houses.get_mut(&hid) {
                     h.stance = HouseStance::Loyal;
-                    h.loyalty_bp = 8_200;
+                    h.loyalty_bp = transition["loyalty_bp"].as_i64().unwrap() as i32;
                 }
-                world.governance.regime_book.house_grievance_bp.insert(hid, 800);
+                world.governance.regime_book.house_grievance_bp.insert(
+                    hid,
+                    transition["house_grievance_bp"].as_u64().unwrap() as u16,
+                );
             }
 
             let summary = format!(
@@ -2762,7 +2855,7 @@ pub fn execute_usurpation_regime_transition(
             let reason = format!(
                 "【1A 宪政革命 · 议会共和制】以「{lead_name}」为首的流官总督联省议团逼宫退位成功！正式废除世袭帝制与贵族封藩，改制为「议会共和制」；玩家席位无缝留任「议会内阁首辅」继续执政！"
             );
-            transition_polity_to_parliamentary_republic(world, polity_id, &reason)?;
+            apply_republic(world, polity_id, &reason)?;
             if polity_id == world.player_polity_id {
                 world.game_over_reason = None;
             }
@@ -2787,6 +2880,17 @@ pub fn transition_polity_to_parliamentary_republic(
     polity_id: &str,
     summary_zh: &str,
 ) -> Result<(), CoreError> {
+    apply_republic(world, polity_id, summary_zh)?;
+    recompute_parliament_apportionment(world, polity_id);
+    Ok(())
+}
+
+fn apply_republic(world: &mut WorldV2, polity_id: &str, summary_zh: &str) -> Result<(), CoreError> {
+    let transition = world
+        .luts()
+        .rule_at("/rebellion_daily/transition")
+        .unwrap()
+        .clone();
     ensure_polity_regime_initialized(world, polity_id);
     let cap_planet_id = world
         .polities
@@ -2829,7 +2933,7 @@ pub fn transition_polity_to_parliamentary_republic(
         if !has_active_voyager {
             let house_acc = AccountId::NobleHouse(house_id.clone());
             let bal = world.ledger.balance(&house_acc);
-            let to_local = bal.mul_bp_floor(5_000);
+            let to_local = bal.mul_bp_floor(transition["local_share_bp"].as_i64().unwrap());
             let to_hh = bal - to_local;
             let mut postings = Vec::new();
             if to_local.raw() > 0 {
@@ -2837,7 +2941,7 @@ pub fn transition_polity_to_parliamentary_republic(
                     from: house_acc.clone(),
                     to: AccountId::LocalAdmin(pl_id.clone()),
                     amount: to_local,
-                    reason: format!("共和改制废藩置省：{house_id} 封邑公产拨入行星省库(50%)"),
+                    reason: format!("共和改制废藩置省：{house_id} 封邑公产拨入行星省库"),
                     external_kind: None,
                 });
             }
@@ -2846,7 +2950,7 @@ pub fn transition_polity_to_parliamentary_republic(
                     from: house_acc.clone(),
                     to: AccountId::Households(polity_id.to_string()),
                     amount: to_hh,
-                    reason: format!("共和改制废藩置省：{house_id} 家族私产归入民间家计(50%)"),
+                    reason: format!("共和改制废藩置省：{house_id} 家族私产归入民间家计"),
                     external_kind: None,
                 });
             }
@@ -2940,11 +3044,11 @@ pub fn transition_polity_to_parliamentary_republic(
                     name: format!("{pl_name}省民选执政"),
                     planet_id: pl_id.clone(),
                     appointed_month: now_month,
-                    term_end_month: now_month + 48,
-                    death_month: now_month + 240,
-                    greed_bp: 750,
-                    ability_bp: 6_800,
-                    loyalty_bp: 8_200,
+                    term_end_month: now_month + transition["term_months"].as_i64().unwrap() as u32,
+                    death_month: now_month + transition["death_months"].as_i64().unwrap() as u32,
+                    greed_bp: transition["greed_bp"].as_i64().unwrap() as u16,
+                    ability_bp: transition["ability_bp"].as_i64().unwrap() as u16,
+                    loyalty_bp: transition["loyalty_bp"].as_i64().unwrap() as i32,
                     proven_illicit: Milli::ZERO,
                     cumulative_skim: Milli::ZERO,
                     last_month_skim: Milli::ZERO,
@@ -2954,8 +3058,8 @@ pub fn transition_polity_to_parliamentary_republic(
             if let Some(rec) = world.governance.planets.get_mut(&pl_id) {
                 rec.governance = PlanetGovernance::AppointedGov {
                     gov_id,
-                    salary: Milli::from_int(35),
-                    local_retention_bp: 3_500,
+                    salary: Milli::from_int(transition["salary_cr"].as_i64().unwrap()),
+                    local_retention_bp: transition["retention_bp"].as_i64().unwrap() as u16,
                 };
                 rec.turnover_penalty_months = 0;
             }
@@ -2978,8 +3082,8 @@ pub fn transition_polity_to_parliamentary_republic(
             local_retention_bp, ..
         } = &mut rec.governance
         {
-            if *local_retention_bp < 2_500 {
-                *local_retention_bp = 2_800;
+            if *local_retention_bp < transition["retention_threshold_bp"].as_i64().unwrap() as u16 {
+                *local_retention_bp = transition["retention_reset_bp"].as_i64().unwrap() as u16;
             }
         }
     }
@@ -2998,7 +3102,7 @@ pub fn transition_polity_to_parliamentary_republic(
             .governance
             .regime_book
             .planet_grievance_bp
-            .insert(pl_id, 600);
+            .insert(pl_id, transition["grievance_bp"].as_i64().unwrap() as u16);
     }
 
     let pol_name = world
@@ -3023,99 +3127,99 @@ pub fn transition_polity_to_parliamentary_republic(
         st.parliament.imperial_yard_preference_cap_bp = republic_pref;
     }
 
-    recompute_parliament_apportionment(world, polity_id);
     Ok(())
 }
 
 /// Recompute deterministic `seats_by_planet` and `industrial_blocs` for `polity_id`.
-pub fn recompute_parliament_apportionment(world: &mut WorldV2, polity_id: &str) {
-    ensure_polity_regime_initialized(world, polity_id);
-
-    let mut seats_by_planet: BTreeMap<PlanetId, u16> = BTreeMap::new();
-    let mut shipyard_weight: u32 = 2;
-    let mut extraction_weight: u32 = 2;
-    let mut commerce_weight: u32 = 2;
-    let mut defense_weight: u32 = 2;
-
-    for (pl_id, pl) in &world.galaxy.planets {
+fn parliament_decision(
+    world: &WorldV2,
+    polity_id: &str,
+    bill_kind: &str,
+    param_bp: Option<u16>,
+) -> Result<Value, CoreError> {
+    let pol = world.polities.get(polity_id);
+    let fleet_ship_count: usize = pol
+        .map(|p| p.fleets.values().map(|f| f.ship_ids.len()).sum())
+        .unwrap_or_default();
+    let mut planets = Vec::new();
+    for (pid, pl) in &world.galaxy.planets {
         if pl.owner_polity.as_deref() != Some(polity_id)
             || pl.stage != ColonizationStage::Operational
         {
             continue;
         }
-        let seats = (2 + (pl.population.max(100) / 350).clamp(1, 24)) as u16;
-        seats_by_planet.insert(pl_id.clone(), seats);
-
-        shipyard_weight += super::planetary::count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry) * 2
-            + super::planetary::count_building(&pl.dev, PlanetBuildingKind::HiTechFab) * 2;
-        extraction_weight += u32::from(
-            pl.dev
-                .districts
-                .get(&PlanetDistrictKind::Mining)
-                .copied()
-                .unwrap_or(0)
-                + pl.dev
-                    .districts
-                    .get(&PlanetDistrictKind::Energy)
-                    .copied()
-                    .unwrap_or(0)
-                + pl.dev
-                    .districts
-                    .get(&PlanetDistrictKind::Agri)
-                    .copied()
-                    .unwrap_or(0),
-        );
-        commerce_weight += u32::from(
-            pl.dev
-                .districts
-                .get(&PlanetDistrictKind::City)
-                .copied()
-                .unwrap_or(0),
-        ) + super::planetary::count_building(&pl.dev, PlanetBuildingKind::ConsumerPlant);
-        defense_weight +=
-            super::planetary::count_building(&pl.dev, PlanetBuildingKind::PlanetaryFortress) * 3;
+        let buildings = |kind| super::planetary::count_building(&pl.dev, kind);
+        let districts = |kind| pl.dev.districts.get(&kind).copied().unwrap_or_default();
+        let mut item = json!({
+            "planet_id": pid,
+            "population": pl.population,
+            "is_capital": pol.is_some_and(|p|pid==&p.capital_planet_id),
+            "foundry_cnt": buildings(PlanetBuildingKind::AlloyFoundry),
+            "hitech_cnt": buildings(PlanetBuildingKind::HiTechFab),
+            "consumer_cnt": buildings(PlanetBuildingKind::ConsumerPlant),
+            "fortress_cnt": buildings(PlanetBuildingKind::PlanetaryFortress),
+            "mining_cnt": districts(PlanetDistrictKind::Mining),
+            "energy_cnt": districts(PlanetDistrictKind::Energy),
+            "agri_cnt": districts(PlanetDistrictKind::Agri),
+            "city_cnt": districts(PlanetDistrictKind::City)
+        });
+        if !bill_kind.is_empty() {
+            if let Some(g) = world.governance.regime_book.planet_grievance_bp.get(pid) {
+                item["grievance_bp"] = json!(g);
+            }
+            if let Some(f) = world
+                .ledger
+                .mobilization
+                .get(polity_id)
+                .and_then(|b| b.policy.planets.get(pid))
+            {
+                item["fatigue_bp"] = json!(f.fatigue_bp);
+            }
+        }
+        planets.push(item);
     }
-
-    if let Some(pol) = world.polities.get(polity_id) {
-        let ship_cnt: u32 = pol.fleets.values().map(|f| f.ship_ids.len() as u32).sum();
-        defense_weight += ship_cnt;
+    let mut ctx = json!({
+        "planets": planets,
+        "fleet_ship_count": fleet_ship_count,
+        "bill_kind": bill_kind
+    });
+    if !bill_kind.is_empty() {
+        ctx["war_bond_cap_milli"] = json!(pol.map_or(0, |p| p.war_bond_cap.raw()));
+        ctx["support_bp"] = json!(super::policy::support_bp(world, polity_id));
+        ctx["homeland_threatened"] = json!(super::policy::homeland_threatened(world, polity_id));
+        if let Some(bp) = param_bp {
+            ctx["param_bp"] = json!(bp);
+        }
     }
+    eval_world_lua_policy(
+        world,
+        "world/parliament_rebellion.lua",
+        "evaluate_parliament_apportionment_and_bill",
+        &ctx,
+    )
+}
 
-    let industrial_blocs = vec![
-        IndustrialBloc {
-            bloc_id: "bloc_shipbuilding".to_string(),
-            name_zh: "重工造船产业党团".to_string(),
-            seats: (shipyard_weight.clamp(2, 16)) as u16,
-            lean_bp: 800,
-            focus_tag: "shipyard_regulation".to_string(),
-        },
-        IndustrialBloc {
-            bloc_id: "bloc_extraction".to_string(),
-            name_zh: "矿能原材产业党团".to_string(),
-            seats: (extraction_weight.clamp(2, 16)) as u16,
-            lean_bp: -600,
-            focus_tag: "tax_relief".to_string(),
-        },
-        IndustrialBloc {
-            bloc_id: "bloc_commerce".to_string(),
-            name_zh: "民生商贸产业党团".to_string(),
-            seats: (commerce_weight.clamp(2, 16)) as u16,
-            lean_bp: -1_200,
-            focus_tag: "peace_trade".to_string(),
-        },
-        IndustrialBloc {
-            bloc_id: "bloc_defense".to_string(),
-            name_zh: "国防军务将校团".to_string(),
-            seats: (defense_weight.clamp(2, 16)) as u16,
-            lean_bp: 1_500,
-            focus_tag: "emergency_defense_budget".to_string(),
-        },
-    ];
+fn apply_apportionment(world: &mut WorldV2, polity_id: &str, out: &Value) {
+    ensure_polity_regime_initialized(world, polity_id);
+    let st = world
+        .governance
+        .regime_book
+        .polities
+        .get_mut(polity_id)
+        .unwrap();
+    st.parliament.seats_by_planet = out["seats_by_planet"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.as_u64().unwrap() as u16))
+        .collect();
+    st.parliament.industrial_blocs =
+        serde_json::from_value(out["industrial_blocs"].clone()).expect("industrial blocs");
+}
 
-    if let Some(st) = world.governance.regime_book.polities.get_mut(polity_id) {
-        st.parliament.seats_by_planet = seats_by_planet;
-        st.parliament.industrial_blocs = industrial_blocs;
-    }
+pub fn recompute_parliament_apportionment(world: &mut WorldV2, polity_id: &str) {
+    let decision = parliament_decision(world, polity_id, "", None).expect("apportionment");
+    apply_apportionment(world, polity_id, &decision);
 }
 
 // ============================= 8. Parliamentary Bills, Whipping & Autocratic Gates =============================
@@ -3153,130 +3257,27 @@ pub fn propose_parliament_bill(
         }
     }
 
-    recompute_parliament_apportionment(world, polity_id);
-
-    let support_bp = super::policy::support_bp(world, polity_id);
-    let homeland_threatened = super::policy::homeland_threatened(world, polity_id);
-    let mob_planets = world
-        .ledger
-        .mobilization
-        .get(polity_id)
-        .map(|b| &b.policy.planets);
-    let cap_planet_id = world.polities[polity_id].capital_planet_id.clone();
-
-    let (seats_by_planet, blocs) = {
-        let st = &world.governance.regime_book.polities[polity_id];
-        (
-            st.parliament.seats_by_planet.clone(),
-            st.parliament.industrial_blocs.clone(),
-        )
-    };
-
-    let mut total_seats: u16 = 0;
-    let mut yea_seats: u16 = 0;
-    let mut nay_seats: u16 = 0;
-    let mut undecided_seats: u16 = 0;
-    let mut planet_votes: BTreeMap<PlanetId, String> = BTreeMap::new();
-    let mut bloc_votes: BTreeMap<String, String> = BTreeMap::new();
-
-    for (pl_id, &seats) in &seats_by_planet {
-        total_seats = total_seats.saturating_add(seats);
-        let fat = mob_planets
-            .and_then(|m| m.get(pl_id))
-            .map(|p| p.fatigue_bp)
-            .unwrap_or(0);
-        let griev = world
-            .governance
-            .regime_book
-            .planet_grievance_bp
-            .get(pl_id)
-            .copied()
-            .unwrap_or(600) as i64;
-        let is_cap = pl_id == &cap_planet_id;
-
-        // Pure-integer representative score: >= +1,800 => Yea; <= -1,800 => Nay; otherwise Undecided (swingable by local grants!).
-        let base_score: i64 = match bill_kind {
-            "declare_war" => {
-                let cap_bonus = if is_cap { 2_200 } else { -600 };
-                (support_bp - 5_200) - fat / 2 - griev / 2 + cap_bonus
-            }
-            "tax_reform" => {
-                let req_bp = i64::from(param_bp.unwrap_or(2_500));
-                let cap_bonus = if is_cap { 2_400 } else { -700 };
-                (2_200 - req_bp) - griev / 3 + cap_bonus
-            }
-            "emergency_defense_budget" => {
-                let threat_bonus = if homeland_threatened { 2_600 } else { 400 };
-                let cap_bonus = if is_cap { 1_800 } else { 0 };
-                threat_bonus + (support_bp - 4_500) / 2 - fat / 3 + cap_bonus
-            }
-            "shipyard_regulation" => {
-                let req_pref = i64::from(param_bp.unwrap_or(600));
-                let cap_bonus = if is_cap { 2_200 } else { -900 };
-                (800 - req_pref) + cap_bonus
-            }
-            _ => 0,
-        };
-
-        let vote = if base_score >= 1_800 {
-            yea_seats = yea_seats.saturating_add(seats);
-            "yea"
-        } else if base_score <= -1_800 {
-            nay_seats = nay_seats.saturating_add(seats);
-            "nay"
-        } else {
-            undecided_seats = undecided_seats.saturating_add(seats);
-            "undecided"
-        };
-        planet_votes.insert(pl_id.clone(), vote.to_string());
-    }
-
-    for bloc in &blocs {
-        total_seats = total_seats.saturating_add(bloc.seats);
-        let bloc_score: i64 = match (bill_kind, bloc.bloc_id.as_str()) {
-            ("declare_war", "bloc_defense") => 2_200,
-            ("declare_war", "bloc_commerce") => -2_200,
-            ("declare_war", _) => -400,
-            ("tax_reform", "bloc_extraction") | ("tax_reform", "bloc_commerce") => -1_900,
-            ("tax_reform", "bloc_defense") => 1_200,
-            ("tax_reform", _) => -300,
-            ("emergency_defense_budget", "bloc_defense")
-            | ("emergency_defense_budget", "bloc_shipbuilding") => 2_400,
-            ("emergency_defense_budget", _) => 200,
-            ("shipyard_regulation", "bloc_shipbuilding") => -600,
-            ("shipyard_regulation", "bloc_commerce") => -2_000,
-            _ => i64::from(bloc.lean_bp),
-        };
-        let vote = if bloc_score >= 1_800 {
-            yea_seats = yea_seats.saturating_add(bloc.seats);
-            "yea"
-        } else if bloc_score <= -1_800 {
-            nay_seats = nay_seats.saturating_add(bloc.seats);
-            "nay"
-        } else {
-            undecided_seats = undecided_seats.saturating_add(bloc.seats);
-            "undecided"
-        };
-        bloc_votes.insert(bloc.bloc_id.clone(), vote.to_string());
-    }
-
-    let majority_seats = total_seats / 2 + 1;
-    let passed_now = yea_seats >= majority_seats;
+    let out = parliament_decision(world, polity_id, bill_kind, param_bp)?;
+    apply_apportionment(world, polity_id, &out);
+    let total_seats = out["total_seats"].as_u64().unwrap() as u16;
+    let majority_seats = out["majority_seats"].as_u64().unwrap() as u16;
+    let yea_seats = out["yea_seats"].as_u64().unwrap() as u16;
+    let nay_seats = out["nay_seats"].as_u64().unwrap() as u16;
+    let undecided_seats = out["undecided_seats"].as_u64().unwrap() as u16;
+    let planet_votes = serde_json::from_value(out["planet_votes"].clone()).expect("planet votes");
+    let bloc_votes = serde_json::from_value(out["bloc_votes"].clone()).expect("bloc votes");
+    let passed_now = out["passed_now"] == true;
     let status = if passed_now {
         ParliamentBillStatus::Passed
     } else {
         ParliamentBillStatus::OpenForVote
     };
 
-    let (title_zh, summary_zh) = describe_bill_zh(world, bill_kind, target_id.as_deref(), param_bp);
+    let (title_zh, summary_zh) =
+        describe_bill_zh(world, bill_kind, target_id.as_deref(), &out["terms"]);
     let bill_id = world.ids.alloc("bill");
     let now_day = world.clock.day;
-    let expires_day = now_day
-        + world
-            .data()
-            .world_systems
-            .rebellion_parliament
-            .parliament_bill_expiry_days;
+    let expires_day = now_day + out["bill_expiry_days"].as_u64().unwrap();
 
     let bill = ParliamentBill {
         bill_id: bill_id.clone(),
@@ -3304,7 +3305,7 @@ pub fn propose_parliament_bill(
     }
 
     if passed_now {
-        enact_passed_parliament_bill(world, polity_id, &bill_id)?;
+        enact_passed_parliament_bill(world, polity_id, &bill_id, &out)?;
         Ok(format!(
             "【议会表决通过】议案「{title_zh}」({bill_id}) 首轮即获 {yea_seats}/{total_seats} 席（法定过半 {majority_seats} 席）高票通过并正式生效！"
         ))
@@ -3320,7 +3321,7 @@ fn describe_bill_zh(
     world: &WorldV2,
     bill_kind: &str,
     target_id: Option<&str>,
-    param_bp: Option<u16>,
+    terms: &Value,
 ) -> (String, String) {
     match bill_kind {
         "declare_war" => {
@@ -3335,27 +3336,35 @@ fn describe_bill_zh(
             )
         }
         "tax_reform" => {
-            let bp = param_bp.unwrap_or(2_500);
+            let bp = terms["tax_bp"].as_u64().unwrap();
             (
-                format!("《联邦财政加税授权法案（上限 {}.{}%）》", bp / 100, (bp % 100) / 10),
+                format!(
+                    "《联邦财政加税授权法案（上限 {}.{}%）》",
+                    bp / 100,
+                    (bp % 100) / 10
+                ),
                 "授权内阁上调全国人头税档位、行业税率或特许企业税率".to_string(),
             )
         }
         "emergency_defense_budget" => {
-            let bp = param_bp.unwrap_or(2_000);
+            let bp = terms["defense_bp"].as_u64().unwrap();
             (
                 "《紧急国防特别战债扩容法案》".to_string(),
                 format!("批准战债发行上限扩容 +{}% 并充实联邦防务信贷", bp / 100),
             )
         }
         "shipyard_regulation" => {
-            let bp = param_bp.unwrap_or(600).min(900);
+            let bp = terms["yard_bp"].as_u64().unwrap();
             (
                 format!("《战略军工定向授标豁免法案（偏好上限 {} bp）》", bp),
-                "在公开公平军购框架下，授权一次战略主力舰定向授标豁免并微调嫡系评分上限".to_string(),
+                "在公开公平军购框架下，授权一次战略主力舰定向授标豁免并微调嫡系评分上限"
+                    .to_string(),
             )
         }
-        _ => ("《联邦议会特别议案》".to_string(), "议会宪制审议事项".to_string()),
+        _ => (
+            "《联邦议会特别议案》".to_string(),
+            "议会宪制审议事项".to_string(),
+        ),
     }
 }
 
@@ -3363,6 +3372,7 @@ fn enact_passed_parliament_bill(
     world: &mut WorldV2,
     polity_id: &str,
     bill_id: &str,
+    decision: &Value,
 ) -> Result<(), CoreError> {
     let bill = world
         .governance
@@ -3385,26 +3395,16 @@ fn enact_passed_parliament_bill(
         target_id: bill.target_id.clone(),
         param_bp: bill.param_bp,
         granted_day: now_day,
-        expires_day: now_day + 120,
+        expires_day: now_day + decision["mandate_expiry_days"].as_u64().unwrap(),
         consumed: false,
     };
 
     if bill.bill_kind == "emergency_defense_budget" {
-        let boost_bp = i64::from(bill.param_bp.unwrap_or(2_500).clamp(500, 5_000));
         if let Some(pol) = world.polities.get_mut(polity_id) {
-            let extra = pol.war_bond_cap.mul_bp_floor(boost_bp).max(Milli::from_int(1_500));
-            pol.war_bond_cap += extra;
+            pol.war_bond_cap += Milli(decision["terms"]["defense_extra_milli"].as_i64().unwrap());
         }
     } else if bill.bill_kind == "shipyard_regulation" {
-        let republic_pref = world
-            .data()
-            .world_systems
-            .rebellion_parliament
-            .republic_imperial_yard_preference_bp;
-        let new_cap = bill
-            .param_bp
-            .unwrap_or(500)
-            .clamp(republic_pref, 900u16.max(republic_pref));
+        let new_cap = decision["terms"]["yard_bp"].as_u64().unwrap() as u16;
         if let Some(st) = world.governance.regime_book.polities.get_mut(polity_id) {
             st.parliament.imperial_yard_preference_cap_bp = new_cap;
         }
@@ -3475,16 +3475,19 @@ pub fn whip_parliament_vote(
     }
 
     // Collect recipient constituent provinces: prioritize `"undecided"` planets first, then `"nay"` planets!
+    let base_seats = regime_rules(world)["parliament"]["base_planet_seats"]
+        .as_u64()
+        .unwrap() as u16;
     let mut swing_planets: Vec<(PlanetId, u16, bool)> = Vec::new();
     for (pl_id, vote) in &bill_snap.planet_votes {
         if vote == "undecided" {
-            let s = seats_by_planet.get(pl_id).copied().unwrap_or(2);
+            let s = seats_by_planet.get(pl_id).copied().unwrap_or(base_seats);
             swing_planets.push((pl_id.clone(), s, true));
         }
     }
     for (pl_id, vote) in &bill_snap.planet_votes {
         if vote == "nay" {
-            let s = seats_by_planet.get(pl_id).copied().unwrap_or(2);
+            let s = seats_by_planet.get(pl_id).copied().unwrap_or(base_seats);
             swing_planets.push((pl_id.clone(), s, false));
         }
     }
@@ -3502,7 +3505,9 @@ pub fn whip_parliament_vote(
     };
 
     if grant_recipients.is_empty() {
-        return Err(CoreError::InvalidAction("无有效行星议席可接收地方基建拨款".into()));
+        return Err(CoreError::InvalidAction(
+            "无有效行星议席可接收地方基建拨款".into(),
+        ));
     }
 
     // Pure-integer SFC batch transfer: `AccountId::Polity(polity_id) -> AccountId::LocalAdmin(planet_id)`
@@ -3529,87 +3534,62 @@ pub fn whip_parliament_vote(
             });
         }
     }
+    // Compute the complete conversion plan before committing any of the grant.
+    let planets: Vec<_> = bill_snap
+        .planet_votes
+        .iter()
+        .map(|(id, vote)| {
+            json!({
+                "planet_id": id,
+                "seats": seats_by_planet.get(id).copied().unwrap_or(base_seats),
+                "vote": vote
+            })
+        })
+        .collect();
+    let groups: Vec<_> = blocs
+        .iter()
+        .map(|b| {
+            let vote = bill_snap
+                .bloc_votes
+                .get(&b.bloc_id)
+                .map(String::as_str)
+                .unwrap_or("undecided");
+            json!({ "bloc_id": b.bloc_id, "seats": b.seats, "vote": vote })
+        })
+        .collect();
+    let mut ctx = json!({
+        "planets": planets,
+        "blocs": groups,
+        "grant_milli": grant_amount.raw(),
+        "majority_seats": bill_snap.majority_seats,
+        "war_bond_cap_milli": world.polities.get(polity_id).map_or(0, |p| p.war_bond_cap.raw())
+    });
+    if let Some(bp) = bill_snap.param_bp {
+        ctx["param_bp"] = json!(bp);
+    }
+    let out = eval_world_lua_policy(
+        world,
+        "world/parliament_rebellion.lua",
+        "evaluate_whip_vote",
+        &ctx,
+    )?;
+    let new_planet_votes =
+        serde_json::from_value(out["planet_votes"].clone()).expect("whipped planets");
+    let new_bloc_votes = serde_json::from_value(out["bloc_votes"].clone()).expect("whipped blocs");
+    let yea_seats = out["yea_seats"].as_u64().unwrap() as u16;
+    let nay_seats = out["nay_seats"].as_u64().unwrap() as u16;
+    let undecided_seats = out["undecided_seats"].as_u64().unwrap() as u16;
+    let passed = out["passed"] == true;
     world.ledger.commit_batch(postings)?;
     if let Some(pol) = world.polities.get_mut(polity_id) {
         pol.last_monthly_expense += grant_amount;
     }
 
-    // Calculate seat swing capacity from real grant size:
-    // - Undecided seats cost `25 Cr` (`25_000 mCr`) per seat to win over;
-    // - Opposing Nay seats cost `55 Cr` (`55_000 mCr`) per seat to flip via infrastructure pork.
-    let mut budget_milli_pool = grant_amount.raw();
-    let mut new_planet_votes = bill_snap.planet_votes.clone();
-    let mut new_bloc_votes = bill_snap.bloc_votes.clone();
-
-    // 1) Flip undecided planetary delegations
-    for (pl_id, seats, is_undecided) in &swing_planets {
-        if !*is_undecided {
-            continue;
-        }
-        let cost = i64::from(*seats) * 25_000;
-        if budget_milli_pool >= cost || budget_milli_pool >= 40_000 {
-            budget_milli_pool = (budget_milli_pool - cost).max(0);
-            new_planet_votes.insert(pl_id.clone(), "yea".to_string());
-            bump_planet_grievance(world, pl_id, -250, "");
+    if let Some(relief) = out["planet_relief"].as_object() {
+        for (pid, delta) in relief {
+            bump_planet_grievance(world, pid, delta.as_i64().unwrap() as i32, "");
         }
     }
-    // 2) Flip undecided industrial blocs
-    for bloc in &blocs {
-        if new_bloc_votes.get(&bloc.bloc_id).map(String::as_str) == Some("undecided") {
-            let cost = i64::from(bloc.seats) * 25_000;
-            if budget_milli_pool >= cost {
-                budget_milli_pool -= cost;
-                new_bloc_votes.insert(bloc.bloc_id.clone(), "yea".to_string());
-            }
-        }
-    }
-    // 3) Flip opposing Nay planetary delegations if grant budget remains
-    for (pl_id, seats, is_undecided) in &swing_planets {
-        if *is_undecided {
-            continue;
-        }
-        let cost = i64::from(*seats) * 55_000;
-        if budget_milli_pool >= cost {
-            budget_milli_pool -= cost;
-            new_planet_votes.insert(pl_id.clone(), "yea".to_string());
-            bump_planet_grievance(world, pl_id, -350, "");
-        }
-    }
-    // 4) Flip opposing Nay industrial blocs if massive grant budget remains
-    for bloc in &blocs {
-        if new_bloc_votes.get(&bloc.bloc_id).map(String::as_str) == Some("nay") {
-            let cost = i64::from(bloc.seats) * 55_000;
-            if budget_milli_pool >= cost {
-                budget_milli_pool -= cost;
-                new_bloc_votes.insert(bloc.bloc_id.clone(), "yea".to_string());
-            }
-        }
-    }
-
-    // Re-tally seats deterministically.
-    let mut yea_seats: u16 = 0;
-    let mut nay_seats: u16 = 0;
-    let mut undecided_seats: u16 = 0;
-    for (pl_id, &s) in &seats_by_planet {
-        match new_planet_votes.get(pl_id).map(String::as_str).unwrap_or("undecided") {
-            "yea" => yea_seats = yea_seats.saturating_add(s),
-            "nay" => nay_seats = nay_seats.saturating_add(s),
-            _ => undecided_seats = undecided_seats.saturating_add(s),
-        }
-    }
-    for bloc in &blocs {
-        match new_bloc_votes
-            .get(&bloc.bloc_id)
-            .map(String::as_str)
-            .unwrap_or("undecided")
-        {
-            "yea" => yea_seats = yea_seats.saturating_add(bloc.seats),
-            "nay" => nay_seats = nay_seats.saturating_add(bloc.seats),
-            _ => undecided_seats = undecided_seats.saturating_add(bloc.seats),
-        }
-    }
-
-    let passed = yea_seats >= bill_snap.majority_seats;
     if let Some(st) = world.governance.regime_book.polities.get_mut(polity_id) {
         let b = &mut st.parliament.active_bills[bill_idx];
         b.planet_votes = new_planet_votes;
@@ -3627,7 +3607,7 @@ pub fn whip_parliament_vote(
     world.ledger.verify_invariants()?;
 
     if passed {
-        enact_passed_parliament_bill(world, polity_id, bill_id)?;
+        enact_passed_parliament_bill(world, polity_id, bill_id, &out)?;
         Ok(format!(
             "【党鞭拉票成功 · 法案通过】已向地方省库实拨 {} Cr 基建经费，议案「{}」({bill_id}) 赞成票升至 {yea_seats}/{} 席（过半 {} 席），正式获议会批准生效！",
             grant_amount.raw() / 1_000,
@@ -3690,11 +3670,25 @@ pub fn enforce_parliament_command_gate(
         return Ok(());
     }
 
+    let gate = |ctx: Value| -> Result<bool, CoreError> {
+        let out = eval_world_lua_policy(
+            world,
+            "world/parliament_rebellion.lua",
+            "evaluate_polity_politics",
+            &ctx,
+        )?;
+        out["restricted"]
+            .as_bool()
+            .ok_or_else(|| CoreError::InvalidAction("缺失议会授权规则".into()))
+    };
     match cmd {
         SeatCommand::SetDiplomacy {
             target_polity,
             action,
         } if action == "declare_war" => {
+            if !gate(json!({ "gate": "declare_war" }))? {
+                return Ok(());
+            }
             if try_consume_mandate(world, polity_id, "declare_war", Some(target_polity), None) {
                 return Ok(());
             }
@@ -3710,7 +3704,11 @@ pub fn enforce_parliament_command_gate(
                 .unwrap_or(PollTaxTier::Medium);
             let cur_bp = poll_tax_rate_bp(&world.rules_cfg, cur_tier);
             let new_bp = poll_tax_rate_bp(&world.rules_cfg, *tier);
-            if new_bp > cur_bp {
+            if gate(json!({
+                "gate": "tax",
+                "new_bp": new_bp,
+                "current_bp": cur_bp
+            }))? {
                 if try_consume_mandate(world, polity_id, "tax_reform", None, Some(new_bp)) {
                     return Ok(());
                 }
@@ -3724,7 +3722,16 @@ pub fn enforce_parliament_command_gate(
             tax_bp,
             planet_id,
         } => {
-            let clamped = (*tax_bp).clamp(0, 4_500);
+            let clamped = (*tax_bp).clamp(
+                0,
+                world
+                    .data()
+                    .merged_json_root
+                    .pointer("/governance/planetary_catalogs/slot_rules/sector_tax_max_bp")
+                    .unwrap()
+                    .as_u64()
+                    .unwrap() as u16,
+            );
             let cur_bp = if let Some(pid) = planet_id {
                 world
                     .galaxy
@@ -3733,15 +3740,19 @@ pub fn enforce_parliament_command_gate(
                     .map(|pl| {
                         super::planetary::effective_sector_tax_bp(world, polity_id, pl, *sector)
                     })
-                    .unwrap_or_else(|| sector.default_tax_bp())
+                    .unwrap_or_else(|| sector.default_tax_bp_with_data(world.data()))
             } else {
                 world
                     .polities
                     .get(polity_id)
                     .and_then(|p| p.fiscal.sector_tax_bp.get(sector).copied())
-                    .unwrap_or_else(|| sector.default_tax_bp())
+                    .unwrap_or_else(|| sector.default_tax_bp_with_data(world.data()))
             };
-            if clamped > cur_bp {
+            if gate(json!({
+                "gate": "tax",
+                "new_bp": clamped,
+                "current_bp": cur_bp
+            }))? {
                 if try_consume_mandate(world, polity_id, "tax_reform", None, Some(clamped)) {
                     return Ok(());
                 }
@@ -3752,7 +3763,13 @@ pub fn enforce_parliament_command_gate(
             }
         }
         SeatCommand::SetCorpTaxRate { new_tax_bp } => {
-            if polity_id == world.player_polity_id && *new_tax_bp > world.charter.corp_tax_bp {
+            if polity_id == world.player_polity_id
+                && gate(json!({
+                    "gate": "tax",
+                    "new_bp": new_tax_bp,
+                    "current_bp": world.charter.corp_tax_bp
+                }))?
+            {
                 if try_consume_mandate(world, polity_id, "tax_reform", None, Some(*new_tax_bp)) {
                     return Ok(());
                 }
@@ -3783,16 +3800,34 @@ pub fn enforce_parliament_command_gate(
                     let cur_poll_bp = poll_tax_rate_bp(&world.rules_cfg, cur_poll_tier);
                     let new_poll_bp = poll_tax_rate_bp(&world.rules_cfg, *poll_tax_tier);
                     let cur_ind_bp = if pl.tax.use_empire_default {
-                        1_500u16
+                        regime_rules(world)["parliament"]["default_industry_bp"]
+                            .as_u64()
+                            .unwrap() as u16
                     } else {
                         pl.tax.industry_tax_bp
                     };
-                    let new_ind_bp = (*industry_tax_bp).clamp(0, 4_500);
+                    let new_ind_bp = (*industry_tax_bp).clamp(
+                        0,
+                        world
+                            .data()
+                            .merged_json_root
+                            .pointer("/governance/planetary_catalogs/slot_rules/sector_tax_max_bp")
+                            .unwrap()
+                            .as_u64()
+                            .unwrap() as u16,
+                    );
                     let adds_cons_tax = consumption_tax_goods
                         .iter()
                         .any(|g| !pl.tax.consumption_tax_goods.contains(g));
                     let target_bp = new_poll_bp.max(new_ind_bp);
-                    if new_poll_bp > cur_poll_bp || new_ind_bp > cur_ind_bp || adds_cons_tax {
+                    if gate(json!({
+                        "gate": "tax",
+                        "new_bp": new_poll_bp,
+                        "current_bp": cur_poll_bp,
+                        "new_ind_bp": new_ind_bp,
+                        "current_ind_bp": cur_ind_bp,
+                        "adds_consumption": adds_cons_tax
+                    }))? {
                         if try_consume_mandate(
                             world,
                             polity_id,
@@ -3817,7 +3852,10 @@ pub fn enforce_parliament_command_gate(
                 .polities
                 .get(polity_id)
                 .is_some_and(|p| p.fiscal.consumption_tax_goods.contains(resource_id));
-            if !already_on {
+            if gate(json!({
+                "gate": "tax",
+                "adds_consumption": !already_on
+            }))? {
                 if try_consume_mandate(world, polity_id, "tax_reform", None, None) {
                     return Ok(());
                 }
@@ -3841,8 +3879,16 @@ pub fn enforce_parliament_command_gate(
                     } => Some(r),
                     _ => None,
                 })
-                .unwrap_or(2_800);
-            if *local_retention_bp < cur_ret {
+                .unwrap_or(
+                    regime_rules(world)["transition"]["retention_reset_bp"]
+                        .as_u64()
+                        .unwrap() as u16,
+                );
+            if gate(json!({
+                "gate": "retention",
+                "new_bp": local_retention_bp,
+                "current_bp": cur_ret
+            }))? {
                 if try_consume_mandate(world, polity_id, "tax_reform", None, None) {
                     return Ok(());
                 }
@@ -3855,6 +3901,9 @@ pub fn enforce_parliament_command_gate(
             planet_id,
             shutdown,
         } if *shutdown => {
+            if !gate(json!({ "gate": "shutdown_yard" }))? {
+                return Ok(());
+            }
             if try_consume_mandate(world, polity_id, "shipyard_regulation", None, None) {
                 return Ok(());
             }
@@ -3865,16 +3914,25 @@ pub fn enforce_parliament_command_gate(
         SeatCommand::SettleSystem { mode, .. }
             if mode.trim().eq_ignore_ascii_case("feudal_fief") =>
         {
+            if !gate(json!({ "gate": "feudal_fief" }))? {
+                return Ok(());
+            }
             return Err(CoreError::InvalidAction(
                 "【议会宪制约束】议会共和制禁止以封建分封模式开拓殖民星；请改用省督委任 (appointed_gov) 或直辖模式。".into(),
             ));
         }
         SeatCommand::RevokeHouse { .. } => {
+            if !gate(json!({ "gate": "revoke_house" }))? {
+                return Ok(());
+            }
             return Err(CoreError::InvalidAction(
                 "【议会宪制约束】议会共和制已废除封建世袭爵位与君主专断削藩权；各行星省受《联省共和宪章》保护。".into(),
             ));
         }
         SeatCommand::EnfeoffNoble { .. } => {
+            if !gate(json!({ "gate": "enfeoff_noble" }))? {
+                return Ok(());
+            }
             return Err(CoreError::InvalidAction(
                 "【议会宪制约束】议会共和制禁止恢复封建世袭分封；请委任有任期的行星省流官执政官 (appoint_governor)。".into(),
             ));
@@ -3978,7 +4036,14 @@ pub fn step_rebellion_regime_day(world: &mut WorldV2) -> Result<Vec<String>, Cor
             .and_then(|p| p.diplomacy.get(&war_target))
             .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
         if still_at_war {
-            let msg = apply_petition_rejection_penalty(world, &pid, idx, true)?;
+            let grievance = world
+                .luts()
+                .rule_i64("/rebellion_daily/reject_grievance_bp", 0)
+                as i32;
+            let hit = world
+                .luts()
+                .rule_i64("/rebellion_daily/reject_loyalty_hit_bp", 0) as i32;
+            let msg = apply_petition_rejection_penalty(world, &pid, idx, true, grievance, hit)?;
             notes.push(msg);
         } else {
             world.governance.regime_book.peace_petitions[idx].status =
@@ -4024,7 +4089,7 @@ pub fn step_rebellion_regime_day(world: &mut WorldV2) -> Result<Vec<String>, Cor
                 .regime_book
                 .active_civil_wars
                 .remove(&cw.rebel_polity_id);
-            let msg = execute_usurpation_regime_transition(
+            let msg = apply_usurpation(
                 world,
                 &cw.parent_polity_id,
                 &cw.leader_kind,
@@ -4213,9 +4278,9 @@ fn reunify_civil_war_polity(
     for pol in world.polities.values_mut() {
         pol.diplomacy.remove(rebel_polity_id);
     }
-    world.battles.retain(|b| {
-        b.attacker_polity != rebel_polity_id && b.defender_polity != rebel_polity_id
-    });
+    world
+        .battles
+        .retain(|b| b.attacker_polity != rebel_polity_id && b.defender_polity != rebel_polity_id);
     world
         .ledger
         .wars
@@ -4241,7 +4306,9 @@ fn reunify_civil_war_polity(
 /// 3. Evaluates low-war-support / high-fatigue `PeacePetition` submissions.
 /// 4. Runs the deterministic `UndergroundPact` closed-loop graph solver and triggers any
 ///    `ClosedLoopReady` pacts (`Secession` or `Usurpation`).
-pub fn settle_rebellion_and_parliament_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+pub fn settle_rebellion_and_parliament_month(
+    world: &mut WorldV2,
+) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     let polity_ids: Vec<PolityId> = world.polities.keys().cloned().collect();
 
@@ -4278,7 +4345,25 @@ pub fn settle_rebellion_and_parliament_month(world: &mut WorldV2) -> Result<Vec<
 
         // 4. Solve UndergroundPact closed-loop graph & trigger ClosedLoopReady pacts!
         update_underground_pacts_for_polity(world, &pid);
-        notes.extend(trigger_ready_underground_pacts(world, &pid)?);
+        if world
+            .governance
+            .regime_book
+            .underground_pacts
+            .values()
+            .any(|p| p.polity_id == pid && p.stage == UndergroundPactStage::ClosedLoopReady)
+        {
+            if let Some(ctx) = politics_snapshot(world, &pid) {
+                let politics = eval_world_lua_policy(
+                    world,
+                    "world/parliament_rebellion.lua",
+                    "evaluate_polity_politics",
+                    &ctx,
+                )?;
+                if politics["launch_rebellion"] == true {
+                    notes.extend(trigger_ready_underground_pacts(world, &pid)?);
+                }
+            }
+        }
     }
 
     Ok(notes)
@@ -4290,13 +4375,11 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
     };
     let poll_tier = pol.fiscal.poll_tax_tier;
     let pol_city_tax_bp = pol.fiscal.city_consumption_tax_bp;
-    let max_emp_sector_tax = pol
-        .fiscal
-        .sector_tax_bp
-        .values()
-        .copied()
-        .max()
-        .unwrap_or(1_500);
+    let max_emp_sector_tax = pol.fiscal.sector_tax_bp.values().copied().max().unwrap_or(
+        regime_rules(world)["parliament"]["default_industry_bp"]
+            .as_u64()
+            .unwrap() as u16,
+    );
     let regime = polity_regime(world, polity_id);
     let at_external_war = active_external_war_target(world, polity_id).is_some();
     let legitimacy_crisis = world
@@ -4319,6 +4402,10 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
         .map(|(pl_id, rec)| (pl_id.clone(), rec.governance.clone()))
         .collect();
 
+    let min_pop = regime_rules(world)["monthly_grievance"]["burgher_min_pop"]
+        .as_i64()
+        .unwrap();
+    let mut planets = Vec::new();
     for (pl_id, gov) in planet_govs {
         let pl_poll_tier = world
             .galaxy
@@ -4370,71 +4457,22 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
             .map(|pr| pr.fatigue_bp)
             .unwrap_or(0);
 
-        let mut tax_oppression_delta: i32 = 0;
-        let mut tax_reason = "";
-        if pl_poll_tier == PollTaxTier::VeryHigh {
-            tax_oppression_delta += 500;
-            tax_reason = "帝国长期横征暴敛(极高人头苛税)";
-        } else if pl_poll_tier == PollTaxTier::High {
-            tax_oppression_delta += 220;
-            tax_reason = "帝国高额人头税负压迫";
-        }
-        if pl_max_sec_tax > 2_800 {
-            tax_oppression_delta += ((pl_max_sec_tax - 2_800) as i32) / 5 + 220;
-            tax_reason = "属地行业企业重税盘剥(>28%)";
-        } else if pl_max_sec_tax > 1_850 && regime == RegimeKind::FeudalEmpire {
-            tax_oppression_delta += ((pl_max_sec_tax - 1_850) as i32) / 6 + 90;
-            if tax_reason.is_empty() {
-                tax_reason = "专制皇室加征属地行业企业重税";
-            }
-        }
-        if pl_city_tax > 1_300 && regime == RegimeKind::FeudalEmpire {
-            tax_oppression_delta += ((pl_city_tax - 1_300) as i32) / 5 + 85;
-            if tax_reason.is_empty() {
-                tax_reason = "无代议士加征城市消费苛税";
-            }
-        }
-        if planet_fatigue_bp >= 4_800 {
-            tax_oppression_delta += ((planet_fatigue_bp - 4_800) as i32) / 14 + 220;
-            if tax_reason.is_empty() {
-                tax_reason = "长期战乱征兵与民生疲敝引发地方反弹";
-            }
-        } else if at_external_war && planet_fatigue_bp >= 1_800 {
-            tax_oppression_delta += ((planet_fatigue_bp - 1_800) as i32) / 16 + 135;
-            if tax_reason.is_empty() {
-                tax_reason = "战时军费征调与兵役疲敝";
-            }
-        } else if planet_fatigue_bp >= 3_600 {
-            tax_oppression_delta += ((planet_fatigue_bp - 3_600) as i32) / 16 + 95;
-            if tax_reason.is_empty() {
-                tax_reason = "高压榨民生疲敝引发地方不满";
-            }
-        }
-        if legitimacy_crisis {
-            tax_oppression_delta += 200;
-        }
-
+        let mut item = json!({
+            "planet_id": pl_id,
+            "poll_tier": pl_poll_tier,
+            "max_sec_tax_bp": pl_max_sec_tax,
+            "city_tax_bp": pl_city_tax,
+            "fatigue_bp": planet_fatigue_bp
+        });
         match gov {
             PlanetGovernance::FeudalFief { house_id, due_bp } => {
-                let mut delta = tax_oppression_delta;
-                let mut reason = tax_reason;
-                if due_bp > 3_800 {
-                    delta += ((due_bp - 3_800) as i32) / 3 + 280;
-                    reason = "封建贡赋盘剥过重(贡率>38%)";
-                } else if due_bp <= 2_500 && tax_oppression_delta == 0 {
-                    delta -= 180;
-                } else if due_bp <= 3_200 && tax_oppression_delta == 0 && planet_fatigue_bp < 3_500 {
-                    delta -= 80;
-                }
-                if delta != 0 {
-                    bump_house_grievance(world, &house_id, delta, reason);
-                }
+                item["gov_kind"] = json!("feudal_fief");
+                item["house_id"] = json!(house_id);
+                item["due_bp"] = json!(due_bp);
             }
             PlanetGovernance::AppointedGov {
                 local_retention_bp, ..
             } => {
-                let mut delta = tax_oppression_delta;
-                let mut reason = tax_reason;
                 let yard_shut = world
                     .governance
                     .regime_book
@@ -4442,62 +4480,71 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
                     .contains(&pl_id);
                 let is_industrial_burgher_prov = regime == RegimeKind::FeudalEmpire
                     && world.galaxy.planets.get(&pl_id).is_some_and(|p| {
-                        let has_ind =
-                            super::planetary::count_building(&p.dev, PlanetBuildingKind::AlloyFoundry) > 0
-                                || super::planetary::count_building(&p.dev, PlanetBuildingKind::HiTechFab) > 0
-                                || p.dev
-                                    .firms
-                                    .get(&FirmSector::HeavyAlloy)
-                                    .is_some_and(|f| !f.suspended && f.level >= 2)
-                                || p.dev
-                                    .firms
-                                    .get(&FirmSector::HiTech)
-                                    .is_some_and(|f| !f.suspended && f.level >= 2)
-                                || world
-                                    .contracts
-                                    .regional_shipyards
-                                    .yard_by_planet
-                                    .contains_key(&pl_id);
-                        p.population >= 700 && has_ind
+                        let has_ind = super::planetary::count_building(
+                            &p.dev,
+                            PlanetBuildingKind::AlloyFoundry,
+                        ) > 0
+                            || super::planetary::count_building(
+                                &p.dev,
+                                PlanetBuildingKind::HiTechFab,
+                            ) > 0
+                            || p.dev.firms.get(&FirmSector::HeavyAlloy).is_some_and(|f| {
+                                !f.suspended
+                                    && f.level
+                                        >= regime_rules(world)["closed_loop"]["min_firm_level"]
+                                            .as_u64()
+                                            .unwrap()
+                                            as u16
+                            })
+                            || p.dev.firms.get(&FirmSector::HiTech).is_some_and(|f| {
+                                !f.suspended
+                                    && f.level
+                                        >= regime_rules(world)["closed_loop"]["min_firm_level"]
+                                            .as_u64()
+                                            .unwrap()
+                                            as u16
+                            })
+                            || world
+                                .contracts
+                                .regional_shipyards
+                                .yard_by_planet
+                                .contains_key(&pl_id);
+                        p.population >= min_pop && has_ind
                     });
-                if is_industrial_burgher_prov {
-                    if at_external_war {
-                        delta += 165;
-                        if reason.is_empty() {
-                            reason = "工业行省要求设立联省议会监督战时拨款";
-                        }
-                    } else if local_retention_bp < 4_800 {
-                        delta += 115;
-                        if reason.is_empty() {
-                            reason = "新兴工商行省立宪参政诉求";
-                        }
-                    }
-                }
-                if local_retention_bp < 1_500 {
-                    delta += ((1_500 - local_retention_bp) as i32) / 2 + 320;
-                    reason = "总督地方财政留存过低(<15%)";
-                } else if local_retention_bp >= 4_000
-                    && delta == 0
-                    && !yard_shut
-                    && planet_fatigue_bp < 2_500
-                {
-                    delta -= 120;
-                } else if local_retention_bp >= 2_500
-                    && delta == 0
-                    && !yard_shut
-                    && planet_fatigue_bp < 2_200
-                {
-                    delta -= 50;
-                }
-                if yard_shut {
-                    delta += 350;
-                    reason = "地方总督船厂遭皇室持续查封关停";
-                }
-                if delta != 0 {
-                    bump_planet_grievance(world, &pl_id, delta, reason);
-                }
+                item["gov_kind"] = json!("appointed_gov");
+                item["local_retention_bp"] = json!(local_retention_bp);
+                item["yard_shut"] = json!(yard_shut);
+                item["is_industrial_burgher"] = json!(is_industrial_burgher_prov);
             }
-            _ => {}
+            _ => continue,
+        }
+        planets.push(item);
+    }
+    if planets.is_empty() {
+        return;
+    }
+    let changes = eval_world_lua_policy(
+        world,
+        "world/parliament_rebellion.lua",
+        "evaluate_monthly_grievances",
+        &json!({
+            "is_feudal_regime": regime==RegimeKind::FeudalEmpire,
+            "at_external_war": at_external_war,
+            "legitimacy_crisis": legitimacy_crisis,
+            "planets": planets
+        }),
+    )
+    .expect("monthly grievances");
+    for change in changes["results"].as_array().unwrap() {
+        let delta = change["delta_bp"].as_i64().unwrap() as i32;
+        if delta == 0 {
+            continue;
+        }
+        let reason = change["reason_zh"].as_str().unwrap();
+        if change["gov_kind"] == "feudal_fief" {
+            bump_house_grievance(world, change["house_id"].as_str().unwrap(), delta, reason);
+        } else {
+            bump_planet_grievance(world, change["planet_id"].as_str().unwrap(), delta, reason);
         }
     }
 }
@@ -4511,6 +4558,11 @@ fn mobilize_dissatisfied_governor_defense(
     world: &mut WorldV2,
     polity_id: &str,
 ) -> Result<(), CoreError> {
+    let rules = pact_policy(world, json!({ "op": "mobilization" }))?;
+    let potential = rules["potential_member_grievance_bp"].as_u64().unwrap() as u16;
+    let reserve = rules["reserve_target_persons"].as_i64().unwrap();
+    let cost = Milli::from_int(rules["reserve_train_cost_cr"].as_i64().unwrap());
+    let ship_cost = Milli::from_int(rules["corvette_cost_cr"].as_i64().unwrap());
     let (cap_sys, cap_planet) = match world.polities.get(polity_id) {
         Some(p) => (p.capital_system_id.clone(), p.capital_planet_id.clone()),
         None => return Ok(()),
@@ -4539,7 +4591,7 @@ fn mobilize_dissatisfied_governor_defense(
                         .get(house_id)
                         .copied()
                         .unwrap_or(0)
-                        >= 3_500
+                        >= potential
                 }
                 PlanetGovernance::AppointedGov { .. } => {
                     world
@@ -4549,7 +4601,7 @@ fn mobilize_dissatisfied_governor_defense(
                         .get(*pl_id)
                         .copied()
                         .unwrap_or(0)
-                        >= 3_500
+                        >= potential
                 }
                 _ => false,
             }
@@ -4580,7 +4632,7 @@ fn mobilize_dissatisfied_governor_defense(
                 .get(pl_id)
                 .copied()
                 .unwrap_or(0);
-            if g < 4_500
+            if g < rules["mobilize_grievance_bp"].as_u64().unwrap() as u16
                 || world
                     .governance
                     .regime_book
@@ -4604,21 +4656,25 @@ fn mobilize_dissatisfied_governor_defense(
                 .any(|y| y.planet_id == *pl_id && !y.is_shutdown_by_crown);
             let has_alloy_cap =
                 super::planetary::count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry) > 0
-                    || pl
-                        .dev
-                        .firms
-                        .get(&FirmSector::HeavyAlloy)
-                        .is_some_and(|f| !f.suspended && f.level >= 2);
+                    || pl.dev.firms.get(&FirmSector::HeavyAlloy).is_some_and(|f| {
+                        !f.suspended
+                            && f.level
+                                >= regime_rules(world)["closed_loop"]["min_firm_level"]
+                                    .as_u64()
+                                    .unwrap() as u16
+                    });
             let has_prec_or_hub = super::planetary::civic_project_level(
                 &pl.dev,
                 ImperialProjectKind::OrbitalTradeHub,
             ) > 0
                 || super::planetary::count_building(&pl.dev, PlanetBuildingKind::HiTechFab) > 0
-                || pl
-                    .dev
-                    .firms
-                    .get(&FirmSector::HiTech)
-                    .is_some_and(|f| !f.suspended && f.level >= 2);
+                || pl.dev.firms.get(&FirmSector::HiTech).is_some_and(|f| {
+                    !f.suspended
+                        && f.level
+                            >= regime_rules(world)["closed_loop"]["min_firm_level"]
+                                .as_u64()
+                                .unwrap() as u16
+                });
             let has_built_yard_anchor =
                 super::planetary::count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry) > 0
                     || super::planetary::count_building(&pl.dev, PlanetBuildingKind::HiTechFab) > 0
@@ -4645,24 +4701,24 @@ fn mobilize_dissatisfied_governor_defense(
             .get(polity_id)
             .and_then(|p| p.pop_pools.get(&pl_id))
             .is_some_and(|pool| {
-                (pool.naval_reserve_persons + pool.assigned_ship_persons) < 4_000
-                    && pool.civilian_persons >= 10_000
+                (pool.naval_reserve_persons + pool.assigned_ship_persons) < reserve
+                    && pool.civilian_persons >= rules["reserve_min_civ_persons"].as_i64().unwrap()
             });
-        if need_reserve && bal >= Milli::from_int(80) {
+        if need_reserve && bal >= cost {
             world.ledger.transfer(
                 local_acc.clone(),
                 AccountId::Households(polity_id.to_string()),
-                Milli::from_int(80),
+                cost,
                 format!("{pl_name} 地方省防预备役实饷集训"),
                 None,
             )?;
-            bal -= Milli::from_int(80);
+            bal -= cost;
             if let Some(pool) = world
                 .polities
                 .get_mut(polity_id)
                 .and_then(|p| p.pop_pools.get_mut(&pl_id))
             {
-                let drafted = 4_000.min(pool.civilian_persons - 4_000).max(0);
+                let drafted = reserve.min(pool.civilian_persons - reserve).max(0);
                 pool.civilian_persons -= drafted;
                 pool.naval_reserve_persons += drafted;
             }
@@ -4680,8 +4736,15 @@ fn mobilize_dissatisfied_governor_defense(
                     .sum()
             })
             .unwrap_or(0);
-        let specs =
-            super::military::compute_frozen_blueprint_specs(HullClass::Corvette, 1, 1, 1, 0, "proc_standard");
+        let specs = super::military::compute_frozen_blueprint_specs_for_data(
+            world.data(),
+            HullClass::Corvette,
+            1,
+            1,
+            1,
+            0,
+            "proc_standard",
+        );
         let crew_need = i64::from(specs.crew_nominal);
         let has_crew = world
             .polities
@@ -4689,11 +4752,14 @@ fn mobilize_dissatisfied_governor_defense(
             .and_then(|p| p.pop_pools.get(&pl_id))
             .is_some_and(|pool| pool.naval_reserve_persons >= crew_need);
 
-        if existing_sys_ships < 2 && has_crew && bal >= Milli::from_int(420) {
+        if existing_sys_ships < rules["max_provincial_ships"].as_u64().unwrap() as usize
+            && has_crew
+            && bal >= ship_cost
+        {
             world.ledger.transfer(
                 local_acc,
                 AccountId::DomesticCorpPool(polity_id.to_string()),
-                Milli::from_int(420),
+                ship_cost,
                 format!("{pl_name} 地方船坞建造省防护卫舰采购款"),
                 None,
             )?;
@@ -4722,7 +4788,10 @@ fn mobilize_dissatisfied_governor_defense(
                                 travel_days_left: 0,
                                 ship_ids: Vec::new(),
                                 doctrine: FleetDoctrine::PatrolEscort,
-                                retreat_threshold_bp: 2_500,
+                                retreat_threshold_bp: rules["retreat_threshold_bp"]
+                                    .as_u64()
+                                    .unwrap()
+                                    as u32,
                             },
                         );
                     }
@@ -4797,7 +4866,7 @@ pub fn project_regime_and_parliament(world: &WorldV2, seat: &Seat) -> ViewRegime
         .cloned()
         .unwrap_or_else(|| PolityRegimeState {
             dynasty_name: format!("{polity_name}皇室"),
-            ..PolityRegimeState::default()
+            ..PolityRegimeState::with_data(world.data())
         });
 
     let pref_bp = polity_imperial_yard_preference_bp(world, &viewer_polity_id);
@@ -6213,6 +6282,90 @@ mod tests {
         ));
         assert!(!world.governance.regime_book.polities[&pid].legitimacy_crisis);
         world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn regime_bundle_changes_grievances_and_parliament() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        let (mut w, pid, planets) = setup_multi_province_world();
+        let mut data = (*w.data_arc()).clone();
+        data.bundle_hash = "s5_parliament_override".into();
+        let rp =
+            &mut data.merged_json_root["world"]["voyagers_blindbox_rebellion"]["rebellion_parliament"];
+        rp["command_grievances"]["shutdown_yard_bump_bp"] = json!(1234);
+        rp["parliament"]["base_planet_seats"] = json!(44);
+        rp["petition_reject_grievance_bp"] = json!(2718);
+        rp["monthly_grievance"]["yard_shutdown_add_bp"] = json!(5555);
+        rp["parliament"]["vote_yea_thresh"] = json!(20000);
+        rp["parliament"]["vote_nay_thresh"] = json!(-20000);
+        rp["parliament"]["whip_undecided_cost_per_seat_milli"] = json!(1);
+        rp["parliament"]["mandate_expiry_days"] = json!(111);
+        rp["parliament_bill_expiry_days"] = json!(55);
+        rp["pact_solver"]["audit_full_budget_milli"] = json!(1000);
+        rp["pact_solver"]["power_firepower_div_milli"] = json!(1);
+        rp["parliament"]["yard_max_pref_cap_bp"] = json!(525);
+        let data = std::sync::Arc::new(data);
+        let host = V2LuaPolicyHost::compile_and_bake(data.clone()).unwrap();
+        w.bundle_hash = data.bundle_hash.clone();
+        w.bind_runtime(data, host.luts());
+        let capital = w.polities[&pid].capital_planet_id.clone();
+        let gov = &planets[0];
+        let candidate = w.governance.candidates[0].id.clone();
+        appoint_governor(&mut w, &pid, gov, &candidate, None).unwrap();
+        record_governor_shipyard_shutdown(&mut w, &pid, gov, true).unwrap();
+        assert_eq!(w.governance.regime_book.planet_grievance_bp[gov], 1234);
+        settle_polity_monthly_grievances(&mut w, &pid);
+        assert!(w.governance.regime_book.planet_grievance_bp[gov] >= 1234 + 5555);
+        let audit = pact_policy(
+            &w,
+            json!({"op":"audit_detect","budget_milli":1000,"secrecy_bp":9500}),
+        )
+        .unwrap();
+        assert_eq!(audit["effective_chance_bp"], 10000);
+        let outbreak = pact_policy(
+            &w,
+            json!({
+                "op": "outbreak", "is_secession": false, "ai_governor_pact": false,
+                "total_op_planets": 5, "capital_ships": [[2000, 0]], "coalition_ships": [[0, 3]]
+            }),
+        ).unwrap();
+        assert_eq!(outbreak["action"], "transition");
+        let yard = parliament_decision(&w, &pid, "shipyard_regulation", Some(800)).unwrap();
+        assert_eq!(yard["terms"]["yard_bp"], 525);
+        transition_polity_to_parliamentary_republic(&mut w, &pid, "议会成立").unwrap();
+        propose_parliament_bill(&mut w, &pid, "tax_reform", None, Some(3000)).unwrap();
+        let bill = w.governance.regime_book.polities[&pid]
+            .parliament
+            .active_bills
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(bill.expires_day, w.clock.day + 55);
+        assert_eq!(bill.undecided_seats, bill.total_seats);
+        whip_parliament_vote(
+            &mut w,
+            &pid,
+            &bill.bill_id,
+            "infra_grant",
+            Milli(i64::from(bill.total_seats)),
+        )
+        .unwrap();
+        let parliament = &w.governance.regime_book.polities[&pid].parliament;
+        assert_eq!(
+            parliament.approved_mandates.last().unwrap().expires_day,
+            w.clock.day + 111
+        );
+        w.ledger.verify_invariants().unwrap();
+        assert!(
+            w.governance.regime_book.polities[&pid]
+                .parliament
+                .seats_by_planet[&capital]
+                > 44
+        );
+        assert_eq!(
+            w.luts().rule_i64("/rebellion_daily/reject_grievance_bp", 0),
+            2718
+        );
     }
 
     #[cfg(feature = "lua-runtime")]

@@ -22,6 +22,19 @@ use crate::v2::types::{
     RollingMilestoneSchedule, Seat, SettlementMode, ShipId, ShipInstance, WorldV2,
 };
 
+fn hull_class_key(h: HullClass) -> &'static str {
+    match h {
+        HullClass::Corvette => "corvette",
+        HullClass::Destroyer => "destroyer",
+        HullClass::Cruiser => "cruiser",
+        HullClass::Battleship => "battleship",
+        HullClass::Mining => "mining",
+        HullClass::Freighter => "freighter",
+        HullClass::Colony => "colony",
+        HullClass::Survey => "survey",
+    }
+}
+
 fn fmt_milli(m: Milli) -> String {
     let raw = m.raw();
     let sign = if raw < 0 { "-" } else { "" };
@@ -48,82 +61,60 @@ fn market_price_for(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
         .get(polity_id)
         .and_then(|b| b.prices.get(res).copied())
         .or_else(|| world.markets.international.prices.get(res).copied())
-        .unwrap_or_else(|| match res {
-            "minerals" => Milli(2_000),
-            "energy" => Milli(1_800),
-            "food" => Milli(1_500),
-            "alloys" => Milli(5_500),
-            "consumer_goods" => Milli(3_800),
-            "composites" => Milli(6_000),
-            "superconductors" => Milli(9_500),
-            "armor_plate" => Milli(7_500),
-            _ => Milli(3_000),
+        .unwrap_or_else(|| {
+            let d = world.data();
+            let fb = d.i64_at(
+                "/economy/finance_contracts_supply/default_market_prices_milli/fallback",
+                3_000,
+            );
+            Milli(d.i64_at(
+                &format!(
+                    "/economy/finance_contracts_supply/default_market_prices_milli/{res}"
+                ),
+                fb,
+            ))
         })
 }
 
-pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> NpcShipyardQuote {
-    // Slow-tempo generational NPC anchor shipyard schedules (`Small` months, `Medium` 3.5–5.5 yrs, `Capital` 16 yrs)
-    let (
-        base_price_int,
-        base_armor,
-        base_fire,
-        base_pen,
-        base_hp,
-        base_dv,
-        base_accel,
-        raw_days_per_ship,
-        raw_labor_hours,
-        alloys_q,
-        energy_q,
-        armor_q,
-        comp_q,
-    ) = match spec.hull_class {
-        HullClass::Corvette => (
-            950, 35_000, 45_000, 32_000, 180_000, 4_800, 1_800, 135u32, 4_050u32, 45, 25, 20, 15,
-        ),
-        HullClass::Destroyer => (
-            2_100, 95_000, 130_000, 110_000, 620_000, 5_200, 1_650, 1_260u32, 32_760u32, 85, 45,
-            40, 30,
-        ),
-        HullClass::Cruiser => (
-            4_400, 210_000, 340_000, 240_000, 1_680_000, 6_200, 1_500, 1_980u32, 51_480u32, 160,
-            80, 75, 55,
-        ),
-        HullClass::Battleship => (
-            9_600, 460_000, 880_000, 520_000, 4_500_000, 7_800, 1_400, 5_760u32, 126_720u32, 310,
-            150, 145, 110,
-        ),
-        HullClass::Mining => (
-            650, 20_000, 10_000, 8_000, 140_000, 4_000, 1_100, 135u32, 4_050u32, 30, 20, 10, 10,
-        ),
-        HullClass::Freighter => (
-            750, 22_000, 12_000, 10_000, 160_000, 4_500, 1_200, 160u32, 4_800u32, 35, 25, 12, 15,
-        ),
-        HullClass::Colony => (
-            1_500, 35_000, 15_000, 10_000, 300_000, 4_500, 1_000, 1_440u32, 37_440u32, 70, 50, 20,
-            35,
-        ),
-        HullClass::Survey => (
-            340, 10_000, 6_000, 6_000, 90_000, 6_500, 2_000, 75u32, 2_250u32, 14, 10, 4, 8,
-        ),
-    };
-    let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
-    let days_per_ship = ((raw_days_per_ship as u64) * time_scale_bp / 10_000).max(8) as u32;
-    let labor_hours = ((raw_labor_hours as u64) * time_scale_bp / 10_000).max(120) as u32;
-
+pub(super) fn build_npc_anchor_quote(
+    world: &WorldV2,
+    polity_id: &str,
+    spec: &RfqSpec,
+) -> NpcShipyardQuote {
+    let d = world.data();
+    let hkey = hull_class_key(spec.hull_class);
+    let base_armor = d.i64_at(
+        &format!("/economy/finance_contracts_supply/npc_anchor_hulls/{hkey}/base_armor_milli"),
+        35_000,
+    );
+    let base_fire = d.i64_at(
+        &format!("/economy/finance_contracts_supply/npc_anchor_hulls/{hkey}/base_fire_milli"),
+        45_000,
+    );
     let eff_armor = base_armor.max(spec.min_armor_milli);
     let eff_fire = base_fire.max(spec.min_firepower_milli);
+
     // Use the same standard-engine catalog as player blueprints, even for
     // short missions. An impossible RFQ keeps the best real range and fails
     // the existing eligibility check instead of inventing a bespoke drive.
     let drive = if super::military::is_warship(spec.hull_class) {
         let standard = |engine, armor, weapon| {
-            super::military::compute_frozen_blueprint_specs(
-                spec.hull_class, engine, armor, weapon, 0, "proc_standard",
+            crate::v2::military::compute_frozen_blueprint_specs_for_data(
+                world.data(),
+                spec.hull_class,
+                engine,
+                armor,
+                weapon,
+                0,
+                "proc_standard",
             )
         };
-        let armor = (1..=3).find(|&t| standard(1, t, 1).armor_milli >= eff_armor).unwrap_or(3);
-        let weapon = (1..=3).find(|&t| standard(1, 1, t).firepower_milli >= eff_fire).unwrap_or(3);
+        let armor = (1..=3)
+            .find(|&t| standard(1, t, 1).armor_milli >= eff_armor)
+            .unwrap_or(3);
+        let weapon = (1..=3)
+            .find(|&t| standard(1, 1, t).firepower_milli >= eff_fire)
+            .unwrap_or(3);
         let mut selected = standard(1, armor, weapon);
         for tier in 2..=3 {
             if selected.delta_v_milli >= spec.min_delta_v_milli {
@@ -135,69 +126,115 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
     } else {
         None
     };
-    let eff_dv = drive.as_ref().map_or(base_dv, |s| s.delta_v_milli);
-    let base_accel = drive.as_ref().map_or(base_accel, |s| s.accel_milli);
-    let nominal_crew = if spec.max_crew_nominal > 0 {
-        spec.hull_class.base_crew_nominal().min(spec.max_crew_nominal).max(10)
-    } else {
-        spec.hull_class.base_crew_nominal()
-    };
 
-    // Scale price upward deterministically if spec exceeds hull baseline
-    let armor_ratio_bp = ((eff_armor as i128 * 10_000) / (base_armor.max(1) as i128)).clamp(10_000, 25_000) as i64;
-    let fire_ratio_bp = ((eff_fire as i128 * 10_000) / (base_fire.max(1) as i128)).clamp(10_000, 25_000) as i64;
-    let spec_mult_bp = (armor_ratio_bp + fire_ratio_bp) / 2;
-
-    let mut bom: BTreeMap<String, Milli> = BTreeMap::new();
-    bom.insert("alloys".into(), Milli::from_int(alloys_q).mul_bp(spec_mult_bp));
-    bom.insert("energy".into(), Milli::from_int(energy_q));
-    bom.insert("armor_plate".into(), Milli::from_int(armor_q).mul_bp(armor_ratio_bp));
-    bom.insert("composites".into(), Milli::from_int(comp_q));
-
-    if let Some(engine) = &drive {
-        for (r,q) in &engine.material_bom{
-            let current=bom.entry(r.clone()).or_default(); *current=(*current).max(*q);
+    let mut price_keys: BTreeSet<String> = [
+        "alloys",
+        "energy",
+        "armor_plate",
+        "composites",
+        "minerals",
+        "food",
+        "consumer_goods",
+        "superconductors",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    if let Some(ref drv) = drive {
+        for r in drv.material_bom.keys() {
+            price_keys.insert(r.clone());
         }
     }
-    let mut bom_val = Milli::ZERO;
-    for (res, &qty) in &bom {
-        bom_val += mul_milli(qty, market_price_for(world, polity_id, res));
+    let mut prices_obj = serde_json::Map::new();
+    for r in price_keys {
+        prices_obj.insert(
+            r.clone(),
+            serde_json::json!(market_price_for(world, polity_id, &r).raw()),
+        );
     }
-    let labor_cost = Milli((raw_labor_hours as i64).saturating_mul(60));
-    let unit_price = Milli::from_int(base_price_int)
-        .mul_bp(spec_mult_bp)
-        .max((bom_val + labor_cost).mul_bp(12_000));
+
+    let drive_bom_json: Vec<serde_json::Value> = drive
+        .as_ref()
+        .map(|drv| {
+            drv.material_bom
+                .iter()
+                .map(|(r, q)| {
+                    serde_json::json!({
+                        "resource_id": r,
+                        "qty_milli": q.raw(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let diff_bp = world
         .host_corp_id_for_polity(polity_id)
         .and_then(|cid| world.corps.get(&cid))
         .map(|c| c.science.npc_tech_diffusion_bp as i64)
         .unwrap_or(0);
-    let diff_mult_bp = 10_000 + diff_bp;
+
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "economy/finance_and_contracts.lua",
+        "build_npc_anchor_quote",
+        &serde_json::json!({
+            "hull_class": hkey,
+            "ship_build_time_scale_bp": world.rules_cfg.ship_build_time_scale_bp,
+            "min_armor_milli": spec.min_armor_milli,
+            "min_firepower_milli": spec.min_firepower_milli,
+            "base_crew_nominal": spec.hull_class.base_crew_nominal_with_data(world.data()),
+            "max_crew_nominal": spec.max_crew_nominal,
+            "command_size": spec.hull_class.command_size_with_data(world.data()),
+            "npc_tech_diffusion_bp": diff_bp,
+            "has_drive": drive.is_some(),
+            "drive_dv_milli": drive.as_ref().map_or(0, |s| s.delta_v_milli),
+            "drive_accel_milli": drive.as_ref().map_or(0, |s| s.accel_milli),
+            "drive_dry_mass_milli": drive.as_ref().map_or(0, |s| s.dry_mass_milli),
+            "drive_wet_mass_milli": drive.as_ref().map_or(0, |s| s.wet_mass_milli),
+            "drive_struct_mass_milli": drive.as_ref().map_or(0, |s| s.max_structural_mass_milli),
+            "drive_bom": drive_bom_json,
+            "prices": serde_json::Value::Object(prices_obj),
+        }),
+    )
+    .expect("finance_and_contracts.lua:build_npc_anchor_quote must evaluate cleanly");
+
+    let mut bom: BTreeMap<String, Milli> = BTreeMap::new();
+    if let Some(arr) = lua_out["bom_lines"].as_array() {
+        for item in arr {
+            let r = item["resource_id"].as_str().unwrap_or_default().to_string();
+            let q = Milli(item["qty_milli"].as_i64().unwrap_or(0));
+            if !r.is_empty() && q.raw() > 0 {
+                bom.insert(r, q);
+            }
+        }
+    }
 
     let specs = FrozenShipSpecs {
         hull_class: spec.hull_class,
-        dry_mass_milli: drive.as_ref().map_or((alloys_q + armor_q + comp_q) * 2_000, |s| s.dry_mass_milli),
-        wet_mass_milli: drive.as_ref().map_or((alloys_q + armor_q + comp_q + energy_q) * 2_500, |s| s.wet_mass_milli),
-        accel_milli: base_accel,
-        delta_v_milli: eff_dv,
-        armor_milli: (eff_armor * diff_mult_bp) / 10_000,
-        firepower_milli: (eff_fire * diff_mult_bp) / 10_000,
-        penetration_milli: base_pen.max(eff_fire / 2),
-        max_hp_milli: (base_hp.max(eff_armor * 5) * diff_mult_bp) / 10_000,
-        reliability_bp: 8_800,
-        crew_nominal: nominal_crew,
-        crew_min: nominal_crew.div_ceil(2),
+        dry_mass_milli: lua_out["dry_mass_milli"].as_i64().unwrap_or(120_000),
+        wet_mass_milli: lua_out["wet_mass_milli"].as_i64().unwrap_or(180_000),
+        accel_milli: lua_out["accel_milli"].as_i64().unwrap_or(1_500),
+        delta_v_milli: lua_out["delta_v_milli"].as_i64().unwrap_or(4_800),
+        armor_milli: lua_out["armor_milli"].as_i64().unwrap_or(eff_armor),
+        firepower_milli: lua_out["firepower_milli"].as_i64().unwrap_or(eff_fire),
+        penetration_milli: lua_out["penetration_milli"].as_i64().unwrap_or(eff_fire / 2),
+        max_hp_milli: lua_out["max_hp_milli"].as_i64().unwrap_or(180_000),
+        reliability_bp: lua_out["reliability_bp"].as_u64().unwrap_or(8_800) as u32,
+        crew_nominal: lua_out["crew_nominal"].as_u64().unwrap_or(20) as u32,
+        crew_min: lua_out["crew_min"].as_u64().unwrap_or(10) as u32,
         automation_bp: 0,
-        supply_per_day_milli: (spec.hull_class.command_size() as i64) * 600,
-        labor_hours,
+        supply_per_day_milli: lua_out["supply_per_day_milli"].as_i64().unwrap_or(600),
+        labor_hours: lua_out["labor_hours"].as_u64().unwrap_or(120) as u32,
         material_bom: bom,
-        estimated_cost: bom_val + labor_cost,
-        max_structural_mass_milli: drive.as_ref().map_or((alloys_q + armor_q + comp_q + energy_q) * 3_200, |s| s.max_structural_mass_milli),
-        power_gen_milli: 52_000,
-        power_draw_milli: 40_000,
-        heat_gen_milli: 32_000,
-        heat_diss_milli: 45_000,
+        estimated_cost: Milli(lua_out["estimated_cost_milli"].as_i64().unwrap_or(0)),
+        max_structural_mass_milli: lua_out["max_structural_mass_milli"]
+            .as_i64()
+            .unwrap_or(300_000),
+        power_gen_milli: lua_out["power_gen_milli"].as_i64().unwrap_or(52_000),
+        power_draw_milli: lua_out["power_draw_milli"].as_i64().unwrap_or(40_000),
+        heat_gen_milli: lua_out["heat_gen_milli"].as_i64().unwrap_or(32_000),
+        heat_diss_milli: lua_out["heat_diss_milli"].as_i64().unwrap_or(45_000),
         cargo_cap_milli: 0,
         mining_yield_bp: 0,
         colony_speed_bp: 0,
@@ -206,29 +243,39 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
         part_bom: BTreeMap::new(),
         valid: true,
         validation_errors: Vec::new(),
-        kinetic_firepower_milli: (eff_fire * diff_mult_bp) / 10_000,
+        kinetic_firepower_milli: lua_out["kinetic_firepower_milli"]
+            .as_i64()
+            .unwrap_or(eff_fire),
         thermal_firepower_milli: 0,
         missile_firepower_milli: 0,
         pd_intercept_milli: 0,
-        kinetic_resist_bp: 1_200,
-        thermal_resist_bp: 500,
-        evasion_bp: 800,
+        kinetic_resist_bp: lua_out["kinetic_resist_bp"].as_u64().unwrap_or(1_200) as u32,
+        thermal_resist_bp: lua_out["thermal_resist_bp"].as_u64().unwrap_or(500) as u32,
+        evasion_bp: lua_out["evasion_bp"].as_u64().unwrap_or(800) as u32,
         ew_power_bp: 0,
-        ew_resist_bp: 1_200,
+        ew_resist_bp: lua_out["ew_resist_bp"].as_u64().unwrap_or(1_200) as u32,
         damage_control_bp: 0,
         fleet_cmd_bp: 0,
         burst_rounds: 0,
-        sustained_duty_bp: 10_000,
+        sustained_duty_bp: lua_out["sustained_duty_bp"].as_u64().unwrap_or(10_000) as u32,
         supply_save_bp: 0,
         spec_revision: 1,
         law_epoch: 1,
     };
 
     NpcShipyardQuote {
-        npc_id: "npc_shipyard_general".into(),
-        npc_name: "星区通用造船局".into(),
-        unit_price,
-        delivery_days_per_ship: days_per_ship,
+        npc_id: lua_out["npc_id"]
+            .as_str()
+            .unwrap_or("npc_shipyard_general")
+            .to_string(),
+        npc_name: lua_out["npc_name_zh"]
+            .as_str()
+            .unwrap_or("星区通用造船局")
+            .to_string(),
+        unit_price: Milli(lua_out["unit_price_milli"].as_i64().unwrap_or(950_000)),
+        delivery_days_per_ship: lua_out["delivery_days_per_ship"]
+            .as_u64()
+            .unwrap_or(135) as u32,
         specs,
     }
 }
@@ -265,10 +312,22 @@ pub fn publish_rfq(
     if title.trim().is_empty() {
         return Err(CoreError::InvalidAction("招标标题不能为空".into()));
     }
-    if spec.quantity == 0 || spec.quantity > 20 {
-        return Err(CoreError::InvalidAction(
-            "单笔军购数量必须在 1..=20 艘之间".into(),
-        ));
+    let min_qty = world.data()
+        .u32_at(
+            "/economy/finance_contracts_supply/rfq_and_requisition/min_quantity",
+            1,
+        )
+        .max(1);
+    let max_qty = world.data()
+        .u32_at(
+            "/economy/finance_contracts_supply/rfq_and_requisition/max_quantity",
+            20,
+        )
+        .max(min_qty);
+    if spec.quantity < min_qty || spec.quantity > max_qty {
+        return Err(CoreError::InvalidAction(format!(
+            "单笔军购数量必须在 {min_qty}..={max_qty} 艘之间"
+        )));
     }
     if spec.price_cap_per_ship.raw() <= 0 {
         return Err(CoreError::InvalidAction("单舰最高限价必须大于 0".into()));
@@ -279,7 +338,12 @@ pub fn publish_rfq(
 
     let mut npc_anchor = build_npc_anchor_quote(world, polity_id, &spec);
     if polity_id == world.player_polity_id {
-        npc_anchor.npc_name = "国内独家 · 暂无可达外商".into();
+        npc_anchor.npc_name = world.data()
+            .str_at(
+                "/economy/finance_contracts_supply/npc_anchor_common/player_domestic_exclusive_name_zh",
+                "国内独家 · 暂无可达外商",
+            )
+            .to_string();
         if let Some((_, partner, mut bid)) = super::vic3_economy::open_market_partners(world, polity_id)
             .into_iter().map(|id| {
                 let bid = build_npc_anchor_quote(world, &id, &spec);
@@ -330,10 +394,15 @@ pub fn publish_rfq(
         .and_then(|cid| world.corps.get(cid))
         .map(|c| c.matching_suspended_until_month > now_month)
         .unwrap_or(false);
+    let matching_window_days = world.data().i64_at(
+        "/economy/finance_contracts_supply/rfq_and_requisition/matching_window_days",
+        3,
+    )
+    .max(0) as u64;
     let matching_deadline_day = if matching_suspended {
         now_day
     } else {
-        now_day + 3
+        now_day + matching_window_days
     };
 
     world.contracts.tenders.insert(
@@ -578,7 +647,7 @@ pub fn award_rfq(
         let buyer_bal = world
             .ledger
             .balance(&AccountId::Polity(polity_id.to_string()));
-        let stages = split_price_into_three_rolling_stages(unit_price);
+        let stages = split_price_into_three_rolling_stages_for_world(world, unit_price);
         let stage0 = stages[0].0 + stages[0].1;
         if buyer_bal < unit_price && buyer_bal >= stage0 {
             let bp_id_ref = blueprint_id.as_deref().ok_or_else(|| {
@@ -660,10 +729,14 @@ pub fn award_rfq(
         };
     }
     if polity_id == world.player_polity_id {
+        let fair_cap_mult_bp = world.data().i64_at(
+            "/economy/finance_contracts_supply/rfq_and_requisition/failed_fair_tender_cap_mult_bp",
+            11_000,
+        );
         if to_corp {
             world.contracts.consecutive_failed_tenders = 0;
         } else if tender.corp_quote_unit_price.is_none()
-            && tender.spec.price_cap_per_ship >= tender.npc_anchor.unit_price.mul_bp(11_000)
+            && tender.spec.price_cap_per_ship >= tender.npc_anchor.unit_price.mul_bp(fair_cap_mult_bp)
         {
             world.contracts.consecutive_failed_tenders += 1;
         }
@@ -715,11 +788,18 @@ pub fn issue_requisition(
     }
 
     let now_day = world.clock.day;
+    let cooldown_days = world.data()
+        .i64_at(
+            "/economy/finance_contracts_supply/rfq_and_requisition/requisition_cooldown_days",
+            180,
+        )
+        .max(1) as u64;
     if let Some(last) = world.contracts.last_requisition_day {
-        if now_day < last + 180 {
+        if now_day < last + cooldown_days {
             return Err(CoreError::InvalidAction(format!(
-                "战时征用令尚在 180 天冷却期内（还需 {} 天）",
-                (last + 180) - now_day
+                "战时征用令尚在 {} 天冷却期内（还需 {} 天）",
+                cooldown_days,
+                (last + cooldown_days) - now_day
             )));
         }
     }
@@ -741,12 +821,20 @@ pub fn issue_requisition(
     }
 
     // Hard trigger gate: failed fair tender (price_cap >= 1.10x npc_anchor) OR gouging quote (> 1.50x npc_anchor)
+    let fair_cap_mult_bp = world.data().i64_at(
+        "/economy/finance_contracts_supply/rfq_and_requisition/failed_fair_tender_cap_mult_bp",
+        11_000,
+    );
+    let gouging_mult_bp = world.data().i64_at(
+        "/economy/finance_contracts_supply/rfq_and_requisition/requisition_gouging_mult_bp",
+        15_000,
+    );
     let failed_fair_tender = tender.corp_quote_unit_price.is_none()
         && now_day >= tender.matching_deadline_day
-        && tender.spec.price_cap_per_ship >= tender.npc_anchor.unit_price.mul_bp(11_000);
+        && tender.spec.price_cap_per_ship >= tender.npc_anchor.unit_price.mul_bp(fair_cap_mult_bp);
     let price_gouging = tender
         .corp_quote_unit_price
-        .map(|q| q > tender.npc_anchor.unit_price.mul_bp(15_000))
+        .map(|q| q > tender.npc_anchor.unit_price.mul_bp(gouging_mult_bp))
         .unwrap_or(false);
     if !failed_fair_tender && !price_gouging {
         return Err(CoreError::InvalidAction(
@@ -790,15 +878,21 @@ pub fn issue_requisition(
         )));
     }
 
-    // Include the 8% processing fee in the one-time purchase price.
+    // Include the processing fee in the one-time purchase price via Lua rule.
     let mut bom_cost = Milli::ZERO;
     for (res, &qty) in &specs_for_cost.material_bom {
         bom_cost += mul_milli(qty, market_price_for(world, polity_id, res));
     }
-    let direct_labor_wages = Milli((specs_for_cost.labor_hours as i64) * 60);
-    let direct_base_unit = (bom_cost + direct_labor_wages).max(Milli::from_int(150));
-    let fee_unit = direct_base_unit.mul_bp(800); // +8% processing fee
-    let unit_price = direct_base_unit + fee_unit;
+    let req_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "economy/finance_and_contracts.lua",
+        "evaluate_requisition_price",
+        &serde_json::json!({
+            "bom_cost_milli": bom_cost.raw(),
+            "labor_hours": specs_for_cost.labor_hours,
+        }),
+    )?;
+    let unit_price = Milli(req_out["unit_price_milli"].as_i64().unwrap_or(0));
 
     let total_price = pay_order(world, polity_id, contract_id, AccountId::Corp(corp_id.clone()),
         unit_price, tender.spec.quantity)?;
@@ -975,7 +1069,22 @@ pub fn svc_escrow_account(contract_id: &str) -> AccountId {
 pub fn build_rolling_milestone_schedule(
     stages_ms: &[(Milli, Milli)],
 ) -> Result<RollingMilestoneSchedule, CoreError> {
-    if stages_ms.is_empty() || stages_ms.len() > 16 {
+    build_rolling_milestone_schedule_with_data(sc_v2_data::types::CompiledV2Data::official_base_static(), stages_ms)
+}
+
+fn build_rolling_milestone_schedule_with_data(
+    base: &sc_v2_data::types::CompiledV2Data, stages_ms: &[(Milli, Milli)],
+) -> Result<RollingMilestoneSchedule, CoreError> {
+    let min_stages = base
+        .u32_at("/economy/finance_contracts_supply/rolling_milestone/min_stages", 1)
+        .max(1) as usize;
+    let max_stages = base
+        .u32_at(
+            "/economy/finance_contracts_supply/rolling_milestone/max_stages",
+            16,
+        )
+        .max(min_stages as u32) as usize;
+    if stages_ms.len() < min_stages || stages_ms.len() > max_stages {
         return Err(CoreError::InvalidAction(
             "RollingMilestone 分阶段托管至少需 1 个阶段且不超过 16 个阶段".into(),
         ));
@@ -1007,21 +1116,44 @@ pub fn build_rolling_milestone_schedule(
     })
 }
 
+fn split_price_into_three_rolling_stages_with_data(
+    data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    total_price: Milli,
+) -> [(Milli, Milli); 3] {
+    let lua_out = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        "economy/finance_and_contracts.lua",
+        "split_rolling_milestone_stages",
+        &serde_json::json!({ "total_price_milli": total_price.raw() }),
+    )
+    .expect("finance_and_contracts.lua:split_rolling_milestone_stages must evaluate cleanly");
+    let mut out = [(Milli(1), Milli(1)); 3];
+    if let Some(arr) = lua_out["stages"].as_array() {
+        for (i, item) in arr.iter().take(3).enumerate() {
+            out[i] = (
+                Milli(item["m_milli"].as_i64().unwrap_or(1)),
+                Milli(item["s_milli"].as_i64().unwrap_or(1)),
+            );
+        }
+    }
+    out
+}
+
+pub(crate) fn split_price_into_three_rolling_stages_for_world(
+    world: &WorldV2,
+    total_price: Milli,
+) -> [(Milli, Milli); 3] {
+    let data = world.data_arc();
+    split_price_into_three_rolling_stages_with_data(&data, total_price)
+}
+
 /// Deterministically split `total_price` into 3 `RollingMilestone` stages (`35% / 35% / 30%`,
 /// with Stage 2 absorbing any integer remainder so `sum(M_k + S_k) == total_price` to the exact
 /// `1 mCr` for `total_price >= Milli(6)`), and split each stage `~70%` `material_pass_through`
 /// (`M_k > 0`) + `~30%` `service_fee` (`S_k > 0`).
 pub fn split_price_into_three_rolling_stages(total_price: Milli) -> [(Milli, Milli); 3] {
-    let tot = total_price.raw().max(6);
-    let st0_tot = ((((tot as i128) * 3_500) / 10_000) as i64).max(2);
-    let st1_tot = ((((tot as i128) * 3_500) / 10_000) as i64).max(2);
-    let st2_tot = (tot - st0_tot - st1_tot).max(2);
-    let split_ms = |st: i64| -> (Milli, Milli) {
-        let m = ((((st as i128) * 7_000) / 10_000) as i64).clamp(1, st - 1);
-        let s = st - m;
-        (Milli(m), Milli(s))
-    };
-    [split_ms(st0_tot), split_ms(st1_tot), split_ms(st2_tot)]
+    let data = sc_v2_data::types::CompiledV2Data::official_base();
+    split_price_into_three_rolling_stages_with_data(&data, total_price)
 }
 
 /// Award a single-hull `RollingMilestone` ($M_k / S_k$) procurement contract to `corp_id`,
@@ -1067,7 +1199,7 @@ pub fn award_rolling_milestone_contract_with_id(
     if !world.corps.contains_key(corp_id) {
         return Err(CoreError::InvalidAction(format!("找不到承建船厂: {corp_id}")));
     }
-    let sched = build_rolling_milestone_schedule(stages_ms)?;
+    let sched = build_rolling_milestone_schedule_with_data(world.data(), stages_ms)?;
     let mut total_raw: i128 = 0;
     for s in &sched.stages {
         total_raw += (s.material_pass_through.raw() as i128) + (s.service_fee.raw() as i128);
@@ -1272,18 +1404,27 @@ pub fn release_rolling_stage_payouts(
         world.ledger.close_account(&mat_esc)?;
     }
 
-    // 2. Service fee S_k releases as 20% start + 70% * (w_k / L_k) + 10% completion (absorbing remainder!).
-    let s_raw = s_k.raw() as i128;
-    let target_s_raw: i64 = if stage_completed {
-        s_k.raw()
-    } else {
-        let l_k = stage_work_total.max(1) as i128;
-        let w_k = stage_work_done.min(stage_work_total.max(1)) as i128;
-        let open_20 = (s_raw * 2_000) / 10_000;
-        let prog_70 = (s_raw * 7_000 * w_k) / (10_000 * l_k);
-        (open_20 + prog_70).min(s_raw) as i64
-    };
-    let delta_s = Milli(target_s_raw - s_rel.raw())
+    // 2. Service fee S_k releases via `compute_rolling_service_release` in Lua.
+    let mut l_u = stage_work_total.max(1);
+    let mut w_u = stage_work_done.min(l_u);
+    let max_safe_l = (i64::MAX as u128) / 16_384;
+    while l_u > max_safe_l {
+        l_u >>= 1;
+        w_u >>= 1;
+    }
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "economy/finance_and_contracts.lua",
+        "compute_rolling_service_release",
+        &serde_json::json!({
+            "service_fee_milli": s_k.raw(),
+            "service_released_milli": s_rel.raw(),
+            "stage_completed": stage_completed,
+            "work_done": w_u as i64,
+            "work_total": l_u.max(1) as i64,
+        }),
+    )?;
+    let delta_s = Milli(lua_out["delta_service_milli"].as_i64().unwrap_or(0))
         .max(Milli::ZERO)
         .min(world.ledger.balance(&svc_esc));
     if delta_s > Milli::ZERO {
@@ -1611,6 +1752,10 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                     fid
                 } else {
                     let fid = world.ids.alloc("flt");
+                    let retreat_bp = world.data().u16_at(
+                        "/economy/finance_contracts_supply/rfq_and_requisition/capital_fleet_retreat_threshold_bp",
+                        3_500,
+                    );
                     if let Some(pol) = world.polities.get_mut(&pc.buyer_polity) {
                         pol.fleets.insert(
                             fid.clone(),
@@ -1624,7 +1769,7 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                                 travel_days_left: 0,
                                 ship_ids: vec![],
                                 doctrine: FleetDoctrine::BattleLine,
-                                retreat_threshold_bp: 3_500,
+                                retreat_threshold_bp: u32::from(retreat_bp),
                             },
                         );
                     }
@@ -1717,11 +1862,28 @@ pub fn resolve_receivership(
     let corp_acc = AccountId::Corp(corp_id.clone());
     let hh_acc = AccountId::Households(polity_id.to_string());
 
+    let seat = Seat::Corp {
+        corp_id: corp_id.clone(),
+    };
+    let debt = super::banking::view(world, &seat).map_or(Milli::ZERO, |v| v.overdue);
+    let plan_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "economy/finance_and_contracts.lua",
+        "evaluate_receivership_plan",
+        &serde_json::json!({
+            "branch": branch,
+            "wages_due_milli": wages_due.raw(),
+            "bank_overdue_milli": debt.raw(),
+            "current_profit_share_bp": world.charter.profit_share_bp,
+        }),
+    )?;
+
     match branch {
         1 => {
-            let seat=Seat::Corp{corp_id:corp_id.clone()};
-            let debt=super::banking::view(world,&seat).map_or(Milli::ZERO,|v|v.overdue);
-            let bailout = (wages_due + Milli::from_int(1_200)).max(Milli::from_int(1_500))+debt;
+            let bailout = Milli(plan_out["bailout_milli"].as_i64().unwrap_or(0));
+            let next_share_bp = plan_out["next_profit_share_bp"]
+                .as_u64()
+                .unwrap_or(4_500) as u16;
             if world.ledger.balance(&pol_acc).raw() < bailout.raw() {
                 return Err(CoreError::InvalidAction(format!(
                     "国库余额不足以执行分支 1 注资救助（需 {}），请选择分支 2 或分支 3",
@@ -1735,7 +1897,9 @@ pub fn resolve_receivership(
                 "托管重整分支1：国库注资救助",
                 None,
             )?;
-            if debt.raw()>0{super::banking::operate(world,&seat,"repay",Milli::ZERO,0)?;}
+            if debt.raw() > 0 {
+                super::banking::operate(world, &seat, "repay", Milli::ZERO, 0)?;
+            }
             let pay_wages = wages_due.min(world.ledger.balance(&corp_acc));
             if pay_wages.raw() > 0 {
                 world.ledger.transfer(
@@ -1746,7 +1910,7 @@ pub fn resolve_receivership(
                     None,
                 )?;
             }
-            world.charter.profit_share_bp = (world.charter.profit_share_bp + 800).min(4_500);
+            world.charter.profit_share_bp = next_share_bp;
             if let Some(c) = world.corps.get_mut(&corp_id) {
                 c.wages_payable = Milli::ZERO;
                 c.distress_months = 0;
@@ -1762,33 +1926,54 @@ pub fn resolve_receivership(
             ))
         }
         2 | 3 => {
-            let discount = if branch == 2 { 7_500 } else { 7_000 };
+            let discount = plan_out["stock_discount_bp"].as_i64().unwrap_or(7_000);
             let mut raised = liquidate_corp_excess_stock(world, &corp_id, polity_id, discount)?;
-            let proceeds = Milli::from_int(1_000);
+            let proceeds = Milli(plan_out["bay_sale_proceeds_milli"].as_i64().unwrap_or(1_000_000));
+            let suspend_months = plan_out["matching_suspend_months"].as_u64().unwrap_or(12) as u32;
             let corp = &world.corps[&corp_id];
             let small = crate::v2::types::YardScale::Small;
-            let spare = corp.assembly_yards.is_empty() ||
-                corp.assembly_yards.get(&small).is_some_and(|y| y.berths > 1);
-            if branch == 3 && world.ledger.balance(&corp_acc) < wages_due && bays > 1
-                && spare && corp.shipyard_jobs.is_empty() && world.ledger.balance(&pol_acc) >= proceeds {
-                world.ledger.transfer(pol_acc, corp_acc.clone(), proceeds,
-                    "托管分支3：国库收购闲置船坞泊位", None)?;
+            let spare = corp.assembly_yards.is_empty()
+                || corp
+                    .assembly_yards
+                    .get(&small)
+                    .is_some_and(|y| y.berths > 1);
+            if branch == 3
+                && world.ledger.balance(&corp_acc) < wages_due
+                && bays > 1
+                && spare
+                && corp.shipyard_jobs.is_empty()
+                && world.ledger.balance(&pol_acc) >= proceeds
+            {
+                world.ledger.transfer(
+                    pol_acc,
+                    corp_acc.clone(),
+                    proceeds,
+                    "托管分支3：国库收购闲置船坞泊位",
+                    None,
+                )?;
                 let corp = world.corps.get_mut(&corp_id).unwrap();
                 corp.shipyard_bays -= 1;
-                if let Some(yard) = corp.assembly_yards.get_mut(&small) { yard.berths -= 1; }
+                if let Some(yard) = corp.assembly_yards.get_mut(&small) {
+                    yard.berths -= 1;
+                }
                 let polity = world.polities.get_mut(polity_id).unwrap();
                 polity.last_monthly_expense += proceeds;
-                world.assets.add_stock(OwnerId::Polity(polity_id.to_owned()),
+                world.assets.add_stock(
+                    OwnerId::Polity(polity_id.to_owned()),
                     LocationId::System(polity.capital_system_id.clone()),
-                    crate::v2::types::ItemKey::resource("shipyard_bay"),None,Milli::from_int(1))?;
+                    crate::v2::types::ItemKey::resource("shipyard_bay"),
+                    None,
+                    Milli::from_int(1),
+                )?;
                 raised += proceeds;
             }
             let paid = wages_due.min(world.ledger.balance(&corp_acc));
             if paid.raw() > 0 {
-                world.ledger.transfer(corp_acc.clone(), hh_acc, paid, "托管变现清偿欠薪", None)?;
+                world
+                    .ledger
+                    .transfer(corp_acc.clone(), hh_acc, paid, "托管变现清偿欠薪", None)?;
             }
             let remaining = wages_due - paid;
-            let seat = Seat::Corp { corp_id: corp_id.clone() };
             if remaining == Milli::ZERO && world.ledger.balance(&corp_acc).raw() > 0 {
                 let bank_due = super::banking::view(world, &seat).map_or(Milli::ZERO, |v| v.overdue);
                 if bank_due.raw() > 0 {
@@ -1804,14 +1989,24 @@ pub fn resolve_receivership(
                 c.distress_months = 0;
             }
             if branch == 2 && (raised.raw() > 0 || !c.receivership_active) {
-                c.matching_suspended_until_month = c.matching_suspended_until_month.max(month + 12);
+                c.matching_suspended_until_month =
+                    c.matching_suspended_until_month.max(month + suspend_months);
             }
             if branch == 3 && remaining.raw() > 0 && raised.raw() > 0 && c.rd_team_capacity > 1 {
                 c.rd_team_capacity -= 1;
             }
-            let status = if c.receivership_active { "继续托管" } else { "解除托管" };
-            Ok(format!("托管分支 {branch}：变现 {}，实付工资 {}，欠薪 {}，逾期贷款 {}，{status}",
-                fmt_milli(raised), fmt_milli(paid), fmt_milli(remaining), fmt_milli(overdue)))
+            let status = if c.receivership_active {
+                "继续托管"
+            } else {
+                "解除托管"
+            };
+            Ok(format!(
+                "托管分支 {branch}：变现 {}，实付工资 {}，欠薪 {}，逾期贷款 {}，{status}",
+                fmt_milli(raised),
+                fmt_milli(paid),
+                fmt_milli(remaining),
+                fmt_milli(overdue)
+            ))
         }
         _ => Err(CoreError::InvalidAction(
             "无效破产托管分支（仅支持 1=注资换分成 / 2=开放市场变现豁免 / 3=清算资产发薪）".into(),
@@ -1828,12 +2023,32 @@ pub fn list_concession_auction(
     min_upfront: Milli,
     royalty_bp: u16,
 ) -> Result<ContractId, CoreError> {
-    if !(24..=120).contains(&term_months) {
-        return Err(CoreError::InvalidAction(
-            "特许经营期必须在 24..=120 个月之间".into(),
-        ));
+    let min_term = world.data().u32_at(
+        "/economy/finance_contracts_supply/concessions/min_term_months",
+        24,
+    );
+    let max_term = world.data()
+        .u32_at(
+            "/economy/finance_contracts_supply/concessions/max_term_months",
+            120,
+        )
+        .max(min_term);
+    if !(min_term..=max_term).contains(&term_months) {
+        return Err(CoreError::InvalidAction(format!(
+            "特许经营期必须在 {min_term}..={max_term} 个月之间"
+        )));
     }
-    if !(1_500..=3_500).contains(&royalty_bp) {
+    let min_roy = world.data().u16_at(
+        "/economy/finance_contracts_supply/concessions/min_royalty_bp",
+        1_500,
+    );
+    let max_roy = world.data()
+        .u16_at(
+            "/economy/finance_contracts_supply/concessions/max_royalty_bp",
+            3_500,
+        )
+        .max(min_roy);
+    if !(min_roy..=max_roy).contains(&royalty_bp) {
         return Err(CoreError::InvalidAction(
             "持续矿税率 (royalty_bp) 必须在 1500..=3500 bp (15%-35%) 之间".into(),
         ));
@@ -1876,7 +2091,13 @@ pub fn list_concession_auction(
         return Err(CoreError::InvalidAction("该矿床已在竞拍挂牌中".into()));
     }
 
-    let performance_bond = min_upfront.mul_bp(3_000).max(Milli::from_int(200));
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "economy/finance_and_contracts.lua",
+        "evaluate_concession_upgrade_and_share",
+        &serde_json::json!({ "min_upfront_milli": min_upfront.raw() }),
+    )?;
+    let performance_bond = Milli(lua_out["performance_bond_milli"].as_i64().unwrap_or(200_000));
     let auction_id = world.ids.alloc("auc");
     let now_month = world.clock.month_index();
 
@@ -1911,9 +2132,9 @@ fn check_domestic_resource_share_cap(
     candidate_deposit_id: &str,
 ) -> Result<(), CoreError> {
     let mut deposit_count = 0u32;
-    let mut total_cap: i128 = 0;
-    let mut corp_cap: i128 = 0;
-    let mut cand_cap: i128 = 0;
+    let mut total_cap: i64 = 0;
+    let mut corp_cap: i64 = 0;
+    let mut cand_cap: i64 = 0;
 
     for dep in world.galaxy.deposits.values() {
         if dep.resource_id != resource_id || dep.remaining_reserve.raw() <= 0 {
@@ -1932,9 +2153,9 @@ fn check_domestic_resource_share_cap(
             continue;
         }
         deposit_count += 1;
-        total_cap += dep.base_capacity.raw() as i128;
+        total_cap = total_cap.saturating_add(dep.base_capacity.raw());
         if dep.id == candidate_deposit_id {
-            cand_cap = dep.base_capacity.raw() as i128;
+            cand_cap = dep.base_capacity.raw();
         } else if let Some(cid) = &dep.concession_id {
             if let Some(conc) = world.contracts.concessions.get(cid) {
                 if conc.holder_is_player_corp
@@ -1946,18 +2167,25 @@ fn check_domestic_resource_share_cap(
                             | ConcessionStatus::SuspendedRevolt
                     )
                 {
-                    corp_cap += dep.base_capacity.raw() as i128;
+                    corp_cap = corp_cap.saturating_add(dep.base_capacity.raw());
                 }
             }
         }
     }
 
-    // Single-deposit exemption!
-    if deposit_count <= 1 || total_cap <= 0 {
-        return Ok(());
-    }
-    let projected_bp = ((corp_cap + cand_cap) * 10_000) / total_cap;
-    if projected_bp > 6_000 {
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "economy/finance_and_contracts.lua",
+        "evaluate_concession_upgrade_and_share",
+        &serde_json::json!({
+            "deposit_count": deposit_count,
+            "total_cap_milli": total_cap,
+            "corp_cap_milli": corp_cap,
+            "cand_cap_milli": cand_cap,
+        }),
+    )?;
+    if lua_out["share_exceeded"].as_bool() == Some(true) {
+        let projected_bp = lua_out["projected_share_bp"].as_i64().unwrap_or(0);
         return Err(CoreError::InvalidAction(format!(
             "违反反垄断 60% 单一资源国内份额上限：中标后对 `{resource_id}` 的国内份额将达 {}%",
             projected_bp / 100
@@ -2053,29 +2281,41 @@ pub fn upgrade_concession_infra(
         (conc.polity_id.clone(), conc.deposit_id.clone())
     };
 
+    let max_lvl = world.data()
+        .u32_at(
+            "/economy/finance_contracts_supply/concessions/infra_max_level",
+            3,
+        )
+        .max(2) as u8;
     let cur_lvl = world
         .galaxy
         .deposits
         .get(&deposit_id)
         .ok_or_else(|| CoreError::InvalidAction("矿床不存在".into()))?
         .infra_level;
-    if cur_lvl >= 3 {
+    if cur_lvl >= max_lvl {
         return Err(CoreError::InvalidAction("矿床设施已达最高等级 (Lv.3)".into()));
     }
-    let base_cost = if cur_lvl <= 1 {
-        Milli::from_int(800)
-    } else {
-        Milli::from_int(1_600)
-    };
     let is_vertical_titan = world
         .corps
         .get(corp_id)
         .is_some_and(|c| c.doctrine == crate::v2::types::CorpDoctrine::VerticalTitan);
-    let cost = if is_vertical_titan {
-        base_cost.mul_bp(8_500)
-    } else {
-        base_cost
-    };
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "economy/finance_and_contracts.lua",
+        "evaluate_concession_upgrade_and_share",
+        &serde_json::json!({
+            "cur_infra_level": cur_lvl,
+            "is_vertical_titan": is_vertical_titan,
+        }),
+    )?;
+    let cost = Milli(lua_out["upgrade_cost_milli"].as_i64().unwrap_or(800_000));
+    let dep_months = lua_out["depreciation_months"].as_u64().unwrap_or(24) as u32;
+    let dep_monthly = Milli(
+        lua_out["depreciation_monthly_milli"]
+            .as_i64()
+            .unwrap_or(cost.raw() / 24),
+    );
 
     world.ledger.transfer(
         AccountId::Corp(corp_id.to_string()),
@@ -2086,17 +2326,18 @@ pub fn upgrade_concession_infra(
     )?;
 
     if let Some(dep) = world.galaxy.deposits.get_mut(&deposit_id) {
-        dep.infra_level = (dep.infra_level + 1).min(3);
+        dep.infra_level = (dep.infra_level + 1).min(max_lvl);
     }
     if let Some(corp) = world.corps.get_mut(corp_id) {
-        // Capitalize over 24 months (anti-tax-zeroing rule CL-B2)
-        corp.capex_depreciation.push((24, Milli(cost.raw() / 24)));
+        // Capitalize over `depreciation_months` (anti-tax-zeroing rule CL-B2)
+        corp.capex_depreciation.push((dep_months, dep_monthly));
     }
 
     Ok(format!(
-        "矿床 {deposit_id} 已升级至 Lv.{}（资本化投入 {}，按 24 个月折旧）",
+        "矿床 {deposit_id} 已升级至 Lv.{}（资本化投入 {}，按 {} 个月折旧）",
         cur_lvl + 1,
-        fmt_milli(cost)
+        fmt_milli(cost),
+        dep_months
     ))
 }
 
@@ -2189,21 +2430,13 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
         }
 
         let p_prev = market_price_for(world, &auc.polity_id, &auc.resource_id);
-        // Pure-integer discounted PV horizon (~80% of term, capped at 48 effective months)
-        let pv_months = ((auc.term_months.min(60) as i128) * 80) / 100;
-
-        let score_bid = |upfront: Milli, committed: Milli| -> i128 {
-            let monthly_roy =
-                mul_milli(committed, p_prev).mul_bp_floor(auc.royalty_bp as i64).raw() as i128;
-            (upfront.raw() as i128) + pv_months * monthly_roy
-        };
 
         // Evaluate valid host Chartered MegaCorp bid (capturing exact disqualification reason for transparent UX)
         let corp_id = world
             .host_corp_id_for_polity(&auc.polity_id)
             .unwrap_or_else(|| world.player_corp_id.clone());
         let mut corp_reject_reason: Option<String> = None;
-        let corp_candidate = auc.corp_bid.and_then(|(upfront, committed)| {
+        let corp_valid_bid = auc.corp_bid.and_then(|(upfront, committed)| {
             let corp = world.corps.get(&corp_id)?;
             if corp.dividend_payable.raw() > 0 {
                 corp_reject_reason = Some("存在未清偿应付分红，暂冻新矿权中标资格".to_string());
@@ -2227,10 +2460,10 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
                 ));
                 return None;
             }
-            Some((upfront, committed, score_bid(upfront, committed)))
+            Some((upfront, committed))
         });
 
-        // Deterministic NPC bidder (`npc_mining_corp` / `npc_energy_corp`, bid = beta * NPV)
+        // Deterministic NPC bidder (`npc_mining_corp` / `npc_energy_corp`, bid = beta * NPV via Lua)
         let (npc_id, npc_name) = if auc.resource_id == "energy" {
             ("npc_energy_corp".to_string(), "星际能源联合体".to_string())
         } else {
@@ -2238,49 +2471,64 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
         };
         let npc_acc = AccountId::NpcEco(npc_id.clone());
         let npc_bal = world.ledger.balance(&npc_acc);
-        let npc_candidate = {
-            let est_out = dep.base_capacity.mul_bp(10_500);
-            let gross_m = mul_milli(est_out, p_prev);
-            let net_margin_bp = (10_000 - (auc.royalty_bp as i64) - 2_500).max(1_000);
-            let net_m = gross_m.mul_bp_floor(net_margin_bp);
-            let npv = Milli((net_m.raw() as i128 * pv_months).clamp(0, i64::MAX as i128) as i64);
-            let mut rng = DetRng::from_parts(
-                &world.rng_secret,
-                "npc_concession_bid",
-                fnv1a64(auc.id.as_bytes()),
-            );
-            let beta_bp = rng.range_i64(2_200, 3_200);
-            let want_upfront = npv.mul_bp_floor(beta_bp).max(auc.min_upfront);
-            let max_affordable_upfront = npc_bal - auc.performance_bond;
-            if max_affordable_upfront.raw() >= auc.min_upfront.raw() {
-                let npc_upfront = want_upfront.min(max_affordable_upfront);
-                let npc_committed = est_out.mul_bp_floor(8_500).max(Milli::from_int(1));
-                Some((npc_upfront, npc_committed, score_bid(npc_upfront, npc_committed)))
-            } else {
-                None
-            }
-        };
+        let beta_min = world.data().i64_at(
+            "/economy/finance_contracts_supply/concessions/npc_beta_min_bp",
+            2_200,
+        );
+        let beta_max = world.data()
+            .i64_at(
+                "/economy/finance_contracts_supply/concessions/npc_beta_max_bp",
+                3_200,
+            )
+            .max(beta_min);
+        let mut rng = DetRng::from_parts(
+            &world.rng_secret,
+            "npc_concession_bid",
+            fnv1a64(auc.id.as_bytes()),
+        );
+        let beta_bp = rng.range_i64(beta_min, beta_max);
 
-        // Pick highest score (ties favor player Corp deterministically)
-        let winner = match (corp_candidate, npc_candidate) {
-            (Some((cu, cc, cs)), Some((nu, nc, ns))) => {
-                if cs >= ns {
-                    Some((true, corp_id.clone(), world.corps[&corp_id].name.clone(), cu, cc))
-                } else {
-                    Some((false, npc_id, npc_name, nu, nc))
-                }
-            }
-            (Some((cu, cc, _)), None) => {
-                Some((true, corp_id.clone(), world.corps[&corp_id].name.clone(), cu, cc))
-            }
-            (None, Some((nu, nc, _))) => Some((false, npc_id, npc_name, nu, nc)),
-            (None, None) => None,
+        let auc_out = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "economy/finance_and_contracts.lua",
+            "evaluate_concession_auction",
+            &serde_json::json!({
+                "term_months": auc.term_months,
+                "royalty_bp": auc.royalty_bp,
+                "min_upfront_milli": auc.min_upfront.raw(),
+                "performance_bond_milli": auc.performance_bond.raw(),
+                "price_prev_milli": p_prev.raw(),
+                "base_capacity_milli": dep.base_capacity.raw(),
+                "has_corp_bid": corp_valid_bid.is_some(),
+                "corp_upfront_milli": corp_valid_bid.map_or(0, |b| b.0.raw()),
+                "corp_committed_milli": corp_valid_bid.map_or(0, |b| b.1.raw()),
+                "npc_balance_milli": npc_bal.raw(),
+                "npc_beta_bp": beta_bp,
+            }),
+        )?;
+
+        let winner_tag = auc_out["winner"].as_str().unwrap_or("none");
+        let upfront = Milli(auc_out["upfront_milli"].as_i64().unwrap_or(0));
+        let committed = Milli(auc_out["committed_milli"].as_i64().unwrap_or(0));
+        let sec_res = Milli(auc_out["security_reserve_milli"].as_i64().unwrap_or(0));
+        let upfront_direct = Milli(auc_out["upfront_direct_milli"].as_i64().unwrap_or(0));
+        let dep_months = auc_out["depreciation_months"].as_u64().unwrap_or(24) as u32;
+        let dep_monthly = Milli(auc_out["depreciation_monthly_milli"].as_i64().unwrap_or(0));
+
+        let winner = match winner_tag {
+            "corp" => Some((
+                true,
+                corp_id.clone(),
+                world.corps[&corp_id].name.clone(),
+                upfront,
+                committed,
+            )),
+            "npc" => Some((false, npc_id, npc_name, upfront, committed)),
+            _ => None,
         };
 
         if let Some((is_corp, holder_id, holder_name, upfront, committed)) = winner {
             let cid = world.ids.alloc("conc");
-            let sec_res = upfront.mul_bp_floor(1_500); // 15% SecurityReserve locked until term end!
-            let upfront_direct = upfront - sec_res;
             let holder_acc = if is_corp {
                 AccountId::Corp(holder_id.clone())
             } else {
@@ -2329,9 +2577,8 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             }
             if is_corp {
                 if let Some(c) = world.corps.get_mut(&holder_id) {
-                    if upfront.raw() >= 24 {
-                        c.capex_depreciation
-                            .push((24, Milli(upfront.raw() / 24)));
+                    if upfront.raw() >= i64::from(dep_months) {
+                        c.capex_depreciation.push((dep_months, dep_monthly));
                     }
                 }
             }
@@ -2449,28 +2696,41 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             continue;
         }
 
-        // Force Majeure 2: Blockade / Enemy occupation freeze (+ compensation after 60 days from SecurityReserve)
+        // Force Majeure 2: Blockade / Enemy occupation freeze (+ compensation from SecurityReserve via Lua)
         if sys_blockaded || sys_occupied {
             let p_prev = market_price_for(world, &conc.polity_id, &conc.resource_id);
-            let next_days = conc.blockaded_days_total.saturating_add(30);
-            let mut comp_paid = Milli::ZERO;
-            if next_days >= 60 {
-                let esc_sec = AccountId::Escrow {
-                    contract_id: cid.clone(),
-                    sub: EscrowSubAccount::SecurityReserve,
-                };
-                let sec_avail = world.ledger.balance(&esc_sec);
-                let verifiable_loss = mul_milli(conc.committed_output, p_prev).mul_bp_floor(5_000);
-                comp_paid = sec_avail.min(verifiable_loss);
-                if comp_paid.raw() > 0 {
-                    world.ledger.transfer(
-                        esc_sec,
-                        holder_acc,
-                        comp_paid,
-                        format!("矿权 {cid} 封锁停产安保备付金赔付"),
-                        None,
-                    )?;
-                }
+            let esc_sec = AccountId::Escrow {
+                contract_id: cid.clone(),
+                sub: EscrowSubAccount::SecurityReserve,
+            };
+            let sec_avail = world.ledger.balance(&esc_sec);
+            let blk_out = crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "economy/finance_and_contracts.lua",
+                "evaluate_concession_month",
+                &serde_json::json!({
+                    "is_blockaded_or_occupied": true,
+                    "blockaded_days_total": conc.blockaded_days_total,
+                    "committed_output_milli": conc.committed_output.raw(),
+                    "price_prev_milli": p_prev.raw(),
+                    "sec_avail_milli": sec_avail.raw(),
+                    "remaining_reserve_milli": dep.remaining_reserve.raw(),
+                    "underperform_months": conc.underperform_months,
+                }),
+            )?;
+            let next_days = blk_out["next_blockaded_days"]
+                .as_u64()
+                .unwrap_or(u64::from(conc.blockaded_days_total.saturating_add(30)))
+                as u32;
+            let comp_paid = Milli(blk_out["comp_paid_milli"].as_i64().unwrap_or(0));
+            if comp_paid.raw() > 0 {
+                world.ledger.transfer(
+                    esc_sec,
+                    holder_acc,
+                    comp_paid,
+                    format!("矿权 {cid} 封锁停产安保备付金赔付"),
+                    None,
+                )?;
             }
             if let Some(c) = world.contracts.concessions.get_mut(&cid) {
                 c.status = ConcessionStatus::SuspendedBlockade;
@@ -2501,33 +2761,133 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             continue;
         }
 
-        // Monthly Extraction: Q = min(V_remain, (eta_corp + mining_ship_bonus) * base_cap * infra) * stability * security
+        // Monthly Extraction, Olson skimming & underperformance evaluated strictly via Lua!
         let ship_rig_bonus_bp = if conc.holder_is_player_corp {
             crate::v2::corp_logistics::concession_mining_ship_bonus_bp(world, &conc.holder_id, &cid)
+                as i64
         } else {
             0
         };
-        let eta_corp_bp: i128 = (match dep.infra_level {
-            0 | 1 => 10_000,
-            2 => 11_800,
-            _ => 13_500,
-        }) + ship_rig_bonus_bp;
-        let cap_raw = ((dep.base_capacity.raw() as i128)
-            * (dep.infra_level.max(1) as i128)
-            * eta_corp_bp)
-            / 10_000i128;
-        let stability_bp = planet.stability_bp.clamp(1_000, 10_000) as i128;
         let refused_active = gov_rec
             .as_ref()
             .map(|r| r.kickback_refused_months > 0)
             .unwrap_or(false);
-        let security_bp: i128 = if refused_active { 8_500 } else { 10_000 };
+        let p_prev = market_price_for(world, &conc.polity_id, &conc.resource_id);
+        let holder_bal = world.ledger.balance(&holder_acc);
 
-        let eff_cap_raw =
-            (cap_raw.max(0) * stability_bp * security_bp) / (10_000i128 * 10_000i128);
-        let q_raw = (dep.remaining_reserve.raw() as i128).min(eff_cap_raw);
-        let q = Milli(q_raw.clamp(0, dep.remaining_reserve.raw() as i128) as i64);
+        let (
+            gov_kind,
+            gov_id_opt,
+            gov_present,
+            eff_hops,
+            gov_term_rem,
+            gov_greed_bp,
+            gov_audited,
+            gov_proven,
+            local_ret_bp,
+            feudal_house_opt,
+            feudal_due_bp,
+        ) = match gov_rec.as_ref().map(|r| (&r.governance, r.effective_hops)) {
+            Some((
+                PlanetGovernance::AppointedGov {
+                    gov_id,
+                    local_retention_bp,
+                    ..
+                },
+                hops,
+            )) => {
+                if let Some(g) = world.governance.governors.get(gov_id) {
+                    (
+                        "appointed_gov",
+                        Some(gov_id.clone()),
+                        true,
+                        hops,
+                        g.term_end_month.saturating_sub(now_month) as i64,
+                        g.greed_bp as i64,
+                        g.audited_reveal_month.is_some(),
+                        g.proven_illicit.raw() > 0,
+                        *local_retention_bp as i64,
+                        None,
+                        0i64,
+                    )
+                } else {
+                    (
+                        "appointed_gov",
+                        Some(gov_id.clone()),
+                        false,
+                        hops,
+                        0,
+                        1_200,
+                        false,
+                        false,
+                        *local_retention_bp as i64,
+                        None,
+                        0,
+                    )
+                }
+            }
+            Some((PlanetGovernance::FeudalFief { house_id, due_bp }, hops)) => (
+                "feudal_fief",
+                None,
+                false,
+                hops,
+                0,
+                0,
+                false,
+                false,
+                0,
+                Some(house_id.clone()),
+                *due_bp as i64,
+            ),
+            other => (
+                "direct",
+                None,
+                false,
+                other.map_or(2, |(_, h)| h),
+                0,
+                0,
+                false,
+                false,
+                0,
+                None,
+                0,
+            ),
+        };
+        let lord_ema_months = (world.governance.lord_tenure_ema_milli / 1_000).max(1);
 
+        let cm_out = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "economy/finance_and_contracts.lua",
+            "evaluate_concession_month",
+            &serde_json::json!({
+                "is_blockaded_or_occupied": false,
+                "infra_level": dep.infra_level,
+                "ship_rig_bonus_bp": ship_rig_bonus_bp,
+                "base_capacity_milli": dep.base_capacity.raw(),
+                "planet_stability_bp": planet.stability_bp,
+                "refused_active": refused_active,
+                "remaining_reserve_milli": dep.remaining_reserve.raw(),
+                "price_prev_milli": p_prev.raw(),
+                "royalty_bp": conc.royalty_bp,
+                "holder_balance_milli": holder_bal.raw(),
+                "gov_kind": gov_kind,
+                "gov_present": gov_present,
+                "effective_hops": eff_hops,
+                "gov_term_rem_months": gov_term_rem,
+                "lord_tenure_ema_months": lord_ema_months,
+                "gov_olson_h0": world.rules_cfg.gov_olson_h0.max(1),
+                "gov_audited": gov_audited,
+                "gov_has_proven_illicit": gov_proven,
+                "gov_greed_bp": gov_greed_bp,
+                "max_gov_retention_bp": crate::v2::types::MAX_GOV_RETENTION_BP,
+                "local_retention_bp": local_ret_bp,
+                "feudal_due_bp": feudal_due_bp,
+                "committed_output_milli": conc.committed_output.raw(),
+                "underperform_months": conc.underperform_months,
+            }),
+        )?;
+
+        let q = Milli(cm_out["q_milli"].as_i64().unwrap_or(0));
         let reserve_after = if let Some(d) = world.galaxy.deposits.get_mut(&conc.deposit_id) {
             d.remaining_reserve = (d.remaining_reserve - q).max(Milli::ZERO);
             d.remaining_reserve
@@ -2545,46 +2905,15 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             )?;
         }
 
-        // Royalty settlement via LocalAdmin(p) -> Polity + GovernorEstate using prior-month closing price!
-        let p_prev = market_price_for(world, &conc.polity_id, &conc.resource_id);
-        let royalty_due = mul_milli(q, p_prev).mul_bp_floor(conc.royalty_bp as i64);
-        let royalty_paid = royalty_due.min(world.ledger.balance(&holder_acc));
+        let royalty_paid = Milli(cm_out["royalty_paid_milli"].as_i64().unwrap_or(0));
+        let gov_cut = Milli(cm_out["gov_cut_milli"].as_i64().unwrap_or(0));
+        let polity_cut = Milli(cm_out["polity_cut_milli"].as_i64().unwrap_or(0));
 
         if royalty_paid.raw() > 0 {
             let local_acc = AccountId::LocalAdmin(conc.planet_id.clone());
             let pol_acc = AccountId::Polity(conc.polity_id.clone());
-            let mut polity_cut = royalty_paid;
 
-            if let Some(PlanetGovernance::AppointedGov { gov_id, local_retention_bp, .. }) =
-                gov_rec.as_ref().map(|r| &r.governance)
-            {
-                let eff_hops = gov_rec.as_ref().map(|r| r.effective_hops).unwrap_or(2);
-                let s_bp = world
-                    .governance
-                    .governors
-                    .get(gov_id)
-                    .map(|g| {
-                        let d = eff_hops.min(6) as i64;
-                        let h_rem = g.term_end_month.saturating_sub(now_month) as i64;
-                        let h_ema = (world.governance.lord_tenure_ema_milli / 1_000).max(1);
-                        let h = h_rem.min(h_ema).max(0);
-                        let h0 = world.rules_cfg.gov_olson_h0.max(1);
-                        let mut det = 0i64;
-                        if g.audited_reveal_month.is_some() {
-                            det += 400;
-                        }
-                        if g.proven_illicit.raw() > 0 {
-                            det += 300;
-                        }
-                        (g.greed_bp as i64 + 120 * d + (2_400 * h0) / (h + h0) - det)
-                            .clamp(600, 4_200)
-                    })
-                    .unwrap_or(1_200);
-                let ret_bp = (*local_retention_bp).min(crate::v2::types::MAX_GOV_RETENTION_BP);
-                let net = royalty_paid - royalty_paid.mul_bp_floor(i64::from(ret_bp));
-                let gov_cut = net.mul_bp_floor(s_bp);
-                polity_cut = net - gov_cut;
-
+            if let Some(gov_id) = gov_id_opt {
                 let mut postings = vec![Posting {
                     from: holder_acc.clone(),
                     to: local_acc.clone(),
@@ -2611,15 +2940,26 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
                     });
                 }
                 world.ledger.commit_batch(postings)?;
-                if let Some(g) = world.governance.governors.get_mut(gov_id) {
+                if let Some(g) = world.governance.governors.get_mut(&gov_id) {
                     g.cumulative_skim += gov_cut;
                 }
-            } else if let Some(PlanetGovernance::FeudalFief {house_id,due_bp}) = gov_rec.as_ref().map(|r|&r.governance) {
-                polity_cut=royalty_paid.mul_bp_floor(i64::from(*due_bp));
-                let house=AccountId::NobleHouse(house_id.clone());
-                let mut postings=vec![Posting{from:holder_acc.clone(),to:house.clone(),amount:royalty_paid,reason:format!("矿权 {cid} 封地收入"),external_kind:None}];
-                if polity_cut>Milli::ZERO {
-                    postings.push(Posting{from:house,to:pol_acc,amount:polity_cut,reason:format!("矿权 {cid} 封地贡赋"),external_kind:None});
+            } else if let Some(house_id) = feudal_house_opt {
+                let house = AccountId::NobleHouse(house_id);
+                let mut postings = vec![Posting {
+                    from: holder_acc.clone(),
+                    to: house.clone(),
+                    amount: royalty_paid,
+                    reason: format!("矿权 {cid} 封地收入"),
+                    external_kind: None,
+                }];
+                if polity_cut > Milli::ZERO {
+                    postings.push(Posting {
+                        from: house,
+                        to: pol_acc,
+                        amount: polity_cut,
+                        reason: format!("矿权 {cid} 封地贡赋"),
+                        external_kind: None,
+                    });
                 }
                 world.ledger.commit_batch(postings)?;
             } else {
@@ -2653,16 +2993,10 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
 
         planets_settled.insert(conc.planet_id.clone());
 
-        // Underperformance check (CK 4.2-B7: kickback_refused_months lowers threshold by 1500 bp!)
-        let threshold_bp = if refused_active { 6_500 } else { 8_000 };
-        let threshold_q = conc.committed_output.mul_bp_floor(threshold_bp);
-        let next_under = if q.raw() < threshold_q.raw() && reserve_after.raw() > 0 {
-            conc.underperform_months.saturating_add(1)
-        } else {
-            0
-        };
+        let next_under = cm_out["next_underperform_months"].as_u64().unwrap_or(0) as u8;
+        let should_revoke = cm_out["should_revoke"].as_bool() == Some(true);
 
-        if next_under >= 3 {
+        if should_revoke {
             let (forfeited_bond, sec) =
                 close_concession_escrows(world, &cid, &conc.polity_id, &holder_acc, false)?;
             if let Some(c) = world.contracts.concessions.get_mut(&cid) {
@@ -2756,17 +3090,47 @@ pub fn propose_charter(
     if !matches!(seat, Seat::Lord { .. } | Seat::Corp { .. }) {
         return Err(CoreError::InvalidAction("仅领主或公司席位可发起宪章修订提案".into()));
     }
-    if !(500..=4_500).contains(&corp_tax_bp) {
+    let min_tax = world.data().u16_at(
+        "/economy/finance_contracts_supply/charter/min_corp_tax_bp",
+        500,
+    );
+    let max_tax = world.data()
+        .u16_at(
+            "/economy/finance_contracts_supply/charter/max_corp_tax_bp",
+            4_500,
+        )
+        .max(min_tax);
+    if !(min_tax..=max_tax).contains(&corp_tax_bp) {
         return Err(CoreError::InvalidAction(
             "企业税率必须在 500..=4500 bp (5%-45%) 之间".into(),
         ));
     }
-    if !(1_000..=4_500).contains(&profit_share_bp) {
+    let min_share = world.data().u16_at(
+        "/economy/finance_contracts_supply/charter/min_profit_share_bp",
+        1_000,
+    );
+    let max_share = world.data()
+        .u16_at(
+            "/economy/finance_contracts_supply/charter/max_profit_share_bp",
+            4_500,
+        )
+        .max(min_share);
+    if !(min_share..=max_share).contains(&profit_share_bp) {
         return Err(CoreError::InvalidAction(
             "国有利润分成必须在 1000..=4500 bp (10%-45%) 之间".into(),
         ));
     }
-    if !(500..=5_000).contains(&reserved_labor_bp) {
+    let min_lab = world.data().u16_at(
+        "/economy/finance_contracts_supply/charter/min_reserved_labor_bp",
+        500,
+    );
+    let max_lab = world.data()
+        .u16_at(
+            "/economy/finance_contracts_supply/charter/max_reserved_labor_bp",
+            5_000,
+        )
+        .max(min_lab);
+    if !(min_lab..=max_lab).contains(&reserved_labor_bp) {
         return Err(CoreError::InvalidAction(
             "船坞豁免劳工配额必须在 500..=5000 bp (5%-50%) 之间".into(),
         ));
@@ -2839,9 +3203,19 @@ pub fn set_corp_tax_rate(
     if polity_id != world.player_polity_id {
         return Err(CoreError::InvalidAction("仅宿主帝国领主可调整企业税率".into()));
     }
-    if !(500..=4_500).contains(&new_tax_bp) {
+    let min_tax = world.data().u16_at(
+        "/economy/finance_contracts_supply/charter/min_corp_tax_bp",
+        500,
+    );
+    let max_tax = world.data()
+        .u16_at(
+            "/economy/finance_contracts_supply/charter/max_corp_tax_bp",
+            4_500,
+        )
+        .max(min_tax);
+    if !(min_tax..=max_tax).contains(&new_tax_bp) {
         return Err(CoreError::InvalidAction(format!(
-            "企业税率必须在 500..=4500 bp (5%-45%) 之间，当前请求 {new_tax_bp} bp"
+            "企业税率必须在 {min_tax}..={max_tax} bp (5%-45%) 之间，当前请求 {new_tax_bp} bp"
         )));
     }
     if world.charter.pending_tax_bp.is_some() {
@@ -2853,26 +3227,44 @@ pub fn set_corp_tax_rate(
     if delta == 0 {
         return Err(CoreError::InvalidAction("目标税率与当前税率相同".into()));
     }
-    if delta.abs() > 500 {
+    let max_step = world.data().i64_at(
+        "/economy/finance_contracts_supply/charter/max_unilateral_tax_step_bp",
+        500,
+    ) as i32;
+    if delta.abs() > max_step {
         return Err(CoreError::InvalidAction(format!(
-            "单次单方调税幅度不得超过 ±500 bp（当前 {} bp -> 请求 {} bp）",
+            "单次单方调税幅度不得超过 ±{max_step} bp（当前 {} bp -> 请求 {} bp）",
             world.charter.corp_tax_bp, new_tax_bp
         )));
     }
+    let cooldown_days = world.data()
+        .i64_at(
+            "/economy/finance_contracts_supply/charter/tax_change_cooldown_days",
+            90,
+        )
+        .max(1) as u64;
+    let notice_days = world.data()
+        .i64_at(
+            "/economy/finance_contracts_supply/charter/tax_change_notice_days",
+            60,
+        )
+        .max(1) as u64;
     let now_day = world.clock.day;
-    if world.charter.last_tax_change_day > 0 && now_day < world.charter.last_tax_change_day + 90 {
+    if world.charter.last_tax_change_day > 0
+        && now_day < world.charter.last_tax_change_day + cooldown_days
+    {
         return Err(CoreError::InvalidAction(format!(
-            "单方调税尚在 90 天冷却期内（还需 {} 天）",
-            (world.charter.last_tax_change_day + 90) - now_day
+            "单方调税尚在 {cooldown_days} 天冷却期内（还需 {} 天）",
+            (world.charter.last_tax_change_day + cooldown_days) - now_day
         )));
     }
 
-    let effective_day = now_day + 60;
+    let effective_day = now_day + notice_days;
     world.charter.pending_tax_bp = Some((new_tax_bp, effective_day));
     world.charter.last_tax_change_day = now_day.max(1);
 
     Ok(format!(
-        "已公示企业税率调整：{} bp -> {} bp，将于 60 天后（第 {} 天）正式生效",
+        "已公示企业税率调整：{} bp -> {} bp，将于 {notice_days} 天后（第 {} 天）正式生效",
         world.charter.corp_tax_bp, new_tax_bp, effective_day
     ))
 }

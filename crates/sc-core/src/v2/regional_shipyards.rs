@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
-use crate::v2::corp_industry;
+
 use crate::v2::ledger::Posting;
 use crate::v2::military;
-use crate::v2::patent_ecosystem::TechFrontier;
+use crate::v2::patent_ecosystem::{catalog, flag, num, rule, TechFrontier};
 use crate::v2::ship_cohorts::{self, ShipCohortRole};
 use crate::v2::types::{
     fnv1a64, AccountId, BlueprintV2, CharId, ColonizationStage, ComponentDevStage, ContractId,
@@ -30,6 +30,9 @@ use crate::v2::types::{
     ShipId, ShipInstance, ShipOriginV2, SystemId, TrainingCohort, WorldV2, YardScale,
     PERSONS_PER_POP,
 };
+use sc_v2_data::{ops::lut::BakedLutBank, types::CompiledV2Data};
+use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// 15 months (`15 * 30 = 450` days) creator exclusivity window before empire-wide sharing (`2A`).
 pub const SHARED_EXCLUSIVITY_DAYS: u64 = 450;
@@ -47,13 +50,68 @@ pub const REGIONAL_YARD_UPGRADE_MEDIUM_CAPEX_CR: i64 = 900;
 pub const REGIONAL_YARD_UPGRADE_CAPITAL_CAPEX_CR: i64 = 2_100;
 pub const REGIONAL_YARD_ADD_BAY_CAPEX_CR: i64 = 420;
 
-/// Local provincial/noble troop training cost per `1,000` (`1k`) recruits (`15.0 Cr / 1k`).
-const REGIONAL_TRAINING_COST_PER_1K_MILLI: i64 = 15_000;
-const REGIONAL_TRAINING_DAYS: u32 = 60;
-const SURVIVAL_WORKFORCE_FLOOR_BP: i64 = 2_500;
-const REGIONAL_RD_BREAKTHROUGH_THRESHOLD_MILLI: i64 = 1_200_000; // 1,200.000 R&D work points
-const REGIONAL_DELIVERY_FLEET_SOFT_CAP: usize = 18;
-const AI_CONSOLIDATED_FLEET_MAX_SHIPS: usize = 24;
+fn daily(luts: &BakedLutBank) -> &Value {
+    luts.rule_at("/regional_daily")
+        .expect("regional_daily rules")
+}
+fn config(world: &WorldV2) -> &Value {
+    &catalog(world.data())["regional_shipyards"]
+}
+fn ops(data: &Arc<CompiledV2Data>, ctx: Value) -> Value {
+    rule(data, "evaluate_regional_operations_and_month", ctx)
+}
+fn bid(data: &Arc<CompiledV2Data>, ctx: Value) -> Value {
+    rule(data, "evaluate_regional_rfq_and_competition", ctx)
+}
+fn prof(cfg: &Value, scale: YardScale, imperial: bool) -> u32 {
+    let prefix = if imperial { "imperial" } else { "regional" };
+    num(cfg, &format!("{prefix}_{}_prof_bp", scale.key())) as u32
+}
+fn gain(cfg: &Value, scale: YardScale, kind: &str) -> u32 {
+    num(cfg, &format!("{}_{kind}_gain_bp", scale.key())) as u32
+}
+fn labor_scale(world: &WorldV2) -> u32 {
+    world.rules_cfg.ship_build_time_scale_bp
+}
+fn shock(world: &mut WorldV2, planet_id: &str, gov_id: Option<&str>, action: &str) -> u16 {
+    let grievance = world
+        .contracts
+        .regional_shipyards
+        .governor_yard_shutdown_grievance_bp
+        .get(planet_id)
+        .copied();
+    let pl = world.galaxy.planets.get(planet_id);
+    let out = ops(
+        &world.data_arc(),
+        json!({
+            "mode": "shutdown_shock",
+            "action": action,
+            "had_grievance_entry": grievance.is_some(),
+            "cur_grievance_bp": grievance,
+            "cur_loyalty_bp": gov_id.and_then(|id|world.governance.governors.get(id)).map(|g|g.loyalty_bp),
+            "cur_stability_bp": pl.map(|p|p.stability_bp),
+            "cur_happiness_bp": pl.map(|p|p.happiness_bp),
+            "cur_crime_bp": pl.map(|p|p.crime_bp),
+        }),
+    );
+    let next = num(&out, "next_grievance_bp") as u16;
+    if grievance.is_some() || action != "reopen" {
+        world
+            .contracts
+            .regional_shipyards
+            .governor_yard_shutdown_grievance_bp
+            .insert(planet_id.to_owned(), next);
+    }
+    if let Some(g) = gov_id.and_then(|id| world.governance.governors.get_mut(id)) {
+        g.loyalty_bp = num(&out, "next_loyalty_bp") as i32;
+    }
+    if let Some(p) = world.galaxy.planets.get_mut(planet_id) {
+        p.stability_bp = num(&out, "next_stability_bp") as i32;
+        p.happiness_bp = num(&out, "next_happiness_bp") as i32;
+        p.crime_bp = num(&out, "next_crime_bp") as i32;
+    }
+    next
+}
 
 fn fmt_milli(m: Milli) -> String {
     let raw = m.raw();
@@ -81,16 +139,16 @@ fn local_or_domestic_price(world: &WorldV2, polity_id: &str, res: &str) -> Milli
         .get(polity_id)
         .and_then(|b| b.prices.get(res).copied())
         .or_else(|| world.markets.international.prices.get(res).copied())
-        .unwrap_or_else(|| match res {
-            "minerals" => Milli(2_000),
-            "energy" => Milli(1_800),
-            "food" => Milli(1_500),
-            "alloys" => Milli(5_500),
-            "consumer_goods" => Milli(3_800),
-            "composites" => Milli(6_000),
-            "superconductors" => Milli(9_500),
-            "armor_plate" => Milli(7_500),
-            _ => Milli(3_000),
+        .unwrap_or_else(|| {
+            let prices = world
+                .luts()
+                .rule_at("/supply_daily/default_prices_milli")
+                .unwrap();
+            Milli(
+                prices[res]
+                    .as_i64()
+                    .unwrap_or_else(|| num(prices, "fallback")),
+            )
         })
 }
 
@@ -264,28 +322,30 @@ impl RegionalShipyard {
     }
 
     pub fn proficiency_bp(&self, scale: YardScale) -> u32 {
+        self.proficiency_bp_with_luts(&crate::v2::policy_host::official_base_luts(), scale)
+    }
+    pub(crate) fn proficiency_bp_with_luts(&self, luts: &BakedLutBank, scale: YardScale) -> u32 {
+        self.prof(daily(luts), scale)
+    }
+    fn prof(&self, cfg: &Value, scale: YardScale) -> u32 {
         self.proficiency_bp_by_scale
             .get(&scale)
             .copied()
-            .unwrap_or(match scale {
-                YardScale::Small => 6_200,
-                YardScale::Medium => 4_800,
-                YardScale::Capital => 4_200,
-            })
+            .unwrap_or_else(|| prof(cfg, scale, false))
     }
-
     pub fn daily_labor_capacity(&self, scale: YardScale) -> u32 {
-        let base = scale.base_daily_labor_per_berth() as u64;
-        let prof = self.proficiency_bp(scale) as u64;
-        let spec_bonus_bp: u64 = match (self.specialization, scale) {
-            (RegionalYardSpecialization::EscortScreen, YardScale::Small) => 11_400,
-            (RegionalYardSpecialization::MerchantLogistics, YardScale::Small) => 11_000,
-            (RegionalYardSpecialization::CruiserLine, YardScale::Medium) => 11_200,
-            (RegionalYardSpecialization::HeavyCapitalShipbuilding, YardScale::Capital) => 11_500,
-            _ => 10_000,
+        self.capacity(daily(&crate::v2::policy_host::official_base_luts()), scale)
+    }
+    fn capacity(&self, cfg: &Value, scale: YardScale) -> u32 {
+        let base = num(&cfg["scales"][scale.key()], "base_daily_labor_per_berth");
+        let entry = &cfg["specializations"][self.specialization.as_str()];
+        let bonus = if entry["favored_scale"] == scale.key() {
+            num(entry, "daily_labor_bp")
+        } else {
+            10_000
         };
-        (((base * prof) / 10_000) * spec_bonus_bp / 10_000)
-            .clamp(8, 120) as u32
+        ((base * i64::from(self.prof(cfg, scale)) / 10_000) * bonus / 10_000)
+            .clamp(num(cfg, "daily_labor_min"), num(cfg, "daily_labor_max")) as u32
     }
 }
 
@@ -373,7 +433,9 @@ fn default_base_tech_level_bp() -> u32 {
     10_000
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ImperialAtrophyStage {
     #[default]
@@ -431,10 +493,15 @@ pub struct ImperialShipyardHealth {
 
 impl Default for ImperialShipyardHealth {
     fn default() -> Self {
-        let mut prof = BTreeMap::new();
-        prof.insert(YardScale::Small, 7_600);
-        prof.insert(YardScale::Medium, 8_900);
-        prof.insert(YardScale::Capital, 9_600);
+        Self::new(daily(&crate::v2::policy_host::official_base_luts()))
+    }
+}
+impl ImperialShipyardHealth {
+    fn new(cfg: &Value) -> Self {
+        let prof = YardScale::ALL
+            .into_iter()
+            .map(|s| (s, prof(cfg, s, true)))
+            .collect();
         Self {
             proficiency_bp_by_scale: prof,
             idle_months_by_scale: BTreeMap::new(),
@@ -449,43 +516,60 @@ impl Default for ImperialShipyardHealth {
 
 impl ImperialShipyardHealth {
     pub fn proficiency_bp(&self, scale: YardScale) -> u32 {
+        self.proficiency_bp_with_luts(&crate::v2::policy_host::official_base_luts(), scale)
+    }
+    pub(crate) fn proficiency_bp_with_luts(&self, luts: &BakedLutBank, scale: YardScale) -> u32 {
+        self.prof(daily(luts), scale)
+    }
+    fn prof(&self, cfg: &Value, scale: YardScale) -> u32 {
         self.proficiency_bp_by_scale
             .get(&scale)
             .copied()
-            .unwrap_or(match scale {
-                YardScale::Small => 7_600,
-                YardScale::Medium => 8_900,
-                YardScale::Capital => 9_600,
-            })
+            .unwrap_or_else(|| prof(cfg, scale, true))
     }
-
     pub fn refresh_atrophy_stage(&mut self) {
-        let cap_prof = self.proficiency_bp(YardScale::Capital);
-        let med_prof = self.proficiency_bp(YardScale::Medium);
-        let peak_main_prof = cap_prof.max(med_prof);
-        let idle_main = self
-            .idle_months_by_scale
-            .get(&YardScale::Capital)
+        self.refresh(
+            &CompiledV2Data::official_base(),
+            daily(&crate::v2::policy_host::official_base_luts()),
+        );
+    }
+    fn refresh(&mut self, data: &Arc<CompiledV2Data>, cfg: &Value) {
+        let out = ops(
+            data,
+            json!({
+                "mode": "refresh_atrophy_only",
+                "cap_prof_bp": self.prof(cfg,YardScale::Capital),
+                "med_prof_bp": self.prof(cfg,YardScale::Medium),
+                "cap_idle_months": self.idle_months_by_scale.get(&YardScale::Capital),
+                "med_idle_months": self.idle_months_by_scale.get(&YardScale::Medium),
+                "lost_main_contracts": self.main_fleet_contracts_lost_to_regional,
+            }),
+        );
+        self.atrophy_stage = serde_json::from_value(out["atrophy_stage"].clone()).unwrap();
+    }
+    fn refresh_after_delivery(&mut self, cfg: &Value) {
+        let peak = self
+            .prof(cfg, YardScale::Capital)
+            .max(self.prof(cfg, YardScale::Medium)) as i64;
+        let idle = [YardScale::Capital, YardScale::Medium]
+            .iter()
+            .filter_map(|s| self.idle_months_by_scale.get(s))
+            .max()
             .copied()
-            .unwrap_or(0)
-            .max(
-                self.idle_months_by_scale
-                    .get(&YardScale::Medium)
-                    .copied()
-                    .unwrap_or(0),
-            );
-
-        self.atrophy_stage = if peak_main_prof < 5_400
-            && self.main_fleet_contracts_lost_to_regional >= 2
-        {
-            ImperialAtrophyStage::HollowedOut
-        } else if peak_main_prof < 6_800 || self.main_fleet_contracts_lost_to_regional >= 1 {
-            ImperialAtrophyStage::Atrophied
-        } else if peak_main_prof < 8_000 || idle_main >= 4 {
-            ImperialAtrophyStage::Rusting
-        } else {
-            ImperialAtrophyStage::Healthy
-        };
+            .unwrap_or_default() as i64;
+        let lost = self.main_fleet_contracts_lost_to_regional as i64;
+        let stage = cfg["atrophy"]
+            .as_array()
+            .expect("baked atrophy stages")
+            .iter()
+            .find(|row| {
+                row["below"].as_i64().is_none_or(|limit| peak < limit)
+                    && row["idle"].as_i64().is_none_or(|limit| idle >= limit)
+                    && row["lost"].as_i64().is_none_or(|limit| lost >= limit)
+            })
+            .expect("exhaustive atrophy stages");
+        self.atrophy_stage =
+            serde_json::from_value(stage["stage"].clone()).expect("valid atrophy stage");
     }
 }
 
@@ -543,6 +627,8 @@ pub fn init_regional_shipyards_genesis(world: &mut WorldV2) {
         })
         .collect();
 
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let book = &mut world.contracts.regional_shipyards;
     for pid in polity_ids {
         let entry = book
@@ -565,7 +651,7 @@ pub fn init_regional_shipyards_genesis(world: &mut WorldV2) {
         }
         book.imperial_health_by_polity
             .entry(pid)
-            .or_insert_with(ImperialShipyardHealth::default);
+            .or_insert_with(|| ImperialShipyardHealth::new(cfg));
     }
 }
 
@@ -579,18 +665,19 @@ pub fn polity_imperial_yard_preference_bp(world: &WorldV2, polity_id: &str) -> u
         .get(polity_id)
         .copied()
         .unwrap_or_else(|| {
-            u32::from(crate::v2::rebellion_regime::polity_imperial_yard_preference_bp(
-                world, polity_id,
-            ))
+            u32::from(
+                crate::v2::rebellion_regime::polity_imperial_yard_preference_bp(world, polity_id),
+            )
         })
 }
 
 pub fn set_polity_imperial_yard_preference_bp(world: &mut WorldV2, polity_id: &str, pref_bp: u32) {
+    let cap = num(daily(world.luts()), "max_imperial_preference_override_bp") as u32;
     world
         .contracts
         .regional_shipyards
         .imperial_preference_override_bp
-        .insert(polity_id.to_string(), pref_bp.min(6_000));
+        .insert(polity_id.to_string(), pref_bp.min(cap));
 }
 
 pub fn imperial_corp_proficiency_bp(world: &WorldV2, polity_id: &str, scale: YardScale) -> u32 {
@@ -599,33 +686,32 @@ pub fn imperial_corp_proficiency_bp(world: &WorldV2, polity_id: &str, scale: Yar
         .regional_shipyards
         .imperial_health_by_polity
         .get(polity_id)
-        .map(|h| h.proficiency_bp(scale))
-        .unwrap_or_else(|| ImperialShipyardHealth::default().proficiency_bp(scale))
+        .map(|h| h.prof(daily(world.luts()), scale))
+        .unwrap_or_else(|| prof(daily(world.luts()), scale, true))
 }
 
 pub fn record_imperial_corp_delivery(world: &mut WorldV2, polity_id: &str, hull_class: HullClass) {
     let scale = hull_class.yard_scale();
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let health = world
         .contracts
         .regional_shipyards
         .imperial_health_by_polity
         .entry(polity_id.to_string())
-        .or_default();
+        .or_insert_with(|| ImperialShipyardHealth::new(cfg));
     *health
         .deliveries_this_month_by_scale
         .entry(scale)
         .or_insert(0) += 1;
     health.idle_months_by_scale.insert(scale, 0);
-    let cur = health.proficiency_bp(scale);
-    let gain: u32 = match scale {
-        YardScale::Small => 90,
-        YardScale::Medium => 160,
-        YardScale::Capital => 240,
-    };
-    health
-        .proficiency_bp_by_scale
-        .insert(scale, (cur + gain).min(13_500));
-    health.refresh_atrophy_stage();
+    let cur = health.prof(cfg, scale);
+    let gain = gain(cfg, scale, "imperial_delivery");
+    health.proficiency_bp_by_scale.insert(
+        scale,
+        (cur + gain).min(num(cfg, "max_proficiency_bp") as u32),
+    );
+    health.refresh_after_delivery(cfg);
 }
 
 // ============================= 3. Asymmetric Crown Shutdown Command =============================
@@ -649,7 +735,9 @@ pub fn set_governor_shipyard_shutdown(
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到目标星球: {planet_id}")))?
         .clone();
     if planet.owner_polity.as_deref() != Some(polity_id) {
-        return Err(CoreError::InvalidAction("无权干预非本国管辖星球的地方船厂".into()));
+        return Err(CoreError::InvalidAction(
+            "无权干预非本国管辖星球的地方船厂".into(),
+        ));
     }
 
     let gov_mode = world
@@ -689,10 +777,7 @@ pub fn set_governor_shipyard_shutdown(
         .get(planet_id)
         .cloned()
         .ok_or_else(|| {
-            CoreError::InvalidAction(format!(
-                "总督辖区 {} 尚未成立地方舰船公司",
-                planet.name
-            ))
+            CoreError::InvalidAction(format!("总督辖区 {} 尚未成立地方舰船公司", planet.name))
         })?;
 
     let (yard_name, was_shutdown) = {
@@ -710,28 +795,16 @@ pub fn set_governor_shipyard_shutdown(
     if shutdown == was_shutdown {
         return Ok(format!(
             "「{yard_name}」当前已处于{}状态",
-            if shutdown { "皇室查封停摆" } else { "正常营业" }
+            if shutdown {
+                "皇室查封停摆"
+            } else {
+                "正常营业"
+            }
         ));
     }
 
     if shutdown {
-        let g_entry = world
-            .contracts
-            .regional_shipyards
-            .governor_yard_shutdown_grievance_bp
-            .entry(planet_id.to_string())
-            .or_insert(0);
-        *g_entry = (*g_entry).saturating_add(2_800).clamp(3_200, 10_000);
-        let new_grievance = *g_entry;
-
-        if let Some(gov) = world.governance.governors.get_mut(&gov_id) {
-            gov.loyalty_bp = (gov.loyalty_bp - 1_800).clamp(0, 10_000);
-        }
-        if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
-            pl.stability_bp = (pl.stability_bp - 1_200).clamp(0, 10_000);
-            pl.happiness_bp = (pl.happiness_bp - 1_000).clamp(0, 10_000);
-            pl.crime_bp = (pl.crime_bp + 600).clamp(0, 10_000);
-        }
+        let new_grievance = shock(world, planet_id, Some(&gov_id), "shutdown");
         let _ = crate::v2::rebellion_regime::record_governor_shipyard_shutdown(
             world, polity_id, planet_id, shutdown,
         );
@@ -741,21 +814,7 @@ pub fn set_governor_shipyard_shutdown(
             new_grievance, planet.name
         ))
     } else {
-        if let Some(g_entry) = world
-            .contracts
-            .regional_shipyards
-            .governor_yard_shutdown_grievance_bp
-            .get_mut(planet_id)
-        {
-            *g_entry = g_entry.saturating_sub(800);
-        }
-        if let Some(gov) = world.governance.governors.get_mut(&gov_id) {
-            gov.loyalty_bp = (gov.loyalty_bp + 500).clamp(0, 10_000);
-        }
-        if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
-            pl.stability_bp = (pl.stability_bp + 450).clamp(0, 10_000);
-            pl.happiness_bp = (pl.happiness_bp + 350).clamp(0, 10_000);
-        }
+        shock(world, planet_id, Some(&gov_id), "reopen");
         let _ = crate::v2::rebellion_regime::record_governor_shipyard_shutdown(
             world, polity_id, planet_id, shutdown,
         );
@@ -801,7 +860,8 @@ pub fn register_imperial_corp_blueprint_for_sharing(
 
     let source_key = format!("corp_bp:{corp_id}:{blueprint_id}");
     {
-        let sbook = ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, &host_polity_id);
+        let sbook =
+            ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, &host_polity_id);
         if sbook.baseline_ignored_sources.contains(blueprint_id)
             || sbook.baseline_ignored_sources.contains(&source_key)
         {
@@ -812,6 +872,8 @@ pub fn register_imperial_corp_blueprint_for_sharing(
         }
     }
 
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let entry_id = world.ids.alloc("shrd");
     let now_day = world.clock.day;
     let scale = bp.hull_class.yard_scale();
@@ -820,7 +882,7 @@ pub fn register_imperial_corp_blueprint_for_sharing(
         YardScale::Medium => TechFrontier::HeavyNavalOrdnance,
         YardScale::Small => TechFrontier::MagneticTorchPropulsion,
     };
-    let quality_bonus_bp = compute_specs_quality_bonus_bp(&bp.specs);
+    let quality_bonus_bp = compute_specs_quality_bonus_bp(cfg, &bp.specs);
     let tech_gen = bp.block_number.max(2);
 
     let entry = SharedTechEntry {
@@ -840,14 +902,15 @@ pub fn register_imperial_corp_blueprint_for_sharing(
         quality_bonus_bp,
         specs_snapshot: Some(bp.specs),
         created_day: now_day,
-        shared_unlock_day: now_day + SHARED_EXCLUSIVITY_DAYS,
+        shared_unlock_day: now_day + num(cfg, "shared_exclusivity_days") as u64,
         unlocked_diffused: false,
-        royalty_bp: STATUTORY_TECH_ROYALTY_BP,
+        royalty_bp: num(cfg, "statutory_tech_royalty_bp") as u32,
         times_licensed_builds: 0,
         cumulative_royalties_paid: Milli::ZERO,
     };
 
-    let sbook = ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, &host_polity_id);
+    let sbook =
+        ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, &host_polity_id);
     sbook
         .source_to_entry_id
         .insert(source_key, entry_id.clone());
@@ -856,8 +919,8 @@ pub fn register_imperial_corp_blueprint_for_sharing(
         .insert(blueprint_id.to_string(), entry_id.clone());
     sbook.empire_shared_tech_level_bp = sbook
         .empire_shared_tech_level_bp
-        .saturating_add(120)
-        .min(35_000);
+        .saturating_add(num(cfg, "corp_bp_tech_level_add_bp") as u32)
+        .min(num(cfg, "empire_tech_max_bp") as u32);
     sbook.entries.insert(entry_id.clone(), entry);
     Some(entry_id)
 }
@@ -865,6 +928,8 @@ pub fn register_imperial_corp_blueprint_for_sharing(
 /// Scan Imperial Corp certified components & non-baseline blueprints to ensure all post-genesis
 /// certifications enter the `450`-day `ImperialTechSharingBook` exclusivity pipeline.
 pub fn sync_corp_innovations_to_sharing_pool(world: &mut WorldV2) {
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
     for cid in corp_ids {
         let (host_pid, corp_name, new_bps, new_comps) = {
@@ -935,12 +1000,15 @@ pub fn sync_corp_innovations_to_sharing_pool(world: &mut WorldV2) {
                 yard_scale: None,
                 frontier: TechFrontier::FireControlSupercomputing,
                 tech_gen: rev,
-                quality_bonus_bp: (inn_bp / 3).clamp(250, 3_200),
+                quality_bonus_bp: (inn_bp / num(cfg, "corp_comp_quality_div") as u32).clamp(
+                    num(cfg, "corp_comp_quality_min_bp") as u32,
+                    num(cfg, "corp_comp_quality_max_bp") as u32,
+                ),
                 specs_snapshot: None,
                 created_day: now_day,
-                shared_unlock_day: now_day + SHARED_EXCLUSIVITY_DAYS,
+                shared_unlock_day: now_day + num(cfg, "shared_exclusivity_days") as u64,
                 unlocked_diffused: false,
-                royalty_bp: STATUTORY_TECH_ROYALTY_BP,
+                royalty_bp: num(cfg, "statutory_tech_royalty_bp") as u32,
                 times_licensed_builds: 0,
                 cumulative_royalties_paid: Milli::ZERO,
             };
@@ -949,8 +1017,8 @@ pub fn sync_corp_innovations_to_sharing_pool(world: &mut WorldV2) {
             sbook.source_to_entry_id.insert(rev_key, entry_id.clone());
             sbook.empire_shared_tech_level_bp = sbook
                 .empire_shared_tech_level_bp
-                .saturating_add(90)
-                .min(35_000);
+                .saturating_add(num(cfg, "corp_comp_tech_level_add_bp") as u32)
+                .min(num(cfg, "empire_tech_max_bp") as u32);
             sbook.entries.insert(entry_id, entry);
         }
     }
@@ -966,7 +1034,11 @@ pub fn register_regional_yard_innovation(
     mut specs: FrozenShipSpecs,
     quality_bonus_bp: u32,
 ) -> Result<String, CoreError> {
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
+    let max_gen = num(config(world), "rd_max_local_tech_gen") as u16;
+    let floor = num(config(world), "innovation_min_bp") as u32;
     let (polity_id, yard_name, yard_acc, frontier, tech_gen) = {
         let yard = world
             .contracts
@@ -975,10 +1047,10 @@ pub fn register_regional_yard_innovation(
             .get_mut(yard_id)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到地方船厂: {yard_id}")))?;
         yard.innovations_count += 1;
-        yard.local_tech_gen = yard.local_tech_gen.saturating_add(1).min(8);
+        yard.local_tech_gen = yard.local_tech_gen.saturating_add(1).min(max_gen);
         yard.rd_contribution_bp = yard
             .rd_contribution_bp
-            .saturating_add(quality_bonus_bp.max(300));
+            .saturating_add(quality_bonus_bp.max(floor));
         (
             yard.polity_id.clone(),
             yard.name_zh.clone(),
@@ -1010,24 +1082,25 @@ pub fn register_regional_yard_innovation(
         quality_bonus_bp,
         specs_snapshot: Some(specs),
         created_day: now_day,
-        shared_unlock_day: now_day + SHARED_EXCLUSIVITY_DAYS,
+        shared_unlock_day: now_day + num(cfg, "shared_exclusivity_days") as u64,
         unlocked_diffused: false,
-        royalty_bp: STATUTORY_TECH_ROYALTY_BP,
+        royalty_bp: num(cfg, "statutory_tech_royalty_bp") as u32,
         times_licensed_builds: 0,
         cumulative_royalties_paid: Milli::ZERO,
     };
 
     let sbook = ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, &polity_id);
-    sbook
-        .source_to_entry_id
-        .insert(source_id, entry_id.clone());
+    sbook.source_to_entry_id.insert(source_id, entry_id.clone());
     sbook
         .source_to_entry_id
         .insert(diffused_bp_id, entry_id.clone());
     sbook.empire_shared_tech_level_bp = sbook
         .empire_shared_tech_level_bp
-        .saturating_add(160 + quality_bonus_bp / 12)
-        .min(35_000);
+        .saturating_add(
+            num(cfg, "reg_bp_tech_level_base_add_bp") as u32
+                + quality_bonus_bp / num(cfg, "reg_bp_tech_level_bonus_div") as u32,
+        )
+        .min(num(cfg, "empire_tech_max_bp") as u32);
     sbook.entries.insert(entry_id.clone(), entry);
 
     Ok(entry_id)
@@ -1037,6 +1110,9 @@ pub fn register_regional_yard_innovation(
 /// ecosystem: regional specialist designs materialize as certified buildable `BlueprintV2`s in
 /// the host polity's Imperial Corp catalog and boost shared scientific characterization!
 pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
+    let rules_data = world.data_arc();
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let mut notes = Vec::new();
     let now_day = world.clock.day;
     let polity_ids: Vec<PolityId> = world
@@ -1081,7 +1157,7 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
                     entry.specs_snapshot.clone(),
                     entry.diffused_corp_blueprint_id.clone(),
                 ) {
-                    clamp_regional_specs_to_t3_ceiling(world, hc, &mut specs);
+                    clamp_for_diffusion(world, hc, &mut specs);
                     // Collect blueprint IDs actively referenced by contracts/tenders/demos/pitches so pruning never touches them.
                     let mut protected_bps: BTreeSet<String> = BTreeSet::new();
                     for pc in world.contracts.procurements.values() {
@@ -1110,7 +1186,12 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
                         if let Some(corp) = world.corps.get_mut(cid) {
                             if !corp.blueprints.contains_key(&bp_id) {
                                 let slots =
-                                    corp_industry::synthesize_slots_for_role(None, hc, "balanced");
+                                    crate::v2::corp_industry::synthesize_slots_for_role_with_data(
+                                        &rules_data,
+                                        None,
+                                        hc,
+                                        "balanced",
+                                    );
                                 corp.blueprints.insert(
                                     bp_id.clone(),
                                     BlueprintV2 {
@@ -1127,7 +1208,7 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
                                         parent_blueprint_id: None,
                                         block_number: entry.tech_gen,
                                         prototype_tested: true,
-                                        maturity_bp: 1_500,
+                                        maturity_bp: num(cfg, "shared_maturity_bp") as _,
                                         patent_id: Some(entry.entry_id.clone()),
                                         specs: specs.clone(),
                                         built_count: 0,
@@ -1155,9 +1236,10 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
                                     })
                                     .map(|b| (b.created_day, b.block_number, b.id.clone()))
                                     .collect();
-                                if unbuilt_shared.len() > 2 {
+                                let keep = num(cfg, "diffuse_max_unbuilt_shared_bps") as usize;
+                                if unbuilt_shared.len() > keep {
                                     unbuilt_shared.sort();
-                                    let drop_n = unbuilt_shared.len() - 2;
+                                    let drop_n = unbuilt_shared.len() - keep;
                                     for (_, _, old_bid) in unbuilt_shared.into_iter().take(drop_n) {
                                         corp.blueprints.remove(&old_bid);
                                     }
@@ -1165,7 +1247,9 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
                             }
                             // Boost Corp law fit precision slightly from regional empirical sharing!
                             for law in corp.science.physics_laws.values_mut() {
-                                law.fit_precision_bp = (law.fit_precision_bp + 75).min(10_000);
+                                law.fit_precision_bp = (law.fit_precision_bp
+                                    + num(cfg, "diffuse_law_fit_gain_bp") as u32)
+                                    .min(10_000);
                             }
                         }
                     }
@@ -1278,8 +1362,9 @@ pub fn prune_superseded_shared_tech_entries(world: &mut WorldV2, polity_id: &str
     }
 
     let mut to_remove: BTreeSet<String> = BTreeSet::new();
+    let keep = num(daily(world.luts()), "prune_keep_top_per_hull") as usize;
     for (_key, mut list) in groups {
-        if list.len() <= 2 {
+        if list.len() <= keep {
             continue;
         }
         list.sort_by(|a, b| {
@@ -1288,7 +1373,7 @@ pub fn prune_superseded_shared_tech_entries(world: &mut WorldV2, polity_id: &str
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.3.cmp(&b.3))
         });
-        for (_, _, _, eid) in list.into_iter().skip(2) {
+        for (_, _, _, eid) in list.into_iter().skip(keep) {
             if !protected_ids.contains(&eid) {
                 to_remove.insert(eid);
             }
@@ -1501,22 +1586,18 @@ pub struct RfqCompetitiveBoard {
     pub winning_regional_yard_id: Option<String>,
 }
 
-fn compute_specs_quality_bonus_bp(specs: &FrozenShipSpecs) -> u32 {
-    let base_ref: i128 = match specs.hull_class {
-        HullClass::Corvette => 180_000,
-        HullClass::Destroyer => 340_000,
-        HullClass::Cruiser => 680_000,
-        HullClass::Battleship => 1_350_000,
-        HullClass::Mining | HullClass::Freighter | HullClass::Survey => 150_000,
-        HullClass::Colony => 300_000,
-    };
+fn compute_specs_quality_bonus_bp(cfg: &Value, specs: &FrozenShipSpecs) -> u32 {
+    let base_ref = i128::from(num(
+        &cfg["quality_references"][specs.hull_class.key()],
+        "quality_ref",
+    ));
     let cap = (specs.armor_milli as i128)
         + (specs.firepower_milli as i128)
-        + (specs.penetration_milli as i128) / 2
-        + (specs.max_hp_milli as i128) / 4
-        + (specs.delta_v_milli as i128) * 10;
-    let ratio_bp = ((cap * 10_000) / base_ref.max(1)).clamp(8_000, 26_000);
-    (ratio_bp.saturating_sub(10_000) as u32).min(6_000)
+        + (specs.penetration_milli as i128) / i128::from(num(cfg, "quality_pen_div"))
+        + (specs.max_hp_milli as i128) / i128::from(num(cfg, "quality_hp_div"))
+        + (specs.delta_v_milli as i128) * i128::from(num(cfg, "quality_dv_mult"));
+    ((cap * 10_000) / base_ref.max(1) - 10_000)
+        .clamp(0, i128::from(num(cfg, "quality_max_bonus_bp"))) as u32
 }
 
 /// Pure-integer capability-to-price-and-schedule bid score (`raw_score_bp`).
@@ -1527,54 +1608,98 @@ pub fn score_ship_bid_raw(
     delivery_days_per_ship: u32,
     proficiency_bp: u32,
 ) -> i128 {
-    if unit_price.raw() <= 0 || unit_price > rfq.price_cap_per_ship {
-        return 0;
+    let out = bid(
+        &CompiledV2Data::official_base(),
+        json!({
+            "mode": "score_raw",
+            "rfq": rfq_ctx(rfq),
+            "specs": spec_ctx(specs),
+            "unit_price_milli": unit_price.raw(),
+            "delivery_days_per_ship": delivery_days_per_ship,
+            "proficiency_bp": proficiency_bp,
+        }),
+    );
+    i128::from(num(&out, "raw_score_bp"))
+}
+// Only integer engineering facts cross the sandbox. Milli's public wire
+// format and material BOM are deliberately excluded from this interface.
+fn spec_ctx(s: &FrozenShipSpecs) -> Value {
+    json!({
+        "hull_class": s.hull_class,
+        "armor_milli": s.armor_milli,
+        "penetration_milli": s.penetration_milli,
+        "max_hp_milli": s.max_hp_milli,
+        "pd_intercept_milli": s.pd_intercept_milli,
+        "delta_v_milli": s.delta_v_milli,
+        "accel_milli": s.accel_milli,
+        "firepower_milli": s.firepower_milli,
+        "kinetic_firepower_milli": s.kinetic_firepower_milli,
+        "thermal_firepower_milli": s.thermal_firepower_milli,
+        "missile_firepower_milli": s.missile_firepower_milli,
+        "cargo_cap_milli": s.cargo_cap_milli,
+        "crew_nominal": s.crew_nominal,
+        "reliability_bp": s.reliability_bp,
+        "labor_hours": s.labor_hours,
+    })
+}
+fn rfq_ctx(r: &RfqSpec) -> Value {
+    json!({
+        "hull_class": r.hull_class,
+        "price_cap_milli": r.price_cap_per_ship.raw(),
+        "min_armor_milli": r.min_armor_milli,
+        "min_firepower_milli": r.min_firepower_milli,
+        "min_delta_v_milli": r.min_delta_v_milli,
+        "max_crew_nominal": r.max_crew_nominal,
+        "quantity": r.quantity,
+        "deadline_day": r.deadline_day,
+    })
+}
+fn t3(world: &WorldV2, hull: HullClass) -> FrozenShipSpecs {
+    let t = if military::is_warship(hull) { 3 } else { 2 };
+    military::compute_frozen_blueprint_specs_for_data(
+        world.data(),
+        hull,
+        t,
+        t,
+        t,
+        0,
+        "proc_standard",
+    )
+}
+fn apply_specs(specs: &mut FrozenShipSpecs, out: &Value) {
+    specs.armor_milli = num(out, "armor_milli");
+    specs.firepower_milli = num(out, "firepower_milli");
+    specs.penetration_milli = num(out, "penetration_milli");
+    specs.max_hp_milli = num(out, "max_hp_milli");
+    specs.pd_intercept_milli = num(out, "pd_intercept_milli");
+    specs.delta_v_milli = num(out, "delta_v_milli");
+    specs.accel_milli = num(out, "accel_milli");
+    specs.kinetic_firepower_milli = num(out, "kinetic_firepower_milli");
+    specs.thermal_firepower_milli = num(out, "thermal_firepower_milli");
+    specs.missile_firepower_milli = num(out, "missile_firepower_milli");
+
+    if let Some(rel) = out["reliability_bp"].as_u64() {
+        specs.reliability_bp = rel as u32;
     }
-    if specs.hull_class != rfq.hull_class
-        || specs.armor_milli < rfq.min_armor_milli
-        || specs.firepower_milli < rfq.min_firepower_milli
-        || specs.delta_v_milli < rfq.min_delta_v_milli
-    {
-        return 0;
-    }
-    if rfq.max_crew_nominal > 0 && specs.crew_nominal > rfq.max_crew_nominal {
-        return 0;
-    }
-
-    let combat_or_utility = (specs.armor_milli as i128) * 2
-        + (specs.firepower_milli as i128) * 3
-        + (specs.penetration_milli as i128)
-        + (specs.max_hp_milli as i128) / 3
-        + (specs.delta_v_milli as i128) * 14
-        + (specs.cargo_cap_milli as i128) * 2
-        + (specs.reliability_bp as i128) * 8;
-
-    let ref_price_raw: i128 = match rfq.hull_class {
-        HullClass::Survey => 360_000,
-        HullClass::Mining => 680_000,
-        HullClass::Freighter => 780_000,
-        HullClass::Corvette => 980_000,
-        HullClass::Colony => 1_550_000,
-        HullClass::Destroyer => 1_820_000,
-        HullClass::Cruiser => 3_350_000,
-        HullClass::Battleship => 6_500_000,
-    };
-    let price_eff_bp = ((ref_price_raw * 10_000) / (unit_price.raw() as i128)).clamp(2_000, 22_000);
-
-    let ref_days: i128 = match rfq.hull_class {
-        HullClass::Survey => 10,
-        HullClass::Mining | HullClass::Freighter | HullClass::Corvette => 20,
-        HullClass::Destroyer | HullClass::Colony => 56,
-        HullClass::Cruiser => 100,
-        HullClass::Battleship => 195,
-    };
-    let eff_days = (delivery_days_per_ship.max(3) as i128).max(ref_days / 2);
-    let sched_eff_bp = ((ref_days * 10_000) / eff_days).clamp(3_500, 15_000);
-    let prof_bp = (proficiency_bp.clamp(3_500, 14_500)) as i128;
-
-    let norm_cap = (combat_or_utility * 10_000)
-        / ref_price_raw.max(100_000);
-    (((norm_cap * price_eff_bp) / 10_000) * sched_eff_bp / 10_000) * prof_bp / 10_000
+}
+fn synthesize(
+    world: &WorldV2,
+    hull: HullClass,
+    specs: &mut FrozenShipSpecs,
+    mut ctx: Value,
+) -> Value {
+    ctx["hull_class"] = json!(hull);
+    ctx["is_warship"] = json!(military::is_warship(hull));
+    ctx["t3_ref"] = spec_ctx(&t3(world, hull));
+    ctx["max_boost_bp"] = json!(world.rules_cfg.regional_yard_max_boost_bp);
+    ctx["specs"] = spec_ctx(specs);
+    let out = rule(
+        &world.data_arc(),
+        "clamp_and_synthesize_regional_specs",
+        ctx,
+    );
+    apply_specs(specs, &out);
+    out
 }
 
 /// Clamp regional shipyard `FrozenShipSpecs` strictly to the T3 standard reference ceiling
@@ -1585,37 +1710,28 @@ pub fn clamp_regional_specs_to_t3_ceiling(
     hull_class: HullClass,
     specs: &mut FrozenShipSpecs,
 ) {
-    let t3_ref = if military::is_warship(hull_class) {
-        military::compute_frozen_blueprint_specs(hull_class, 3, 3, 3, 0, "proc_standard")
-    } else {
-        let mut civ =
-            military::compute_frozen_blueprint_specs(hull_class, 2, 2, 2, 0, "proc_standard");
-        let (fl_armor, fl_fire, fl_pen, fl_hp, fl_dv, fl_acc) = match hull_class {
-            HullClass::Mining => (20_000, 10_000, 8_000, 140_000, 4_000, 1_100),
-            HullClass::Freighter => (22_000, 12_000, 10_000, 160_000, 4_500, 1_200),
-            HullClass::Colony => (35_000, 15_000, 10_000, 300_000, 4_500, 1_000),
-            HullClass::Survey => (10_000, 6_000, 6_000, 90_000, 6_500, 2_000),
-            _ => (10_000, 6_000, 6_000, 90_000, 4_000, 1_000),
-        };
-        civ.armor_milli = civ.armor_milli.max(fl_armor);
-        civ.firepower_milli = civ.firepower_milli.max(fl_fire);
-        civ.kinetic_firepower_milli = civ.firepower_milli;
-        civ.penetration_milli = civ.penetration_milli.max(fl_pen);
-        civ.max_hp_milli = civ.max_hp_milli.max(fl_hp);
-        civ.delta_v_milli = civ.delta_v_milli.max(fl_dv);
-        civ.accel_milli = civ.accel_milli.max(fl_acc);
-        civ
-    };
-
-    let max_boost_bp = world
-        .rules_cfg
-        .regional_yard_max_boost_bp
-        .clamp(10_500, 24_000);
-    let max_kin_bp = 10_000 + ((max_boost_bp - 10_000) * 55) / 100;
+    synthesize(world, hull_class, specs, json!({"mode":"clamp_t3"}));
+}
+fn clamp_for_diffusion(world: &WorldV2, hull_class: HullClass, specs: &mut FrozenShipSpecs) {
+    let cfg = daily(world.luts());
+    let mut t3_ref = t3(world, hull_class);
+    if !military::is_warship(hull_class) {
+        let fl = &cfg["civilian_t3_ref_floors"][hull_class.key()];
+        t3_ref.armor_milli = t3_ref.armor_milli.max(num(fl, "armor_milli"));
+        t3_ref.firepower_milli = t3_ref.firepower_milli.max(num(fl, "firepower_milli"));
+        t3_ref.penetration_milli = t3_ref.penetration_milli.max(num(fl, "penetration_milli"));
+        t3_ref.max_hp_milli = t3_ref.max_hp_milli.max(num(fl, "max_hp_milli"));
+        t3_ref.delta_v_milli = t3_ref.delta_v_milli.max(num(fl, "delta_v_milli"));
+        t3_ref.accel_milli = t3_ref.accel_milli.max(num(fl, "accel_milli"));
+    }
+    let max_boost_bp = world.rules_cfg.regional_yard_max_boost_bp.clamp(
+        num(cfg, "t3_min_boost_bp") as _,
+        num(cfg, "t3_max_boost_bp") as _,
+    );
+    let max_kin_bp = 10_000 + ((max_boost_bp - 10_000) * num(cfg, "t3_kinematics_pct")) / 100;
 
     let scale_cap_bp = |ref_val: i64, boost_bp: i64| -> i64 {
-        (((ref_val.max(0) as i128) * (boost_bp as i128)) / 10_000)
-            .clamp(0, i64::MAX as i128) as i64
+        (((ref_val.max(0) as i128) * (boost_bp as i128)) / 10_000).clamp(0, i64::MAX as i128) as i64
     };
 
     let max_armor = scale_cap_bp(t3_ref.armor_milli, max_boost_bp);
@@ -1625,7 +1741,7 @@ pub fn clamp_regional_specs_to_t3_ceiling(
     let ref_pd = if t3_ref.pd_intercept_milli > 0 {
         t3_ref.pd_intercept_milli
     } else {
-        (t3_ref.firepower_milli / 5).max(12_000)
+        (t3_ref.firepower_milli / num(cfg, "t3_pd_div")).max(num(cfg, "t3_min_pd_milli"))
     };
     let max_pd = scale_cap_bp(ref_pd, max_boost_bp);
     let max_dv = scale_cap_bp(t3_ref.delta_v_milli, max_kin_bp);
@@ -1711,7 +1827,8 @@ pub fn synthesize_static_regional_baseline_specs(
 
     let base_specs = if military::is_warship(hull_class) {
         let standard = |engine, armor, weapon| {
-            military::compute_frozen_blueprint_specs(
+            military::compute_frozen_blueprint_specs_for_data(
+                world.data(),
                 hull_class,
                 engine,
                 armor,
@@ -1736,7 +1853,10 @@ pub fn synthesize_static_regional_baseline_specs(
             }
             (a, w, e)
         } else {
-            let tier = yard.local_tech_gen.clamp(1, 2) as u8;
+            let tier = yard
+                .local_tech_gen
+                .clamp(1, num(config(world), "base_local_tier_cap") as u16)
+                as u8;
             (tier, tier, 1)
         };
         let mut s = standard(thr_t, arm_t, wpn_t);
@@ -1744,7 +1864,8 @@ pub fn synthesize_static_regional_baseline_specs(
         for (res, &qty) in &s.material_bom {
             bom_val += mul_milli(qty, local_or_domestic_price(world, &yard.polity_id, res));
         }
-        s.estimated_cost = bom_val + Milli((s.labor_hours as i64) * 30);
+        s.estimated_cost = bom_val
+            + Milli((s.labor_hours as i64) * num(config(world), "regional_labor_wage_milli"));
         s
     } else if let Some(rfq) = min_rfq {
         super::contracts::build_npc_anchor_quote(world, &yard.polity_id, rfq).specs
@@ -1754,42 +1875,32 @@ pub fn synthesize_static_regional_baseline_specs(
             quantity: 1,
             min_armor_milli: 0,
             min_firepower_milli: 0,
-            min_delta_v_milli: 2_800,
+            min_delta_v_milli: num(config(world), "base_civ_dv_milli") as i64,
             max_crew_nominal: 0,
-            deadline_day: now_day + 360,
-            price_cap_per_ship: Milli::from_int(50_000),
+            deadline_day: now_day + num(config(world), "base_civ_deadline_days") as u64,
+            price_cap_per_ship: Milli::from_int(num(config(world), "base_civ_cap_cr") as i64),
         };
         super::contracts::build_npc_anchor_quote(world, &yard.polity_id, &dummy_rfq).specs
     };
 
     let mut specs = base_specs;
-    let spec_fit_bp: i64 = match (yard.specialization, req_scale) {
-        (RegionalYardSpecialization::EscortScreen, YardScale::Small) => 700,
-        (RegionalYardSpecialization::CruiserLine, YardScale::Medium) => 850,
-        (RegionalYardSpecialization::HeavyCapitalShipbuilding, YardScale::Capital) => 1_100,
-        (RegionalYardSpecialization::MerchantLogistics, YardScale::Small) => 550,
-        _ => 200,
-    };
-    let own_gen_bp = ((yard.local_tech_gen.min(8).saturating_sub(1)) as i64) * 450;
-    let prof_bonus_bp = ((yard.proficiency_bp(req_scale) as i64) - 6_500).clamp(-800, 2_400) / 3;
-    let total_boost_bp =
-        (10_000 + spec_fit_bp + own_gen_bp + prof_bonus_bp + best_subsystem_bonus_bp as i64)
-            .clamp(9_000, 18_500);
-
-    specs.armor_milli = ((specs.armor_milli as i128 * total_boost_bp as i128) / 10_000) as i64;
-    specs.firepower_milli =
-        ((specs.firepower_milli as i128 * total_boost_bp as i128) / 10_000) as i64;
-    specs.kinetic_firepower_milli = specs.firepower_milli;
-    specs.penetration_milli =
-        ((specs.penetration_milli as i128 * total_boost_bp as i128) / 10_000) as i64;
-    specs.max_hp_milli = ((specs.max_hp_milli as i128 * total_boost_bp as i128) / 10_000) as i64;
-    specs.reliability_bp = (8_600 + (yard.proficiency_bp(req_scale) / 12)).clamp(8_000, 9_850);
-    clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
-
+    let out = synthesize(
+        world,
+        hull_class,
+        &mut specs,
+        json!({
+            "mode": "static_baseline",
+            "specialization": yard.specialization,
+            "req_scale": req_scale,
+            "local_tech_gen": yard.local_tech_gen,
+            "proficiency_bp": yard.prof(daily(world.luts()),req_scale),
+            "best_subsystem_bonus_bp": best_subsystem_bonus_bp,
+        }),
+    );
     (
         specs,
         best_subsystem_entry_id.map(str::to_string),
-        (total_boost_bp - 10_000).max(0) as u32,
+        num(&out, "tech_quality_bp") as u32,
     )
 }
 
@@ -1849,11 +1960,12 @@ pub fn synthesize_regional_yard_specs_for_hull(
 
     if let Some(shared) = best_shared {
         let mut specs = shared.specs_snapshot.clone().unwrap();
-        let prof_bp = yard.proficiency_bp(req_scale);
-        specs.reliability_bp = ((specs.reliability_bp as u64 * (9_200 + (prof_bp as u64) / 10))
-            / 10_000)
-            .clamp(7_800, 9_900) as u32;
-        clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
+        synthesize(
+            world,
+            hull_class,
+            &mut specs,
+            json!({"mode":"adapt_shared","proficiency_bp":yard.prof(daily(world.luts()),req_scale)}),
+        );
         let is_own = shared.creator_yard_id.as_deref() == Some(yard.yard_id.as_str());
         let licensed_id = if is_own {
             None
@@ -1864,10 +1976,7 @@ pub fn synthesize_regional_yard_specs_for_hull(
     }
 
     // 2. Otherwise synthesize non-compounding static regional baseline + yard specialization + unlocked subsystem tech!
-    let (mut specs, sub_id, bonus_bp) =
-        synthesize_static_regional_baseline_specs(world, yard, hull_class, min_rfq);
-    clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
-    (specs, sub_id, bonus_bp)
+    synthesize_static_regional_baseline_specs(world, yard, hull_class, min_rfq)
 }
 
 /// Compute a concrete `RegionalRfqBid` from an open `RegionalShipyard` on `rfq`.
@@ -1888,91 +1997,52 @@ pub fn compute_regional_yard_bid(
 
     let (mut specs, shared_entry_id, _tech_bonus_bp) =
         synthesize_regional_yard_specs_for_hull(world, yard, rfq.hull_class, Some(rfq));
-    if specs.delta_v_milli < rfq.min_delta_v_milli
-        || specs.armor_milli < rfq.min_armor_milli
-        || specs.firepower_milli < rfq.min_firepower_milli
-    {
-        return None;
-    }
-
-    // Local vertical integration discount if hosting planet has AlloyFoundry / HiTechFab.
-    let local_mat_mult_bp: i64 = world
+    let cfg = daily(world.luts());
+    let prof_bp = yard.prof(cfg, req_scale);
+    let buildings = world
         .galaxy
         .planets
         .get(&yard.planet_id)
-        .map(|pl| {
-            let has_foundry = pl.dev.buildings.contains(&PlanetBuildingKind::AlloyFoundry);
-            let has_hitech = pl.dev.buildings.contains(&PlanetBuildingKind::HiTechFab);
-            match (has_foundry, has_hitech) {
-                (true, true) => 9_100,
-                (true, false) | (false, true) => 9_500,
-                (false, false) => 10_000,
-            }
-        })
-        .unwrap_or(10_000);
-
+        .map(|p| &p.dev.buildings);
     let mut bom_cost = Milli::ZERO;
     for (res, &qty) in &specs.material_bom {
         bom_cost += mul_milli(qty, local_or_domestic_price(world, polity_id, res));
     }
-    bom_cost = bom_cost.mul_bp(local_mat_mult_bp);
-
-    let prof_bp = yard.proficiency_bp(req_scale);
-    let spec_cost_mult_bp: i64 = match (yard.specialization, req_scale) {
-        (RegionalYardSpecialization::EscortScreen, YardScale::Small) => 8_600,
-        (RegionalYardSpecialization::MerchantLogistics, YardScale::Small) => 8_900,
-        (RegionalYardSpecialization::CruiserLine, YardScale::Medium) => 9_100,
-        (RegionalYardSpecialization::HeavyCapitalShipbuilding, YardScale::Capital) => 8_800,
-        _ => 10_000,
-    };
-    let raw_eff_labor_hours = (((specs.labor_hours as u64) * 8_200 / (prof_bp.max(4_000) as u64))
-        * (spec_cost_mult_bp as u64)
-        / 10_000)
-        .max(40) as u32;
-    let time_scale_bp = (world.rules_cfg.ship_build_time_scale_bp as u64).clamp(500, 30_000);
-    let eff_labor_hours = ((raw_eff_labor_hours as u64) * time_scale_bp / 10_000).max(40) as u32;
-    specs.labor_hours = eff_labor_hours;
-
-    let wage_cost = Milli((raw_eff_labor_hours as i64) * 30);
-    specs.estimated_cost = bom_cost + wage_cost;
-
-    let margin_bp: i64 = match req_scale {
-        YardScale::Small => 11_100,   // Lean 11% regional margin on Small series hulls
-        YardScale::Medium => 11_600,  // 16% regional margin on Medium hulls
-        YardScale::Capital => 11_800, // 18% regional margin on Capital drydocks
-    };
-    let royalty_pass_bp: i64 = if shared_entry_id.is_some() {
-        STATUTORY_TECH_ROYALTY_BP as i64
-    } else {
-        0
-    };
-    let unit_price = specs
-        .estimated_cost
-        .mul_bp(margin_bp + royalty_pass_bp)
-        .max(Milli::from_int(180));
-    if unit_price > rfq.price_cap_per_ship {
-        return None;
-    }
-
-    let daily_cap = (yard.daily_labor_capacity(req_scale) * (yard.slipway_bays.max(1) as u32)).max(1);
     let backlog_labor: u32 = yard
         .active_jobs
         .iter()
         .map(|j| j.total_labor.saturating_sub(j.completed_labor))
         .sum();
-    let queue_wait_days = backlog_labor / daily_cap;
-    let build_days_per_ship = eff_labor_hours.div_ceil(yard.daily_labor_capacity(req_scale).max(1)).max(4);
-    let eff_per_ship_days = build_days_per_ship + queue_wait_days / rfq.quantity.max(1);
 
-    if now_day + (eff_per_ship_days as u64) * (rfq.quantity as u64) > rfq.deadline_day {
+    let out = bid(
+        &world.data_arc(),
+        json!({
+            "mode": "yard_bid",
+            "specs": spec_ctx(&specs),
+            "rfq": rfq_ctx(rfq),
+            "now_day": now_day,
+            "has_foundry": buildings.is_some_and(|b|b.contains(&PlanetBuildingKind::AlloyFoundry)),
+            "has_hitech": buildings.is_some_and(|b|b.contains(&PlanetBuildingKind::HiTechFab)),
+            "raw_bom_cost_milli": bom_cost.raw(),
+            "req_scale": req_scale,
+            "specialization": yard.specialization,
+            "proficiency_bp": prof_bp,
+            "base_labor_hours": specs.labor_hours,
+            "ship_build_time_scale_bp": labor_scale(world),
+            "uses_shared_tech": shared_entry_id.is_some(),
+            "daily_labor_per_bay": yard.capacity(cfg,req_scale),
+            "slipway_bays": yard.slipway_bays,
+            "backlog_labor": backlog_labor,
+        }),
+    );
+    if !flag(&out, "valid") {
         return None;
     }
-
-    let raw_score = score_ship_bid_raw(&specs, rfq, unit_price, eff_per_ship_days, prof_bp);
-    if raw_score <= 0 {
-        return None;
-    }
-
+    specs.labor_hours = num(&out, "eff_labor_hours") as u32;
+    specs.estimated_cost = Milli(num(&out, "estimated_cost_milli"));
+    let unit_price = Milli(num(&out, "unit_price_milli"));
+    let eff_per_ship_days = num(&out, "delivery_days_per_ship") as u32;
+    let raw_score = i128::from(num(&out, "raw_score_bp"));
     Some(RegionalRfqBid {
         yard_id: yard.yard_id.clone(),
         yard_name_zh: yard.name_zh.clone(),
@@ -1985,7 +2055,7 @@ pub fn compute_regional_yard_bid(
         shared_tech_entry_id: shared_entry_id,
         specs,
         raw_score_bp: raw_score,
-        award_score_bp: raw_score,
+        award_score_bp: i128::from(num(&out, "award_score_bp")),
     })
 }
 
@@ -2021,7 +2091,11 @@ pub fn best_domestic_regional_rfq_quote(
     })
 }
 
-pub fn is_regional_yard_eligible_for_rfq(world: &WorldV2, yard_id: &str, tender: &RfqTender) -> bool {
+pub fn is_regional_yard_eligible_for_rfq(
+    world: &WorldV2,
+    yard_id: &str,
+    tender: &RfqTender,
+) -> bool {
     let Some(yard) = world.contracts.regional_shipyards.yards.get(yard_id) else {
         return false;
     };
@@ -2157,49 +2231,43 @@ pub fn evaluate_rfq_competitive_bids(
             .map(|y| y.berths)
             .unwrap_or(0);
         if berths > 0 {
-            let quoted_pair = tender
-                .corp_quote_unit_price
-                .zip(
-                    tender
-                        .corp_quote_blueprint_id
-                        .as_ref()
-                        .and_then(|id| corp.blueprints.get(id)),
-                );
+            let quoted_pair = tender.corp_quote_unit_price.zip(
+                tender
+                    .corp_quote_blueprint_id
+                    .as_ref()
+                    .and_then(|id| corp.blueprints.get(id)),
+            );
             if let Some((q_price, bp)) = quoted_pair {
-                let daily_per_berth = scale_daily_labor_for_corp(corp, req_scale);
+                let daily_per_berth = scale_daily_labor_for_corp(world, corp, req_scale);
                 let backlog_labor: u32 = corp
                     .shipyard_jobs
                     .iter()
                     .filter(|j| j.yard_scale.unwrap_or(req_scale) == req_scale)
                     .map(|j| j.total_labor.saturating_sub(j.completed_labor))
                     .sum();
-                let wait_days = backlog_labor / (daily_per_berth * berths).max(1);
-                let time_scale_bp =
-                    (world.rules_cfg.ship_build_time_scale_bp as u64).clamp(500, 30_000);
-                let scaled_labor =
-                    ((bp.specs.labor_hours as u64) * time_scale_bp / 10_000).max(40) as u32;
-                let per_ship_days = scaled_labor
-                    .div_ceil(daily_per_berth.max(1))
-                    .max(4)
-                    + wait_days / tender.spec.quantity.max(1);
-                if now_day + (per_ship_days as u64) * (tender.spec.quantity as u64)
-                    <= tender.spec.deadline_day
-                {
+                let out = bid(
+                    &world.data_arc(),
+                    json!({
+                        "mode": "imperial_bid",
+                        "rfq": rfq_ctx(&tender.spec),
+                        "specs": spec_ctx(&bp.specs),
+                        "now_day": now_day,
+                        "backlog_labor": backlog_labor,
+                        "daily_labor_per_bay": daily_per_berth,
+                        "slipway_bays": berths,
+                        "ship_build_time_scale_bp": labor_scale(world),
+                        "unit_price_milli": q_price.raw(),
+                        "proficiency_bp": imp_prof_bp,
+                    }),
+                );
+                if flag(&out, "valid") {
                     imp_price_opt = Some(q_price);
-                    imp_days_opt = Some(per_ship_days);
-                    imp_raw = score_ship_bid_raw(
-                        &bp.specs,
-                        &tender.spec,
-                        q_price,
-                        per_ship_days,
-                        imp_prof_bp,
-                    );
+                    imp_days_opt = Some(num(&out, "delivery_days_per_ship") as u32);
+                    imp_raw = i128::from(num(&out, "raw_score_bp"));
                 }
             }
         }
     }
-
-    let imp_award = (imp_raw * (10_000 + pref_bp as i128)) / 10_000;
 
     let mut regional_bids = Vec::new();
     for yard in world.contracts.regional_shipyards.yards.values() {
@@ -2215,10 +2283,18 @@ pub fn evaluate_rfq_competitive_bids(
     });
 
     let top_reg = regional_bids.first();
-    let rec_imperial = match top_reg {
-        None => imp_award > 0,
-        Some(rb) => imp_award > 0 && imp_award >= rb.award_score_bp,
-    };
+    let out = bid(
+        &world.data_arc(),
+        json!({
+            "mode": "imperial_vs_regional",
+            "imperial_raw_score_bp": imp_raw,
+            "imperial_yard_preference_bp": pref_bp,
+            "top_regional_award_score_bp": top_reg.map(|b|b.award_score_bp),
+            "has_top_regional": top_reg.is_some(),
+        }),
+    );
+    let imp_award = i128::from(num(&out, "imperial_award_score_bp"));
+    let rec_imperial = flag(&out, "recommended_winner_is_imperial_corp");
     let winning_reg_id = if !rec_imperial {
         top_reg.map(|r| r.yard_id.clone())
     } else {
@@ -2242,11 +2318,23 @@ pub fn evaluate_rfq_competitive_bids(
     })
 }
 
-fn scale_daily_labor_for_corp(corp: &crate::v2::types::CorpState, scale: YardScale) -> u32 {
+fn scale_daily_labor_for_corp(
+    world: &WorldV2,
+    corp: &crate::v2::types::CorpState,
+    scale: YardScale,
+) -> u32 {
     corp.assembly_yards
         .get(&scale)
-        .map(|y| y.daily_labor_per_berth.max(10))
-        .unwrap_or_else(|| scale.base_daily_labor_per_berth())
+        .map(|y| {
+            y.daily_labor_per_berth.max(
+                world
+                    .data()
+                    .section("/shipbuilding/workshops_and_yards/min_yard_base_daily_labor")
+                    .and_then(Value::as_u64)
+                    .unwrap() as u32,
+            )
+        })
+        .unwrap_or_else(|| scale.base_daily_labor_per_berth_with_data(world.data()))
 }
 
 /// Evaluate open bids on `contract_id` (respecting `polity_imperial_yard_preference_bp` and
@@ -2279,6 +2367,9 @@ pub fn on_rfq_awarded_hook(
     let Some(pc) = world.contracts.procurements.get(contract_id).cloned() else {
         return Ok(());
     };
+    let data = world.data_arc();
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let req_scale = pc.hull_class.yard_scale();
 
     if to_corp {
@@ -2288,9 +2379,9 @@ pub fn on_rfq_awarded_hook(
                 .regional_shipyards
                 .imperial_health_by_polity
                 .entry(polity_id.to_string())
-                .or_default();
+                .or_insert_with(|| ImperialShipyardHealth::new(cfg));
             health.contracts_won_by_imperial += 1;
-            health.refresh_atrophy_stage();
+            health.refresh(&data, cfg);
         }
         // If Imperial Corp won using a Regional Shipyard's shared blueprint, pay 4.0% statutory royalty!
         if let Some(ref bp_id) = pc.blueprint_id {
@@ -2308,24 +2399,22 @@ pub fn on_rfq_awarded_hook(
             }
         }
     } else if let Some(yard_id) = pc.seller_id.strip_prefix("regional_yard:") {
-        let had_domestic_corp_competitor = world
-            .corps
-            .values()
-            .any(|c| c.host_polity_id == polity_id);
+        let had_domestic_corp_competitor =
+            world.corps.values().any(|c| c.host_polity_id == polity_id);
         {
             let health = world
                 .contracts
                 .regional_shipyards
                 .imperial_health_by_polity
                 .entry(polity_id.to_string())
-                .or_default();
+                .or_insert_with(|| ImperialShipyardHealth::new(cfg));
             health.contracts_won_by_regional += 1;
             if had_domestic_corp_competitor
                 && matches!(req_scale, YardScale::Medium | YardScale::Capital)
             {
                 health.main_fleet_contracts_lost_to_regional += 1;
             }
-            health.refresh_atrophy_stage();
+            health.refresh(&data, cfg);
         }
 
         let shared_eid = world
@@ -2399,8 +2488,10 @@ pub fn settle_regional_yard_contract_lot_delivery(
     let mat_already_paid = prepaid_materials.unwrap_or(Milli::ZERO).min(net_proceeds);
     let rem_budget = (net_proceeds - mat_already_paid).min(world.ledger.balance(&yard_acc));
 
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let households = AccountId::Households(polity_id.clone());
-    let wages_target = Milli((specs.labor_hours as i64) * 30);
+    let wages_target = Milli((specs.labor_hours as i64) * num(cfg, "regional_labor_wage_milli"));
 
     let total_cost_from_rem = if prepaid_materials.is_some() {
         let wages = wages_target.min(rem_budget);
@@ -2440,7 +2531,7 @@ pub fn settle_regional_yard_contract_lot_delivery(
     };
 
     let gross_profit = (rem_budget - total_cost_from_rem).max(Milli::ZERO);
-    let tax = gross_profit.mul_bp_floor(1_500);
+    let tax = gross_profit.mul_bp_floor(num(cfg, "lot_profit_tax_bp"));
     if tax > Milli::ZERO {
         world.ledger.transfer(
             yard_acc.clone(),
@@ -2453,7 +2544,7 @@ pub fn settle_regional_yard_contract_lot_delivery(
     let post_tax = (gross_profit - tax).max(Milli::ZERO);
     // Retain 55% inside the RegionalShipyard company for future YardScale expansion & R&D,
     // and pay 45% dividend to its Governor (`LocalAdmin`) or Noble (`NobleHouse`) sponsor!
-    let sponsor_div = post_tax.mul_bp_floor(4_500);
+    let sponsor_div = post_tax.mul_bp_floor(num(cfg, "lot_sponsor_dividend_bp"));
     if sponsor_div > Milli::ZERO {
         if let Some(sponsor_acc) = resolve_yard_sponsor_account(world, yard_id) {
             if sponsor_acc != yard_acc {
@@ -2477,14 +2568,12 @@ pub fn settle_regional_yard_contract_lot_delivery(
             .entry(scale)
             .or_insert(0) += 1;
         yard.idle_months_by_scale.insert(scale, 0);
-        let cur = yard.proficiency_bp(scale);
-        let gain = match scale {
-            YardScale::Small => 180,
-            YardScale::Medium => 230,
-            YardScale::Capital => 280,
-        };
-        yard.proficiency_bp_by_scale
-            .insert(scale, (cur + gain).min(13_500));
+        let cur = yard.prof(cfg, scale);
+        let gain = gain(cfg, scale, "regional_contract");
+        yard.proficiency_bp_by_scale.insert(
+            scale,
+            (cur + gain).min(num(cfg, "max_proficiency_bp") as u32),
+        );
     }
     Ok(())
 }
@@ -2524,49 +2613,11 @@ fn planet_total_districts(world: &WorldV2, planet_id: &str) -> u32 {
         .unwrap_or(0)
 }
 
-fn planet_meets_regional_yard_threshold(world: &WorldV2, planet_id: &str) -> bool {
-    let Some(pl) = world.galaxy.planets.get(planet_id) else {
-        return false;
-    };
-    if pl.stage != ColonizationStage::Operational {
-        return false;
-    }
-    let total_d: u32 = pl.dev.districts.values().map(|&c| c as u32).sum();
-    let has_heavy_ind = pl
-        .dev
-        .buildings
-        .iter()
-        .any(|b| matches!(b, PlanetBuildingKind::AlloyFoundry | PlanetBuildingKind::HiTechFab));
-    total_d >= REGIONAL_YARD_MIN_DISTRICTS || has_heavy_ind
-}
-
-fn choose_yard_specialization(world: &WorldV2, planet_id: &str) -> RegionalYardSpecialization {
-    let Some(pl) = world.galaxy.planets.get(planet_id) else {
-        return RegionalYardSpecialization::EscortScreen;
-    };
-    let has_foundry = pl.dev.buildings.contains(&PlanetBuildingKind::AlloyFoundry);
-    let has_hitech = pl.dev.buildings.contains(&PlanetBuildingKind::HiTechFab);
-    let total_d: u32 = pl.dev.districts.values().map(|&c| c as u32).sum();
-    let hash = fnv1a64(planet_id.as_bytes());
-    if has_foundry && has_hitech {
-        RegionalYardSpecialization::HeavyCapitalShipbuilding
-    } else if has_foundry && total_d >= 6 {
-        if hash % 2 == 0 {
-            RegionalYardSpecialization::HeavyCapitalShipbuilding
-        } else {
-            RegionalYardSpecialization::CruiserLine
-        }
-    } else if has_hitech {
-        RegionalYardSpecialization::CruiserLine
-    } else if hash % 4 == 0 {
-        RegionalYardSpecialization::MerchantLogistics
-    } else {
-        RegionalYardSpecialization::EscortScreen
-    }
-}
-
 /// Establish a new `RegionalShipyard` on an eligible Governor or Noble planet via closed-loop SFC CapEx.
-pub fn try_found_regional_shipyard(world: &mut WorldV2, planet_id: &str) -> Result<Option<String>, CoreError> {
+pub fn try_found_regional_shipyard(
+    world: &mut WorldV2,
+    planet_id: &str,
+) -> Result<Option<String>, CoreError> {
     if world
         .contracts
         .regional_shipyards
@@ -2575,12 +2626,12 @@ pub fn try_found_regional_shipyard(world: &mut WorldV2, planet_id: &str) -> Resu
     {
         return Ok(None);
     }
-    if !planet_meets_regional_yard_threshold(world, planet_id) {
-        return Ok(None);
-    }
     let Some(pl) = world.galaxy.planets.get(planet_id).cloned() else {
         return Ok(None);
     };
+    if pl.stage != ColonizationStage::Operational {
+        return Ok(None);
+    }
     let Some(polity_id) = pl.owner_polity.clone() else {
         return Ok(None);
     };
@@ -2602,49 +2653,58 @@ pub fn try_found_regional_shipyard(world: &mut WorldV2, planet_id: &str) -> Resu
         .map(|r| r.governance.clone())
         .unwrap_or(PlanetGovernance::DirectRule);
 
-    let (sponsor_kind, sponsor_acc, sponsor_house_id, sponsor_gov_id, yard_name, reserve_floor) =
-        match gov {
-            PlanetGovernance::AppointedGov { gov_id, .. } => (
-                RegionalYardSponsorKind::Governor,
-                AccountId::LocalAdmin(planet_id.to_string()),
-                None,
-                Some(gov_id),
-                format!("{}总督官办造船局", pl.name),
-                Milli::from_int(140),
-            ),
-            PlanetGovernance::FeudalFief { house_id, .. } => {
-                if crate::v2::voyagers::has_committed_voyage_charter(world, &house_id) {
-                    return Ok(None);
-                }
-                let h_name = world
-                    .governance
-                    .houses
-                    .get(&house_id)
-                    .map(|h| h.name.clone())
-                    .or_else(|| world.galaxy.planets.get(planet_id).map(|p| p.name.clone()))
-                    .unwrap_or_else(|| planet_id.to_string());
-                (
-                    RegionalYardSponsorKind::NobleHouse,
-                    AccountId::NobleHouse(house_id.clone()),
-                    Some(house_id),
-                    None,
-                    format!("{h_name}领主重工船坞"),
-                    Milli::from_int(180),
-                )
+    let (sponsor_kind, sponsor_acc, sponsor_house_id, sponsor_gov_id, yard_name) = match gov {
+        PlanetGovernance::AppointedGov { gov_id, .. } => (
+            RegionalYardSponsorKind::Governor,
+            AccountId::LocalAdmin(planet_id.to_string()),
+            None,
+            Some(gov_id),
+            format!("{}总督官办造船局", pl.name),
+        ),
+        PlanetGovernance::FeudalFief { house_id, .. } => {
+            if crate::v2::voyagers::has_committed_voyage_charter(world, &house_id) {
+                return Ok(None);
             }
-            _ => return Ok(None),
-        };
+            let h_name = world
+                .governance
+                .houses
+                .get(&house_id)
+                .map(|h| h.name.clone())
+                .or_else(|| world.galaxy.planets.get(planet_id).map(|p| p.name.clone()))
+                .unwrap_or_else(|| planet_id.to_string());
+            (
+                RegionalYardSponsorKind::NobleHouse,
+                AccountId::NobleHouse(house_id.clone()),
+                Some(house_id),
+                None,
+                format!("{h_name}领主重工船坞"),
+            )
+        }
+        _ => return Ok(None),
+    };
 
-    let capex = Milli::from_int(REGIONAL_YARD_FOUNDING_CAPEX_CR);
-    if world.ledger.balance(&sponsor_acc) < capex + reserve_floor {
+    let hash = fnv1a64(planet_id.as_bytes());
+    let out = ops(
+        &world.data_arc(),
+        json!({
+            "mode": "founding",
+            "total_districts": planet_total_districts(world,planet_id),
+            "has_foundry": pl.dev.buildings.contains(&PlanetBuildingKind::AlloyFoundry),
+            "has_hitech": pl.dev.buildings.contains(&PlanetBuildingKind::HiTechFab),
+            "is_noble": sponsor_house_id.is_some(),
+            "sponsor_balance_milli": world.ledger.balance(&sponsor_acc).raw(),
+            "hash_mod2": hash%2,
+            "hash_mod4": hash%4,
+        }),
+    );
+    if !flag(&out, "eligible") {
         return Ok(None);
     }
-
     let yard_id = world.ids.alloc("ryd");
     let yard_acc = RegionalShipyard::ledger_account_id(&yard_id);
-    let working_cap = Milli::from_int(REGIONAL_YARD_FOUNDING_WORKING_CAPITAL_CR);
-    let equip_cap = Milli::from_int(80);
-    let wage_cap = capex - working_cap - equip_cap;
+    let working_cap = Milli(num(&out, "working_cap_milli"));
+    let equip_cap = Milli(num(&out, "equip_cap_milli"));
+    let wage_cap = Milli(num(&out, "wage_cap_milli"));
 
     world.ledger.commit_batch(vec![
         Posting {
@@ -2670,27 +2730,11 @@ pub fn try_found_regional_shipyard(world: &mut WorldV2, planet_id: &str) -> Resu
         },
     ])?;
 
-    let specialization = choose_yard_specialization(world, planet_id);
-    let total_d = planet_total_districts(world, planet_id);
-    let has_both = pl.dev.buildings.contains(&PlanetBuildingKind::AlloyFoundry)
-        && pl.dev.buildings.contains(&PlanetBuildingKind::HiTechFab);
-    let start_scale = if has_both && total_d >= 7 {
-        YardScale::Medium
-    } else {
-        YardScale::Small
-    };
-
-    let mut prof = BTreeMap::new();
-    prof.insert(
-        YardScale::Small,
-        if matches!(specialization, RegionalYardSpecialization::EscortScreen) {
-            7_200
-        } else {
-            6_400
-        },
-    );
+    let specialization = serde_json::from_value(out["specialization"].clone()).unwrap();
+    let start_scale = serde_json::from_value(out["start_scale"].clone()).unwrap();
+    let mut prof = BTreeMap::from([(YardScale::Small, num(&out, "small_prof_bp") as u32)]);
     if yard_scale_allows(start_scale, YardScale::Medium) {
-        prof.insert(YardScale::Medium, 6_200);
+        prof.insert(YardScale::Medium, num(&out, "medium_prof_bp") as u32);
     }
 
     let yard = RegionalShipyard {
@@ -2703,7 +2747,7 @@ pub fn try_found_regional_shipyard(world: &mut WorldV2, planet_id: &str) -> Resu
         sponsor_house_id,
         sponsor_gov_id,
         max_yard_scale: start_scale,
-        slipway_bays: 2,
+        slipway_bays: num(&out, "slipway_bays") as _,
         proficiency_bp_by_scale: prof,
         specialization,
         is_shutdown_by_crown: false,
@@ -2736,8 +2780,17 @@ pub fn try_found_regional_shipyard(world: &mut WorldV2, planet_id: &str) -> Resu
 
 /// Wealthy shipbuilding-specialist Nobles & Governors expand `RegionalShipyard` drydocks
 /// (`Small -> Medium -> Capital` and `slipway_bays`) using real retained earnings & local treasury.
-pub fn try_upgrade_regional_shipyard(world: &mut WorldV2, yard_id: &str) -> Result<Option<String>, CoreError> {
-    let Some(yard_snap) = world.contracts.regional_shipyards.yards.get(yard_id).cloned() else {
+pub fn try_upgrade_regional_shipyard(
+    world: &mut WorldV2,
+    yard_id: &str,
+) -> Result<Option<String>, CoreError> {
+    let Some(yard_snap) = world
+        .contracts
+        .regional_shipyards
+        .yards
+        .get(yard_id)
+        .cloned()
+    else {
         return Ok(None);
     };
     if yard_snap.is_shutdown_by_crown {
@@ -2754,157 +2807,84 @@ pub fn try_upgrade_regional_shipyard(world: &mut WorldV2, yard_id: &str) -> Resu
     let has_foundry = pl.dev.buildings.contains(&PlanetBuildingKind::AlloyFoundry);
     let has_hitech = pl.dev.buildings.contains(&PlanetBuildingKind::HiTechFab);
 
-    let next_scale_opt = match yard_snap.max_yard_scale {
-        YardScale::Small => {
-            if total_d >= 6 || has_foundry || has_hitech {
-                Some((
-                    YardScale::Medium,
-                    Milli::from_int(REGIONAL_YARD_UPGRADE_MEDIUM_CAPEX_CR),
-                ))
-            } else {
-                None
-            }
-        }
-        YardScale::Medium => {
-            let is_heavy_specialist = matches!(
-                yard_snap.specialization,
-                RegionalYardSpecialization::HeavyCapitalShipbuilding
-                    | RegionalYardSpecialization::CruiserLine
-            );
-            let strong_ind = total_d >= 7 || (has_foundry && has_hitech);
-            if strong_ind && (is_heavy_specialist || yard_snap.proficiency_bp(YardScale::Medium) >= 8_200)
-            {
-                Some((
-                    YardScale::Capital,
-                    Milli::from_int(REGIONAL_YARD_UPGRADE_CAPITAL_CAPEX_CR),
-                ))
-            } else {
-                None
-            }
-        }
-        YardScale::Capital => None,
-    };
-
     let yard_acc = yard_snap.ledger_account();
-    let sponsor_acc_opt = resolve_yard_sponsor_account(world, yard_id);
-
-    if let Some((target_scale, capex)) = next_scale_opt {
-        let yard_bal = world.ledger.balance(&yard_acc);
-        let yard_avail = (yard_bal - Milli::from_int(220)).max(Milli::ZERO);
-        let sponsor_avail = sponsor_acc_opt
-            .as_ref()
-            .filter(|a| **a != yard_acc && !matches!(a, AccountId::Polity(_)))
-            .map(|a| (world.ledger.balance(a) - Milli::from_int(350)).max(Milli::ZERO))
-            .unwrap_or(Milli::ZERO);
-
-        if yard_avail + sponsor_avail >= capex {
-            let from_yard = yard_avail.min(capex);
-            let from_sponsor = capex - from_yard;
-            let mut postings = Vec::new();
-            if from_sponsor > Milli::ZERO {
-                if let Some(s_acc) = sponsor_acc_opt {
-                    postings.push(Posting {
-                        from: s_acc,
-                        to: yard_acc.clone(),
-                        amount: from_sponsor,
-                        reason: format!("地方船厂「{}」干坞扩建增资", yard_snap.name_zh),
-                        external_kind: None,
-                    });
-                }
-            }
-            let steel_share = capex.mul_bp_floor(6_000);
-            let labor_share = capex - steel_share;
+    let sponsor_acc_opt = resolve_yard_sponsor_account(world, yard_id)
+        .filter(|a| *a != yard_acc && !matches!(a, AccountId::Polity(_)));
+    let out = ops(
+        &world.data_arc(),
+        json!({
+            "mode": "upgrade",
+            "max_yard_scale": yard_snap.max_yard_scale,
+            "total_districts": total_d,
+            "has_foundry": has_foundry,
+            "has_hitech": has_hitech,
+            "specialization": yard_snap.specialization,
+            "medium_prof_bp": yard_snap.prof(daily(world.luts()),YardScale::Medium),
+            "yard_balance_milli": world.ledger.balance(&yard_acc).raw(),
+            "slipway_bays": yard_snap.slipway_bays,
+            "has_valid_sponsor": sponsor_acc_opt.is_some(),
+            "sponsor_balance_milli": sponsor_acc_opt.as_ref().map(|a|world.ledger.balance(a).raw()),
+            "active_jobs_count": yard_snap.active_jobs.len(),
+        }),
+    );
+    if out["action"] == "none" {
+        return Ok(None);
+    }
+    let target_scale: YardScale = serde_json::from_value(out["target_scale"].clone()).unwrap();
+    let from_sponsor = Milli(num(&out, "from_sponsor_milli"));
+    let next_bays = num(&out, "next_bays") as u32;
+    let mut postings = Vec::new();
+    if from_sponsor > Milli::ZERO {
+        if let Some(s_acc) = sponsor_acc_opt {
             postings.push(Posting {
-                from: yard_acc.clone(),
-                to: AccountId::DomesticCorpPool(yard_snap.polity_id.clone()),
-                amount: steel_share,
-                reason: format!("地方船厂「{}」扩建 {:?} 干坞钢构采购", yard_snap.name_zh, target_scale),
+                from: s_acc,
+                to: yard_acc.clone(),
+                amount: from_sponsor,
+                reason: format!("地方船厂「{}」干坞扩建增资", yard_snap.name_zh),
                 external_kind: None,
             });
-            postings.push(Posting {
-                from: yard_acc,
-                to: AccountId::Households(yard_snap.polity_id.clone()),
-                amount: labor_share,
-                reason: format!("地方船厂「{}」扩建 {:?} 干坞施工薪资", yard_snap.name_zh, target_scale),
-                external_kind: None,
-            });
-            world.ledger.commit_batch(postings)?;
-
-            if let Some(y) = world.contracts.regional_shipyards.yards.get_mut(yard_id) {
-                y.max_yard_scale = target_scale;
-                y.slipway_bays = (y.slipway_bays + 1).min(6);
-                let seed_prof = match target_scale {
-                    YardScale::Small => 7_000,
-                    YardScale::Medium => {
-                        if matches!(
-                            y.specialization,
-                            RegionalYardSpecialization::CruiserLine
-                                | RegionalYardSpecialization::HeavyCapitalShipbuilding
-                        ) {
-                            7_400
-                        } else {
-                            6_400
-                        }
-                    }
-                    YardScale::Capital => {
-                        if matches!(
-                            y.specialization,
-                            RegionalYardSpecialization::HeavyCapitalShipbuilding
-                        ) {
-                            8_200
-                        } else {
-                            6_800
-                        }
-                    }
-                };
-                y.proficiency_bp_by_scale
-                    .entry(target_scale)
-                    .or_insert(seed_prof);
-            }
-            refresh_open_rfq_regional_anchors(world, &yard_snap.polity_id);
-            return Ok(Some(format!(
-                "地方船厂「{}」成功竣工「{}」扩建工程（泊位升至 {} 座）",
-                yard_snap.name_zh,
-                target_scale.label_zh(),
-                (yard_snap.slipway_bays + 1).min(6)
-            )));
-        }
-    } else if yard_snap.slipway_bays < 5 {
-        let bay_capex = Milli::from_int(REGIONAL_YARD_ADD_BAY_CAPEX_CR);
-        let yard_bal = world.ledger.balance(&yard_acc);
-        if yard_bal >= bay_capex + Milli::from_int(450)
-            && yard_snap.active_jobs.len() >= yard_snap.slipway_bays as usize
-        {
-            let steel = bay_capex.mul_bp_floor(5_500);
-            let labor = bay_capex - steel;
-            world.ledger.commit_batch(vec![
-                Posting {
-                    from: yard_acc.clone(),
-                    to: AccountId::DomesticCorpPool(yard_snap.polity_id.clone()),
-                    amount: steel,
-                    reason: format!("地方船厂「{}」增设并行滑道泊位设备", yard_snap.name_zh),
-                    external_kind: None,
-                },
-                Posting {
-                    from: yard_acc,
-                    to: AccountId::Households(yard_snap.polity_id.clone()),
-                    amount: labor,
-                    reason: format!("地方船厂「{}」增设滑道泊位施工人工", yard_snap.name_zh),
-                    external_kind: None,
-                },
-            ])?;
-            if let Some(y) = world.contracts.regional_shipyards.yards.get_mut(yard_id) {
-                y.slipway_bays += 1;
-            }
-            return Ok(Some(format!(
-                "地方船厂「{}」增建第 {} 座并行造船泊位",
-                yard_snap.name_zh,
-                yard_snap.slipway_bays + 1
-            )));
         }
     }
+    let steel_share = Milli(num(&out, "steel_milli"));
+    let labor_share = Milli(num(&out, "labor_milli"));
+    postings.push(Posting {
+        from: yard_acc.clone(),
+        to: AccountId::DomesticCorpPool(yard_snap.polity_id.clone()),
+        amount: steel_share,
+        reason: format!(
+            "地方船厂「{}」扩建 {:?} 干坞钢构采购",
+            yard_snap.name_zh, target_scale
+        ),
+        external_kind: None,
+    });
+    postings.push(Posting {
+        from: yard_acc,
+        to: AccountId::Households(yard_snap.polity_id.clone()),
+        amount: labor_share,
+        reason: format!(
+            "地方船厂「{}」扩建 {:?} 干坞施工薪资",
+            yard_snap.name_zh, target_scale
+        ),
+        external_kind: None,
+    });
+    world.ledger.commit_batch(postings)?;
 
-    Ok(None)
+    if let Some(y) = world.contracts.regional_shipyards.yards.get_mut(yard_id) {
+        y.max_yard_scale = target_scale;
+        y.slipway_bays = next_bays as _;
+        if out["action"] == "scale_upgrade" {
+            y.proficiency_bp_by_scale
+                .entry(target_scale)
+                .or_insert(num(&out, "seed_prof_bp") as u32);
+        }
+    }
+    refresh_open_rfq_regional_anchors(world, &yard_snap.polity_id);
+    Ok(Some(format!(
+        "地方船厂「{}」成功竣工「{}」扩建工程（泊位升至 {} 座）",
+        yard_snap.name_zh,
+        target_scale.label_zh(),
+        next_bays
+    )))
 }
 
 /// Autonomous Governor (`LocalAdmin`) & Noble (`NobleHouse`) soldier/marine & naval crew drafting.
@@ -2939,30 +2919,15 @@ pub fn run_autonomous_planet_troop_and_crew_training(
         .map(|r| r.governance.clone())
         .unwrap_or(PlanetGovernance::DirectRule);
 
-    let (sponsor_acc, min_cash_buffer, target_reserve_bp) = match gov {
-        PlanetGovernance::AppointedGov { .. } => (
-            AccountId::LocalAdmin(planet_id.to_string()),
-            Milli::from_int(110),
-            5_i64, // 0.05% of billion-scale planet population (~55k–180k standing provincial naval/marine reserve)
-        ),
+    let sponsor_acc = match gov {
+        PlanetGovernance::AppointedGov { .. } => AccountId::LocalAdmin(planet_id.to_owned()),
         PlanetGovernance::FeudalFief { house_id, .. } => {
             if crate::v2::voyagers::has_committed_voyage_charter(world, &house_id) {
                 return Ok(0);
             }
-            (
-                AccountId::NobleHouse(house_id),
-                Milli::from_int(150),
-                8_i64, // 0.08% of billion-scale planet population (~88k–288k feudal retinue reserve)
-            )
+            AccountId::NobleHouse(house_id)
         }
         _ => return Ok(0),
-    };
-
-    let fortress_bonus_bp: i64 = if pl.dev.buildings.contains(&PlanetBuildingKind::PlanetaryFortress)
-    {
-        3
-    } else {
-        0
     };
 
     let (total_persons, civilian_persons, active_reserve_and_training, monthly_drafted) = {
@@ -2988,47 +2953,28 @@ pub fn run_autonomous_planet_troop_and_crew_training(
     let reserved_bp: i64 = if polity_id == world.player_polity_id {
         world.charter.reserved_labor_bp as i64
     } else {
-        2_000
+        num(config(world), "default_reserved_labor_bp")
     };
-    let protected_bp = (SURVIVAL_WORKFORCE_FLOOR_BP + reserved_bp).clamp(2_500, 9_200);
-    let protected_floor = ((total_persons as i128 * protected_bp as i128 + 9_999) / 10_000) as i64;
-    let draftable_civ = (civilian_persons - protected_floor).max(0);
-    if draftable_civ < 1_000 {
-        return Ok(0);
-    }
-
-    let desired_reserve =
-        ((total_persons as i128 * (target_reserve_bp + fortress_bonus_bp) as i128) / 10_000) as i64;
-    let gap = (desired_reserve - active_reserve_and_training).max(0);
-    if gap < 1_000 {
-        return Ok(0);
-    }
-
-    let monthly_cap = ((total_persons as i128 * world.rules_cfg.max_monthly_draft_bp as i128)
-        / 10_000) as i64;
-    let rem_monthly_cap = (monthly_cap - monthly_drafted).max(0);
-    if rem_monthly_cap < 1_000 {
-        return Ok(0);
-    }
-
-    let spendable = (world.ledger.balance(&sponsor_acc) - min_cash_buffer).max(Milli::ZERO);
-    let affordable_persons =
-        ((spendable.raw() as i128 * 1_000) / REGIONAL_TRAINING_COST_PER_1K_MILLI as i128) as i64;
-    let raw_draft = gap
-        .min(draftable_civ)
-        .min(rem_monthly_cap)
-        .min(affordable_persons)
-        .min(10_000);
-    // Military conscription quantized in clean `1k` (`1,000`) units.
-    let to_draft = (raw_draft / 1_000) * 1_000;
-    if to_draft < 1_000 {
-        return Ok(0);
-    }
-
-    let wage_cost = Milli(
-        (((to_draft as i128 * REGIONAL_TRAINING_COST_PER_1K_MILLI as i128) + 999) / 1_000)
-            .clamp(1_000, i64::MAX as i128) as i64,
+    let plan = ops(
+        &world.data_arc(),
+        json!({
+            "mode": "troop_draft",
+            "total_persons": total_persons,
+            "is_noble": matches!(sponsor_acc,AccountId::NobleHouse(_)),
+            "has_fortress": pl.dev.buildings.contains(&PlanetBuildingKind::PlanetaryFortress),
+            "reserved_labor_bp": reserved_bp,
+            "civilian_persons": civilian_persons,
+            "active_reserve_and_training": active_reserve_and_training,
+            "max_monthly_draft_bp": world.rules_cfg.max_monthly_draft_bp,
+            "monthly_drafted": monthly_drafted,
+            "sponsor_balance_milli": world.ledger.balance(&sponsor_acc).raw(),
+        }),
     );
+    let to_draft = num(&plan, "to_draft");
+    if to_draft <= 0 {
+        return Ok(0);
+    }
+    let wage_cost = Milli(num(&plan, "wage_cost_milli"));
     world.ledger.transfer(
         sponsor_acc,
         AccountId::Households(polity_id.clone()),
@@ -3053,8 +2999,8 @@ pub fn run_autonomous_planet_troop_and_crew_training(
             id: cohort_id,
             planet_id: planet_id.to_string(),
             persons: to_draft,
-            days_left: REGIONAL_TRAINING_DAYS,
-            target_training_bp: 10_200,
+            days_left: num(&plan, "training_days") as _,
+            target_training_bp: num(&plan, "target_training_bp") as _,
         });
     }
 
@@ -3082,6 +3028,7 @@ pub fn staff_local_fleet_from_planet_reserve(
     planet_id: &str,
     fleet_id: &str,
 ) -> Result<i64, CoreError> {
+    let marine_div = num(daily(world.luts()), "ship_marine_crew_div");
     let (ship_ids, fleet_sys) = match world
         .polities
         .get(polity_id)
@@ -3155,7 +3102,7 @@ pub fn staff_local_fleet_from_planet_reserve(
             .unwrap_or(0);
 
         let mut need_nav = (crew_nominal as i64 - cur_nav).max(0);
-        let target_marines = ((((crew_nominal as i64) / 4) + 500) / 1_000).max(1) * 1_000;
+        let target_marines = ((((crew_nominal as i64) / marine_div) + 500) / 1_000).max(1) * 1_000;
         let need_marines = (target_marines - cur_marines).max(0);
 
         let avail_primary = world
@@ -3399,65 +3346,58 @@ pub fn staff_undercrewed_ai_fleets_in_friendly_ports_month(
                 .get(&pid)
                 .map(|p| p.pop_pools.values().map(|pool| pool.training_persons).sum())
                 .unwrap_or(0);
-            let mut rem_draft = (((still_under_min_shortfall - in_training).max(0) + 999) / 1_000)
-                * 1_000;
-            rem_draft = rem_draft.min(20_000);
-            if rem_draft >= 1_000 {
-                let mut draft_planets: Vec<PlanetId> = Vec::new();
-                draft_planets.push(cap_pl.clone());
-                for pl_id in &owned_op_planets {
-                    if !draft_planets.contains(pl_id) {
-                        draft_planets.push(pl_id.clone());
-                    }
+            let mut draft_planets: Vec<PlanetId> = Vec::new();
+            draft_planets.push(cap_pl.clone());
+            for pl_id in &owned_op_planets {
+                if !draft_planets.contains(pl_id) {
+                    draft_planets.push(pl_id.clone());
                 }
-                for pl_id in draft_planets {
-                    if rem_draft < 1_000 {
-                        break;
-                    }
-                    let gov_ok = !matches!(
-                        world.governance.planets.get(&pl_id).map(|r| &r.governance),
-                        Some(
-                            PlanetGovernance::FeudalFief { .. }
-                                | PlanetGovernance::Revolt { .. }
+            }
+            let mut planets = Vec::new();
+            for pl_id in draft_planets {
+                let gov_ok = !matches!(
+                    world.governance.planets.get(&pl_id).map(|r| &r.governance),
+                    Some(PlanetGovernance::FeudalFief { .. } | PlanetGovernance::Revolt { .. })
+                );
+                if !gov_ok {
+                    continue;
+                }
+                let (tot, civ, m_draft) = world
+                    .polities
+                    .get(&pid)
+                    .and_then(|p| p.pop_pools.get(&pl_id))
+                    .map(|pool| {
+                        (
+                            pool.total_persons(),
+                            pool.civilian_persons,
+                            pool.monthly_drafted_persons,
                         )
+                    })
+                    .unwrap_or((0, 0, 0));
+                if tot <= 0 {
+                    continue;
+                }
+                planets.push(json!({"planet_id":pl_id,"total_persons":tot,"civilian_persons":civ,"monthly_drafted":m_draft}));
+            }
+            let plan = ops(
+                &world.data_arc(),
+                json!({
+                    "mode": "sovereign_port_draft",
+                    "shortfall_persons": still_under_min_shortfall,
+                    "in_training_persons": in_training,
+                    "treasury_balance_milli": world.ledger.balance(&AccountId::Polity(pid.clone())).raw(),
+                    "max_monthly_draft_bp": world.rules_cfg.max_monthly_draft_bp,
+                    "planets": planets,
+                }),
+            );
+            if let Some(allocs) = plan["allocations"].as_array() {
+                for row in allocs {
+                    let _ = military::draft_and_train_crew(
+                        world,
+                        &pid,
+                        row["planet_id"].as_str().unwrap(),
+                        num(row, "take_persons"),
                     );
-                    if !gov_ok {
-                        continue;
-                    }
-                    let spendable = (world.ledger.balance(&AccountId::Polity(pid.clone()))
-                        - Milli::from_int(800))
-                    .max(Milli::ZERO);
-                    let affordable = ((spendable.raw() as i128 * 1_000)
-                        / REGIONAL_TRAINING_COST_PER_1K_MILLI as i128)
-                        as i64;
-                    let (tot, civ, m_draft) = world
-                        .polities
-                        .get(&pid)
-                        .and_then(|p| p.pop_pools.get(&pl_id))
-                        .map(|pool| {
-                            (
-                                pool.total_persons(),
-                                pool.civilian_persons,
-                                pool.monthly_drafted_persons,
-                            )
-                        })
-                        .unwrap_or((0, 0, 0));
-                    if tot <= 0 {
-                        continue;
-                    }
-                    let m_cap = ((tot as i128 * world.rules_cfg.max_monthly_draft_bp as i128)
-                        / 10_000) as i64;
-                    let rem_m_cap = (m_cap - m_draft).max(0);
-                    let floor = ((tot as i128 * (SURVIVAL_WORKFORCE_FLOOR_BP + 2_000) as i128
-                        + 9_999)
-                        / 10_000) as i64;
-                    let avail_civ = (civ - floor).max(0);
-                    let raw = rem_draft.min(affordable).min(rem_m_cap).min(avail_civ);
-                    let take = (raw / 1_000) * 1_000;
-                    if take >= 1_000 && military::draft_and_train_crew(world, &pid, &pl_id, take).is_ok()
-                    {
-                        rem_draft -= take;
-                    }
                 }
             }
         }
@@ -3472,6 +3412,8 @@ pub fn staff_undercrewed_ai_fleets_in_friendly_ports_month(
 /// merges detached ships into the lowest-ID stationary fleet(s) capped at `<= 24` ships per fleet,
 /// keeping `ship.fleet_id`, `provincial_fleets_by_planet`, and `house.fleet_id` invariants 100% consistent!
 pub fn consolidate_ai_idle_fleets_month(world: &mut WorldV2) -> usize {
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let active_battle_sys: BTreeSet<String> =
         world.battles.iter().map(|b| b.system_id.clone()).collect();
     let ai_polities: Vec<PolityId> = world
@@ -3535,9 +3477,10 @@ pub fn consolidate_ai_idle_fleets_month(world: &mut WorldV2) -> usize {
                         empty_fids.push(fid);
                         continue;
                     }
-                    if let Some((dst_fid, dst_len, dst_is_splinter)) = targets
-                        .iter_mut()
-                        .find(|(_, len, _)| *len + src_len <= AI_CONSOLIDATED_FLEET_MAX_SHIPS)
+                    if let Some((dst_fid, dst_len, dst_is_splinter)) =
+                        targets.iter_mut().find(|(_, len, _)| {
+                            *len + src_len <= num(cfg, "ai_consolidated_fleet_max_ships") as usize
+                        })
                     {
                         *dst_len += src_len;
                         let adopt_name = if *dst_is_splinter && !is_splinter_fleet_name(&flt.name) {
@@ -3622,6 +3565,8 @@ fn ensure_governor_provincial_fleet(
     polity_id: &str,
     planet_id: &str,
 ) -> Option<String> {
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let pl = world.galaxy.planets.get(planet_id)?.clone();
     if let Some(existing) = world
         .contracts
@@ -3639,7 +3584,7 @@ fn ensure_governor_provincial_fleet(
                     && f.system_id == pl.system_id
                     && f.route.is_empty()
                     && f.travel_days_left == 0
-                    && f.ship_ids.len() < REGIONAL_DELIVERY_FLEET_SOFT_CAP
+                    && f.ship_ids.len() < num(cfg, "delivery_fleet_soft_cap") as usize
             })
         {
             return Some(existing);
@@ -3656,7 +3601,7 @@ fn ensure_governor_provincial_fleet(
                     && f.route.is_empty()
                     && f.travel_days_left == 0
                     && !f.name.starts_with("待编预备分舰队")
-                    && f.ship_ids.len() < REGIONAL_DELIVERY_FLEET_SOFT_CAP
+                    && f.ship_ids.len() < num(cfg, "delivery_fleet_soft_cap") as usize
             })
             .min_by(|a, b| {
                 let a_prov = a.name.contains("总督辖区防卫舰队");
@@ -3686,7 +3631,7 @@ fn ensure_governor_provincial_fleet(
                 travel_days_left: 0,
                 ship_ids: Vec::new(),
                 doctrine: FleetDoctrine::PatrolEscort,
-                retreat_threshold_bp: 3_000,
+                retreat_threshold_bp: num(cfg, "governor_retreat_bp") as u32,
             },
         );
     }
@@ -3704,6 +3649,8 @@ fn ensure_noble_retinue_fleet(
     house_id: &str,
     planet_id: &str,
 ) -> Option<String> {
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let pl = world.galaxy.planets.get(planet_id)?.clone();
     let h_name = world.governance.houses.get(house_id)?.name.clone();
     if let Some(existing) = world
@@ -3721,7 +3668,7 @@ fn ensure_noble_retinue_fleet(
                     && f.system_id == pl.system_id
                     && f.route.is_empty()
                     && f.travel_days_left == 0
-                    && f.ship_ids.len() < REGIONAL_DELIVERY_FLEET_SOFT_CAP
+                    && f.ship_ids.len() < num(cfg, "delivery_fleet_soft_cap") as usize
             })
         {
             return Some(existing);
@@ -3736,7 +3683,7 @@ fn ensure_noble_retinue_fleet(
                     && f.system_id == pl.system_id
                     && f.route.is_empty()
                     && f.travel_days_left == 0
-                    && f.ship_ids.len() < REGIONAL_DELIVERY_FLEET_SOFT_CAP
+                    && f.ship_ids.len() < num(cfg, "delivery_fleet_soft_cap") as usize
             })
             .map(|f| f.id.clone())
     }) {
@@ -3759,7 +3706,7 @@ fn ensure_noble_retinue_fleet(
                 travel_days_left: 0,
                 ship_ids: Vec::new(),
                 doctrine: FleetDoctrine::BattleLine,
-                retreat_threshold_bp: 2_500,
+                retreat_threshold_bp: num(cfg, "noble_retreat_bp") as u32,
             },
         );
     }
@@ -3785,7 +3732,11 @@ pub fn try_place_autonomous_local_fleet_order(
         _ => return Ok(None),
     };
 
-    let (is_gov, house_id_opt) = match world.governance.planets.get(planet_id).map(|r| &r.governance)
+    let (is_gov, house_id_opt) = match world
+        .governance
+        .planets
+        .get(planet_id)
+        .map(|r| &r.governance)
     {
         Some(PlanetGovernance::AppointedGov { .. }) => (true, None),
         Some(PlanetGovernance::FeudalFief { house_id, .. }) => {
@@ -3797,7 +3748,7 @@ pub fn try_place_autonomous_local_fleet_order(
         _ => return Ok(None),
     };
 
-    let (sponsor_acc, min_reserve_after, existing_fleet_id) = if is_gov {
+    let (sponsor_acc, existing_fleet_id) = if is_gov {
         let existing_fid = world
             .contracts
             .regional_shipyards
@@ -3810,11 +3761,7 @@ pub fn try_place_autonomous_local_fleet_order(
                     .get(&polity_id)
                     .is_some_and(|p| p.fleets.contains_key(fid))
             });
-        (
-            AccountId::LocalAdmin(planet_id.to_string()),
-            Milli::from_int(260),
-            existing_fid,
-        )
+        (AccountId::LocalAdmin(planet_id.to_string()), existing_fid)
     } else {
         let house_id = house_id_opt.as_ref().unwrap();
         let existing_fid = world
@@ -3828,11 +3775,7 @@ pub fn try_place_autonomous_local_fleet_order(
                     .get(&polity_id)
                     .is_some_and(|p| p.fleets.contains_key(fid))
             });
-        (
-            AccountId::NobleHouse(house_id.clone()),
-            Milli::from_int(320),
-            existing_fid,
-        )
+        (AccountId::NobleHouse(house_id.clone()), existing_fid)
     };
 
     if let Some(ref fid) = existing_fleet_id {
@@ -3847,21 +3790,12 @@ pub fn try_place_autonomous_local_fleet_order(
     }
 
     // Fast-exit on insufficient spendable balance or crew reserve before scanning jobs/yards.
-    let spendable = (world.ledger.balance(&sponsor_acc) - min_reserve_after).max(Milli::ZERO);
-    if spendable < Milli::from_int(750) {
-        return Ok(None);
-    }
-
     let ready_or_training = world
         .polities
         .get(&polity_id)
         .and_then(|p| p.pop_pools.get(planet_id))
         .map(|pool| pool.naval_reserve_persons + pool.training_persons)
         .unwrap_or(0);
-    if ready_or_training < 40 {
-        return Ok(None);
-    }
-
     // Check existing fleet size & pending regional build jobs for this planet so fleet scales organically with pop.
     let current_ships = existing_fleet_id
         .as_ref()
@@ -3879,10 +3813,6 @@ pub fn try_place_autonomous_local_fleet_order(
             | RegionalBuildCustomer::NobleRetinue { planet_id: p, .. } => p == planet_id,
         })
         .count() as u32;
-    if pending_jobs >= 2 {
-        return Ok(None);
-    }
-
     // Emergent local fleet cap scaled by planetary population & industrial output (zero magic swarm).
     let pop_persons = world
         .polities
@@ -3890,10 +3820,22 @@ pub fn try_place_autonomous_local_fleet_order(
         .and_then(|p| p.pop_pools.get(planet_id))
         .map(|pool| pool.total_persons())
         .unwrap_or(pl_population.max(0) * PERSONS_PER_POP);
-    let sustainable_ships = ((pop_persons / 3_500).clamp(2, 12)) as u32;
-    if current_ships + pending_jobs >= sustainable_ships {
+    let plan = ops(
+        &world.data_arc(),
+        json!({
+            "mode": "autonomous_order_plan",
+            "is_noble": !is_gov,
+            "sponsor_balance_milli": world.ledger.balance(&sponsor_acc).raw(),
+            "ready_or_training": ready_or_training,
+            "pending_jobs": pending_jobs,
+            "pop_persons": pop_persons,
+            "current_ships": current_ships,
+        }),
+    );
+    if !flag(&plan, "eligible") {
         return Ok(None);
     }
+    let spendable = Milli(num(&plan, "spendable_milli"));
 
     let (customer, ship_prefix) = if is_gov {
         let pl_name = world
@@ -3927,20 +3869,14 @@ pub fn try_place_autonomous_local_fleet_order(
     };
 
     // Pick desired hull class based on budget & trained crew availability.
-    let desired_hulls: &[HullClass] = if spendable >= Milli::from_int(6_800) && ready_or_training >= 480 {
-        &[HullClass::Battleship, HullClass::Cruiser, HullClass::Destroyer, HullClass::Corvette]
-    } else if spendable >= Milli::from_int(3_400) && ready_or_training >= 240 {
-        &[HullClass::Cruiser, HullClass::Destroyer, HullClass::Corvette]
-    } else if spendable >= Milli::from_int(1_750) && ready_or_training >= 110 {
-        &[HullClass::Destroyer, HullClass::Corvette]
-    } else {
-        &[HullClass::Corvette]
-    };
+    let desired_hulls: Vec<HullClass> =
+        serde_json::from_value(plan["desired_hulls"].clone()).unwrap();
 
     // Prefer own planet's open `RegionalShipyard`, then best peer open `RegionalShipyard` in same polity
     // using zero-clone `&RegionalShipyard` references.
-    let mut chosen_order: Option<(String, HullClass, FrozenShipSpecs, Option<String>, Milli)> = None;
-    for &hc in desired_hulls {
+    let mut chosen_order: Option<(String, HullClass, FrozenShipSpecs, Option<String>, Milli)> =
+        None;
+    for hc in desired_hulls {
         let req_scale = hc.yard_scale();
         let mut cand_yards: Vec<&RegionalShipyard> = world
             .contracts
@@ -3960,17 +3896,27 @@ pub fn try_place_autonomous_local_fleet_order(
             let b_own = b.planet_id == planet_id;
             b_own
                 .cmp(&a_own)
-                .then_with(|| b.proficiency_bp(req_scale).cmp(&a.proficiency_bp(req_scale)))
+                .then_with(|| {
+                    b.prof(daily(world.luts()), req_scale)
+                        .cmp(&a.prof(daily(world.luts()), req_scale))
+                })
                 .then_with(|| a.yard_id.cmp(&b.yard_id))
         });
 
         if let Some(&yard) = cand_yards.first() {
             let (specs, shared_eid, _) =
                 synthesize_regional_yard_specs_for_hull(world, yard, hc, None);
-            let price = specs
-                .estimated_cost
-                .mul_bp(11_200 + if shared_eid.is_some() { 400 } else { 0 })
-                .max(Milli::from_int(650));
+            let price = Milli(num(
+                &ops(
+                    &world.data_arc(),
+                    json!({
+                        "mode": "local_quote",
+                        "estimated_cost_milli": specs.estimated_cost.raw(),
+                        "uses_shared_tech": shared_eid.is_some(),
+                    }),
+                ),
+                "price_milli",
+            ));
             if price <= spendable {
                 chosen_order = Some((yard.yard_id.clone(), hc, specs, shared_eid, price));
                 break;
@@ -4007,7 +3953,8 @@ pub fn try_place_autonomous_local_fleet_order(
         // 3. Yard immediately procures domestic materials & pays advance dockyard wages into local circulation.
         let net_after_royalty = (price - royalty_paid).max(Milli::ZERO);
         let est_cost = specs.estimated_cost.min(net_after_royalty);
-        let wages = Milli((specs.labor_hours as i64) * 30).min(est_cost);
+        let wages =
+            Milli((specs.labor_hours as i64) * num(&plan, "labor_wage_milli")).min(est_cost);
         let mat_cost = (est_cost - wages).max(Milli::ZERO);
         if mat_cost > Milli::ZERO {
             world.ledger.transfer(
@@ -4029,8 +3976,17 @@ pub fn try_place_autonomous_local_fleet_order(
         }
 
         let ship_name = format!("{ship_prefix}·{}号", current_ships + pending_jobs + 1);
-        let time_scale_bp = (world.rules_cfg.ship_build_time_scale_bp as u64).clamp(500, 30_000);
-        let total_labor = (((specs.labor_hours as u64) * time_scale_bp) / 10_000).max(80) as u32;
+        let total_labor = num(
+            &ops(
+                &world.data_arc(),
+                json!({
+                    "mode": "local_quote",
+                    "labor_hours": specs.labor_hours,
+                    "ship_build_time_scale_bp": labor_scale(world),
+                }),
+            ),
+            "total_labor",
+        ) as u32;
         if let Some(yard) = world.contracts.regional_shipyards.yards.get_mut(&yard_id) {
             yard.active_jobs.push(RegionalBuildJob {
                 job_id: job_id.clone(),
@@ -4079,7 +4035,7 @@ pub fn try_place_autonomous_local_fleet_order(
                     .map(|h| h.name.clone())
                     .or_else(|| world.galaxy.planets.get(planet_id).map(|p| p.name.clone()))
                     .unwrap_or_else(|| planet_id.to_string());
-                let offer_price = spendable.min(Milli::from_int(1_250));
+                let offer_price = Milli(num(&plan, "house_deal_price_milli"));
                 let deal_id = world.ids.alloc("hdeal");
                 world.governance.active_house_deals.push(HouseDealOffer {
                     id: deal_id,
@@ -4090,7 +4046,7 @@ pub fn try_place_autonomous_local_fleet_order(
                     ship_role: "贵族封臣舰队巡防舰采购".into(),
                     hull_class: HullClass::Corvette,
                     reward_trade: offer_price,
-                    expires_day: world.clock.day + 45,
+                    expires_day: world.clock.day + num(&plan, "house_deal_expire_days") as u64,
                 });
                 let telem = world
                     .contracts
@@ -4117,8 +4073,18 @@ pub fn try_place_autonomous_local_fleet_order(
 /// More active regional yards + stronger planetary industry/academies -> proportionally faster
 /// empire-wide technological breakthroughs!
 fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let data = world.data_arc();
+    let rsy = config(world);
+    let empire_gain_div = num(rsy, "rd_empire_gain_div") as u32;
+    let empire_max = num(rsy, "empire_tech_max_bp") as u32;
     let mut notes = Vec::new();
-    let yard_ids: Vec<String> = world.contracts.regional_shipyards.yards.keys().cloned().collect();
+    let yard_ids: Vec<String> = world
+        .contracts
+        .regional_shipyards
+        .yards
+        .keys()
+        .cloned()
+        .collect();
     let mut monthly_rd_by_polity: BTreeMap<PolityId, u32> = BTreeMap::new();
 
     for yid in yard_ids {
@@ -4146,7 +4112,9 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
                 continue;
             }
             (
-                pl.dev.buildings.contains(&PlanetBuildingKind::ResearchAcademy),
+                pl.dev
+                    .buildings
+                    .contains(&PlanetBuildingKind::ResearchAcademy),
                 pl.dev.buildings.contains(&PlanetBuildingKind::HiTechFab),
                 pl.dev.buildings.contains(&PlanetBuildingKind::AlloyFoundry),
                 pl.dev.districts.values().map(|&c| c as i64).sum::<i64>(),
@@ -4154,21 +4122,35 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
         };
 
         // Fund real monthly R&D bench wages (`18..54 Cr`) from yard working capital (or sponsor).
-        let scale_mult: i64 = match yard_max_scale {
-            YardScale::Small => 1,
-            YardScale::Medium => 2,
-            YardScale::Capital => 3,
-        };
-        let rd_fee = Milli::from_int(16 * scale_mult);
-        let paid_from = if world.ledger.balance(&yard_acc) >= rd_fee + Milli::from_int(60) {
-            Some(yard_acc)
-        } else {
-            resolve_yard_sponsor_account(world, &yid)
-                .filter(|acc| !matches!(acc, AccountId::Polity(_)) && world.ledger.balance(acc) >= rd_fee + Milli::from_int(180))
-        };
-        let Some(payer) = paid_from else {
+        let sponsor = resolve_yard_sponsor_account(world, &yid)
+            .filter(|acc| !matches!(acc, AccountId::Polity(_)));
+        let y = &world.contracts.regional_shipyards.yards[&yid];
+        let plan = ops(
+            &data,
+            json!({
+                "mode": "monthly_rd",
+                "max_yard_scale": yard_max_scale,
+                "yard_balance_milli": world.ledger.balance(&yard_acc).raw(),
+                "has_valid_sponsor": sponsor.is_some(),
+                "sponsor_balance_milli": sponsor.as_ref().map(|acc|world.ledger.balance(acc).raw()),
+                "slipway_bays": yard_bays,
+                "total_districts": total_d,
+                "has_academy": has_academy,
+                "has_hitech": has_hitech,
+                "has_foundry": has_foundry,
+                "cur_rd_progress_milli": y.rd_progress_milli,
+                "local_tech_gen": y.local_tech_gen,
+            }),
+        );
+        if !flag(&plan, "funded") {
             continue;
+        }
+        let payer = if plan["payer"] == "yard" {
+            yard_acc
+        } else {
+            sponsor.expect("valid yard sponsor")
         };
+        let rd_fee = Milli(num(&plan, "rd_fee_milli"));
         world.ledger.transfer(
             payer,
             AccountId::Households(yard_polity_id.clone()),
@@ -4178,53 +4160,35 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
         )?;
 
         // Deterministic pure-integer R&D points per month (`Milli`-scaled: 1_000 = 1.0 pt).
-        let base_pts_milli: i64 = 120_000
-            + scale_mult * 55_000
-            + (yard_bays as i64) * 18_000
-            + total_d * 12_000
-            + if has_academy { 95_000 } else { 0 }
-            + if has_hitech { 65_000 } else { 0 }
-            + if has_foundry { 40_000 } else { 0 };
-
-        let rd_bp_gain = (base_pts_milli / 2_500).max(25) as u32;
+        let rd_bp_gain = num(&plan, "rd_bp_gain") as u32;
         *monthly_rd_by_polity
             .entry(yard_polity_id.clone())
             .or_insert(0) += rd_bp_gain;
 
-        let mut trigger_breakthrough = false;
-        let mut target_hull = HullClass::Corvette;
-        let mut next_gen = 2u16;
-        if let Some(y) = world.contracts.regional_shipyards.yards.get_mut(&yid) {
-            y.rd_progress_milli += base_pts_milli;
-            y.rd_contribution_bp = y.rd_contribution_bp.saturating_add(rd_bp_gain);
-            if y.rd_progress_milli >= REGIONAL_RD_BREAKTHROUGH_THRESHOLD_MILLI {
-                y.rd_progress_milli -= REGIONAL_RD_BREAKTHROUGH_THRESHOLD_MILLI;
-                trigger_breakthrough = true;
-                target_hull = y.specialization.favored_hull_for_rd(y.max_yard_scale);
-                next_gen = y.local_tech_gen + 1;
-            }
-        }
-
+        let trigger_breakthrough = flag(&plan, "trigger_breakthrough");
+        let y = world
+            .contracts
+            .regional_shipyards
+            .yards
+            .get_mut(&yid)
+            .unwrap();
+        y.rd_progress_milli = num(&plan, "next_progress_milli");
+        y.rd_contribution_bp = y.rd_contribution_bp.saturating_add(rd_bp_gain);
+        let target_hull = y.specialization.favored_hull_for_rd(y.max_yard_scale);
         if trigger_breakthrough {
             let Some(y_now) = world.contracts.regional_shipyards.yards.get(&yid).cloned() else {
                 continue;
             };
             let (mut specs, _, _) =
                 synthesize_static_regional_baseline_specs(world, &y_now, target_hull, None);
-            let capped_gen = next_gen.min(8);
-            let quality_bonus_bp = (450 + (capped_gen as u32) * 280).min(3_200);
-            let mult_bp = 10_000 + (quality_bonus_bp as i64) / 2;
-            let dv_mult_bp = 10_000 + (quality_bonus_bp as i64) / 4;
-            specs.armor_milli = ((specs.armor_milli as i128 * mult_bp as i128) / 10_000) as i64;
-            specs.firepower_milli =
-                ((specs.firepower_milli as i128 * mult_bp as i128) / 10_000) as i64;
-            specs.kinetic_firepower_milli = specs.firepower_milli;
-            specs.penetration_milli =
-                ((specs.penetration_milli as i128 * mult_bp as i128) / 10_000) as i64;
-            specs.max_hp_milli = ((specs.max_hp_milli as i128 * mult_bp as i128) / 10_000) as i64;
-            specs.delta_v_milli =
-                ((specs.delta_v_milli as i128 * dv_mult_bp as i128) / 10_000) as i64;
-            clamp_regional_specs_to_t3_ceiling(world, target_hull, &mut specs);
+            let capped_gen = num(&plan, "capped_gen");
+            let quality_bonus_bp = num(&plan, "quality_bonus_bp") as u32;
+            synthesize(
+                world,
+                target_hull,
+                &mut specs,
+                json!({"mode":"breakthrough","mult_bp":plan["mult_bp"],"dv_mult_bp":plan["dv_mult_bp"]}),
+            );
 
             let title = format!(
                 "{}·第{}代{:?}专精型",
@@ -4256,8 +4220,8 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
         if month_bp > 0 {
             sb.empire_shared_tech_level_bp = sb
                 .empire_shared_tech_level_bp
-                .saturating_add(month_bp / 4)
-                .min(35_000);
+                .saturating_add(month_bp / empire_gain_div)
+                .min(empire_max);
         }
     }
 
@@ -4270,12 +4234,20 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
 /// 3. Advance active `RegionalBuildJob`s across open `RegionalShipyard` slipways and commission completed
 ///    ships into `总督辖区防卫舰队` / `贵族封臣舰队` with 100% conserved `PlanetPopPool` cohorts!
 pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let mut notes = Vec::new();
     sync_corp_innovations_to_sharing_pool(world);
     notes.extend(diffuse_unlocked_shared_techs(world));
 
     let now_day = world.clock.day;
-    let yard_ids: Vec<String> = world.contracts.regional_shipyards.yards.keys().cloned().collect();
+    let yard_ids: Vec<String> = world
+        .contracts
+        .regional_shipyards
+        .yards
+        .keys()
+        .cloned()
+        .collect();
 
     for yid in yard_ids {
         let completed_jobs: Vec<(PolityId, SystemId, String, RegionalBuildJob)> = {
@@ -4286,9 +4258,9 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
                 continue;
             }
             let bays = yard.slipway_bays.max(1) as usize;
-            let daily_small = yard.daily_labor_capacity(YardScale::Small);
-            let daily_med = yard.daily_labor_capacity(YardScale::Medium);
-            let daily_cap = yard.daily_labor_capacity(YardScale::Capital);
+            let daily_small = yard.capacity(cfg, YardScale::Small);
+            let daily_med = yard.capacity(cfg, YardScale::Medium);
+            let daily_cap = yard.capacity(cfg, YardScale::Capital);
             for (idx, job) in yard.active_jobs.iter_mut().enumerate() {
                 if idx >= bays {
                     break;
@@ -4324,7 +4296,10 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
                     let fid = ensure_governor_provincial_fleet(world, &polity_id, planet_id);
                     (OwnerId::Polity(polity_id.clone()), planet_id.clone(), fid)
                 }
-                RegionalBuildCustomer::NobleRetinue { house_id, planet_id } => {
+                RegionalBuildCustomer::NobleRetinue {
+                    house_id,
+                    planet_id,
+                } => {
                     let fid = ensure_noble_retinue_fleet(world, &polity_id, house_id, planet_id);
                     (
                         OwnerId::NobleHouse(house_id.clone()),
@@ -4352,7 +4327,7 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
                 remaining_dv_milli: job.specs.delta_v_milli,
                 specs: job.specs.clone(),
                 crew_assigned: 0,
-                training_bp: 10_200,
+                training_bp: num(cfg, "target_training_bp") as _,
                 fuel_ratio_bp: 10_000,
                 supply_ratio_bp: 10_000,
                 location: LocationId::System(deploy_sys),
@@ -4375,7 +4350,8 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
                         fl.ship_ids.push(ship_id.clone());
                     }
                 }
-                let _ = staff_local_fleet_from_planet_reserve(world, &polity_id, &home_planet, fid)?;
+                let _ =
+                    staff_local_fleet_from_planet_reserve(world, &polity_id, &home_planet, fid)?;
             }
 
             if let Some(yard) = world.contracts.regional_shipyards.yards.get_mut(&yid) {
@@ -4385,14 +4361,12 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
                     .entry(job.yard_scale)
                     .or_insert(0) += 1;
                 yard.idle_months_by_scale.insert(job.yard_scale, 0);
-                let cur = yard.proficiency_bp(job.yard_scale);
-                let gain = match job.yard_scale {
-                    YardScale::Small => 150,
-                    YardScale::Medium => 200,
-                    YardScale::Capital => 260,
-                };
-                yard.proficiency_bp_by_scale
-                    .insert(job.yard_scale, (cur + gain).min(13_500));
+                let cur = yard.prof(cfg, job.yard_scale);
+                let gain = gain(cfg, job.yard_scale, "regional_local");
+                yard.proficiency_bp_by_scale.insert(
+                    job.yard_scale,
+                    (cur + gain).min(num(cfg, "max_proficiency_bp") as u32),
+                );
             }
 
             if polity_id == world.player_polity_id {
@@ -4414,6 +4388,9 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
 /// 4. Autonomous Provincial Defense Fleet & Noble Retinue Fleet ship orders.
 /// 5. Proficiency sharpening vs idle decay (`Imperial Shipyard Atrophy` / `帝国船厂退化`) & shutdown grievance pressure.
 pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let data = world.data_arc();
+    let luts = world.runtime_luts.clone().expect("bound yard runtime");
+    let cfg = daily(&luts);
     let mut notes = Vec::new();
     init_regional_shipyards_genesis(world);
 
@@ -4446,7 +4423,13 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
     }
 
     // 2. Drydock scale upgrades (`Small -> Medium -> Capital`) & ongoing shutdown grievance pressure.
-    let yard_ids: Vec<String> = world.contracts.regional_shipyards.yards.keys().cloned().collect();
+    let yard_ids: Vec<String> = world
+        .contracts
+        .regional_shipyards
+        .yards
+        .keys()
+        .cloned()
+        .collect();
     for yid in &yard_ids {
         if let Some(up_msg) = try_upgrade_regional_shipyard(world, yid)? {
             let is_player = world
@@ -4471,21 +4454,7 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
             })
             .map(|y| (y.planet_id.clone(), y.sponsor_gov_id.clone()));
         if let Some((pl_id, gov_id_opt)) = shutdown_gov_planet {
-            let g = world
-                .contracts
-                .regional_shipyards
-                .governor_yard_shutdown_grievance_bp
-                .entry(pl_id.clone())
-                .or_insert(3_200);
-            *g = g.saturating_add(300).min(10_000);
-            if let Some(gid) = gov_id_opt {
-                if let Some(gov) = world.governance.governors.get_mut(&gid) {
-                    gov.loyalty_bp = (gov.loyalty_bp - 250).clamp(0, 10_000);
-                }
-            }
-            if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
-                pl.stability_bp = (pl.stability_bp - 200).clamp(0, 10_000);
-            }
+            shock(world, &pl_id, gov_id_opt.as_deref(), "monthly");
         }
     }
 
@@ -4511,11 +4480,9 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
             continue;
         }
         if let Some(order_note) = try_place_autonomous_local_fleet_order(world, pl_id)? {
-            let is_player = world
-                .galaxy
-                .planets
-                .get(pl_id)
-                .is_some_and(|p| p.owner_polity.as_deref() == Some(world.player_polity_id.as_str()));
+            let is_player = world.galaxy.planets.get(pl_id).is_some_and(|p| {
+                p.owner_polity.as_deref() == Some(world.player_polity_id.as_str())
+            });
             if is_player {
                 notes.push(order_note);
             }
@@ -4545,39 +4512,40 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
             .regional_shipyards
             .imperial_health_by_polity
             .entry(pid.clone())
-            .or_default();
+            .or_insert_with(|| ImperialShipyardHealth::new(cfg));
         let prev_stage = health.atrophy_stage;
-        for scale in YardScale::ALL {
-            let deliv = health
-                .deliveries_this_month_by_scale
-                .insert(scale, 0)
-                .unwrap_or(0);
-            if deliv > 0 || active_corp_scales.contains(&scale) {
-                health.idle_months_by_scale.insert(scale, 0);
-                if active_corp_scales.contains(&scale) && deliv == 0 {
-                    let cur = health.proficiency_bp(scale);
-                    health
-                        .proficiency_bp_by_scale
-                        .insert(scale, (cur + 35).min(13_500));
-                }
-            } else {
-                let idle = health
-                    .idle_months_by_scale
-                    .get(&scale)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                health.idle_months_by_scale.insert(scale, idle);
-                if idle >= 2 {
-                    let decay: u32 = if idle >= 6 { 220 } else { 140 };
-                    let cur = health.proficiency_bp(scale);
-                    health
-                        .proficiency_bp_by_scale
-                        .insert(scale, cur.saturating_sub(decay).max(4_200));
-                }
-            }
+        let scales: Vec<_> = YardScale::ALL
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "scale": s,
+                    "prof_bp": health.prof(cfg,s),
+                    "idle_months": health.idle_months_by_scale.get(&s),
+                    "deliveries": health.deliveries_this_month_by_scale.get(&s),
+                    "is_active": active_corp_scales.contains(&s),
+                })
+            })
+            .collect();
+        let out = ops(
+            &data,
+            json!({
+                "mode": "proficiency_and_atrophy",
+                "target": "imperial",
+                "scales": scales,
+                "lost_main_contracts": health.main_fleet_contracts_lost_to_regional,
+            }),
+        );
+        for row in out["scales"].as_array().unwrap() {
+            let s: YardScale = serde_json::from_value(row["scale"].clone()).unwrap();
+            health
+                .proficiency_bp_by_scale
+                .insert(s, num(row, "next_prof_bp") as u32);
+            health
+                .idle_months_by_scale
+                .insert(s, num(row, "next_idle_months") as _);
+            health.deliveries_this_month_by_scale.insert(s, 0);
         }
-        health.refresh_atrophy_stage();
+        health.atrophy_stage = serde_json::from_value(out["atrophy_stage"].clone()).unwrap();
         if pid == &world.player_polity_id
             && health.atrophy_stage != prev_stage
             && matches!(
@@ -4597,36 +4565,35 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
     for yard in world.contracts.regional_shipyards.yards.values_mut() {
         let active_scales: BTreeSet<YardScale> =
             yard.active_jobs.iter().map(|j| j.yard_scale).collect();
-        for scale in YardScale::ALL {
-            if !yard_scale_allows(yard.max_yard_scale, scale) {
-                continue;
-            }
-            let deliv = yard
-                .deliveries_this_month_by_scale
-                .insert(scale, 0)
-                .unwrap_or(0);
-            if deliv > 0 || active_scales.contains(&scale) || yard.is_shutdown_by_crown {
-                if yard.is_shutdown_by_crown {
-                    let cur = yard.proficiency_bp(scale);
-                    yard.proficiency_bp_by_scale
-                        .insert(scale, cur.saturating_sub(110).max(4_000));
-                } else {
-                    yard.idle_months_by_scale.insert(scale, 0);
-                }
-            } else {
-                let idle = yard
-                    .idle_months_by_scale
-                    .get(&scale)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                yard.idle_months_by_scale.insert(scale, idle);
-                if idle >= 3 {
-                    let cur = yard.proficiency_bp(scale);
-                    yard.proficiency_bp_by_scale
-                        .insert(scale, cur.saturating_sub(90).max(4_200));
-                }
-            }
+        let scales: Vec<_> = YardScale::ALL
+            .into_iter()
+            .filter(|&s| yard_scale_allows(yard.max_yard_scale, s))
+            .map(|s| {
+                json!({
+                    "scale": s,
+                    "prof_bp": yard.prof(cfg,s),
+                    "idle_months": yard.idle_months_by_scale.get(&s),
+                    "deliveries": yard.deliveries_this_month_by_scale.get(&s),
+                    "is_active": active_scales.contains(&s),
+                })
+            })
+            .collect();
+        let out = ops(
+            &data,
+            json!({
+                "mode": "proficiency_and_atrophy",
+                "target": "regional",
+                "scales": scales,
+                "is_shutdown": yard.is_shutdown_by_crown,
+            }),
+        );
+        for row in out["scales"].as_array().unwrap() {
+            let s: YardScale = serde_json::from_value(row["scale"].clone()).unwrap();
+            yard.proficiency_bp_by_scale
+                .insert(s, num(row, "next_prof_bp") as u32);
+            yard.idle_months_by_scale
+                .insert(s, num(row, "next_idle_months") as _);
+            yard.deliveries_this_month_by_scale.insert(s, 0);
         }
     }
 
@@ -4802,15 +4769,16 @@ pub fn project_regional_shipyards_book(world: &WorldV2, seat: &Seat) -> ViewRegi
     let now_day = world.clock.day;
     let book = &world.contracts.regional_shipyards;
 
+    let cfg = daily(world.luts());
     let h = book
         .imperial_health_by_polity
         .get(&polity_id)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_else(|| ImperialShipyardHealth::new(cfg));
     let imperial_health = ViewImperialShipyardHealth {
-        small_proficiency_bp: h.proficiency_bp(YardScale::Small),
-        medium_proficiency_bp: h.proficiency_bp(YardScale::Medium),
-        capital_proficiency_bp: h.proficiency_bp(YardScale::Capital),
+        small_proficiency_bp: h.prof(cfg, YardScale::Small),
+        medium_proficiency_bp: h.prof(cfg, YardScale::Medium),
+        capital_proficiency_bp: h.prof(cfg, YardScale::Capital),
         idle_months_small: h
             .idle_months_by_scale
             .get(&YardScale::Small)
@@ -4903,9 +4871,9 @@ pub fn project_regional_shipyards_book(world: &WorldV2, seat: &Seat) -> ViewRegi
             slipway_bays: y.slipway_bays,
             active_job_count: y.active_jobs.len() as u32,
             completed_deliveries: y.completed_deliveries,
-            small_proficiency_bp: y.proficiency_bp(YardScale::Small),
-            medium_proficiency_bp: y.proficiency_bp(YardScale::Medium),
-            capital_proficiency_bp: y.proficiency_bp(YardScale::Capital),
+            small_proficiency_bp: y.prof(cfg, YardScale::Small),
+            medium_proficiency_bp: y.prof(cfg, YardScale::Medium),
+            capital_proficiency_bp: y.prof(cfg, YardScale::Capital),
             specialization: y.specialization.as_str().to_string(),
             specialization_label_zh: y.specialization.label_zh().to_string(),
             is_shutdown_by_crown: y.is_shutdown_by_crown,
@@ -5028,7 +4996,7 @@ pub fn project_regional_shipyards_book(world: &WorldV2, seat: &Seat) -> ViewRegi
                     hull_class: e.hull_class,
                     yard_scale: e.yard_scale,
                     diffused_corp_blueprint_id: e.diffused_corp_blueprint_id.clone(),
-                    frontier_label_zh: e.frontier.label_zh().to_string(),
+                    frontier_label_zh: e.frontier.label_with_data(world.data()).to_string(),
                     tech_gen: e.tech_gen,
                     quality_bonus_bp: e.quality_bonus_bp,
                     created_day: e.created_day,
@@ -5048,8 +5016,8 @@ pub fn project_regional_shipyards_book(world: &WorldV2, seat: &Seat) -> ViewRegi
         });
 
         ViewImperialTechSharing {
-            exclusivity_window_days: SHARED_EXCLUSIVITY_DAYS,
-            statutory_royalty_bp: STATUTORY_TECH_ROYALTY_BP,
+            exclusivity_window_days: num(cfg, "shared_exclusivity_days") as u64,
+            statutory_royalty_bp: num(cfg, "statutory_tech_royalty_bp") as u32,
             empire_shared_tech_level_bp: sb.empire_shared_tech_level_bp.max(10_000),
             monthly_regional_rd_output_bp: sb.last_monthly_regional_rd_bp,
             total_shared_entries: entries_view.len() as u32,
@@ -5061,8 +5029,8 @@ pub fn project_regional_shipyards_book(world: &WorldV2, seat: &Seat) -> ViewRegi
         }
     } else {
         ViewImperialTechSharing {
-            exclusivity_window_days: SHARED_EXCLUSIVITY_DAYS,
-            statutory_royalty_bp: STATUTORY_TECH_ROYALTY_BP,
+            exclusivity_window_days: num(cfg, "shared_exclusivity_days") as u64,
+            statutory_royalty_bp: num(cfg, "statutory_tech_royalty_bp") as u32,
             empire_shared_tech_level_bp: 10_000,
             ..Default::default()
         }
@@ -5184,9 +5152,10 @@ mod tests {
             pl.stability_bp = 8_200;
             pl.happiness_bp = 8_000;
             pl.dev.districts.insert(PlanetDistrictKind::City, 2);
-            pl.dev
-                .districts
-                .insert(PlanetDistrictKind::Mining, districts_count.saturating_sub(2).max(1));
+            pl.dev.districts.insert(
+                PlanetDistrictKind::Mining,
+                districts_count.saturating_sub(2).max(1),
+            );
             pl.dev.buildings.push(PlanetBuildingKind::AlloyFoundry);
             pl.dev.buildings.push(PlanetBuildingKind::HiTechFab);
         }
@@ -5249,6 +5218,106 @@ mod tests {
         }
         world.ledger.verify_invariants().expect("ledger invariants");
         planet_id
+    }
+
+    #[test]
+    fn regional_bundle_drives_bids_proficiency_and_baked_daily_labor() {
+        use crate::v2::policy_host::{trace_policy_calls, PolicyHost, V2LuaPolicyHost};
+        let mut w = make_p4b_world("yard_reload");
+        let planet = setup_industrial_delegated_planet(&mut w, "empire_0", 0, false, 6, 3600);
+        let id = try_found_regional_shipyard(&mut w, &planet)
+            .unwrap()
+            .unwrap();
+        let rfq = RfqSpec {
+            hull_class: HullClass::Corvette,
+            quantity: 1,
+            min_armor_milli: 0,
+            min_firepower_milli: 0,
+            min_delta_v_milli: 0,
+            max_crew_nominal: 0,
+            deadline_day: 10000,
+            price_cap_per_ship: Milli(99_000_001),
+        };
+        let quote = |w: &WorldV2| {
+            compute_regional_yard_bid(
+                w,
+                &w.contracts.regional_shipyards.yards[&id],
+                "empire_0",
+                &rfq,
+                w.clock.day,
+            )
+            .unwrap()
+        };
+        let before = quote(&w);
+        let mut custom = (*w.data()).clone();
+        let r = &mut custom.merged_json_root["shipbuilding"]["vendors_and_regional_yards"]
+            ["regional_shipyards"];
+        r["daily_labor_min"] = json!(107);
+        r["scale_margins_and_gains"]["small"]["rfq_margin_bp"] = json!(22200);
+        r["atrophy_and_decay"]["imperial_idle_decay_normal_bp"] = json!(333);
+        r["shared_exclusivity_days"] = json!(123);
+        r["atrophy_and_decay"]["rusting_idle_months"] = json!(1);
+        let script = custom
+            .lua_sources
+            .get_mut("science/vendors_and_regional.lua")
+            .unwrap();
+        *script = script
+            .replace(
+                "award_score_bp = raw_score,",
+                "award_score_bp = raw_score + 17,",
+            )
+            .replace(
+                "clamped.reliability_bp = CTX.clamp(8600",
+                "clamped.reliability_bp = CTX.clamp(8100",
+            );
+        custom.bundle_hash.push_str("-regional-override");
+        let data = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(data.clone()).unwrap();
+        w.bundle_hash = data.bundle_hash.clone();
+        w.bind_runtime(data, host.luts());
+        let mut health = ImperialShipyardHealth::new(daily(w.luts()));
+        health.idle_months_by_scale.insert(YardScale::Medium, 1);
+        health.refresh_after_delivery(daily(w.luts()));
+        assert_eq!(health.atrophy_stage, ImperialAtrophyStage::Rusting);
+        health.refresh(&w.data_arc(), daily(w.luts()));
+        assert_eq!(health.atrophy_stage, ImperialAtrophyStage::Rusting);
+        let after = quote(&w);
+        assert!(after.unit_price > before.unit_price);
+        assert_eq!(after.award_score_bp, after.raw_score_bp + 17);
+        assert!(after.specs.reliability_bp < before.specs.reliability_bp);
+        let yard = w.contracts.regional_shipyards.yards.get_mut(&id).unwrap();
+        yard.active_jobs.push(RegionalBuildJob {
+            job_id: "reload".into(),
+            customer: RegionalBuildCustomer::GovernorProvince {
+                planet_id: planet.clone(),
+            },
+            hull_class: HullClass::Corvette,
+            yard_scale: YardScale::Small,
+            ship_name: "实测".into(),
+            specs: after.specs,
+            shared_tech_entry_id: None,
+            price_paid: Milli::ZERO,
+            total_labor: 1000,
+            completed_labor: 0,
+            started_day: w.clock.day,
+        });
+        let calls = trace_policy_calls(|| {
+            step_regional_shipyards_day(&mut w).unwrap();
+        });
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(
+            w.contracts.regional_shipyards.yards[&id].active_jobs[0].completed_labor,
+            107
+        );
+        let before_prof = imperial_corp_proficiency_bp(&w, "empire_0", YardScale::Capital);
+        for _ in 0..2 {
+            settle_regional_shipyards_month(&mut w).unwrap();
+        }
+        assert_eq!(
+            imperial_corp_proficiency_bp(&w, "empire_0", YardScale::Capital),
+            before_prof - 333
+        );
+        w.ledger.verify_invariants().unwrap();
     }
 
     #[test]
@@ -5323,11 +5392,15 @@ mod tests {
             .get(first_prov_ship)
             .expect("Provincial warship must track ShipOriginCohort");
         assert!(
-            prov_cohorts.iter().any(|c| c.role == ShipCohortRole::NavalCrew && c.persons > 0),
+            prov_cohorts
+                .iter()
+                .any(|c| c.role == ShipCohortRole::NavalCrew && c.persons > 0),
             "Provincial warship must embark real NavalCrew from planet pool"
         );
         assert!(
-            prov_cohorts.iter().any(|c| c.role == ShipCohortRole::Marine && c.persons > 0),
+            prov_cohorts
+                .iter()
+                .any(|c| c.role == ShipCohortRole::Marine && c.persons > 0),
             "Provincial warship must embark real Marines from planet pool"
         );
 
@@ -5379,7 +5452,11 @@ mod tests {
                 },
             },
         );
-        assert!(rec_gov.ok, "Governor shipyard shutdown should succeed: {}", rec_gov.message);
+        assert!(
+            rec_gov.ok,
+            "Governor shipyard shutdown should succeed: {}",
+            rec_gov.message
+        );
 
         let gov_yid = world.contracts.regional_shipyards.yard_by_planet[&gov_planet].clone();
         assert!(world.contracts.regional_shipyards.yards[&gov_yid].is_shutdown_by_crown);
@@ -5627,8 +5704,14 @@ mod tests {
         // --- Part B: Reverse Direction — Regional Shipyard innovates a specialist design,
         //     unlocks after 450 days, and Imperial Corp builds it paying exact 4.0% to Regional Yard! ---
         world.clock.day = 500;
-        let reg_specs =
-            military::compute_frozen_blueprint_specs(HullClass::Corvette, 2, 2, 2, 1, "proc_standard");
+        let reg_specs = military::compute_frozen_blueprint_specs(
+            HullClass::Corvette,
+            2,
+            2,
+            2,
+            1,
+            "proc_standard",
+        );
         let reg_entry_id = register_regional_yard_innovation(
             &mut world,
             &noble_yid,
@@ -5711,7 +5794,9 @@ mod tests {
             setup_industrial_delegated_planet(&mut world, "empire_0", 0, false, 5, 1_800);
         // Remove HiTechFab so gov yard starts as a lean `Small` `EscortScreen` regional yard!
         if let Some(pl) = world.galaxy.planets.get_mut(&gov_planet) {
-            pl.dev.buildings.retain(|b| *b != PlanetBuildingKind::HiTechFab);
+            pl.dev
+                .buildings
+                .retain(|b| *b != PlanetBuildingKind::HiTechFab);
         }
         settle_regional_shipyards_month(&mut world).expect("found small escort regional yard");
         let gov_yid = world.contracts.regional_shipyards.yard_by_planet[&gov_planet].clone();
@@ -5724,7 +5809,10 @@ mod tests {
         // Give Imperial Corp an expanded `Capital` drydock (`1` berth) and strong `Capital` proficiency (`10,600 bp`).
         let corp_id = world.player_corp_id.clone();
         if let Some(corp) = world.corps.get_mut(&corp_id) {
-            corp.assembly_yards.get_mut(&YardScale::Capital).unwrap().berths = 1;
+            corp.assembly_yards
+                .get_mut(&YardScale::Capital)
+                .unwrap()
+                .berths = 1;
         }
         world
             .contracts
@@ -5808,7 +5896,8 @@ mod tests {
     }
 
     #[test]
-    fn test_6_imperial_shipyard_atrophy_when_corp_stagnates_and_specialist_noble_upgrades_to_capital() {
+    fn test_6_imperial_shipyard_atrophy_when_corp_stagnates_and_specialist_noble_upgrades_to_capital(
+    ) {
         let mut world = make_p4b_world("p4b_imperial_atrophy");
         world.rules_cfg.ship_build_time_scale_bp = 500;
         // Wealthy shipbuilding-specialist Noble fief with 8 districts, AlloyFoundry + HiTechFab, and rich treasury!
@@ -5816,7 +5905,10 @@ mod tests {
             setup_industrial_delegated_planet(&mut world, "empire_0", 0, true, 8, 7_500);
         let corp_id = world.player_corp_id.clone();
         if let Some(corp) = world.corps.get_mut(&corp_id) {
-            corp.assembly_yards.get_mut(&YardScale::Capital).unwrap().berths = 1;
+            corp.assembly_yards
+                .get_mut(&YardScale::Capital)
+                .unwrap()
+                .berths = 1;
         }
 
         // Found Noble shipyard (`Medium` initial because `AlloyFoundry + HiTechFab + >= 7 districts`, `HeavyCapitalShipbuilding`).
@@ -5848,8 +5940,7 @@ mod tests {
                 .insert(YardScale::Capital, (cur + 2_600).min(12_200));
         }
 
-        let imp_cap_prof =
-            imperial_corp_proficiency_bp(&world, "empire_0", YardScale::Capital);
+        let imp_cap_prof = imperial_corp_proficiency_bp(&world, "empire_0", YardScale::Capital);
         assert!(
             imp_cap_prof < 7_000,
             "Idle Imperial Corp Capital proficiency must decay significantly (< 7000 bp, got {imp_cap_prof})"
@@ -5896,7 +5987,10 @@ mod tests {
 
         let (won_by_corp, _) =
             award_rfq_by_competitive_score(&mut world, "empire_0", &bship_rfq).unwrap();
-        assert!(!won_by_corp, "Main-fleet Battleship contract must be captured by Noble Capital Shipyard");
+        assert!(
+            !won_by_corp,
+            "Main-fleet Battleship contract must be captured by Noble Capital Shipyard"
+        );
 
         let health = &world.contracts.regional_shipyards.imperial_health_by_polity["empire_0"];
         assert!(health.main_fleet_contracts_lost_to_regional >= 1);
@@ -6055,7 +6149,7 @@ mod tests {
                     .yards
                     .get_mut(&noble_yid)
                     .unwrap();
-                y.rd_progress_milli = REGIONAL_RD_BREAKTHROUGH_THRESHOLD_MILLI;
+                y.rd_progress_milli = 1_200_000;
                 y.local_tech_gen
             };
 
@@ -6159,7 +6253,8 @@ mod tests {
     }
 
     #[test]
-    fn prune_superseded_shared_tech_entries_bounds_unlocked_while_preserving_top2_locked_and_protected() {
+    fn prune_superseded_shared_tech_entries_bounds_unlocked_while_preserving_top2_locked_and_protected(
+    ) {
         let mut world = make_p4b_world("p4b_prune_shared_tech_entries");
         let noble_planet =
             setup_industrial_delegated_planet(&mut world, "empire_0", 0, true, 7, 3_500);
@@ -6200,18 +6295,26 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        let corp_entry_id =
-            resolve_shared_tech_entry(&world, "empire_0", &corp_bp_id)
-                .unwrap()
-                .entry_id;
+        let corp_entry_id = resolve_shared_tech_entry(&world, "empire_0", &corp_bp_id)
+            .unwrap()
+            .entry_id;
 
         // 2. Register 6 regional yard innovations for the same `(yard_id, Corvette)` at day 10
         //    with ascending quality_bonus_bp (`500..=1700`), all unlocking at day 460.
         world.clock.day = 10;
-        let base_specs =
-            military::compute_frozen_blueprint_specs(HullClass::Corvette, 2, 2, 2, 0, "proc_standard");
+        let base_specs = military::compute_frozen_blueprint_specs(
+            HullClass::Corvette,
+            2,
+            2,
+            2,
+            0,
+            "proc_standard",
+        );
         let mut reg_ids = Vec::new();
-        for (idx, q_bp) in [500u32, 700, 900, 1_100, 1_400, 1_700].into_iter().enumerate() {
+        for (idx, q_bp) in [500u32, 700, 900, 1_100, 1_400, 1_700]
+            .into_iter()
+            .enumerate()
+        {
             let eid = register_regional_yard_innovation(
                 &mut world,
                 &yard_id,
@@ -6290,14 +6393,38 @@ mod tests {
         diffuse_unlocked_shared_techs(&mut world);
 
         let sb = &world.contracts.regional_shipyards.tech_sharing_by_polity["empire_0"];
-        assert!(sb.entries.contains_key(&corp_entry_id), "Non-yard Imperial Corp entry must never be pruned");
-        assert!(sb.entries.contains_key(&locked_id), "Locked entry must never be pruned");
-        assert!(sb.entries.contains_key(&reg_ids[5]), "Top #1 unlocked entry must be kept");
-        assert!(sb.entries.contains_key(&reg_ids[4]), "Top #2 unlocked entry must be kept");
-        assert!(sb.entries.contains_key(&reg_ids[0]), "Entry referenced by active RegionalBuildJob must be protected");
-        assert!(sb.entries.contains_key(&reg_ids[1]), "Entry referenced by open RfqTender must be protected");
-        assert!(!sb.entries.contains_key(&reg_ids[2]), "Superseded unreferenced unlocked entry #2 must be pruned");
-        assert!(!sb.entries.contains_key(&reg_ids[3]), "Superseded unreferenced unlocked entry #3 must be pruned");
+        assert!(
+            sb.entries.contains_key(&corp_entry_id),
+            "Non-yard Imperial Corp entry must never be pruned"
+        );
+        assert!(
+            sb.entries.contains_key(&locked_id),
+            "Locked entry must never be pruned"
+        );
+        assert!(
+            sb.entries.contains_key(&reg_ids[5]),
+            "Top #1 unlocked entry must be kept"
+        );
+        assert!(
+            sb.entries.contains_key(&reg_ids[4]),
+            "Top #2 unlocked entry must be kept"
+        );
+        assert!(
+            sb.entries.contains_key(&reg_ids[0]),
+            "Entry referenced by active RegionalBuildJob must be protected"
+        );
+        assert!(
+            sb.entries.contains_key(&reg_ids[1]),
+            "Entry referenced by open RfqTender must be protected"
+        );
+        assert!(
+            !sb.entries.contains_key(&reg_ids[2]),
+            "Superseded unreferenced unlocked entry #2 must be pruned"
+        );
+        assert!(
+            !sb.entries.contains_key(&reg_ids[3]),
+            "Superseded unreferenced unlocked entry #3 must be pruned"
+        );
 
         // 5. Once active job finishes and tender closes, previously protected entries are also pruned cleanly!
         world
@@ -6312,8 +6439,14 @@ mod tests {
         prune_superseded_shared_tech_entries(&mut world, "empire_0");
 
         let sb2 = &world.contracts.regional_shipyards.tech_sharing_by_polity["empire_0"];
-        assert!(!sb2.entries.contains_key(&reg_ids[0]), "Unprotected superseded entry #0 must be pruned");
-        assert!(!sb2.entries.contains_key(&reg_ids[1]), "Unprotected superseded entry #1 must be pruned");
+        assert!(
+            !sb2.entries.contains_key(&reg_ids[0]),
+            "Unprotected superseded entry #0 must be pruned"
+        );
+        assert!(
+            !sb2.entries.contains_key(&reg_ids[1]),
+            "Unprotected superseded entry #1 must be pruned"
+        );
         assert!(sb2.entries.contains_key(&reg_ids[5]));
         assert!(sb2.entries.contains_key(&reg_ids[4]));
         assert!(sb2.entries.contains_key(&locked_id));
@@ -6386,7 +6519,10 @@ mod tests {
                 });
             }
         }
-        step_regional_shipyards_day(&mut world).expect("deliver 3 regional warships");
+        let daily_calls = crate::v2::policy_host::trace_policy_calls(|| {
+            step_regional_shipyards_day(&mut world).expect("deliver 3 regional warships");
+        });
+        assert!(daily_calls.is_empty(), "{daily_calls:?}");
 
         let gov_sys_fleets_after_delivery: Vec<FleetId> = world.polities["empire_1"]
             .fleets
@@ -6402,7 +6538,9 @@ mod tests {
         );
         let unified_fid = gov_sys_fleets_after_delivery[0].clone();
         assert_eq!(
-            world.polities["empire_1"].fleets[&unified_fid].ship_ids.len(),
+            world.polities["empire_1"].fleets[&unified_fid]
+                .ship_ids
+                .len(),
             initial_gov_sys_ships + 3,
             "all 3 delivered warships must be in the unified stationary fleet"
         );
@@ -6471,7 +6609,8 @@ mod tests {
             "monthly staffing must embark available naval reserve onto undercrewed AI warships"
         );
         let expected_total_ships = initial_gov_sys_ships + 31;
-        let expected_fleets = expected_total_ships.div_ceil(AI_CONSOLIDATED_FLEET_MAX_SHIPS);
+        let expected_fleets = expected_total_ships
+            .div_ceil(num(daily(world.luts()), "ai_consolidated_fleet_max_ships") as usize);
         let merged = consolidate_ai_idle_fleets_month(&mut world);
         assert_eq!(
             merged,
@@ -6488,7 +6627,8 @@ mod tests {
         let mut total_ships = 0usize;
         for f in &after_fleets {
             assert!(
-                f.ship_ids.len() <= AI_CONSOLIDATED_FLEET_MAX_SHIPS,
+                f.ship_ids.len()
+                    <= num(daily(world.luts()), "ai_consolidated_fleet_max_ships") as usize,
                 "consolidated fleet {} exceeded cap 24 (got {})",
                 f.id,
                 f.ship_ids.len()

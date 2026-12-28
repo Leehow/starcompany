@@ -29,14 +29,6 @@ pub const VOID_SWARM_POLITY_ID: &str = "void_swarm";
 pub const VOID_SWARM_NAME_ZH: &str = "噬星母巢虫群";
 pub const VOID_SWARM_COLOR: &str = "#e11d48";
 
-pub const DEFAULT_VOID_SWARM_TRIGGER_MONTH: u32 = 900; // Year 75
-pub const SUBSPACE_TREMOR_LEAD_MONTHS: u32 = 18; // 540 days before breach
-/// Three-Act Void Bio-Swarm crisis pacing: faster biomass proliferation & higher wave ceiling so
-/// Act 1 ambush sweeps deep into the galaxy before mobilized, bio-autopsied Thermal+PD fleets counter-attack!
-pub const BROOD_WAVE_BIOMASS_COST: i64 = 2_300;
-pub const MAX_ACTIVE_SWARM_SHIPS: usize = 100;
-pub const MAX_TOTAL_SWARM_WAVES: u32 = 7;
-
 pub const BIO_CASTE_RIPPER_BP_ID: &str = "bio_caste_ripper";
 pub const BIO_CASTE_ACID_SPITTER_BP_ID: &str = "bio_caste_acid_spitter";
 pub const BIO_CASTE_LEVIATHAN_BP_ID: &str = "bio_caste_leviathan";
@@ -50,7 +42,17 @@ fn default_true() -> bool {
 }
 
 fn default_trigger_month() -> u32 {
-    DEFAULT_VOID_SWARM_TRIGGER_MONTH
+    sc_v2_data::types::CompiledV2Data::official_base_static()
+        .i64_at("/crises/void_swarm/default_trigger_month", 900)
+        .max(0) as u32
+}
+
+#[inline]
+fn swarm_rule_i64(world: &WorldV2, baked_ptr: &str, data_ptr: &str, fallback: i64) -> i64 {
+    world
+        .try_luts()
+        .map(|l| l.rule_i64(baked_ptr, fallback))
+        .unwrap_or_else(|| world.data().i64_at(data_ptr, fallback))
 }
 
 fn default_intensity_bp() -> u32 {
@@ -159,7 +161,7 @@ impl Default for VoidSwarmBook {
     fn default() -> Self {
         Self {
             enabled: true,
-            trigger_month: DEFAULT_VOID_SWARM_TRIGGER_MONTH,
+            trigger_month: default_trigger_month(),
             intensity_bp: 10_000,
             stage: VoidSwarmStage::Dormant,
             tremor_system_ids: Vec::new(),
@@ -372,7 +374,6 @@ fn build_bio_caste_specs_for_data(
         .void_swarm
         .castes
         .get(caste_key)
-        .or_else(|| sc_v2_data::types::CompiledV2Data::official_base_static().void_swarm.castes.get(caste_key))
         .expect("void_swarm.json must define ripper/acid_spitter/leviathan");
     let strain_opt = data.swarm_strains.get(strain_id);
     let mul_strain = |base: i64, mult_bp: i64| -> i64 {
@@ -404,18 +405,39 @@ fn build_bio_caste_specs_for_data(
         (10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 0, 0, 0)
     };
 
+    let max_fp = data
+        .i64_at("/crises/void_swarm/caste_hull_caps/max_firepower_milli", 45_000_000)
+        .max(1);
+    let max_hp = data
+        .i64_at("/crises/void_swarm/caste_hull_caps/max_hp_milli", 140_000_000)
+        .max(1);
+    let base_ew = data.i64_at("/crises/void_swarm/caste_hull_caps/base_ew_power_bp", 900) as i32;
+    let max_ew = data
+        .i64_at("/crises/void_swarm/caste_hull_caps/max_ew_power_bp", 2_400)
+        .max(0) as i32;
+    let ev_min = data.i64_at("/crises/void_swarm/caste_hull_caps/evasion_min_bp", 200);
+    let ev_max = data
+        .i64_at("/crises/void_swarm/caste_hull_caps/evasion_max_bp", 5_500)
+        .max(ev_min);
+    let kres_max = data
+        .i64_at("/crises/void_swarm/caste_hull_caps/kinetic_resist_max_bp", 6_000)
+        .max(0) as i32;
+    let tres_max = data
+        .i64_at("/crises/void_swarm/caste_hull_caps/thermal_resist_max_bp", 5_000)
+        .max(0) as i32;
+
     let eff_kin = scale_stat_bp(mul_strain(caste.kinetic_firepower_milli, kin_m), scale_bp);
     let eff_thm = scale_stat_bp(mul_strain(caste.thermal_firepower_milli, thm_m), scale_bp);
     let eff_mis = scale_stat_bp(mul_strain(caste.missile_firepower_milli, mis_m), scale_bp);
-    let eff_fire = eff_kin.saturating_add(eff_thm).saturating_add(eff_mis).min(45_000_000);
-    let eff_hp = scale_stat_bp(mul_strain(caste.max_hp_milli, hp_m), scale_bp).min(140_000_000);
+    let eff_fire = eff_kin.saturating_add(eff_thm).saturating_add(eff_mis).min(max_fp);
+    let eff_hp = scale_stat_bp(mul_strain(caste.max_hp_milli, hp_m), scale_bp).min(max_hp);
     let eff_armor = scale_stat_bp(mul_strain(caste.armor_milli, armor_m), scale_bp);
     let eff_pd = scale_stat_bp(caste.pd_intercept_milli, scale_bp);
     let eff_pen = scale_stat_bp(caste.penetration_milli, scale_bp);
-    let eff_ev = ((i64::from(caste.evasion_bp) * ev_m) / 10_000).clamp(200, 5_500) as u32;
-    let eff_kres = (caste.kinetic_resist_bp as i32 + kres_d).clamp(0, 6_000) as u32;
-    let eff_tres = (caste.thermal_resist_bp as i32 + tres_d).clamp(0, 5_000) as u32;
-    let eff_ew = (900 + ew_d).clamp(0, 2_400) as u32;
+    let eff_ev = ((i64::from(caste.evasion_bp) * ev_m) / 10_000).clamp(ev_min, ev_max) as u32;
+    let eff_kres = (caste.kinetic_resist_bp as i32 + kres_d).clamp(0, kres_max) as u32;
+    let eff_tres = (caste.thermal_resist_bp as i32 + tres_d).clamp(0, tres_max) as u32;
+    let eff_ew = (base_ew + ew_d).clamp(0, max_ew) as u32;
 
     FrozenShipSpecs {
         hull_class,
@@ -468,53 +490,88 @@ fn build_bio_caste_specs_for_data(
     }
 }
 
-fn build_bio_caste_specs(hull_class: HullClass, scale_bp: i128) -> FrozenShipSpecs {
-    build_bio_caste_specs_for_data(
-        sc_v2_data::types::CompiledV2Data::official_base_static(),
-        hull_class,
-        scale_bp,
-        "",
-    )
-}
-
-/// Caste counts `(rippers, acid_spitters, leviathans)` for a single homogeneous brood fleet:
-/// `12..=18` `噬星撕裂战虫`, `4..=8` `酸蚀喷吐巨虫`, `1..=2` `利维坦母巢巨兽`.
-pub fn brood_fleet_caste_counts(intensity_bp: u32) -> (u32, u32, u32) {
+pub fn brood_fleet_caste_counts_for_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    intensity_bp: u32,
+) -> (u32, u32, u32) {
     let clamped = intensity_bp.clamp(2_500, 20_000);
-    let rippers = (12 + (clamped * 6) / 20_000).clamp(12, 18);
-    let spitters = (4 + (clamped * 4) / 20_000).clamp(4, 8);
-    let leviathans = if clamped >= 8_500 { 2 } else { 1 };
+    let r_base = data.i64_at("/crises/void_swarm/brood_counts/rippers_base", 12).max(1) as u32;
+    let r_span = data.i64_at("/crises/void_swarm/brood_counts/rippers_span", 6).max(0) as u32;
+    let s_base = data.i64_at("/crises/void_swarm/brood_counts/spitters_base", 4).max(1) as u32;
+    let s_span = data.i64_at("/crises/void_swarm/brood_counts/spitters_span", 4).max(0) as u32;
+    let l_thresh = data
+        .i64_at("/crises/void_swarm/brood_counts/leviathan_two_threshold_bp", 8_500)
+        .max(0) as u32;
+    let rippers = (r_base + (clamped * r_span) / 20_000).clamp(r_base, r_base + r_span);
+    let spitters = (s_base + (clamped * s_span) / 20_000).clamp(s_base, s_base + s_span);
+    let leviathans = if clamped >= l_thresh { 2 } else { 1 };
     (rippers, spitters, leviathans)
 }
 
+/// Caste counts `(rippers, acid_spitters, leviathans)` for a single homogeneous brood fleet.
+pub fn brood_fleet_caste_counts(intensity_bp: u32) -> (u32, u32, u32) {
+    brood_fleet_caste_counts_for_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        intensity_bp,
+    )
+}
+
 fn compute_brood_wave_scale_bp(world: &WorldV2, wave_divider: usize) -> i128 {
+    let vs = &world.data().void_swarm;
     let intensity_bp = world.governance.void_swarm.intensity_bp.max(1_000) as i128;
-    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
-    let base_r = ship_composite_power(&build_bio_caste_specs(HullClass::Corvette, 10_000)) as i128;
-    let base_s = ship_composite_power(&build_bio_caste_specs(HullClass::Cruiser, 10_000)) as i128;
-    let base_l = ship_composite_power(&build_bio_caste_specs(HullClass::Battleship, 10_000)) as i128;
+    let (r_cnt, s_cnt, l_cnt) =
+        brood_fleet_caste_counts_for_data(world.data(), world.governance.void_swarm.intensity_bp);
+    let base_r = swarm_rule_i64(
+        world,
+        "/swarm_castes/ripper/unscaled_composite_power",
+        "/crises/void_swarm/castes/ripper/firepower_milli",
+        ship_composite_power(&build_bio_caste_specs_for_data(
+            world.data(),
+            HullClass::Corvette,
+            10_000,
+            &world.governance.void_swarm.active_strain_id,
+        )),
+    ) as i128;
+    let base_s = swarm_rule_i64(
+        world,
+        "/swarm_castes/acid_spitter/unscaled_composite_power",
+        "/crises/void_swarm/castes/acid_spitter/firepower_milli",
+        ship_composite_power(&build_bio_caste_specs_for_data(
+            world.data(),
+            HullClass::Cruiser,
+            10_000,
+            &world.governance.void_swarm.active_strain_id,
+        )),
+    ) as i128;
+    let base_l = swarm_rule_i64(
+        world,
+        "/swarm_castes/leviathan/unscaled_composite_power",
+        "/crises/void_swarm/castes/leviathan/firepower_milli",
+        ship_composite_power(&build_bio_caste_specs_for_data(
+            world.data(),
+            HullClass::Battleship,
+            10_000,
+            &world.governance.void_swarm.active_strain_id,
+        )),
+    ) as i128;
     let unscaled_wave_power =
         base_r * (r_cnt as i128) + base_s * (s_cnt as i128) + base_l * (l_cnt as i128);
 
-    let royal_expedition_power: i128 = world
-        .assets
-        .ships
-        .values()
-        .filter(|s| {
-            s.hp_milli > 0
-                && military::is_warship(s.specs.hull_class)
-                && matches!(&s.owner, OwnerId::Polity(pid) if !crate::v2::wild_factions::is_non_civilized_polity(pid) && world.polities.get(pid).is_some_and(|p| !p.defeated))
-        })
-        .map(|s| (ship_composite_power(&s.specs).min(14_000_000)) as i128)
-        .sum();
-    let civ_power = royal_expedition_power.max(1_200_000);
-    // Three-Act Lanchester scaling (`isqrt`), cap externalized via `v2_rules.lua::void_swarm_scale_cap_bp` (default 4_150):
-    let target_total = (((civ_power * 6_400) / 10_000) * intensity_bp) / 10_000;
+    // Unified composite power basis matching `swarm_director.lua`!
+    let power_snap = crate::v2::crisis_budget::evaluate_galactic_composite_power(world);
+    let civ_power = (power_snap.active_warship_power as i128)
+        .max((power_snap.composite_power as i128) / 2)
+        .max(1_200_000);
+    let target_ratio_bp = (vs.power_target_ratio_bp as i128).clamp(1_000, 30_000);
+    let target_total = (((civ_power * target_ratio_bp) / 10_000) * intensity_bp) / 10_000;
     let target_per_wave = target_total / (wave_divider.max(1) as i128);
     let linear_ratio_bp = ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).max(550) as u128;
     let lanchester_scale_bp = (linear_ratio_bp.saturating_mul(10_000)).isqrt() as i128;
-    let cap_bp = (world.rules_cfg.void_swarm_scale_cap_bp as i128).clamp(2_000, 12_000);
-    lanchester_scale_bp.clamp(1_200, cap_bp)
+    let floor_bp = (vs.scale_floor_bp as i128).max(500);
+    let cap_bp = (vs.scale_cap_bp as i128)
+        .max(world.rules_cfg.void_swarm_scale_cap_bp as i128)
+        .clamp(floor_bp, 15_000);
+    lanchester_scale_bp.clamp(floor_bp, cap_bp)
 }
 
 /// Ensure `"void_swarm"` exists in `world.polities` and stays permanently at `DiplomaticState::War`
@@ -609,9 +666,11 @@ pub fn spawn_homogeneous_brood_fleet(
     system_id: &str,
     scale_bp: i128,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
+    let rules_luts = world.runtime_luts.clone().expect("bound simulation LUTs");
     let wave_no = world.governance.void_swarm.brood_waves_spawned + 1;
-    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
-
+    let (r_cnt, s_cnt, l_cnt) =
+        brood_fleet_caste_counts_for_data(world.data(), world.governance.void_swarm.intensity_bp);
     let strain_id = world.governance.void_swarm.active_strain_id.clone();
     let data = world.data();
     let ripper_specs = build_bio_caste_specs_for_data(data, HullClass::Corvette, scale_bp, &strain_id);
@@ -673,7 +732,8 @@ pub fn spawn_homogeneous_brood_fleet(
                     &ship_id,
                     crate::v2::ship::HullArchitectureStyle::VoidOrganism,
                 );
-                let rt = crate::v2::ship::init_alien_ship_deck_runtime(
+                let rt = crate::v2::ship::init_alien_ship_deck_runtime_with_data(
+                    &rules_data, &rules_luts,
                     crate::v2::ship::HullArchitectureStyle::VoidOrganism,
                     chassis,
                     seed,
@@ -784,9 +844,10 @@ fn trigger_brood_invasion(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
     let primary_hive = breach_systems[0].clone();
     ensure_void_swarm_polity_and_war_state(world, &primary_hive);
 
+    let wave_bio_cost = world.data().void_swarm.brood_wave_biomass_cost.max(100) as i128;
     let intensity_bp = world.governance.void_swarm.intensity_bp as i128;
-    let init_biomass = ((((BROOD_WAVE_BIOMASS_COST as i128) * 9 / 10) * intensity_bp) / 10_000)
-        .clamp(700, BROOD_WAVE_BIOMASS_COST as i128 - 80) as i64;
+    let init_biomass = ((((wave_bio_cost * 9) / 10) * intensity_bp) / 10_000)
+        .clamp(700.min(wave_bio_cost), (wave_bio_cost - 80).max(1)) as i64;
     world.governance.void_swarm.stage = VoidSwarmStage::BroodInvasion;
     world.governance.void_swarm.hive_biomass_units = init_biomass;
 
@@ -826,7 +887,8 @@ fn trigger_brood_invasion(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
     }
     world.governance.void_swarm.last_wave_spawn_day = world.clock.day;
 
-    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
+    let (r_cnt, s_cnt, l_cnt) =
+        brood_fleet_caste_counts_for_data(world.data(), world.governance.void_swarm.intensity_bp);
     Ok(vec![format!(
         "【深空噬星虫潮全面入侵】「{VOID_SWARM_NAME_ZH}」自外环突破口 [{}] 破界涌入！首批孵化 {} 支同构虫巢战群（每群编组 {} 噬星撕裂战虫 + {} 酸蚀喷吐巨虫 + {} 利维坦母巢巨兽）！",
         sys_labels.join("、"),
@@ -991,6 +1053,63 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             continue;
         }
 
+        let stock_take_milli = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/stock_daily_take_milli",
+            "/crises/void_swarm/harvest_and_metabolism/stock_daily_take_milli",
+            15_000,
+        )
+        .max(1_000);
+        let bio_per_stock = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/biomass_per_stock_unit",
+            "/crises/void_swarm/harvest_and_metabolism/biomass_per_stock_unit",
+            2,
+        )
+        .max(1) as i128;
+        let pop_bite_base = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/pop_bite_base",
+            "/crises/void_swarm/harvest_and_metabolism/pop_bite_base",
+            4,
+        )
+        .max(1);
+        let pop_bite_div = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/pop_bite_ships_div",
+            "/crises/void_swarm/harvest_and_metabolism/pop_bite_ships_div",
+            3,
+        )
+        .max(1);
+        let pop_bite_max = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/pop_bite_max",
+            "/crises/void_swarm/harvest_and_metabolism/pop_bite_max",
+            24,
+        )
+        .max(pop_bite_base);
+        let pop_pct_div = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/pop_pct_div",
+            "/crises/void_swarm/harvest_and_metabolism/pop_pct_div",
+            180,
+        )
+        .max(1);
+        let stab_hit_bp = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/stability_hit_bp",
+            "/crises/void_swarm/harvest_and_metabolism/stability_hit_bp",
+            150,
+        )
+        .max(0) as i32;
+        let bio_per_pop = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/biomass_per_pop",
+            "/crises/void_swarm/harvest_and_metabolism/biomass_per_pop",
+            3,
+        )
+        .max(1);
+
         // 1. Harvest real `food` and `minerals` stocks from local market / depot (0 mCr SFC mutation!).
         if let Some(ref human_pid) =
             owner_opt.filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(p))
@@ -1008,13 +1127,12 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                     ),
                 ] {
                     let avail = world.assets.stock(&stk_owner, &stk_loc, &item, None);
-                    let take = avail.min(Milli::from_int(15));
+                    let take = avail.min(Milli(stock_take_milli));
                     if take > Milli::ZERO {
                         world
                             .assets
                             .remove_stock(&stk_owner, &stk_loc, &item, None, take)?;
-                        // 1.000 stock unit -> +2 biomass units
-                        let gained = ((take.raw() as i128 * 2) / 1_000).max(1) as i64;
+                        let gained = ((take.raw() as i128 * bio_per_stock) / 1_000).max(1) as i64;
                         world.governance.void_swarm.hive_biomass_units = world
                             .governance
                             .void_swarm
@@ -1045,7 +1163,8 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                 continue;
             }
 
-            let base_pop_bite: i64 = (4 + (swarm_ships_here as i64) / 3).clamp(4, 24);
+            let base_pop_bite: i64 =
+                (pop_bite_base + (swarm_ships_here as i64) / pop_bite_div).clamp(pop_bite_base, pop_bite_max);
             let mut persons_devoured: i64 = 0;
             let mut delta_pop: i64 = 0;
             let mut surface_stripped = false;
@@ -1053,7 +1172,7 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             if let Some(pol) = world.polities.get_mut(&pl_owner) {
                 if let Some(pool) = pol.pop_pools.get_mut(&pl_id) {
                     let avail_whole_pops = pool.civilian_persons / PERSONS_PER_POP;
-                    let pct_bite: i64 = (avail_whole_pops / 180).clamp(0, 5_000);
+                    let pct_bite: i64 = (avail_whole_pops / pop_pct_div).clamp(0, 5_000);
                     let daily_pop_bite = base_pop_bite.max(pct_bite);
                     let take_pops = avail_whole_pops.min(daily_pop_bite);
                     if take_pops > 0 {
@@ -1085,18 +1204,15 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             if delta_pop > 0 {
                 if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
                     pl.population = (pl.population - delta_pop).max(0);
-                    pl.stability_bp = (pl.stability_bp - 150).max(0);
+                    pl.stability_bp = (pl.stability_bp - stab_hit_bp).max(0);
                 }
             }
             if persons_devoured > 0 {
                 super::policy::record_casualties(world, &pl_owner, &pl_id, persons_devoured);
-                // Each 10 civilian persons (1 pop) yields +3 hive biomass units (~1 full wave per 1,000-pop colony),
-                // capped at `base_pop_bite * 3` per planet-day so billion-scale late-game worlds strip cleanly
-                // without printing infinite instant waves in a single day!
                 let bio_pops = (persons_devoured / PERSONS_PER_POP)
                     .min(base_pop_bite)
                     .max(1);
-                let bio_gain = bio_pops * 3;
+                let bio_gain = bio_pops * bio_per_pop;
                 world.governance.void_swarm.hive_biomass_units = world
                     .governance
                     .void_swarm
@@ -1273,8 +1389,13 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
             continue;
         }
 
-        // If feeding on a populated planet of an active polity with >= 150 pop remaining, keep 1 feeder fleet in orbit
-        // while any additional brood fleets in the same system march outward!
+        let feeder_min_pops = swarm_rule_i64(
+            world,
+            "/swarm_daily/harvest/feeder_stay_min_pops",
+            "/crises/void_swarm/harvest_and_metabolism/feeder_stay_min_pops",
+            150,
+        )
+        .max(1);
         let rich_biomass_here = sys.planet_ids.iter().any(|pl_id| {
             world.galaxy.planets.get(pl_id).is_some_and(|pl| {
                 let Some(ref own) = pl.owner_polity else {
@@ -1289,7 +1410,7 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
                     .polities
                     .get(own)
                     .and_then(|p| p.pop_pools.get(pl_id))
-                    .is_some_and(|pool| pool.civilian_persons >= 150 * PERSONS_PER_POP)
+                    .is_some_and(|pool| pool.civilian_persons >= feeder_min_pops * PERSONS_PER_POP)
             })
         });
         let count_here = stationary_per_sys.get(&cur_sys).copied().unwrap_or(1);
@@ -1312,16 +1433,37 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
 }
 
 /// Spawn fresh homogeneous brood fleets at active `hive_system_ids` whenever harvested
-/// `hive_biomass_units >= BROOD_WAVE_BIOMASS_COST` and `void_swarm_wave_cooldown_days` has elapsed.
+/// `hive_biomass_units >= world.data().void_swarm.brood_wave_biomass_cost` and cooldown has elapsed.
 fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     if world.governance.void_swarm.stage != VoidSwarmStage::BroodInvasion {
         return Ok(notes);
     }
     let base_cooldown = u64::from(world.rules_cfg.void_swarm_wave_cooldown_days);
-    // Act 1 shock phase (<40% bio-autopsy): Swarm breeds 40% faster while unopposed on outer rim!
-    let cooldown = if world.governance.void_swarm.weakness_intel_bp < 4_000 {
-        (base_cooldown * 60) / 100
+    let act1_thresh = swarm_rule_i64(
+        world,
+        "/swarm_daily/replication_pacing/act1_intel_threshold_bp",
+        "/crises/void_swarm/replication_pacing/act1_intel_threshold_bp",
+        4_000,
+    )
+    .max(0) as u32;
+    let act1_cd_pct = swarm_rule_i64(
+        world,
+        "/swarm_daily/replication_pacing/act1_cooldown_pct",
+        "/crises/void_swarm/replication_pacing/act1_cooldown_pct",
+        60,
+    )
+    .clamp(10, 100) as u64;
+    let double_thresh = swarm_rule_i64(
+        world,
+        "/swarm_daily/replication_pacing/double_spawn_intel_threshold_bp",
+        "/crises/void_swarm/replication_pacing/double_spawn_intel_threshold_bp",
+        6_500,
+    )
+    .max(0) as u32;
+
+    let cooldown = if world.governance.void_swarm.weakness_intel_bp < act1_thresh {
+        (base_cooldown * act1_cd_pct) / 100
     } else {
         base_cooldown
     };
@@ -1353,7 +1495,8 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
         return Ok(notes);
     }
 
-    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
+    let (r_cnt, s_cnt, l_cnt) =
+        brood_fleet_caste_counts_for_data(world.data(), world.governance.void_swarm.intensity_bp);
     let wave_ships = (r_cnt + s_cnt + l_cnt) as usize;
     let active_ships = count_total_active_swarm_ships(world);
     if active_ships + wave_ships > max_active_ships
@@ -1367,9 +1510,7 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     } else {
         compute_brood_wave_scale_bp(world, hive_list.len().clamp(2, 4))
     };
-    // During Act 1–2 before coalition cracks 65% bio-autopsy, allow up to 2 synchronized brood waves
-    // per cooldown across distinct hives when biomass is plentiful!
-    let max_per_cycle: usize = if world.governance.void_swarm.weakness_intel_bp < 6_500 {
+    let max_per_cycle: usize = if world.governance.void_swarm.weakness_intel_bp < double_thresh {
         2
     } else {
         1
@@ -1495,8 +1636,9 @@ pub fn step_void_swarm_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     }
     let mut notes = Vec::new();
     let now_day = world.clock.day;
+    let tremor_lead = world.data().void_swarm.tremor_lead_months;
     let trigger_month = world.governance.void_swarm.trigger_month;
-    let tremor_month = trigger_month.saturating_sub(SUBSPACE_TREMOR_LEAD_MONTHS);
+    let tremor_month = trigger_month.saturating_sub(tremor_lead);
     let tremor_day = (tremor_month as u64) * DAYS_PER_MONTH_V2;
     let breach_day = (trigger_month as u64) * DAYS_PER_MONTH_V2;
 
@@ -1553,8 +1695,9 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     }
     let mut notes = Vec::new();
     let now_month = world.clock.month_index();
+    let tremor_lead = world.data().void_swarm.tremor_lead_months;
     let trigger_month = world.governance.void_swarm.trigger_month;
-    let tremor_month = trigger_month.saturating_sub(SUBSPACE_TREMOR_LEAD_MONTHS);
+    let tremor_month = trigger_month.saturating_sub(tremor_lead);
 
     // Cycle 2+ recurring transitions (`next_trigger_month.is_some()`) are strictly authorized
     // by Slot 9b `run_swarm_director_month` so strain mutation & 15% gene baseline reset run atomically!
@@ -1572,6 +1715,37 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         }
     }
 
+    let active_guarded_hives = if world.governance.void_swarm.stage == VoidSwarmStage::BroodInvasion
+    {
+        world
+            .governance
+            .void_swarm
+            .hive_system_ids
+            .iter()
+            .filter(|sid| count_active_swarm_ships_in_system(world, sid) > 0)
+            .count() as i64
+    } else {
+        0
+    };
+    let month_lua = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/crisis_and_wild_rules.lua",
+        "evaluate_void_swarm_month",
+        &serde_json::json!({
+            "active_guarded_hives": active_guarded_hives,
+        }),
+    )?;
+    let passive_gain = month_lua
+        .get("passive_biomass_gain")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(active_guarded_hives * 120)
+        .max(0);
+    let recovered_min_stab = month_lua
+        .get("recovered_planet_min_stability_bp")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(5_000)
+        .clamp(0, 10_000) as i32;
+
     if world.governance.void_swarm.stage == VoidSwarmStage::BroodInvasion {
         let primary_hive = world
             .governance
@@ -1585,29 +1759,18 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         ensure_void_swarm_polity_and_war_state(world, &primary_hive);
         claim_undefended_zero_hp_swarm_systems(world);
 
-        // Only active hives with surviving swarm organisms draw modest organic spore metabolism (+120/hive/month);
-        // once civilized fleets blockade & destroy hive fleets, passive accumulation ceases so the swarm is 100% defeatable.
-        let active_guarded_hives = world
-            .governance
-            .void_swarm
-            .hive_system_ids
-            .iter()
-            .filter(|sid| count_active_swarm_ships_in_system(world, sid) > 0)
-            .count() as i64;
-        if active_guarded_hives > 0 {
+        if passive_gain > 0 {
             world.governance.void_swarm.hive_biomass_units = world
                 .governance
                 .void_swarm
                 .hive_biomass_units
-                .saturating_add(active_guarded_hives * 120);
+                .saturating_add(passive_gain);
         }
         notes.extend(try_replicate_brood_waves_from_biomass(world)?);
         dispatch_idle_brood_fleets_day(world);
         notes.extend(check_and_transition_swarm_purged(world));
     }
 
-    // 400-Year Sustainability: recover devoured planet biospheres after 360 months (30 years)
-    // so long-horizon galaxies remain re-colonizable with 0 human cohort drift!
     let recovered_pls: Vec<PlanetId> = world
         .governance
         .void_swarm
@@ -1626,7 +1789,7 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
             if pl.population == 0 && pl.owner_polity.is_none() {
                 pl.stage = ColonizationStage::Unexplored;
-                pl.stability_bp = pl.stability_bp.max(5_000);
+                pl.stability_bp = pl.stability_bp.max(recovered_min_stab);
             }
         }
     }
@@ -1647,7 +1810,8 @@ pub fn run_swarm_director_month(
     let power_snap = crate::v2::crisis_budget::refresh_galactic_power_ratchet(world);
     let now_month = world.clock.month_index();
     let sw = &world.governance.void_swarm;
-    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(sw.intensity_bp);
+    let (r_cnt, s_cnt, l_cnt) =
+        brood_fleet_caste_counts_for_data(world.data(), sw.intensity_bp);
     let base_r = ship_composite_power(&build_bio_caste_specs_for_data(
         world.data(),
         HullClass::Corvette,
@@ -1882,24 +2046,39 @@ pub fn void_swarm_threat_bp_for_polity(world: &WorldV2, polity_id: &str) -> u32 
     if !book.enabled || polity_id == VOID_SWARM_POLITY_ID {
         return 0;
     }
+    let active = book.stage == VoidSwarmStage::BroodInvasion;
+    let ctx = serde_json::json!({
+        "enabled": book.enabled, "stage": book.stage,
+        "min_hops": active.then(|| min_hops_from_polity_to_swarm(world, polity_id)),
+        "swarm_power": active.then(|| current_void_swarm_fleet_power(world)),
+        "civilized_power": active.then(|| current_civilized_galaxy_fleet_power(world)),
+        "hive_count": book.hive_system_ids.len(),
+    });
+    let out = crate::v2::policy_host::eval_world_lua_policy(world,
+        "combat/crisis_and_wild_rules.lua", "compute_void_swarm_threat_bp", &ctx)
+        .expect("swarm threat policy");
+    out["threat_bp"].as_u64().unwrap() as u32
+}
+
+pub(super) fn daily_swarm_threat(world: &WorldV2, polity_id: &str) -> u32 {
+    let book = &world.governance.void_swarm;
+    if !book.enabled || polity_id == VOID_SWARM_POLITY_ID { return 0; }
+    let daily = world.luts().rule_at("/swarm_daily").unwrap();
+    let tm = |key: &str| i128::from(daily["threat"][key].as_i64().unwrap());
     match book.stage {
         VoidSwarmStage::Dormant | VoidSwarmStage::Purged => 0,
-        VoidSwarmStage::SubspaceTremors => 1_500,
+        VoidSwarmStage::SubspaceTremors => tm("tremors_threat_bp") as u32,
         VoidSwarmStage::BroodInvasion => {
-            let swarm_power = current_void_swarm_fleet_power(world) as i128;
-            let civ_power = (current_civilized_galaxy_fleet_power(world) as i128).max(1);
-            let power_ratio_bp = ((swarm_power * 6_500) / civ_power).clamp(500, 6_000);
-            let hops = min_hops_from_polity_to_swarm(world, polity_id);
-            let prox_bp: i128 = match hops {
-                0 | 1 => 3_500,
-                2 => 2_500,
-                3 => 1_700,
-                4 | 5 => 1_000,
-                _ => 400,
-            };
-            let hive_pressure_bp: i128 =
-                ((book.hive_system_ids.len() as i128) * 300).min(1_500);
-            (2_500 + power_ratio_bp + prox_bp + hive_pressure_bp - 900).clamp(2_500, 10_000) as u32
+            let base = tm("invasion_base_bp");
+            let power = (i128::from(current_void_swarm_fleet_power(world)) * tm("power_weight_bp")
+                / i128::from(current_civilized_galaxy_fleet_power(world).max(1)))
+                .clamp(tm("power_floor_bp"), tm("power_cap_bp"));
+            let hops = min_hops_from_polity_to_swarm(world, polity_id) as usize;
+            let proximity = daily["proximity"][hops].as_i64().map(i128::from)
+                .unwrap_or_else(|| tm("hop_far_bonus_bp"));
+            let hives = (book.hive_system_ids.len() as i128 * tm("per_hive_pressure_bp"))
+                .min(tm("max_hive_pressure_bp"));
+            (base + power + proximity + hives - tm("pressure_offset_bp")).clamp(base, 10_000) as u32
         }
     }
 }
@@ -1985,9 +2164,9 @@ pub fn project_void_swarm_crisis(world: &WorldV2, seat: &Seat) -> ViewVoidSwarmC
     };
 
     let now_month = world.clock.month_index();
-    let tremor_start_month = book
-        .trigger_month
-        .saturating_sub(SUBSPACE_TREMOR_LEAD_MONTHS);
+    let tremor_lead = world.data().void_swarm.tremor_lead_months;
+    let wave_bio_cost = world.data().void_swarm.brood_wave_biomass_cost.max(1);
+    let tremor_start_month = book.trigger_month.saturating_sub(tremor_lead);
     let months_until_breach = if matches!(
         book.stage,
         VoidSwarmStage::Dormant | VoidSwarmStage::SubspaceTremors
@@ -2087,8 +2266,7 @@ pub fn project_void_swarm_crisis(world: &WorldV2, seat: &Seat) -> ViewVoidSwarmC
     let next_wave_progress_pct = if book.hive_biomass_units <= 0 {
         0
     } else {
-        (((book.hive_biomass_units as i128) * 100) / (BROOD_WAVE_BIOMASS_COST as i128))
-            .clamp(0, 100) as u32
+        (((book.hive_biomass_units as i128) * 100) / (wave_bio_cost as i128)).clamp(0, 100) as u32
     };
 
     let current_swarm_power = current_void_swarm_fleet_power(world);
@@ -2166,7 +2344,7 @@ pub fn project_void_swarm_crisis(world: &WorldV2, seat: &Seat) -> ViewVoidSwarmC
         nodes,
         hive_system_ids: book.hive_system_ids.iter().cloned().collect(),
         hive_biomass_units: book.hive_biomass_units,
-        next_wave_biomass_threshold: BROOD_WAVE_BIOMASS_COST,
+        next_wave_biomass_threshold: wave_bio_cost,
         next_wave_progress_pct,
         brood_waves_spawned: book.brood_waves_spawned,
         active_brood_fleets,
@@ -2558,7 +2736,8 @@ mod tests {
             world.governance.void_swarm.stage,
             VoidSwarmStage::BroodInvasion
         );
-        world.governance.void_swarm.hive_biomass_units = BROOD_WAVE_BIOMASS_COST - 220;
+        world.governance.void_swarm.hive_biomass_units =
+            world.data().void_swarm.brood_wave_biomass_cost - 220;
 
         let waves_before = world.governance.void_swarm.brood_waves_spawned;
         let pop_before = world.galaxy.planets[&target_pl].population;
@@ -3091,6 +3270,40 @@ mod tests {
 
         verify_all_ship_cohorts_conserved(&world).unwrap();
         world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn void_swarm_json_and_lua_hot_reload_drives_tremor_lead_biomass_cost_and_metabolism() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let mut w = make_7civ_world("swarm_hot_reload_seed");
+        configure_void_swarm_crisis(&mut w, true, 100, 10_000);
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-swarm-override", custom.bundle_hash);
+        custom.void_swarm.tremor_lead_months = 30;
+        custom.void_swarm.brood_wave_biomass_cost = 4_100;
+        *custom
+            .merged_json_root
+            .pointer_mut("/crises/void_swarm/tremor_lead_months")
+            .unwrap() = serde_json::json!(30);
+        *custom
+            .merged_json_root
+            .pointer_mut("/crises/void_swarm/brood_wave_biomass_cost")
+            .unwrap() = serde_json::json!(4_100);
+        *custom
+            .merged_json_root
+            .pointer_mut("/crises/void_swarm/harvest_and_metabolism/monthly_passive_biomass_per_hive")
+            .unwrap() = serde_json::json!(333);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let view = project_void_swarm_crisis(&w, &Seat::System);
+        assert_eq!(view.tremor_start_month, 70);
+        assert_eq!(view.next_wave_biomass_threshold, 4_100);
     }
 }
 

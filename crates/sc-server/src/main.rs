@@ -157,10 +157,13 @@ async fn room_toggle_ai(
     }
 }
 
-/// Self-describing unified V2 command schema shared by Web UI and headless `sc-cli`.
-async fn v2_schema() -> impl IntoResponse {
+/// Self-describing unified V2 command schema shared by Web UI and headless `sc-cli`
+/// (including live hot-reloaded `custom_commands.json` entries!).
+async fn v2_schema(State(st): State<ServerState>) -> impl IntoResponse {
+    let active_data = st.rooms.current_data();
     Json(json!({
         "schema_version": sc_core::v2::types::V2_SCHEMA_VERSION,
+        "bundle_hash": active_data.bundle_hash,
         "endpoints": {
             "health": "GET /api/health",
             "schema": "GET /api/v2/schema",
@@ -183,7 +186,7 @@ async fn v2_schema() -> impl IntoResponse {
             "order_quote": "POST /api/v2/order.quote",
             "ws_stream": "GET /ws/rooms/{room_id}"
         },
-        "commands": sc_core::v2::types::SeatCommand::schema_catalog(),
+        "commands": sc_core::v2::types::SeatCommand::schema_catalog_with_data(&active_data),
     }))
 }
 
@@ -259,14 +262,11 @@ async fn v2_blueprint_preview(
     State(st): State<ServerState>,
     Json(req): Json<BlueprintPreviewReq>,
 ) -> impl IntoResponse {
-    let corp_state = match (req.room_id.as_deref(), req.token.as_deref()) {
-        (Some(rid), Some(tok)) if !rid.is_empty() && !tok.is_empty() => {
-            st.rooms.get_corp_preview_state(rid, tok)
-        }
-        _ => None,
-    };
+    let ((active_data, _), corp_state) =
+        st.rooms.preview_context(req.room_id.as_deref(), req.token.as_deref());
 
-    let layout = sc_core::v2::corp_industry::hull_slot_layout(req.hull_class);
+    let layout =
+        sc_core::v2::corp_industry::hull_slot_layout_with_data(&active_data, req.hull_class);
     let (used_slots, specs) = if let Some(preset) = req.auto_preset.as_deref() {
         let role = match preset {
             "heavy_armor" | "heavy_brawler" => "heavy_brawler",
@@ -277,12 +277,14 @@ async fn v2_blueprint_preview(
             "missile_barrage" => "missile_barrage",
             _ => "balanced",
         };
-        let synth = sc_core::v2::corp_industry::synthesize_slots_for_role(
+        let synth = sc_core::v2::corp_industry::synthesize_slots_for_role_with_data(
+            &active_data,
             corp_state.as_ref(),
             req.hull_class,
             role,
         );
-        let s = sc_core::v2::corp_industry::evaluate_modular_blueprint_specs(
+        let s = sc_core::v2::corp_industry::evaluate_modular_blueprint_specs_with_data(
+            &active_data,
             corp_state.as_ref(),
             req.hull_class,
             &synth,
@@ -290,7 +292,8 @@ async fn v2_blueprint_preview(
         );
         (synth, s)
     } else if let Some(ref custom_slots) = req.slots {
-        let s = sc_core::v2::corp_industry::evaluate_modular_blueprint_specs(
+        let s = sc_core::v2::corp_industry::evaluate_modular_blueprint_specs_with_data(
+            &active_data,
             corp_state.as_ref(),
             req.hull_class,
             custom_slots,
@@ -298,13 +301,21 @@ async fn v2_blueprint_preview(
         );
         (custom_slots.clone(), s)
     } else {
-        let synth = sc_core::v2::corp_industry::synthesize_slots_for_hull(
+        let role = if req.armor_tier >= 2 {
+            "heavy_brawler"
+        } else if req.automation_tier >= 2 {
+            "automated_expedition"
+        } else {
+            "balanced"
+        };
+        let synth = sc_core::v2::corp_industry::synthesize_slots_for_role_with_data(
+            &active_data,
             corp_state.as_ref(),
             req.hull_class,
-            req.automation_tier.clamp(0, 3),
-            req.armor_tier >= 2,
+            role,
         );
-        let s = sc_core::v2::military::compute_frozen_blueprint_specs(
+        let s = sc_core::v2::military::compute_frozen_blueprint_specs_for_data(
+            &active_data,
             req.hull_class,
             req.thruster_tier.clamp(1, 3),
             req.armor_tier.clamp(1, 3),
@@ -343,13 +354,10 @@ async fn v2_component_preview(
     State(st): State<ServerState>,
     Json(req): Json<ComponentPreviewReq>,
 ) -> impl IntoResponse {
-    let corp_state = match (req.room_id.as_deref(), req.token.as_deref()) {
-        (Some(rid), Some(tok)) if !rid.is_empty() && !tok.is_empty() => {
-            st.rooms.get_corp_preview_state(rid, tok)
-        }
-        _ => None,
-    };
-    let resp = sc_core::v2::corp_science::preview_component_design(
+    let ((active_data, active_luts), corp_state) =
+        st.rooms.preview_context(req.room_id.as_deref(), req.token.as_deref());
+    let resp = sc_core::v2::corp_science::preview_component_design_with_bundle(
+        &active_data, Some(&active_luts),
         corp_state.as_ref(),
         req.category,
         &req.subtype,
@@ -383,29 +391,38 @@ async fn v2_ship_layout_preview(
     State(st): State<ServerState>,
     Json(req): Json<ShipLayoutPreviewReq>,
 ) -> impl IntoResponse {
-    let corp_state = match (req.room_id.as_deref(), req.token.as_deref()) {
-        (Some(rid), Some(tok)) if !rid.is_empty() && !tok.is_empty() => {
-            st.rooms.get_corp_preview_state(rid, tok)
-        }
-        _ => None,
-    };
+    let ((active_data, _), corp_state) =
+        st.rooms.preview_context(req.room_id.as_deref(), req.token.as_deref());
     let target_chassis = req
         .chassis
         .or_else(|| req.layout.as_ref().map(|l| l.chassis))
         .unwrap_or(sc_core::v2::ship_blocks::BlockChassisTier::Capital);
     let base_layout = if let Some(preset) = req.preset.as_deref() {
-        sc_core::v2::ship_blocks::synthesize_preset_layout(target_chassis, preset)
+        sc_core::v2::ship_blocks::synthesize_preset_layout_with_data(
+            &active_data,
+            target_chassis,
+            preset,
+        )
     } else if let Some(mut custom) = req.layout {
         if let Some(ch) = req.chassis {
             if custom.chassis != ch {
-                custom = sc_core::v2::ship_blocks::synthesize_preset_layout(ch, "armed_merchantman");
+                custom = sc_core::v2::ship_blocks::synthesize_preset_layout_with_data(
+                    &active_data,
+                    ch,
+                    "armed_merchantman",
+                );
             }
         }
         custom
     } else {
-        sc_core::v2::ship_blocks::synthesize_preset_layout(target_chassis, "armed_merchantman")
+        sc_core::v2::ship_blocks::synthesize_preset_layout_with_data(
+            &active_data,
+            target_chassis,
+            "armed_merchantman",
+        )
     };
-    let resp = sc_core::v2::ship_blocks::preview_ship_macro_layout(
+    let resp = sc_core::v2::ship_blocks::preview_ship_macro_layout_with_data(
+        &active_data,
         corp_state.as_ref(),
         base_layout,
         req.apply_fix_index,
@@ -426,40 +443,45 @@ struct ShipDeckPreviewReq {
 }
 
 /// Authoritative Pure-Rust 3D Multi-Deck Preview (`POST /api/v2/ship_deck.preview`):
-/// Zero JS physics, gravity, armor, or coordinate math!
-async fn v2_ship_deck_preview(Json(req): Json<ShipDeckPreviewReq>) -> impl IntoResponse {
+/// Zero JS physics, gravity, armor, or coordinate math! Honors live `lua-reload` topologies & Lua formulas!
+async fn v2_ship_deck_preview(
+    State(st): State<ServerState>,
+    Json(req): Json<ShipDeckPreviewReq>,
+) -> impl IntoResponse {
+    let active_data = st.rooms.current_data();
     let target_chassis = req
         .chassis
         .or_else(|| req.deck_layout.as_ref().map(|l| l.chassis))
         .unwrap_or(sc_core::v2::ship_blocks::BlockChassisTier::Capital);
     let mut layout = if let Some(preset) = req.preset.as_deref() {
-        sc_core::v2::ship::synthesize_multideck_preset(target_chassis, preset)
+        sc_core::v2::ship::synthesize_multideck_preset_with_data(&active_data, target_chassis, preset)
     } else if let Some(mut custom) = req.deck_layout {
         if let Some(ch) = req.chassis {
             if custom.chassis != ch {
-                custom = sc_core::v2::ship::synthesize_multideck_preset(ch, "dreadnought");
+                custom =
+                    sc_core::v2::ship::synthesize_multideck_preset_with_data(&active_data, ch, "dreadnought");
             }
         }
         custom
     } else {
-        sc_core::v2::ship::synthesize_multideck_preset(target_chassis, "dreadnought")
+        sc_core::v2::ship::synthesize_multideck_preset_with_data(&active_data, target_chassis, "dreadnought")
     };
 
     if let Some(fix_idx) = req.apply_repair_index {
-        let plans = sc_core::v2::ship::suggest_deck_repairs(&layout);
+        let plans = sc_core::v2::ship::suggest_deck_repairs_with_data(&active_data, &layout);
         if let Some(chosen) = plans.get(fix_idx) {
             layout = chosen.patched_layout.clone();
         }
     }
 
-    let geometry = sc_core::v2::ship::build_deck_geometry(layout.chassis);
-    let evaluation = sc_core::v2::ship::evaluate_deck_layout(&layout);
+    let geometry = sc_core::v2::ship::build_deck_geometry_with_data(&active_data, layout.chassis);
+    let evaluation = sc_core::v2::ship::evaluate_deck_layout_with_data(&active_data, &layout);
     let repairs = if evaluation.valid {
         Vec::new()
     } else {
-        sc_core::v2::ship::suggest_deck_repairs(&layout)
+        sc_core::v2::ship::suggest_deck_repairs_with_data(&active_data, &layout)
     };
-    let catalog = sc_core::v2::ship::build_deck_module_catalog();
+    let catalog = sc_core::v2::ship::build_deck_module_catalog_with_data(&active_data);
 
     Json(serde_json::json!({
         "ok": true,

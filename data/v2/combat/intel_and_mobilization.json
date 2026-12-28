@@ -1,0 +1,53 @@
+{
+  "ship_espionage": {
+    "standard_fee_milli": 280000,
+    "deep_core_fee_milli": 520000,
+    "standard_reveal_cells": 3,
+    "deep_core_reveal_cells": 4,
+    "cooldown_days": 180
+  },
+  "mobilization": {
+    "mandate_weight_den": 20000,
+    "legacy_migration_coupon_bp": 100,
+    "unmatured_haircut_bp": 4000,
+    "war_bond_cap_tax_months": 12,
+    "war_bond_cap_floor_milli": 5000000,
+    "armed_charter_fallback_cargo_milli": {
+      "titan": 4800000,
+      "capital": 1200000,
+      "medium": 420000,
+      "small": 0
+    },
+    "staging_request_expiry_months": 2,
+    "freight_days_per_hop": 8
+  },
+  "occupation": {
+    "starbase_capture_empty_war_score_bp": 1500,
+    "orbital_supremacy_war_score_bp": 500,
+    "planet_surface_capture_war_score_bp": 800
+  },
+  "force_transfer": {
+    "wild_capture_evac_loss_bp": 1500
+  },
+  "crisis_budget": {
+    "y45_last_colony_guard_day": 16200,
+    "swarm_pre_breach_reserve_months": 24,
+    "swarm_half_slot_cost": 2,
+    "staggered_min_slots": 2,
+    "staggered_max_slots": 12,
+    "concurrent_min_floor": 6,
+    "concurrent_max_slots": 16,
+    "sandbox_slots": 255,
+    "hull_power_armor_div": 2,
+    "hull_power_hp_div": 10,
+    "single_ship_power_cap": 24000000,
+    "planet_ind_weight": 360000,
+    "pop_100_ind_weight": 12000,
+    "berth_ind_weight": 420000,
+    "fom_min_bp": 10000,
+    "fom_max_bp": 18000,
+    "ind_composite_div": 2,
+    "composite_floor": 2400000,
+    "peak_ratchet_pct": 70
+  }
+}

@@ -1,0 +1,2356 @@
+{
+  "chassis_2d": {
+    "small": {
+      "grid_rows": 2,
+      "grid_cols": 3,
+      "has_deep_core": false,
+      "cell_count": 6,
+      "megadock_sections": 1,
+      "yard_scale": "small",
+      "label_zh": "小型通用船壳 (2×3 · 6格)",
+      "mass_scale": 1,
+      "cell_span_meters": 40,
+      "habitat_persons_per_cell": 1000,
+      "marine_persons_per_cell": 1000,
+      "watch_crew_per_cell": 500,
+      "reactor_scale_density_bp": 10000,
+      "reactor_waste_heat_scale_bp": 10000,
+      "radiator_scale_eff_bp": 10000,
+      "base_ve_milli": 16500,
+      "nozzle_scale_bonus_bp": 10000,
+      "radius_gyration_sq": 1,
+      "weapon_scale_fp_bp": 10000,
+      "weapon_scale_pen_bp": 10000,
+      "armor_scale_bp": 10000,
+      "hp_scale_bp": 10000,
+      "resist_scale_bonus_bp": 0,
+      "cargo_cube_scale_bp": 10000,
+      "supply_economy_scale_bp": 10000,
+      "base_labor_hours": 3600,
+      "cell_labor_mult": 3,
+      "hull_economy_cost_bp": 10000,
+      "monopoly_tier_mult_bp": 12800,
+      "scale_breakthroughs_zh": [
+        "高角敏捷近距机动（护航/快运/勘探基线）"
+      ]
+    },
+    "medium": {
+      "grid_rows": 3,
+      "grid_cols": 3,
+      "has_deep_core": false,
+      "cell_count": 9,
+      "megadock_sections": 2,
+      "yard_scale": "medium",
+      "label_zh": "中型通用船壳 (3×3 · 9格)",
+      "mass_scale": 5,
+      "cell_span_meters": 80,
+      "habitat_persons_per_cell": 12000,
+      "marine_persons_per_cell": 2000,
+      "watch_crew_per_cell": 2000,
+      "reactor_scale_density_bp": 13500,
+      "reactor_waste_heat_scale_bp": 8800,
+      "radiator_scale_eff_bp": 11800,
+      "base_ve_milli": 24000,
+      "nozzle_scale_bonus_bp": 13800,
+      "radius_gyration_sq": 3,
+      "weapon_scale_fp_bp": 12800,
+      "weapon_scale_pen_bp": 13500,
+      "armor_scale_bp": 13000,
+      "hp_scale_bp": 12500,
+      "resist_scale_bonus_bp": 450,
+      "cargo_cube_scale_bp": 13500,
+      "supply_economy_scale_bp": 8400,
+      "base_labor_hours": 36000,
+      "cell_labor_mult": 10,
+      "hull_economy_cost_bp": 8200,
+      "monopoly_tier_mult_bp": 17500,
+      "scale_breakthroughs_zh": [
+        "平方-立方容积经济：单位容积壳体料耗 -18% · 货舱容积 +35%",
+        "劳森聚变磁约束与长喷管跃迁：发电密度 +35% · 废热 -12% · 巡航比冲 24k",
+        "百米级导轨与复合装甲质变：火力 +28% · 穿甲 +35% · 装甲 +30%（小炮开始跳弹）"
+      ]
+    },
+    "capital": {
+      "grid_rows": 4,
+      "grid_cols": 3,
+      "has_deep_core": false,
+      "cell_count": 12,
+      "megadock_sections": 4,
+      "yard_scale": "capital",
+      "label_zh": "大型主力船壳 (4×3 · 12格)",
+      "mass_scale": 20,
+      "cell_span_meters": 150,
+      "habitat_persons_per_cell": 100000,
+      "marine_persons_per_cell": 20000,
+      "watch_crew_per_cell": 5000,
+      "reactor_scale_density_bp": 17800,
+      "reactor_waste_heat_scale_bp": 7600,
+      "radiator_scale_eff_bp": 14200,
+      "base_ve_milli": 33500,
+      "nozzle_scale_bonus_bp": 18500,
+      "radius_gyration_sq": 9,
+      "weapon_scale_fp_bp": 16500,
+      "weapon_scale_pen_bp": 18500,
+      "armor_scale_bp": 17500,
+      "hp_scale_bp": 16000,
+      "resist_scale_bonus_bp": 1100,
+      "cargo_cube_scale_bp": 18500,
+      "supply_economy_scale_bp": 6800,
+      "base_labor_hours": 104000,
+      "cell_labor_mult": 12,
+      "hull_economy_cost_bp": 6600,
+      "monopoly_tier_mult_bp": 21500,
+      "scale_breakthroughs_zh": [
+        "平方-立方巨舰经济：单位容积壳体料耗 -34% · 货舱容积 +85% · 日补给 -32%",
+        "大型磁约束聚变点燃：发电密度 +78% · 废热 -24% · 长喷管比冲 33.5k 跨区直航",
+        "公里级脊柱重炮与厚重主装甲质变：火力 +65% · 穿甲 +85% · 轻炮触发重甲跳弹偏转",
+        "突破微重力减振跨度：解锁随舰精密部件生产车间与十万级移动舰城生态"
+      ]
+    },
+    "titan": {
+      "grid_rows": 5,
+      "grid_cols": 3,
+      "has_deep_core": true,
+      "cell_count": 16,
+      "megadock_sections": 6,
+      "yard_scale": "capital",
+      "label_zh": "泰坦移动舰城船壳 (5×3+深核 · 16格)",
+      "mass_scale": 120,
+      "cell_span_meters": 320,
+      "habitat_persons_per_cell": 800000,
+      "marine_persons_per_cell": 150000,
+      "watch_crew_per_cell": 20000,
+      "deep_core_cell_id": 15,
+      "deep_core_row": 2,
+      "deep_core_col": 1,
+      "deep_core_z": -1,
+      "deep_core_label_zh": "深层主龙骨核心井 (#15)",
+      "deep_core_neighbors": [
+        4,
+        6,
+        7,
+        8,
+        10
+      ],
+      "reactor_scale_density_bp": 24000,
+      "reactor_waste_heat_scale_bp": 6400,
+      "radiator_scale_eff_bp": 17500,
+      "base_ve_milli": 45000,
+      "nozzle_scale_bonus_bp": 25000,
+      "radius_gyration_sq": 32,
+      "weapon_scale_fp_bp": 22000,
+      "weapon_scale_pen_bp": 26000,
+      "armor_scale_bp": 24000,
+      "hp_scale_bp": 22000,
+      "resist_scale_bonus_bp": 1800,
+      "cargo_cube_scale_bp": 26000,
+      "supply_economy_scale_bp": 5200,
+      "base_labor_hours": 820000,
+      "cell_labor_mult": 24,
+      "hull_economy_cost_bp": 5200,
+      "monopoly_tier_mult_bp": 26500,
+      "scale_breakthroughs_zh": [
+        "泰坦级立方容积质变：单位容积壳体料耗 -48% · 货舱容积 +160% · 日补给 -48%",
+        "星际聚变腔极限约束：发电密度 +140% · 废热 -36% · 超级磁喷管比冲 45k",
+        "超重主脊柱炮与近不可摧龙骨：火力 +120% · 穿甲 +160% · 轻中型火力近乎全跳弹",
+        "百万人口闭环移动都会：全自主工业制造 + 常规舰战龙骨摧毁率 <1%"
+      ]
+    }
+  },
+  "hull_shell_order": [
+    "open_mega_bay",
+    "honeycomb_cell_deck",
+    "armored_citadel_vault",
+    "exterior_aperture_bay",
+    "stern_nozzle_bay"
+  ],
+  "hull_shells": {
+    "open_mega_bay": {
+      "label_zh": "大跨度通高巨舱",
+      "summary_zh": "无隔柱超大净空（装重工厂/大宗货架/商业街/机库）；抗剪刚度低、破口整舱失压、跳帮无掩体",
+      "frame_mass_units": 24,
+      "shear_stiffness_units": 44,
+      "default_fitout": "bulk_cargo_racks",
+      "bom_alloys": 2600,
+      "bom_armor": 0,
+      "bom_composites": 1800,
+      "bom_labor": 14,
+      "frontline_stop_power_factor": 52,
+      "boarding_choke_def": 0,
+      "boarding_corridor_rush_pen": 1450
+    },
+    "honeycomb_cell_deck": {
+      "label_zh": "多分隔蜂窝承重舱",
+      "summary_zh": "密集承力隔墙与气密门（充当整舰钢筋承重墙！）；破口自动闭锁、巷战极易防守，不可塞巨型工业重机",
+      "frame_mass_units": 46,
+      "shear_stiffness_units": 210,
+      "default_fitout": "civilian_habitat_city",
+      "bom_alloys": 3600,
+      "bom_armor": 0,
+      "bom_composites": 2600,
+      "bom_labor": 22,
+      "frontline_stop_power_factor": 135,
+      "boarding_choke_def": 2100,
+      "boarding_corridor_rush_pen": 0
+    },
+    "armored_citadel_vault": {
+      "label_zh": "重装甲核心井",
+      "summary_zh": "厚重防爆防辐射内井；安放聚变反应堆或中央装甲舰桥，阻断高能穿甲",
+      "frame_mass_units": 68,
+      "shear_stiffness_units": 175,
+      "default_fitout": "fusion_reactor_core",
+      "bom_alloys": 4200,
+      "bom_armor": 4800,
+      "bom_composites": 0,
+      "bom_labor": 26,
+      "frontline_stop_power_factor": 170,
+      "boarding_choke_def": 2400,
+      "boarding_corridor_rush_pen": 0
+    },
+    "exterior_aperture_bay": {
+      "label_zh": "外舷开口平台",
+      "summary_zh": "贴外圈朝向真空；安装重炮、近防反导网、散热翼或观测舰桥",
+      "frame_mass_units": 36,
+      "shear_stiffness_units": 95,
+      "default_fitout": "heavy_turret_or_spinal_mount",
+      "bom_alloys": 2800,
+      "bom_armor": 2000,
+      "bom_composites": 0,
+      "bom_labor": 16,
+      "frontline_stop_power_factor": 95,
+      "boarding_choke_def": 850,
+      "boarding_corridor_rush_pen": 0
+    },
+    "stern_nozzle_bay": {
+      "label_zh": "尾部承推喷管井",
+      "summary_zh": "位于舰尾末排且尾流无遮挡；安装长磁喷管聚变火炬推进阵列",
+      "frame_mass_units": 42,
+      "shear_stiffness_units": 135,
+      "default_fitout": "magnetic_torch_engine",
+      "bom_alloys": 3400,
+      "bom_armor": 0,
+      "bom_composites": 2200,
+      "bom_labor": 20,
+      "frontline_stop_power_factor": 80,
+      "boarding_choke_def": 850,
+      "boarding_corridor_rush_pen": 0
+    }
+  },
+  "fitout_order": [
+    "bulk_cargo_racks",
+    "shipboard_arms_factory",
+    "shipboard_component_workshop",
+    "star_commercial_promenade",
+    "assault_shuttle_hangar",
+    "heavy_ore_solar_refinery",
+    "civilian_habitat_city",
+    "heavy_marine_barracks",
+    "fire_control_supercomputer",
+    "field_hospital_bio_lab",
+    "fusion_reactor_core",
+    "armored_command_bridge",
+    "heavy_turret_or_spinal_mount",
+    "point_defense_array",
+    "thermal_radiator_wing",
+    "magnetic_torch_engine"
+  ],
+  "fitouts": {
+    "bulk_cargo_racks": {
+      "label_zh": "标准大宗货架/液货罐",
+      "compatible_shells": [
+        "open_mega_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 20,
+      "payload_mass_units": 76,
+      "power_draw_unit_milli": 1000,
+      "heat_gen_unit_milli": 0,
+      "watch_weight_bp": 5000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 900,
+        "armor": 0,
+        "composites": 1400,
+        "superconductors": 0,
+        "energy": 200,
+        "consumer_goods": 0,
+        "labor": 3
+      }
+    },
+    "shipboard_arms_factory": {
+      "label_zh": "随舰武器与备件制造工厂",
+      "compatible_shells": [
+        "open_mega_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 128,
+      "payload_mass_units": 28,
+      "power_draw_unit_milli": 24000,
+      "heat_gen_unit_milli": 20000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 2800,
+        "armor": 400,
+        "composites": 1600,
+        "superconductors": 1800,
+        "energy": 1200,
+        "consumer_goods": 0,
+        "labor": 8
+      }
+    },
+    "shipboard_component_workshop": {
+      "label_zh": "随舰精密部件生产车间",
+      "compatible_shells": [
+        "open_mega_bay"
+      ],
+      "allowed_chassis": [
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 142,
+      "payload_mass_units": 32,
+      "power_draw_unit_milli": 34000,
+      "heat_gen_unit_milli": 28000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 250,
+      "daily_component_fab_titan_milli": 750,
+      "bom_weights": {
+        "alloys": 3100,
+        "armor": 500,
+        "composites": 2100,
+        "superconductors": 2800,
+        "energy": 1500,
+        "consumer_goods": 0,
+        "labor": 11
+      }
+    },
+    "star_commercial_promenade": {
+      "label_zh": "繁华星际商业街/免税市场",
+      "compatible_shells": [
+        "open_mega_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 34,
+      "payload_mass_units": 18,
+      "power_draw_unit_milli": 8000,
+      "heat_gen_unit_milli": 3000,
+      "watch_weight_bp": 5000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 800,
+        "armor": 0,
+        "composites": 1800,
+        "superconductors": 400,
+        "energy": 600,
+        "consumer_goods": 2400,
+        "labor": 6
+      }
+    },
+    "assault_shuttle_hangar": {
+      "label_zh": "突击登陆艇/无人机机库",
+      "compatible_shells": [
+        "open_mega_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 48,
+      "payload_mass_units": 22,
+      "power_draw_unit_milli": 10000,
+      "heat_gen_unit_milli": 4000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 2200,
+        "armor": 800,
+        "composites": 1800,
+        "superconductors": 900,
+        "energy": 800,
+        "consumer_goods": 0,
+        "labor": 7
+      }
+    },
+    "heavy_ore_solar_refinery": {
+      "label_zh": "重型矿石精炼/日冕转换厂",
+      "compatible_shells": [
+        "open_mega_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 134,
+      "payload_mass_units": 26,
+      "power_draw_unit_milli": 18000,
+      "heat_gen_unit_milli": 22000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 2600,
+        "armor": 400,
+        "composites": 1500,
+        "superconductors": 1600,
+        "energy": 1000,
+        "consumer_goods": 0,
+        "labor": 8
+      }
+    },
+    "civilian_habitat_city": {
+      "label_zh": "平民居住社区/远洋移民舱",
+      "compatible_shells": [
+        "honeycomb_cell_deck"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 32,
+      "payload_mass_units": 14,
+      "power_draw_unit_milli": 6000,
+      "heat_gen_unit_milli": 5000,
+      "watch_weight_bp": 5000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 700,
+        "armor": 0,
+        "composites": 1900,
+        "superconductors": 300,
+        "energy": 700,
+        "consumer_goods": 2200,
+        "labor": 5
+      }
+    },
+    "heavy_marine_barracks": {
+      "label_zh": "重装陆战队兵营",
+      "compatible_shells": [
+        "honeycomb_cell_deck"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 42,
+      "payload_mass_units": 16,
+      "power_draw_unit_milli": 5000,
+      "heat_gen_unit_milli": 2000,
+      "watch_weight_bp": 5000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 1600,
+        "armor": 1400,
+        "composites": 1000,
+        "superconductors": 400,
+        "energy": 500,
+        "consumer_goods": 600,
+        "labor": 6
+      }
+    },
+    "fire_control_supercomputer": {
+      "label_zh": "超算火控与电子战中心",
+      "compatible_shells": [
+        "honeycomb_cell_deck"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 36,
+      "payload_mass_units": 6,
+      "power_draw_unit_milli": 22000,
+      "heat_gen_unit_milli": 26000,
+      "watch_weight_bp": 5000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 800,
+        "armor": 200,
+        "composites": 1500,
+        "superconductors": 3200,
+        "energy": 1200,
+        "consumer_goods": 0,
+        "labor": 9
+      }
+    },
+    "field_hospital_bio_lab": {
+      "label_zh": "战地医院与异星生物实验室",
+      "compatible_shells": [
+        "honeycomb_cell_deck"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 30,
+      "payload_mass_units": 10,
+      "power_draw_unit_milli": 7000,
+      "heat_gen_unit_milli": 3000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 900,
+        "armor": 0,
+        "composites": 1800,
+        "superconductors": 1100,
+        "energy": 800,
+        "consumer_goods": 1600,
+        "labor": 7
+      }
+    },
+    "fusion_reactor_core": {
+      "label_zh": "高功率聚变反应堆核心",
+      "compatible_shells": [
+        "armored_citadel_vault"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 66,
+      "payload_mass_units": 42,
+      "power_draw_unit_milli": 0,
+      "heat_gen_unit_milli": 28000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 3200,
+        "armor": 1200,
+        "composites": 1400,
+        "superconductors": 3600,
+        "energy": 2800,
+        "consumer_goods": 0,
+        "labor": 11
+      }
+    },
+    "armored_command_bridge": {
+      "label_zh": "重装甲中央指挥舰桥",
+      "compatible_shells": [
+        "armored_citadel_vault",
+        "exterior_aperture_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 38,
+      "payload_mass_units": 6,
+      "power_draw_unit_milli": 8000,
+      "heat_gen_unit_milli": 3000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 1800,
+        "armor": 1800,
+        "composites": 1400,
+        "superconductors": 2200,
+        "energy": 800,
+        "consumer_goods": 0,
+        "labor": 8
+      }
+    },
+    "heavy_turret_or_spinal_mount": {
+      "label_zh": "重型主炮塔/中轴脊柱巨炮",
+      "compatible_shells": [
+        "exterior_aperture_bay",
+        "armored_citadel_vault"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 62,
+      "payload_mass_units": 10,
+      "power_draw_unit_milli": 42000,
+      "heat_gen_unit_milli": 34000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 3400,
+        "armor": 1600,
+        "composites": 1200,
+        "superconductors": 2400,
+        "energy": 1000,
+        "consumer_goods": 0,
+        "labor": 9
+      }
+    },
+    "point_defense_array": {
+      "label_zh": "近防反导与接舷防卫网",
+      "compatible_shells": [
+        "exterior_aperture_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 28,
+      "payload_mass_units": 6,
+      "power_draw_unit_milli": 16000,
+      "heat_gen_unit_milli": 13000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 1800,
+        "armor": 600,
+        "composites": 1000,
+        "superconductors": 1400,
+        "energy": 600,
+        "consumer_goods": 0,
+        "labor": 6
+      }
+    },
+    "thermal_radiator_wing": {
+      "label_zh": "微通道辐射散热翼阵",
+      "compatible_shells": [
+        "exterior_aperture_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 20,
+      "payload_mass_units": 4,
+      "power_draw_unit_milli": 3000,
+      "heat_gen_unit_milli": 0,
+      "watch_weight_bp": 5000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 1200,
+        "armor": 0,
+        "composites": 2400,
+        "superconductors": 1100,
+        "energy": 400,
+        "consumer_goods": 0,
+        "labor": 5
+      }
+    },
+    "magnetic_torch_engine": {
+      "label_zh": "长磁喷管聚变火炬引擎",
+      "compatible_shells": [
+        "stern_nozzle_bay"
+      ],
+      "allowed_chassis": [
+        "small",
+        "medium",
+        "capital",
+        "titan"
+      ],
+      "equip_dry_mass_units": 54,
+      "payload_mass_units": 58,
+      "power_draw_unit_milli": 20000,
+      "heat_gen_unit_milli": 24000,
+      "watch_weight_bp": 10000,
+      "daily_component_fab_capital_milli": 0,
+      "daily_component_fab_titan_milli": 0,
+      "bom_weights": {
+        "alloys": 3000,
+        "armor": 600,
+        "composites": 2000,
+        "superconductors": 3200,
+        "energy": 2200,
+        "consumer_goods": 0,
+        "labor": 10
+      }
+    }
+  },
+  "keel_materials": {
+    "standard_steel": {
+      "label_zh": "标准高强舰用钢龙骨",
+      "capacity_mult_bp": 10000,
+      "frame_mass_mult_bp": 10000,
+      "gravity_damping_bp": 10000,
+      "cost_mult_bp": 10000,
+      "composites_mult_bp": 10000,
+      "extra_sc_per_scale": 0
+    },
+    "carbon_nano_keel": {
+      "label_zh": "碳纳米复合承力龙骨",
+      "capacity_mult_bp": 15200,
+      "frame_mass_mult_bp": 8800,
+      "gravity_damping_bp": 10000,
+      "cost_mult_bp": 11800,
+      "composites_mult_bp": 13500,
+      "extra_sc_per_scale": 0
+    },
+    "inertial_gravity_mesh": {
+      "label_zh": "惯性引力平衡承力网",
+      "capacity_mult_bp": 19800,
+      "frame_mass_mult_bp": 9100,
+      "gravity_damping_bp": 6500,
+      "cost_mult_bp": 13500,
+      "composites_mult_bp": 13500,
+      "extra_sc_per_scale": 4500
+    }
+  },
+  "processes": {
+    "proc_standard": {
+      "mass_mult_bp": 10000,
+      "cost_mult_bp": 10000
+    },
+    "proc_budget_cast": {
+      "mass_mult_bp": 11000,
+      "cost_mult_bp": 8600
+    },
+    "proc_precision_light": {
+      "mass_mult_bp": 8600,
+      "cost_mult_bp": 11500
+    },
+    "proc_mil_spec": {
+      "mass_mult_bp": 10400,
+      "cost_mult_bp": 12400
+    },
+    "proc_cryo_thermal": {
+      "mass_mult_bp": 9300,
+      "cost_mult_bp": 11900
+    }
+  },
+  "structural_graph_params": {
+    "girder_frame_mass_bp": 12200,
+    "girder_cap_bp": 15500,
+    "girder_alloy_cost_bp": 12000,
+    "multi_span_stiff_bonus": 18,
+    "min_cell_mass_units": 12,
+    "empty_cell_dry_mass": 10,
+    "empty_cell_stiffness": 38,
+    "grav_k_factor": 1500,
+    "accel_thrust_factor": 8500,
+    "accel_factor_max_bp": 22000,
+    "axial_inertial_factor": 160,
+    "cantilever_mass_factor": 65,
+    "cantilever_equip_factor": 310,
+    "spine_keel_stiff_bonus": 48,
+    "honeycomb_direct_stiff_bonus": 95,
+    "honeycomb_braced_stiff_bonus": 84,
+    "outer_open_bay_penalty": 8,
+    "min_outer_open_stiffness": 48,
+    "edge_cap_factor": 1550,
+    "direct_wing_shear_factor": 260,
+    "band_yellow_bp": 7000,
+    "band_orange_bp": 9000,
+    "band_red_crack_bp": 10000,
+    "span_2_min_char_bp": 3500,
+    "span_4_min_char_bp": 3800
+  },
+  "macro_eval_params": {
+    "span_2_mult_bp": 11500,
+    "span_4_mult_bp": 12500,
+    "weapon_direct_feed_step_bp": 1200,
+    "weapon_direct_feed_cap_bp": 3600,
+    "engine_direct_feed_step_bp": 900,
+    "engine_direct_feed_cap_bp": 2700,
+    "habitat_heat_discomfort_step_bp": 1500,
+    "habitat_heating_step_bp": 800,
+    "habitat_heating_cap_bp": 2400,
+    "industrial_feed_step_bp": 1500,
+    "industrial_feed_cap_bp": 4500,
+    "reactor_base_power_milli": 115000,
+    "refinery_aux_power_milli": 22000,
+    "base_hull_power_draw_milli": 8000,
+    "spinal_extra_power_milli": 14000,
+    "passive_cooling_base_milli": 32000,
+    "passive_cooling_per_cell_milli": 5000,
+    "radiator_base_cooling_milli": 122000,
+    "base_hull_heat_milli": 6000,
+    "spinal_extra_heat_milli": 10000,
+    "unit_to_milli_tons": 8000,
+    "propellant_per_cell_units": 16,
+    "propellant_per_engine_units": 58,
+    "propellant_per_reactor_units": 44,
+    "trim_asym_mult_bp": 3400,
+    "trim_max_bp": 4200,
+    "trim_note_min_bp": 400,
+    "engine_power_need_per_cell_milli": 36000,
+    "base_thrust_per_unit": 3150,
+    "hop_dv_cost_milli": 550,
+    "hop_base_days": 8,
+    "hop_accel_div": 2000,
+    "hop_min_days": 2,
+    "agility_accel_mult": 1550,
+    "firecontrol_auto_per_cell_bp": 1100,
+    "firecontrol_auto_base_cap_bp": 3800,
+    "firecontrol_auto_rd_cap_bp": 5600,
+    "gun_fire_base_milli": 54000,
+    "spinal_fire_extra_milli": 32000,
+    "pd_fire_base_milli": 20000,
+    "hangar_fire_base_milli": 26000,
+    "armor_base_milli": 22000,
+    "armor_citadel_milli": 26000,
+    "armor_honeycomb_milli": 14000,
+    "armor_occupied_cell_milli": 6500,
+    "hp_base_milli": 140000,
+    "hp_honeycomb_milli": 95000,
+    "hp_citadel_milli": 115000,
+    "hp_open_bay_milli": 42000,
+    "hp_occupied_cell_milli": 32000,
+    "cargo_racks_cap_milli": 165000,
+    "cargo_promenade_cap_milli": 35000,
+    "cargo_refinery_cap_milli": 55000,
+    "cargo_factory_cap_milli": 30000,
+    "cargo_workshop_cap_milli": 25000,
+    "promenade_port_income_milli": 85000,
+    "underway_repair_factory_bp": 2400,
+    "underway_repair_workshop_bp": 1200,
+    "underway_repair_refinery_bp": 900,
+    "bom_base_alloys": 12000,
+    "bom_base_armor": 4000,
+    "bom_base_composites": 5000,
+    "bom_base_sc": 2000,
+    "bom_base_energy": 6000,
+    "price_alloys": 5,
+    "price_armor_plate": 8,
+    "price_composites": 7,
+    "price_superconductors": 14,
+    "price_energy": 2,
+    "price_consumer_goods": 4,
+    "price_labor_hour": 16,
+    "min_estimated_cost_milli": 50000,
+    "frontline_sim": {
+      "salvo_per_col": 195,
+      "missile_salvo_base": 110,
+      "pd_missile_intercept": 55,
+      "lock_base_bp": 9200,
+      "lock_bridge_bp": 500,
+      "lock_firecontrol_bp": 1100,
+      "burst_min_duty_bp": 4000,
+      "breach_pen_bp": 950,
+      "depress_pen_bp": 650,
+      "core_lost_pen_bp": 2800,
+      "unsafe_pen_bp": 2200,
+      "ref_peer_dps_base": 125000,
+      "survival_weight_pct": 45,
+      "dps_weight_pct": 55
+    },
+    "boarding_sim": {
+      "pd_intercept_bp": 2200,
+      "hangar_intercept_bp": 1800,
+      "fp_intercept_div": 90000,
+      "fp_intercept_step_bp": 700,
+      "max_intercept_bp": 7800,
+      "empty_corridor_rush_pen": 2200,
+      "promenade_civ_loss": 1800,
+      "cargo_civ_loss": 750,
+      "base_garrison": 2400,
+      "marine_garrison": 2600,
+      "spine_honeycomb_garrison": 900,
+      "hospital_garrison": 900,
+      "hospital_mitigation_bp": 5500,
+      "bridge_held_bonus_pts": 600
+    },
+    "escape_sim": {
+      "speed_num": 7500,
+      "speed_den": 6200,
+      "range_num": 8000,
+      "range_den": 16,
+      "crack_shock_pen_bp": 3800,
+      "orange_shock_pen_bp": 1100,
+      "thermal_plume_pen_bp": 1600,
+      "hospital_evade_bp": 450,
+      "pd_evade_bp": 350,
+      "clean_escape_min_bp": 6200
+    },
+    "customer_quotes": {
+      "unsafe_mult_bp": 4500,
+      "gun_waste_duty_threshold_bp": 7000,
+      "gun_waste_slope_pct": 65,
+      "navy_anchor_base": 420000,
+      "navy_rating_den": 6200,
+      "navy_w_frontline": 58,
+      "navy_w_boarding": 24,
+      "navy_w_escape": 18,
+      "merch_anchor_base": 400000,
+      "merch_rating_den": 5800,
+      "merch_w_cargo": 50,
+      "merch_w_escape": 28,
+      "merch_w_boarding": 22,
+      "voy_anchor_base": 415000,
+      "voy_rating_den": 5800,
+      "voy_w_pax": 42,
+      "voy_w_boarding": 30,
+      "voy_w_escape": 28
+    },
+    "cost_efficiency_scale_num": 20000
+  },
+  "presets_2d": {
+    "small": {
+      "industrial_ark": {
+        "chassis": "small",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "heavy_ore_solar_refinery"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "armed_merchantman": {
+        "chassis": "small",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "bulk_cargo_racks"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "bulk_cargo_racks"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "default": {
+        "chassis": "small",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      }
+    },
+    "medium": {
+      "armed_star_liner": {
+        "chassis": "medium",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "civilian_habitat_city"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "field_hospital_bio_lab"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "civilian_habitat_city"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "armed_merchantman": {
+        "chassis": "medium",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "bulk_cargo_racks"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "star_commercial_promenade"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "anti_swarm_thermal": {
+        "chassis": "medium",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "fire_control_supercomputer"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "default": {
+        "chassis": "medium",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "fire_control_supercomputer"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      }
+    },
+    "capital": {
+      "armed_star_liner": {
+        "chassis": "capital",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "civilian_habitat_city"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "civilian_habitat_city"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "civilian_habitat_city"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "field_hospital_bio_lab"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "assault_carrier": {
+        "chassis": "capital",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "assault_shuttle_hangar"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "assault_shuttle_hangar"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "field_hospital_bio_lab"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "anti_swarm_thermal": {
+        "chassis": "capital",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "fire_control_supercomputer"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "dreadnought": {
+        "chassis": "capital",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 2,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "fire_control_supercomputer"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "industrial_ark": {
+        "chassis": "capital",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "shipboard_arms_factory"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "bulk_cargo_racks"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "heavy_ore_solar_refinery"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "field_hospital_bio_lab"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "default": {
+        "chassis": "capital",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "bulk_cargo_racks"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "bulk_cargo_racks"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "star_commercial_promenade"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "bulk_cargo_racks"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "standard_steel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      }
+    },
+    "titan": {
+      "anti_swarm_thermal": {
+        "chassis": "titan",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 4,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "fire_control_supercomputer"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 12,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 13,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 14,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 15,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "carbon_nano_keel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "dreadnought": {
+        "chassis": "titan",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 2,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 6,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 7,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "fire_control_supercomputer"
+          },
+          {
+            "anchor_cell": 12,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 13,
+            "span_rows": 1,
+            "span_cols": 2,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 15,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "carbon_nano_keel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      },
+      "default": {
+        "chassis": "titan",
+        "blocks": [
+          {
+            "anchor_cell": 0,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "heavy_turret_or_spinal_mount"
+          },
+          {
+            "anchor_cell": 1,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "armored_command_bridge"
+          },
+          {
+            "anchor_cell": 2,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "point_defense_array"
+          },
+          {
+            "anchor_cell": 3,
+            "span_rows": 2,
+            "span_cols": 2,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "civilian_habitat_city"
+          },
+          {
+            "anchor_cell": 5,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "open_mega_bay",
+            "fitout": "star_commercial_promenade"
+          },
+          {
+            "anchor_cell": 8,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 9,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "exterior_aperture_bay",
+            "fitout": "thermal_radiator_wing"
+          },
+          {
+            "anchor_cell": 10,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "field_hospital_bio_lab"
+          },
+          {
+            "anchor_cell": 11,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "honeycomb_cell_deck",
+            "fitout": "heavy_marine_barracks"
+          },
+          {
+            "anchor_cell": 12,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 13,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 14,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "stern_nozzle_bay",
+            "fitout": "magnetic_torch_engine"
+          },
+          {
+            "anchor_cell": 15,
+            "span_rows": 1,
+            "span_cols": 1,
+            "shell": "armored_citadel_vault",
+            "fitout": "fusion_reactor_core"
+          }
+        ],
+        "reinforce_steel_girders": false,
+        "keel_material": "carbon_nano_keel",
+        "material_family": "superalloy",
+        "process_id": "proc_standard",
+        "preferred_hull_class": null
+      }
+    }
+  },
+  "interior_refit": {
+    "ratio_base_bp": 450,
+    "ratio_slope_bp": 1050,
+    "ratio_min_bp": 500,
+    "ratio_max_bp": 1500,
+    "min_material_demand_milli": 500,
+    "labor_ratio_div": 3,
+    "min_labor_fee_milli": 15000,
+    "turnkey_markup_bp": 12800,
+    "onboard_part_credit_per_unit_bp": 2500,
+    "onboard_part_credit_cap_bp": 8000,
+    "mode_label_zh": "非龙骨局部轮流改装（不动毛坯 · 零干坞扣留）",
+    "mode_note_zh": "下水后毛坯骨架永久锁定，仅更换内部装修模块（耗新建 5%–15% 费用）；不抽离编队，船内商业租户照常营业（85%租金），相邻军事舱照常训练。",
+    "summary_mode_note_zh": "船壳毛坯骨架下水永久锁定，内部装修停港即可按需秒换（仅耗 5%–15% 费用，租户照常营业、军队照常训练）。",
+    "preset_order": [
+      "boarding_carrier",
+      "armed_merchant",
+      "dreadnought",
+      "anti_swarm_thermal",
+      "industrial_ark"
+    ],
+    "presets": {
+      "boarding_carrier": {
+        "label_zh": "⚔ 跳帮突击母舰内饰",
+        "summary_zh": "突击登陆艇机库 + 重装陆战队兵营 + 战地医院",
+        "open_cycle": [
+          "assault_shuttle_hangar",
+          "shipboard_arms_factory"
+        ],
+        "honeycomb_second": "field_hospital_bio_lab",
+        "honeycomb_default": "heavy_marine_barracks",
+        "exterior_first": "thermal_radiator_wing",
+        "exterior_default": "point_defense_array"
+      },
+      "armed_merchant": {
+        "label_zh": "🚢 远洋武装巨商内饰",
+        "summary_zh": "大宗货架 + 星际商业天街 + 居住社区 + 近防自卫",
+        "open_cycle": [
+          "bulk_cargo_racks",
+          "star_commercial_promenade"
+        ],
+        "honeycomb_second": "heavy_marine_barracks",
+        "honeycomb_default": "civilian_habitat_city",
+        "exterior_first": "thermal_radiator_wing",
+        "exterior_default": "point_defense_array"
+      },
+      "dreadnought": {
+        "label_zh": "🛡 主力决战重炮内饰",
+        "summary_zh": "外舷重炮阵 + 超算火控 + 随舰军火厂",
+        "open_cycle": [
+          "shipboard_arms_factory"
+        ],
+        "honeycomb_first": "fire_control_supercomputer",
+        "honeycomb_default": "heavy_marine_barracks",
+        "exterior_second": "thermal_radiator_wing",
+        "exterior_third": "point_defense_array",
+        "exterior_default": "heavy_turret_or_spinal_mount"
+      },
+      "anti_swarm_thermal": {
+        "label_zh": "🔥 抗虫热能清场内饰",
+        "summary_zh": "高占空比液滴散热翼 + 密集近防网 + 烧灼重炮",
+        "open_cycle": [
+          "shipboard_arms_factory"
+        ],
+        "honeycomb_first": "fire_control_supercomputer",
+        "honeycomb_default": "field_hospital_bio_lab",
+        "exterior_cycle": [
+          "heavy_turret_or_spinal_mount",
+          "thermal_radiator_wing",
+          "point_defense_array"
+        ]
+      },
+      "industrial_ark": {
+        "label_zh": "🏭 移动工业舰城内饰",
+        "summary_zh": "随舰组件车间/精炼厂 + 商业天街 + 生态居住城",
+        "open_first_capital_plus": "shipboard_component_workshop",
+        "open_cycle": [
+          "heavy_ore_solar_refinery",
+          "star_commercial_promenade"
+        ],
+        "honeycomb_default": "civilian_habitat_city",
+        "exterior_first": "thermal_radiator_wing",
+        "exterior_default": "point_defense_array"
+      }
+    }
+  }
+}

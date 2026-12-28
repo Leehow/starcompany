@@ -83,5 +83,124 @@
       "training_delta_bp": -120,
       "extra_rel_months": 0
     }
+  },
+  "operations": {
+    "mothball_max_upkeep_offset_bp": 9500,
+    "armed_charter_fallback_cargo_milli": {
+      "titan": 4800000,
+      "capital": 1200000,
+      "medium": 420000,
+      "small": 0
+    },
+    "combat_readiness_mult_bp": {
+      "combat_standby": 10000,
+      "royal_circuit_inspection": 10000,
+      "port_lease_and_drill": 8200,
+      "deep_space_science": 8200,
+      "orbital_mobile_factory": 8200,
+      "armed_merchant_charter": 7500,
+      "orbital_mothball": 4500
+    },
+    "hull_monthly_rent_base_cr": {
+      "titan": 260,
+      "capital": 78,
+      "medium": 28,
+      "small": 0
+    },
+    "conversion_fees_cr": {
+      "orbital_mothball": 15,
+      "titan": 120,
+      "capital": 48,
+      "medium": 22,
+      "small": 0
+    },
+    "conversion_timing": {
+      "enter_mode_div": 2,
+      "enter_mode_min_days": 8,
+      "time_scale_min_bp": 500,
+      "time_scale_max_bp": 30000,
+      "min_conv_days": 1,
+      "max_conv_days": 90
+    },
+    "rolling_refit_noise_discount_bp": 8500,
+    "duane_bonus_rel_per_extra_month_bp": 14,
+    "max_ship_reliability_bp": 9920,
+    "min_ship_training_bp": 5000,
+    "max_ship_training_bp": 10000,
+    "training_delta_clamp_bp": 2000,
+    "mode_effects": {
+      "port_lease_and_drill": {
+        "infra_min_bp": 8000,
+        "infra_max_bp": 22000,
+        "hh_cap_bp": 400,
+        "upkeep_cover_extra_bp": 1000
+      },
+      "armed_merchant_charter": {
+        "no_pact_rent_scale_bp": 7500,
+        "carrier_cap_bp": 2500,
+        "hh_cap_bp": 450
+      },
+      "deep_space_science": {
+        "corp_cash_floor_cr": 2200,
+        "corp_surplus_share_bp": 1000,
+        "hh_cap_bp": 250,
+        "law_fit_gain_bp": 35,
+        "mat_char_gain_bp": 30,
+        "science_cap_bp": 9950,
+        "frontier_pts_titan": 60,
+        "frontier_pts_capital": 36,
+        "frontier_pts_medium": 20,
+        "lab_intel_bp_titan": 420,
+        "lab_intel_bp_capital": 280,
+        "lab_intel_bp_medium": 160
+      },
+      "orbital_mobile_factory": {
+        "infra_boost_titan_bp": 120,
+        "infra_boost_capital_bp": 85,
+        "infra_boost_medium_bp": 50,
+        "max_planet_infra_bp": 22000,
+        "hh_cap_bp": 400,
+        "upkeep_cover_extra_bp": 700
+      },
+      "royal_circuit_inspection": {
+        "gov_greed_cut_bp": 60,
+        "gov_greed_floor_bp": 400,
+        "gov_loyalty_gain_bp": 120,
+        "house_loyalty_gain_bp": 120,
+        "max_loyalty_bp": 10000,
+        "corp_smuggling_heat_cut_bp": 160
+      }
+    },
+    "recommend_thresholds": {
+      "border_occupied_tension_bp": 10000,
+      "border_war_delta_bp": 6000,
+      "border_truce_delta_bp": 3000,
+      "border_pact_delta_bp": 0,
+      "border_other_delta_bp": 1500,
+      "vigilance_tension_bp": 5500,
+      "vigilance_corrupt_provinces": 1,
+      "restive_noble_loyalty_bp": 5500,
+      "proven_illicit_threshold_cr": 50,
+      "developing_colony_infra_bp": 9500,
+      "min_developing_colonies": 2
+    },
+    "presets_meta": {
+      "trade_finances_war": {
+        "title_zh": "以商养战（停港租舱 + 外租武装商运）",
+        "static_reason_zh": "和平期最大现金流 + 船员练兵 + 可靠性爬坡，但外租船战时召回需 35 日"
+      },
+      "frontier_build_and_science": {
+        "title_zh": "拓荒科教（轨道基建母舰 + 深空科研舰）",
+        "static_reason_zh": "加速新殖民星基建开发与母国巨企科研，同时赚取代工与实验经费"
+      },
+      "imperial_vigilance": {
+        "title_zh": "巡狩戒备（皇家巡抚反腐 + 半月快反）",
+        "static_reason_zh": "巡狩压制总督腐败与贵族离心，全部主力保持 10–18 日快速转战"
+      },
+      "full_war_mobilization": {
+        "title_zh": "全军临战（紧急清租召回 · 全弹战备）",
+        "static_reason_zh": "一键清退全部商用租约并召回商运舰，全军转入 0 延迟满弹决战"
+      }
+    }
   }
 }

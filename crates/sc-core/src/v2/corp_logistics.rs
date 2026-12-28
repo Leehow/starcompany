@@ -14,7 +14,7 @@ use sc_v2_data::types::CompiledV2Data;
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
-use crate::v2::military::{hop_travel_days, is_warship};
+use crate::v2::military::{is_warship};
 use crate::v2::types::{
     base_hull_monthly_sla_milli_with_data, base_part_unit_monthly_upkeep_milli_with_data,
     component_category_key, part_maint_criticality_weight_with_data,
@@ -27,8 +27,17 @@ use crate::v2::types::{
 };
 use crate::v2::vic3_economy;
 
-const CORP_BOND_CAP_TRADE: i64 = 3_500;
-const CORP_BOND_COUPON_BP: i64 = 120; // 1.2% / month
+#[inline]
+fn log_rule_i64(
+    data: &CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    lut_ptr: &str,
+    data_ptr: &str,
+    fallback: i64,
+) -> i64 {
+    let df = data.i64_at(data_ptr, fallback);
+    luts.map(|l| l.rule_i64(lut_ptr, df)).unwrap_or(df)
+}
 
 fn fmt_milli(m: Milli) -> String {
     let raw = m.raw();
@@ -51,6 +60,7 @@ pub fn dispatch_warehouse_haul(
     item_id: &str,
     quantity: Milli,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     if quantity.raw() <= 0 {
         return Err(CoreError::InvalidAction("物流调拨数量必须大于 0".into()));
     }
@@ -127,54 +137,62 @@ pub fn dispatch_warehouse_haul(
                 .then_with(|| b.id.cmp(&a.id))
         })
         .map(|s| {
-            let base_cap = (s.specs.cargo_cap_milli.max(120_000)) as i64;
-            let cap_milli = if doctrine == CorpDoctrine::FreeTrader {
-                (base_cap * 135) / 100
-            } else {
-                base_cap
-            };
-            (s.id.clone(), s.name.clone(), s.specs.accel_milli, Milli(cap_milli))
+            (
+                s.id.clone(),
+                s.name.clone(),
+                s.specs.accel_milli,
+                s.specs.cargo_cap_milli,
+            )
         });
 
-    let (used_ship_id, carrier_note, transit_days, ship_qty) =
-        if let Some((sid, sname, accel, max_cap)) = idle_freighter {
-            let actual_qty = quantity.min(max_cap);
-            let days = (hops * hop_travel_days(accel)).max(2);
-            (
-                Some(sid),
-                format!("公司自营货船「{sname}」免运费承运"),
-                days,
-                actual_qty,
-            )
-        } else {
-            if quantity > super::mobilization::free(world,&host_pid) {
-                return Err(CoreError::InvalidAction("商业船队舱位不足，请减量或等待返航".into()));
-            }
-            // Chartered third-party logistics carrier: pay per-hop shipping fee `Corp -> carrier`
-            let mut per_hop = world.rules_cfg.shipping_cost_per_hop_milli.max(60);
-            if doctrine == CorpDoctrine::FreeTrader {
-                per_hop = (per_hop * 75) / 100;
-            }
-            let unit_fee = Milli(per_hop * (hops as i64));
-            let freight_fee = vic3_economy::mul_milli(quantity, unit_fee).max(Milli(100));
-            world.ledger.transfer(
-                AccountId::Corp(corp_id.to_string()),
-                super::haulers::account(&host_pid),
-                freight_fee,
-                format!("第三方商业船队运费 ({from_sys}->{to_sys} {item_id})"),
-                None,
-            )?;
-            if let Some(c) = world.corps.get_mut(corp_id) {
-                c.monthly_cogs_acc += freight_fee;
-            }
-            super::mobilization::reserve(world,&host_pid,quantity,hops as u64*8);
-            (
-                None,
-                format!("第三方航运承运（运费 {}）", fmt_milli(freight_fee)),
-                (hops * 4).max(3),
-                quantity,
-            )
-        };
+    let conv_ctx = serde_json::json!({
+        "hops": i64::from(hops),
+        "is_free_trader": doctrine == CorpDoctrine::FreeTrader,
+        "has_idle_freighter": idle_freighter.is_some(),
+        "freighter_cargo_cap_milli": idle_freighter.as_ref().map(|x| x.3).unwrap_or(0),
+        "ship_hop_travel_days": idle_freighter.as_ref().map(|x| i64::from(crate::v2::military::hop_travel_days_for_data(&rules_data, x.2))).unwrap_or(4),
+        "quantity_milli": quantity.raw(),
+        "base_shipping_cost_per_hop_milli": world.rules_cfg.shipping_cost_per_hop_milli,
+    });
+    let conv_eval = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/logistics_and_overhaul.lua",
+        "evaluate_convoy_dispatch",
+        &conv_ctx,
+    )?;
+    let ship_qty = Milli(conv_eval["ship_qty_milli"].as_i64().unwrap_or(quantity.raw()));
+    let transit_days = conv_eval["transit_days"].as_i64().unwrap_or(3).max(1) as u32;
+    let freight_fee = Milli(conv_eval["freight_fee_milli"].as_i64().unwrap_or(0));
+    let reserve_days = conv_eval["reserve_days"]
+        .as_i64()
+        .unwrap_or(i64::from(hops) * 8)
+        .max(1) as u64;
+
+    let (used_ship_id, carrier_note) = if let Some((sid, sname, _, _)) = idle_freighter {
+        (
+            Some(sid),
+            format!("公司自营货船「{sname}」免运费承运"),
+        )
+    } else {
+        if quantity > super::mobilization::free(world, &host_pid) {
+            return Err(CoreError::InvalidAction("商业船队舱位不足，请减量或等待返航".into()));
+        }
+        world.ledger.transfer(
+            AccountId::Corp(corp_id.to_string()),
+            super::haulers::account(&host_pid),
+            freight_fee,
+            format!("第三方商业船队运费 ({from_sys}->{to_sys} {item_id})"),
+            None,
+        )?;
+        if let Some(c) = world.corps.get_mut(corp_id) {
+            c.monthly_cogs_acc += freight_fee;
+        }
+        super::mobilization::reserve(world, &host_pid, quantity, reserve_days);
+        (
+            None,
+            format!("第三方航运承运（运费 {}）", fmt_milli(freight_fee)),
+        )
+    };
 
     let transit_loc = LocationId::InTransit {
         from: from_sys.to_string(),
@@ -205,7 +223,7 @@ pub fn dispatch_warehouse_haul(
             to_system_id: to_sys.to_string(),
             item: ikey,
             quantity: ship_qty,
-            reserved_until: world.clock.day + hops as u64 * 8,
+            reserved_until: world.clock.day + reserve_days,
             days_left: transit_days,
             total_days: transit_days,
         });
@@ -282,11 +300,27 @@ pub fn assign_mining_vessel(
     }
 }
 
-/// Compute extraction yield bonus in bp (`0..=4500`) from corporate `Mining` ships deployed on `concession_id`.
+/// Compute extraction yield bonus in bp from corporate `Mining` ships deployed on `concession_id`.
 pub fn concession_mining_ship_bonus_bp(world: &WorldV2, corp_id: &str, concession_id: &str) -> i128 {
     let Some(corp) = world.corps.get(corp_id) else {
         return 0;
     };
+    let min_rig_bp = log_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/logistics_daily/min_ship_rig_yield_bp",
+        "/shipbuilding/logistics_and_overhaul/mining/min_ship_rig_yield_bp",
+        2_000,
+    )
+    .max(0) as u32;
+    let max_bonus_bp = log_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/logistics_daily/max_concession_ship_bonus_bp",
+        "/shipbuilding/logistics_and_overhaul/mining/max_concession_ship_bonus_bp",
+        4_500,
+    )
+    .max(0) as u32;
     let owner = OwnerId::Corp(corp_id.to_string());
     let mut bonus: u32 = 0;
     for (sid, cid) in &corp.mining_assignments {
@@ -297,13 +331,13 @@ pub fn concession_mining_ship_bonus_bp(world: &WorldV2, corp_id: &str, concessio
                     && sh.hp_milli > 0
                     && crate::v2::ship_blocks::resolve_ship_capabilities(world, sh).can_mine
                 {
-                    let rig = sh.specs.mining_yield_bp.max(2_000);
+                    let rig = sh.specs.mining_yield_bp.max(min_rig_bp);
                     bonus = bonus.saturating_add(rig);
                 }
             }
         }
     }
-    bonus.min(4_500) as i128
+    bonus.min(max_bonus_bp) as i128
 }
 
 fn infer_component_category_from_id(comp_id: &str) -> ComponentCategory {
@@ -426,6 +460,7 @@ fn resolve_part_source_vendor_id(
 }
 
 fn select_latest_certified_component_for_category(
+    data: &CompiledV2Data,
     corp: &CorpState,
     category: ComponentCategory,
     fallback_id: &str,
@@ -434,6 +469,14 @@ fn select_latest_certified_component_for_category(
     fallback_rev: u16,
     fallback_rel_bp: u32,
 ) -> (String, String, String, u16, u32) {
+    let rel_min = data.u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_min_bp",
+        5_000,
+    );
+    let rel_max = data.u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_max_bp",
+        9_920,
+    );
     let mut best: Option<((bool, u64, u16, u32, u32), (String, String, String, u16, u32))> = None;
     for comp in corp.science.components.values() {
         if comp.category != category || comp.stage != ComponentDevStage::Certified {
@@ -446,7 +489,7 @@ fn select_latest_certified_component_for_category(
             .get(&comp.id)
             .map(|t| t.current_matured_rel_bp)
             .unwrap_or(0);
-        let rel_bp = sp.reliability_bp.max(matured_rel).clamp(5_000, 9_920);
+        let rel_bp = sp.reliability_bp.max(matured_rel).clamp(rel_min, rel_max);
         let rank = (
             !comp.is_baseline_gen0,
             comp.created_day,
@@ -481,15 +524,60 @@ fn select_latest_certified_component_for_category(
             fallback_name.to_string(),
             fallback_subtype.to_string(),
             fallback_rev.max(1),
-            fallback_rel_bp.clamp(5_000, 9_920),
+            fallback_rel_bp.clamp(rel_min, rel_max),
         )
     }
 }
 
-fn compute_weighted_hull_reliability_bp(
+fn compute_weighted_hull_reliability_bp_with_world(
+    world: &WorldV2,
     parts: &[ShipInstalledPartRecord],
     fallback_rel_bp: u32,
 ) -> u32 {
+    let parts_json: Vec<serde_json::Value> = parts
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "billable": p.condition.bills_monthly_upkeep(),
+                "quantity": i64::from(p.quantity.max(1)),
+                "reliability_bp": i64::from(p.reliability_bp),
+                "wear_bp": i64::from(p.wear_bp),
+            })
+        })
+        .collect();
+    let ctx = serde_json::json!({
+        "parts": parts_json,
+        "fallback_rel_bp": i64::from(fallback_rel_bp),
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/maintenance_and_trials.lua",
+        "compute_weighted_hull_reliability",
+        &ctx,
+    ) {
+        if let Some(r) = val.get("weighted_rel_bp").and_then(|v| v.as_i64()) {
+            return r.max(0) as u32;
+        }
+    }
+    let data = world.data();
+    let part_min = data.u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_min_bp",
+        5_000,
+    );
+    let part_max = data.u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_max_bp",
+        9_920,
+    );
+    let hull_min = data.u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_min_bp",
+        6_500,
+    );
+    let wear_div = data
+        .u16_at(
+            "/shipbuilding/logistics_and_overhaul/maintenance_settlement/wear_to_rel_penalty_div",
+            3,
+        )
+        .max(1);
     let mut num: u128 = 0;
     let mut den: u128 = 0;
     for p in parts {
@@ -497,17 +585,44 @@ fn compute_weighted_hull_reliability_bp(
             let q = p.quantity.max(1) as u128;
             let eff_rel = p
                 .reliability_bp
-                .saturating_sub((p.wear_bp / 3) as u32)
-                .clamp(5_000, 9_920);
+                .saturating_sub(u32::from(p.wear_bp / wear_div))
+                .clamp(part_min, part_max);
             num += (eff_rel as u128) * q;
             den += q;
         }
     }
     if den > 0 {
-        ((num / den) as u32).clamp(5_000, 9_920)
+        ((num / den) as u32).clamp(part_min, part_max)
     } else {
-        fallback_rel_bp.clamp(6_500, 9_920)
+        fallback_rel_bp.clamp(hull_min, part_max)
     }
+}
+
+fn eval_veteran_shakedown_bonus_lua(
+    world: &WorldV2,
+    mode: &str,
+    ship_age_months: u32,
+    has_prev_record: bool,
+) -> (u32, u32) {
+    let ctx = serde_json::json!({
+        "mode": mode,
+        "ship_age_months": i64::from(ship_age_months),
+        "has_prev_record": has_prev_record,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/maintenance_and_trials.lua",
+        "compute_veteran_shakedown_bonus",
+        &ctx,
+    ) {
+        if let (Some(pb), Some(hb)) = (
+            val.get("part_bonus_bp").and_then(|v| v.as_i64()),
+            val.get("hull_bonus_bp").and_then(|v| v.as_i64()),
+        ) {
+            return (pb.max(0) as u32, hb.max(0) as u32);
+        }
+    }
+    (0, 0)
 }
 
 fn refresh_corp_maintenance_inventory_counts(world: &mut WorldV2) {
@@ -623,6 +738,31 @@ pub fn register_or_refresh_ship_maintenance_ledger(
         }
     }
 
+    let part_rel_min = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_min_bp",
+        5_000,
+    );
+    let part_rel_max = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_max_bp",
+        9_920,
+    );
+    let hull_rel_min = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_min_bp",
+        6_500,
+    );
+    let hull_rel_max = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_max_bp",
+        9_920,
+    );
+    let fallback_origin_rel = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/fallback_origin_part_rel_bp",
+        8_800,
+    );
+    let sla_floor_bp = world.data().i64_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_sla_floor_over_parts_bp",
+        13_500,
+    );
+
     let mut active_parts: Vec<ShipInstalledPartRecord> = Vec::with_capacity(bom_map.len());
     let mut provenance_snaps: Vec<InstalledComponentSnapV2> = Vec::new();
 
@@ -647,7 +787,7 @@ pub fn register_or_refresh_ship_maintenance_ledger(
                     comp.process_id.clone(),
                     sp.innovation_score_bp,
                     comp.revision.max(1),
-                    sp.reliability_bp.max(tele_rel).clamp(5_000, 9_920),
+                    sp.reliability_bp.max(tele_rel).clamp(part_rel_min, part_rel_max),
                 )
             } else if let Some(snap) = origin_snaps.iter().find(|s| &s.component_id == comp_id) {
                 (
@@ -657,7 +797,7 @@ pub fn register_or_refresh_ship_maintenance_ledger(
                     snap.process_id.clone(),
                     snap.innovation_score_bp,
                     snap.revision.max(1),
-                    ship_rel_bp.max(8_800).clamp(5_000, 9_920),
+                    ship_rel_bp.max(fallback_origin_rel).clamp(part_rel_min, part_rel_max),
                 )
             } else {
                 let cat = infer_component_category_from_id(comp_id);
@@ -668,7 +808,7 @@ pub fn register_or_refresh_ship_maintenance_ledger(
                     "proc_standard".to_string(),
                     0,
                     1,
-                    ship_rel_bp.max(8_800).clamp(5_000, 9_920),
+                    ship_rel_bp.max(fallback_origin_rel).clamp(part_rel_min, part_rel_max),
                 )
             }
         };
@@ -718,38 +858,38 @@ pub fn register_or_refresh_ship_maintenance_ledger(
         .get(ship_id)
         .map(|s| s.age_months)
         .unwrap_or(0);
-    // Veteran service-proven hull shake-down bonus:
-    // Mounting upgraded subsystems onto a long-maintained veteran hull avoids full-hull infant-mortality teething!
-    let veteran_shakedown_bonus_bp: u32 = if prev.is_some() || ship_age_months >= 6 {
-        (ship_age_months.saturating_mul(8)).min(520)
-    } else {
-        0
-    };
-    if veteran_shakedown_bonus_bp > 0 {
+    let vet_min_age = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/veteran_min_age_months",
+        6,
+    );
+    let (vet_part_bonus_bp, vet_hull_bonus_bp) =
+        eval_veteran_shakedown_bonus_lua(world, "register", ship_age_months, prev.is_some());
+    if vet_part_bonus_bp > 0 {
         for part in &mut active_parts {
             part.reliability_bp = part
                 .reliability_bp
-                .saturating_add(veteran_shakedown_bonus_bp / 2)
-                .clamp(5_000, 9_920);
+                .saturating_add(vet_part_bonus_bp)
+                .clamp(part_rel_min, part_rel_max);
         }
     }
 
-    let raw_hull_rel_bp = compute_weighted_hull_reliability_bp(
+    let raw_hull_rel_bp = compute_weighted_hull_reliability_bp_with_world(
+        world,
         &active_parts,
-        ship_rel_bp.clamp(6_500, 9_920),
+        ship_rel_bp.clamp(hull_rel_min, hull_rel_max),
     );
     let prev_hull_rel_floor = prev
         .as_ref()
         .map(|p| p.hull_reliability_bp)
         .unwrap_or(0)
         .max(ship_rel_bp);
-    let hull_rel_bp = if prev.is_some() || ship_age_months >= 6 {
+    let hull_rel_bp = if prev.is_some() || ship_age_months >= vet_min_age {
         raw_hull_rel_bp
             .max(prev_hull_rel_floor)
-            .saturating_add(veteran_shakedown_bonus_bp / 3)
-            .clamp(6_500, 9_920)
+            .saturating_add(vet_hull_bonus_bp)
+            .clamp(hull_rel_min, hull_rel_max)
     } else {
-        raw_hull_rel_bp.clamp(6_500, 9_920)
+        raw_hull_rel_bp.clamp(hull_rel_min, hull_rel_max)
     };
     let parts_base_sum: i64 = active_parts
         .iter()
@@ -759,7 +899,7 @@ pub fn register_or_refresh_ship_maintenance_ledger(
         })
         .sum();
     let base_sla = base_hull_monthly_sla_milli_with_data(world.data(), hull_class, is_titan)
-        .max(Milli(((parts_base_sum as i128 * 13_500) / 10_000) as i64));
+        .max(Milli(((parts_base_sum as i128 * sla_floor_bp as i128) / 10_000) as i64));
     let init_mult =
         reliability_upkeep_mult_bp_with_bundle(world.data(), world.luts(), hull_rel_bp, 0);
     let expected_sla = base_sla.mul_bp(init_mult);
@@ -821,6 +961,30 @@ pub fn apply_surgical_modernization_refit_parts(
     let Some(ship) = world.assets.ships.get(ship_id).cloned() else {
         return;
     };
+    let part_rel_min = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_min_bp",
+        5_000,
+    );
+    let part_rel_max = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/part_rel_max_bp",
+        9_920,
+    );
+    let hull_rel_min = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_min_bp",
+        6_500,
+    );
+    let hull_rel_max = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_max_bp",
+        9_920,
+    );
+    let fallback_origin_rel = world.data().u32_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/fallback_origin_part_rel_bp",
+        8_800,
+    );
+    let sla_floor_bp = world.data().i64_at(
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_sla_floor_over_parts_bp",
+        13_500,
+    );
     let prev = match world.assets.ship_maintenance.get(ship_id).cloned() {
         Some(p) => p,
         None => {
@@ -829,7 +993,7 @@ pub fn apply_surgical_modernization_refit_parts(
                 rec.hull_reliability_bp = rec
                     .hull_reliability_bp
                     .max(inherited_hull_rel_bp)
-                    .clamp(6_500, 9_920);
+                    .clamp(hull_rel_min, hull_rel_max);
                 if let Some(sh) = world.assets.ships.get_mut(ship_id) {
                     sh.specs.reliability_bp = rec.hull_reliability_bp;
                 }
@@ -858,7 +1022,8 @@ pub fn apply_surgical_modernization_refit_parts(
         m
     };
 
-    let hull_shakedown_bonus = (ship.age_months.saturating_mul(8)).min(450);
+    let (hull_shakedown_bonus, _) =
+        eval_veteran_shakedown_bonus_lua(world, "surgical_refit", ship.age_months, true);
     let mut prev_by_comp: BTreeMap<String, Vec<ShipInstalledPartRecord>> = BTreeMap::new();
     for p in prev.active_parts {
         if p.condition.bills_monthly_upkeep() {
@@ -909,7 +1074,7 @@ pub fn apply_surgical_modernization_refit_parts(
                             comp.name.clone(),
                             comp.subtype.clone(),
                             comp.revision.max(1),
-                            sp.reliability_bp.max(tele_rel).clamp(5_000, 9_920),
+                            sp.reliability_bp.max(tele_rel).clamp(part_rel_min, part_rel_max),
                         )
                     } else {
                         let cat = infer_component_category_from_id(comp_id);
@@ -918,7 +1083,10 @@ pub fn apply_surgical_modernization_refit_parts(
                             comp_id.clone(),
                             format!("{cat:?}").to_ascii_lowercase(),
                             1,
-                            ship.specs.reliability_bp.max(8_800).clamp(5_000, 9_920),
+                            ship.specs
+                                .reliability_bp
+                                .max(fallback_origin_rel)
+                                .clamp(part_rel_min, part_rel_max),
                         )
                     }
                 } else {
@@ -928,7 +1096,10 @@ pub fn apply_surgical_modernization_refit_parts(
                         comp_id.clone(),
                         format!("{cat:?}").to_ascii_lowercase(),
                         1,
-                        ship.specs.reliability_bp.max(8_800).clamp(5_000, 9_920),
+                        ship.specs
+                            .reliability_bp
+                            .max(fallback_origin_rel)
+                            .clamp(part_rel_min, part_rel_max),
                     )
                 }
             };
@@ -945,7 +1116,7 @@ pub fn apply_surgical_modernization_refit_parts(
                 source_vendor_id,
                 reliability_bp: base_rel
                     .saturating_add(hull_shakedown_bonus)
-                    .clamp(5_000, 9_920),
+                    .clamp(part_rel_min, part_rel_max),
                 wear_bp: 0,
                 condition: InstalledPartCondition::Active,
                 operating_months: 0,
@@ -968,9 +1139,10 @@ pub fn apply_surgical_modernization_refit_parts(
     }
 
     let is_titan = crate::v2::ship_pitch::is_ship_titan_chassis(world, ship_id, &ship.blueprint_id);
-    let hull_rel_bp = compute_weighted_hull_reliability_bp(&next_parts, inherited_hull_rel_bp)
-        .max(inherited_hull_rel_bp)
-        .clamp(6_500, 9_920);
+    let hull_rel_bp =
+        compute_weighted_hull_reliability_bp_with_world(world, &next_parts, inherited_hull_rel_bp)
+            .max(inherited_hull_rel_bp)
+            .clamp(hull_rel_min, hull_rel_max);
     let parts_base_sum: i64 = next_parts
         .iter()
         .map(|p| {
@@ -980,7 +1152,7 @@ pub fn apply_surgical_modernization_refit_parts(
         .sum();
     let base_sla =
         base_hull_monthly_sla_milli_with_data(world.data(), ship.specs.hull_class, is_titan)
-            .max(Milli(((parts_base_sum as i128 * 13_500) / 10_000) as i64));
+            .max(Milli(((parts_base_sum as i128 * sla_floor_bp as i128) / 10_000) as i64));
     let expected_sla = base_sla.mul_bp(reliability_upkeep_mult_bp_with_bundle(
         world.data(),
         world.luts(),
@@ -1021,6 +1193,7 @@ pub fn service_naval_overhaul(
     corp_id: &str,
     ship_id: &str,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     let (host_pid, hq_sys) = {
         let corp = world
             .corps
@@ -1029,6 +1202,10 @@ pub fn service_naval_overhaul(
         (corp.host_polity_id.clone(), corp.hq_system_id.clone())
     };
 
+    let worn_cutoff_bp = world.data().u16_at(
+        "/shipbuilding/logistics_and_overhaul/overhaul/worn_part_replace_cutoff_bp",
+        2_500,
+    );
     let has_reg_dmg = world
         .assets
         .ship_damage_profiles
@@ -1043,7 +1220,8 @@ pub fn service_naval_overhaul(
                 .iter()
                 .filter(|p| {
                     p.condition != InstalledPartCondition::Scrapped
-                        && (p.condition != InstalledPartCondition::Active || p.wear_bp >= 2_500)
+                        && (p.condition != InstalledPartCondition::Active
+                            || p.wear_bp >= worn_cutoff_bp)
                 })
                 .map(|p| p.quantity.max(1))
                 .sum()
@@ -1098,7 +1276,7 @@ pub fn service_naval_overhaul(
             sh.name.clone(),
             sh.hp_milli,
             sh.specs.max_hp_milli,
-            sh.specs.hull_class.command_size() as i64,
+            sh.specs.hull_class.command_size_with_data(&rules_data) as i64,
             sys_id,
         )
     };
@@ -1114,16 +1292,25 @@ pub fn service_naval_overhaul(
         ));
     }
 
-    let dmg_ratio_bp = if cur_hp >= max_hp {
-        800
-    } else {
-        (((max_hp - cur_hp).max(1) as i128 * 10_000) / (max_hp.max(1) as i128))
-            .clamp(500, 9_500) as i64
-    };
-    let orig_alloys_need =
-        Milli::from_int(cmd_size * 8).mul_bp(dmg_ratio_bp).max(Milli::from_int(2));
-    let orig_armor_need =
-        Milli::from_int(cmd_size * 5).mul_bp(dmg_ratio_bp).max(Milli::from_int(1));
+    let pre_ov_ctx = serde_json::json!({
+        "cur_hp_milli": cur_hp,
+        "max_hp_milli": max_hp,
+        "command_size": cmd_size,
+        "replaced_units": i64::from(replaced_units),
+        "onboard_parts_used": 0,
+        "baseline_ref_val_milli": 0,
+        "baseline_est_mat_cost_milli": 0,
+        "rem_ref_val_milli": 0,
+        "rem_est_mat_cost_milli": 0,
+    });
+    let pre_ov = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/logistics_and_overhaul.lua",
+        "compute_naval_overhaul_quote",
+        &pre_ov_ctx,
+    )?;
+    let orig_alloys_need = Milli(pre_ov["orig_alloys_need_milli"].as_i64().unwrap_or(2_000));
+    let orig_armor_need = Milli(pre_ov["orig_armor_need_milli"].as_i64().unwrap_or(1_000));
 
     let p_alloy = vic3_economy::domestic_price(world, &host_pid, "alloys");
     let p_armor = vic3_economy::domestic_price(world, &host_pid, "armor_plate");
@@ -1139,11 +1326,6 @@ pub fn service_naval_overhaul(
     )?;
     let baseline_ref_val = vic3_economy::mul_milli(orig_alloys_need, p_alloy)
         + vic3_economy::mul_milli(orig_armor_need, p_armor);
-    let berth_labor_fee = Milli::from_int(cmd_size * 35);
-    let part_replacement_surcharge = Milli::from_int(replaced_units as i64 * 16);
-    let baseline_service_fee = baseline_ref_val.max(baseline_est_mat_cost).mul_bp(13_800)
-        + berth_labor_fee
-        + part_replacement_surcharge;
 
     // --- [p4a-workshop-voyager] Offset Naval Overhaul BOM with onboard `shipboard_component_stock` first ---
     let mut alloys_need = orig_alloys_need;
@@ -1177,11 +1359,27 @@ pub fn service_naval_overhaul(
     };
     let ref_mat_val =
         vic3_economy::mul_milli(alloys_need, p_alloy) + vic3_economy::mul_milli(armor_need, p_armor);
-    let net_part_surcharge =
-        Milli::from_int(replaced_units.saturating_sub(onboard_parts_used) as i64 * 16);
-    let service_fee =
-        ref_mat_val.max(est_mat_cost).mul_bp(13_800) + berth_labor_fee + net_part_surcharge;
-    let bom_credit_saved = (baseline_service_fee - service_fee).max(Milli::ZERO);
+
+    let full_ov_ctx = serde_json::json!({
+        "cur_hp_milli": cur_hp,
+        "max_hp_milli": max_hp,
+        "command_size": cmd_size,
+        "replaced_units": i64::from(replaced_units),
+        "onboard_parts_used": i64::from(onboard_parts_used),
+        "baseline_ref_val_milli": baseline_ref_val.raw(),
+        "baseline_est_mat_cost_milli": baseline_est_mat_cost.raw(),
+        "rem_ref_val_milli": ref_mat_val.raw(),
+        "rem_est_mat_cost_milli": est_mat_cost.raw(),
+    });
+    let full_ov = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/logistics_and_overhaul.lua",
+        "compute_naval_overhaul_quote",
+        &full_ov_ctx,
+    )?;
+    let service_fee = Milli(full_ov["service_fee_milli"].as_i64().unwrap_or(0));
+    let bom_credit_saved = Milli(full_ov["bom_credit_saved_milli"].as_i64().unwrap_or(0));
+    let raw_dockworker_wage = Milli(full_ov["dockworker_wage_milli"].as_i64().unwrap_or(0));
 
     // Pre-verify owner Polity treasury can pay the overhaul fee BEFORE procuring JIT materials!
     let pol_acc = AccountId::Polity(owner_pid.clone());
@@ -1213,9 +1411,8 @@ pub fn service_naval_overhaul(
         )?
         .0
     };
-    let dockworker_wage = berth_labor_fee
-        .mul_bp(4_500)
-        .min(world.ledger.balance(&AccountId::Corp(corp_id.to_string())));
+    let dockworker_wage =
+        raw_dockworker_wage.min(world.ledger.balance(&AccountId::Corp(corp_id.to_string())));
     if onboard_parts_used > 0 && dockworker_wage > Milli::ZERO {
         world.ledger.transfer(
             AccountId::Corp(corp_id.to_string()),
@@ -1250,14 +1447,15 @@ pub fn service_naval_overhaul(
         st.refresh_threshold_flags();
     }
 
-    // Scrap & replace any Destroyed / Damaged / Malfunctioning / worn (`wear_bp >= 2_500`) parts
+    // Scrap & replace any Destroyed / Damaged / Malfunctioning / worn parts
     if let Some(mut rec) = world.assets.ship_maintenance.remove(ship_id) {
         let mut new_parts: Vec<ShipInstalledPartRecord> = Vec::new();
         let mut scrapped_total = 0u32;
         let base_idx = rec.active_parts.len();
         for part in &mut rec.active_parts {
             if part.condition != InstalledPartCondition::Scrapped
-                && (part.condition != InstalledPartCondition::Active || part.wear_bp >= 2_500)
+                && (part.condition != InstalledPartCondition::Active
+                    || part.wear_bp >= worn_cutoff_bp)
             {
                 let qty = part.quantity.max(1);
                 part.condition = InstalledPartCondition::Scrapped;
@@ -1268,6 +1466,7 @@ pub fn service_naval_overhaul(
                 let (new_cid, new_cname, new_sub, new_rev, new_rel) =
                     if let Some(corp) = world.corps.get(corp_id) {
                         select_latest_certified_component_for_category(
+                            world.data(),
                             corp,
                             part.category,
                             &part.component_id,
@@ -1313,8 +1512,11 @@ pub fn service_naval_overhaul(
         }
         rec.active_parts.extend(new_parts);
         rec.deferred_months = 0;
-        rec.hull_reliability_bp =
-            compute_weighted_hull_reliability_bp(&rec.active_parts, rec.hull_reliability_bp);
+        rec.hull_reliability_bp = compute_weighted_hull_reliability_bp_with_world(
+            world,
+            &rec.active_parts,
+            rec.hull_reliability_bp,
+        );
         let mult = reliability_upkeep_mult_bp_with_bundle(
             world.data(),
             world.luts(),
@@ -1413,12 +1615,34 @@ pub fn try_consume_corp_colony_ship_for_lord(
             (
                 s.id.clone(),
                 s.name.clone(),
-                s.specs.estimated_cost.mul_bp(12_500).max(Milli::from_int(450)),
+                s.specs.estimated_cost,
                 s.specs.colony_speed_bp,
             )
         })?;
 
-    let (ship_id, ship_name, buy_price, speed_bp) = col_ship;
+    let (ship_id, ship_name, est_cost, speed_bp) = col_ship;
+    let cur_infra = world
+        .galaxy
+        .planets
+        .get(planet_id)
+        .map(|pl| i64::from(pl.infra_score_bp))
+        .unwrap_or(10_000);
+    let col_ctx = serde_json::json!({
+        "estimated_cost_milli": est_cost.raw(),
+        "colony_speed_bp": i64::from(speed_bp),
+        "current_infra_bp": cur_infra,
+    });
+    let col_eval = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/logistics_and_overhaul.lua",
+        "evaluate_colony_ship_buyout",
+        &col_ctx,
+    )
+    .ok()?;
+    let buy_price = Milli(col_eval["buy_price_milli"].as_i64()?);
+    let months_fast = col_eval["months_fast"].as_i64()?.max(1) as u32;
+    let next_infra_bp = u32::try_from(col_eval["next_infra_bp"].as_u64()?).ok()?;
+
     let pol_acc = AccountId::Polity(polity_id.to_string());
     if world.ledger.balance(&pol_acc) < buy_price {
         return None;
@@ -1448,12 +1672,11 @@ pub fn try_consume_corp_colony_ship_for_lord(
         corp.monthly_revenue_acc += buy_price;
         corp.monthly_state_rev_acc += buy_price;
     }
-    let months_fast = if speed_bp >= 5_000 { 5u32 } else { 6u32 };
     if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
         pl.stage = ColonizationStage::Colony {
             months_left: months_fast,
         };
-        pl.infra_score_bp = (pl.infra_score_bp + 1_500).min(20_000);
+        pl.infra_score_bp = next_infra_bp;
     }
 
     Some(format!(
@@ -1501,10 +1724,36 @@ pub fn build_branch_facility(
         return Err(CoreError::InvalidAction("该星球已建成同类企业分支设施".into()));
     }
 
-    let cost = match kind {
-        BranchFacilityKind::RegionalRefinery => Milli::from_int(650),
-        BranchFacilityKind::ForwardShipyard => Milli::from_int(1_100),
+    let br_ptr = "/shipbuilding/logistics_and_overhaul/branches";
+    let cost_cr = match kind {
+        BranchFacilityKind::RegionalRefinery => {
+            world.data().i64_at(&format!("{br_ptr}/regional_refinery_cost_cr"), 650)
+        }
+        BranchFacilityKind::ForwardShipyard => {
+            world.data().i64_at(&format!("{br_ptr}/forward_shipyard_cost_cr"), 1_100)
+        }
     };
+    let depr_months = world
+        .data()
+        .u32_at(&format!("{br_ptr}/depreciation_months"), 24)
+        .max(1);
+    let add_berths = world.data().u32_at(&format!("{br_ptr}/forward_shipyard_add_small_berths"), 1);
+    let add_labor = world.data().u32_at(&format!("{br_ptr}/forward_shipyard_add_daily_labor"), 4);
+    let max_daily_labor = world.data().u32_at(&format!("{br_ptr}/forward_shipyard_max_daily_labor"), 55);
+    let (_, base_sm_labor, _, _, max_sm_berths) = crate::v2::corp_industry::yard_scale_spec_with_data(
+        world.data(),
+        crate::v2::types::YardScale::Small,
+    );
+    let init_sm_berths = u32::from(
+        world
+            .data()
+            .workshops_and_yards
+            .initial_assembly_berths
+            .get("small")
+            .copied()
+            .unwrap_or(2),
+    );
+    let cost = Milli::from_int(cost_cr);
     world.ledger.transfer(
         AccountId::Corp(corp_id.to_string()),
         AccountId::Households(host_pid),
@@ -1530,14 +1779,15 @@ pub fn build_branch_facility(
             .entry(crate::v2::types::YardScale::Small)
             .or_insert(crate::v2::types::AssemblyYardState {
                 scale: crate::v2::types::YardScale::Small,
-                berths: 2,
-                daily_labor_per_berth: crate::v2::types::YardScale::Small.base_daily_labor_per_berth(),
+                berths: init_sm_berths,
+                daily_labor_per_berth: base_sm_labor,
             });
-        entry.berths = (entry.berths + 1).min(crate::v2::types::YardScale::Small.max_berths());
-        entry.daily_labor_per_berth = (entry.daily_labor_per_berth + 4).min(55);
+        entry.berths = (entry.berths + add_berths).min(max_sm_berths);
+        entry.daily_labor_per_berth = (entry.daily_labor_per_berth + add_labor).min(max_daily_labor);
         crate::v2::corp_industry::sync_legacy_shipyard_bays(corp);
     }
-    corp.capex_depreciation.push((24, Milli(cost.raw() / 24)));
+    corp.capex_depreciation
+        .push((depr_months, Milli(cost.raw() / i64::from(depr_months))));
 
     Ok(match kind {
         BranchFacilityKind::RegionalRefinery => format!(
@@ -1557,10 +1807,13 @@ pub fn lobby_noble_house(
     house_id: &str,
     gift: Milli,
 ) -> Result<String, CoreError> {
-    if gift < Milli::from_int(100) {
-        return Err(CoreError::InvalidAction(
-            "贵族商务公关赞助额至少为 100 贸易额".into(),
-        ));
+    let min_gift_cr = world
+        .data()
+        .i64_at("/shipbuilding/logistics_and_overhaul/lobbying/min_gift_cr", 100);
+    if gift < Milli::from_int(min_gift_cr) {
+        return Err(CoreError::InvalidAction(format!(
+            "贵族商务公关赞助额至少为 {min_gift_cr} 贸易额"
+        )));
     }
     let (h_name, h_planet, h_stance) = {
         let h = world
@@ -1590,8 +1843,18 @@ pub fn lobby_noble_house(
     let house_bal = world
         .ledger
         .balance(&AccountId::NobleHouse(house_id.to_string()));
-    let want_reward = gift.mul_bp(36_000).max(Milli::from_int(420));
-    let reward = want_reward.min(house_bal.mul_bp_floor(7_500)).max(gift);
+    let lobby_ctx = serde_json::json!({
+        "gift_milli": gift.raw(),
+        "house_balance_milli": house_bal.raw(),
+    });
+    let lobby_eval = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/logistics_and_overhaul.lua",
+        "evaluate_noble_lobby_deal",
+        &lobby_ctx,
+    )?;
+    let reward = Milli(lobby_eval["reward_milli"].as_i64().unwrap_or(gift.raw()));
+    let expiry_days = lobby_eval["deal_expiry_days"].as_i64().unwrap_or(60).max(1) as u64;
 
     let is_arms = matches!(h_stance, HouseStance::Defiant | HouseStance::Ultimatum { .. });
     let (hull, role) = if is_arms {
@@ -1609,7 +1872,7 @@ pub fn lobby_noble_house(
         ship_role: role.clone(),
         hull_class: hull,
         reward_trade: reward,
-        expires_day: world.clock.day + 60,
+        expires_day: world.clock.day + expiry_days,
     });
 
     Ok(format!(
@@ -1636,7 +1899,13 @@ pub fn issue_corp_bond(
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
         (c.host_polity_id.clone(), c.corp_bonds_issued)
     };
-    let cap = Milli::from_int(CORP_BOND_CAP_TRADE);
+    let bond_cap_cr = world
+        .data()
+        .i64_at("/shipbuilding/logistics_and_overhaul/bonds/cap_cr", 3_500);
+    let coupon_bp = world
+        .data()
+        .i64_at("/shipbuilding/logistics_and_overhaul/bonds/monthly_coupon_bp", 120);
+    let cap = Milli::from_int(bond_cap_cr);
     if cur_bonds + amount > cap {
         return Err(CoreError::InvalidAction(format!(
             "超出企业信用发债上限（总额度 {}，已发 {}）",
@@ -1663,8 +1932,10 @@ pub fn issue_corp_bond(
     }
 
     Ok(format!(
-        "成功向国内民间资本市场发行企业债券 {}（月票息 1.2%，当前未偿本金 {}）",
+        "成功向国内民间资本市场发行企业债券 {}（月票息 {}.{}%，当前未偿本金 {}）",
         fmt_milli(amount),
+        coupon_bp / 100,
+        (coupon_bp.unsigned_abs() % 100) / 10,
         fmt_milli(cur_bonds + amount)
     ))
 }
@@ -1708,8 +1979,58 @@ pub fn repay_corp_bond(
 
 /// Pure-Rust daily tick for `InTransit` logistics convoys & periodic auto-haul dispatch (0 Lua!).
 pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let rules_data = world.data_arc();
     let mut notes = Vec::new();
     let now_day = world.clock.day;
+    let charter_hop_days = log_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/logistics_daily/charter_transit_days_per_hop",
+        "/shipbuilding/logistics_and_overhaul/convoys/charter_transit_days_per_hop",
+        4,
+    )
+    .max(1) as u32;
+    let auto_period = log_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/logistics_daily/auto_haul_period_days",
+        "/shipbuilding/logistics_and_overhaul/convoys/auto_haul_period_days",
+        6,
+    )
+    .max(1) as u64;
+    let auto_phase = log_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/logistics_daily/auto_haul_phase_day",
+        "/shipbuilding/logistics_and_overhaul/convoys/auto_haul_phase_day",
+        3,
+    )
+    .max(0) as u64
+        % auto_period;
+    let auto_min_stock = Milli(log_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/logistics_daily/auto_haul_min_stock_milli",
+        "/shipbuilding/logistics_and_overhaul/convoys/auto_haul_min_stock_cr",
+        18,
+    )
+    .pipe_milli_or_cr());
+    let auto_max_batches = log_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/logistics_daily/auto_haul_max_batches_per_tick",
+        "/shipbuilding/logistics_and_overhaul/convoys/auto_haul_max_batches_per_tick",
+        2,
+    )
+    .max(1) as usize;
+    let auto_min_cash = Milli(log_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/logistics_daily/auto_haul_charter_min_cash_milli",
+        "/shipbuilding/logistics_and_overhaul/convoys/auto_haul_charter_min_cash_cr",
+        400,
+    )
+    .pipe_milli_or_cr_cash());
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
 
     for cid in corp_ids {
@@ -1725,7 +2046,7 @@ pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             let delay;
             if let Some(h)=route {
                 let speed=cvy.ship_id.as_ref().and_then(|s|world.assets.ships.get(s))
-                    .map_or(4,|s|hop_travel_days(s.specs.accel_milli));
+                    .map_or(charter_hop_days,|s|crate::v2::military::hop_travel_days_for_data(&rules_data, s.specs.accel_milli));
                 delay=(h*speed).saturating_sub(cvy.total_days);
                 cvy.total_days+=delay;
                 cvy.days_left+=delay;
@@ -1774,9 +2095,9 @@ pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             ));
         }
 
-        // 2. Every 6 days, if `auto_haul_concessions` is enabled, automatically dispatch convoys
+        // 2. Periodically, if `auto_haul_concessions` is enabled, automatically dispatch convoys
         //    from remote planetary warehouses back to HQ along open routes!
-        if now_day % 6 == 3 {
+        if now_day % auto_period == auto_phase {
             let (auto_on, hq_sys) = world
                 .corps
                 .get(&cid)
@@ -1793,7 +2114,7 @@ pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             return None;
                         }
                         if let LocationId::System(ref sys_id) = k.location {
-                            if sys_id != &hq_sys && qty >= Milli::from_int(18) {
+                            if sys_id != &hq_sys && qty >= auto_min_stock {
                                 return Some((sys_id.clone(), k.item.item_id.clone(), qty));
                             }
                         }
@@ -1808,8 +2129,8 @@ pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         && crate::v2::ship_blocks::resolve_ship_capabilities(world, s).can_haul
                 });
 
-                for (from_sys, item_id, qty) in remote_batches.into_iter().take(2) {
-                    if !has_freighter && cash_now < Milli::from_int(400) {
+                for (from_sys, item_id, qty) in remote_batches.into_iter().take(auto_max_batches) {
+                    if !has_freighter && cash_now < auto_min_cash {
                         break;
                     }
                     let _ = dispatch_warehouse_haul(&mut *world, &cid, &from_sys, &hq_sys, &item_id, qty);
@@ -1819,6 +2140,22 @@ pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     }
 
     Ok(notes)
+}
+
+trait AutoHaulScaleExt {
+    fn pipe_milli_or_cr(self) -> i64;
+    fn pipe_milli_or_cr_cash(self) -> i64;
+}
+
+impl AutoHaulScaleExt for i64 {
+    #[inline]
+    fn pipe_milli_or_cr(self) -> i64 {
+        if self < 1_000 { self * 1_000 } else { self }
+    }
+    #[inline]
+    fn pipe_milli_or_cr_cash(self) -> i64 {
+        if self < 5_000 { self * 1_000 } else { self }
+    }
 }
 
 /// Monthly settlement for Regional Refineries, Corporate Industrial Bond coupon interest,
@@ -1848,7 +2185,7 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
         };
 
         let owner = OwnerId::Corp(cid.clone());
-        // 1. Regional Refineries smelt local minerals + energy on-site into high-value alloys!
+        // 1. Regional Refineries smelt local minerals + energy on-site into high-value alloys via Layer-2 Lua!
         for sys_id in refinery_systems {
             let loc = LocationId::System(sys_id.clone());
             let min_have = world
@@ -1857,12 +2194,21 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
             let ene_have = world
                 .assets
                 .stock(&owner, &loc, &ItemKey::resource("energy"), None);
-            // Up to 20 alloys/month per regional refinery (2 minerals + 1 energy -> 1.2 alloys!)
-            let batches = ((min_have.raw() / 2_000).min(ene_have.raw() / 1_000)).clamp(0, 20);
+            let smelt_ctx = serde_json::json!({
+                "minerals_have_milli": min_have.raw(),
+                "energy_have_milli": ene_have.raw(),
+            });
+            let smelt_res = crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "shipbuilding/logistics_and_overhaul.lua",
+                "compute_refinery_smelting",
+                &smelt_ctx,
+            )?;
+            let batches = smelt_res["batches"].as_i64().unwrap_or(0);
             if batches > 0 {
-                let min_use = Milli::from_int(batches * 2);
-                let ene_use = Milli::from_int(batches);
-                let alloy_out = Milli(batches * 1_200);
+                let min_use = Milli(smelt_res["minerals_use_milli"].as_i64().unwrap_or(0));
+                let ene_use = Milli(smelt_res["energy_use_milli"].as_i64().unwrap_or(0));
+                let alloy_out = Milli(smelt_res["alloys_out_milli"].as_i64().unwrap_or(0));
                 world.assets.remove_stock(
                     &owner,
                     &loc,
@@ -1887,31 +2233,47 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
             }
         }
 
-        // 2. Corporate Bond Monthly Coupon Service (1.2%/month Corp -> Households)
+        // 2 & 3. Corporate Bond Monthly Coupon Service & Customs Smuggling Audit via Layer-2 Lua!
+        let fin_ctx = serde_json::json!({
+            "bonds_issued_milli": bonds.raw(),
+            "smuggling_heat_bp": i64::from(smug_heat),
+            "audit_on": audit_on,
+        });
+        let fin_res = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "shipbuilding/logistics_and_overhaul.lua",
+            "evaluate_bond_and_smuggling_month",
+            &fin_ctx,
+        )?;
         let corp_acc = AccountId::Corp(cid.clone());
         let hh_acc = AccountId::Households(host_pid.clone());
-        if bonds.raw() > 0 {
-            let interest = bonds.mul_bp(CORP_BOND_COUPON_BP).max(Milli(100));
-            let pay = interest.min(world.ledger.balance(&corp_acc));
+        let interest_want = Milli(fin_res["bond_interest_want_milli"].as_i64().unwrap_or(0));
+        if interest_want.raw() > 0 {
+            let pay = interest_want.min(world.ledger.balance(&corp_acc));
             if pay.raw() > 0 {
                 world.ledger.transfer(
                     corp_acc.clone(),
                     hh_acc,
                     pay,
-                    "企业债券月度票息偿付 (1.2%)",
+                    "企业债券月度票息偿付",
                     None,
                 )?;
                 if let Some(c) = world.corps.get_mut(&cid) {
                     c.monthly_cogs_acc += pay;
+                    c.science.maintenance_summary.bond_interest_this_month += pay;
                 }
             }
         }
 
-        // 3. Customs Smuggling Heat Decay & Imperial Audit Enforcement
         if smug_heat > 0 {
-            if audit_on && smug_heat >= 3_600 {
-                let fine_want = Milli::from_int(180 + ((smug_heat as i64) / 25));
-                let fine_paid = fine_want.min(world.ledger.balance(&corp_acc).mul_bp_floor(4_000));
+            let audit_triggered = fin_res["audit_triggered"].as_bool().unwrap_or(false);
+            if audit_triggered {
+                let fine_want = Milli(fin_res["fine_want_milli"].as_i64().unwrap_or(0));
+                let cap_share_bp = fin_res["fine_cap_share_bp"].as_i64().unwrap_or(4_000);
+                let next_heat_fined =
+                    fin_res["next_heat_if_fined_bp"].as_i64().unwrap_or(0).max(0) as u32;
+                let fine_paid =
+                    fine_want.min(world.ledger.balance(&corp_acc).mul_bp_floor(cap_share_bp));
                 if fine_paid.raw() > 0 {
                     world.ledger.transfer(
                         corp_acc,
@@ -1925,7 +2287,7 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
                     }
                     if let Some(c) = world.corps.get_mut(&cid) {
                         c.monthly_cogs_acc += fine_paid;
-                        c.smuggling_heat_bp = c.smuggling_heat_bp.saturating_sub(3_200);
+                        c.smuggling_heat_bp = next_heat_fined;
                     }
                     notes.push(format!(
                         "海关缉私审计通报：因宪章开启审计权且走私热度过高，公司被依法追缴罚没 {} 贸易额！",
@@ -1933,7 +2295,8 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
                     ));
                 }
             } else if let Some(c) = world.corps.get_mut(&cid) {
-                c.smuggling_heat_bp = c.smuggling_heat_bp.saturating_sub(650);
+                c.smuggling_heat_bp =
+                    fin_res["next_heat_passive_bp"].as_i64().unwrap_or(0).max(0) as u32;
             }
         }
     }
@@ -2169,6 +2532,7 @@ pub fn compute_hull_deferred_maint_perf_bp(parts: &[ShipInstalledPartRecord]) ->
 pub fn settle_fleet_and_component_maintenance_month(
     world: &mut WorldV2,
 ) -> Result<Vec<String>, CoreError> {
+    let rules_data = world.data_arc();
     let mut notes = Vec::new();
     let data = world.data_arc();
     let luts = world
@@ -2176,6 +2540,23 @@ pub fn settle_fleet_and_component_maintenance_month(
         .as_ref()
         .expect("WorldV2.runtime_luts is unbound — construct via new_world_v2 or into_bound_world!")
         .clone();
+    // Wear may change after the buyer pays. Cache only identical inputs in this settlement.
+    let mut rates = BTreeMap::new();
+    let mut upkeep = |rel: u32, wear: u16| -> Result<i64, CoreError> {
+        if let Some(&rate) = rates.get(&(rel, wear)) {
+            return Ok(rate);
+        }
+        let out = crate::v2::policy_host::eval_data_lua_policy(
+            &data,
+            "shipbuilding/maintenance_and_trials.lua",
+            "compute_reliability_upkeep_mult",
+            &serde_json::json!({"reliability_bp": rel, "wear_bp": wear}),
+        )?;
+        let rate = out["mult_bp"].as_i64()
+            .ok_or_else(|| CoreError::Script("missing integer upkeep mult_bp".into()))?;
+        rates.insert((rel, wear), rate);
+        Ok(rate)
+    };
     let corp_part_budget_share_bp = data
         .maintenance_and_reliability
         .convex_rationing
@@ -2258,8 +2639,27 @@ pub fn settle_fleet_and_component_maintenance_month(
         let is_titan =
             crate::v2::ship_pitch::is_ship_titan_chassis(world, &ship_id, &ship_blueprint_id);
 
-        // Sync live Layer-1 base part upkeep & base hull SLA from active `world.data().maintenance_and_reliability`
-        // so mods and live hot-reloads immediately apply on the very next monthly maintenance cycle!
+        let ms_ptr = "/shipbuilding/logistics_and_overhaul/maintenance_settlement";
+        let no_parts_wear_bp = data.u16_at(&format!("{ms_ptr}/no_parts_fallback_wear_bp"), 2_000);
+        let transit_op_gain = data.u32_at(&format!("{ms_ptr}/in_transit_op_months_gain"), 2);
+        let docked_op_gain = data.u32_at(&format!("{ms_ptr}/docked_op_months_gain"), 1);
+        let opex_res_months = data.i64_at(&format!("{ms_ptr}/corp_maint_opex_reserve_months"), 2);
+        let min_opex_res_cr = data.i64_at(&format!("{ms_ptr}/corp_maint_min_opex_reserve_cr"), 300);
+        let underfunded_thr_bp =
+            data.u32_at(&format!("{ms_ptr}/underfunded_wear_threshold_bp"), 8_000);
+        let underfunded_div = data
+            .u32_at(&format!("{ms_ptr}/underfunded_wear_divisor"), 10)
+            .max(1);
+        let underfunded_max_add =
+            data.u32_at(&format!("{ms_ptr}/underfunded_wear_max_add_bp"), 800);
+        let underfunded_cap = data.u16_at(&format!("{ms_ptr}/underfunded_wear_cap_bp"), 8_500);
+        let maturation_min_fund_bp =
+            data.u32_at(&format!("{ms_ptr}/maturation_min_funding_bp"), 8_500);
+        let part_rel_creep_bp =
+            data.u32_at(&format!("{ms_ptr}/service_aged_part_rel_creep_bp"), 14);
+        let part_rel_max_bp = data.u32_at(&format!("{ms_ptr}/part_rel_max_bp"), 9_920);
+
+        // Sync live Layer-1 base part upkeep & base hull SLA from active `world.data()`
         let mut billable_parts_base_sum: i64 = 0;
         for p in &mut rec.active_parts {
             p.base_unit_upkeep_milli =
@@ -2269,8 +2669,8 @@ pub fn settle_fleet_and_component_maintenance_month(
                     .saturating_add(p.base_unit_upkeep_milli.saturating_mul(i64::from(p.quantity.max(1))));
             }
         }
-        rec.base_hull_sla_fee = base_hull_monthly_sla_milli_with_data(&data, ship_hull_class, is_titan)
-            .max(Milli(((billable_parts_base_sum as i128 * 13_500) / 10_000) as i64));
+        let base_class_sla =
+            base_hull_monthly_sla_milli_with_data(&data, ship_hull_class, is_titan);
 
         if let Some(c) = world.corps.get_mut(&builder_corp_id) {
             c.science.maintenance_summary.active_maintained_hulls = c
@@ -2280,20 +2680,14 @@ pub fn settle_fleet_and_component_maintenance_month(
                 .saturating_add(1);
         }
 
-        // --- Tier 1: Buyer -> Builder MegaCorp Hull SLA Upkeep ---
+        // --- Tier 1: Buyer -> Builder MegaCorp Hull SLA Upkeep (evaluated via Layer-2 Lua!) ---
         let mut mult_num: i128 = 0;
         let mut qty_den: i128 = 0;
         let mut has_degraded_part = false;
         for p in &rec.active_parts {
             if p.condition.bills_monthly_upkeep() {
                 let q = p.quantity.max(1) as i128;
-                mult_num += (reliability_upkeep_mult_bp_with_bundle(
-                    &data,
-                    &luts,
-                    p.reliability_bp,
-                    p.wear_bp,
-                ) as i128)
-                    * q;
+                mult_num += i128::from(upkeep(p.reliability_bp, p.wear_bp)?) * q;
                 qty_den += q;
                 if matches!(
                     p.condition,
@@ -2303,20 +2697,47 @@ pub fn settle_fleet_and_component_maintenance_month(
                 }
             }
         }
-        let mut avg_rel_mult_bp = if qty_den > 0 {
+        let raw_avg_rel_mult_bp = if qty_den > 0 {
             (mult_num / qty_den) as i64
         } else {
-            reliability_upkeep_mult_bp_with_bundle(&data, &luts, rec.hull_reliability_bp, 2_000)
+            upkeep(rec.hull_reliability_bp, no_parts_wear_bp)?
         };
-        if has_degraded_part {
-            avg_rel_mult_bp = (avg_rel_mult_bp * 11_800) / 10_000;
-        }
         let peacetime_scale_bp =
             crate::v2::peacetime_ops::ship_sla_upkeep_scale_bp(world, &ship_id);
-        let sla_due = rec
-            .base_hull_sla_fee
-            .mul_bp(avg_rel_mult_bp)
-            .mul_bp(peacetime_scale_bp);
+        let hull_step_ctx = serde_json::json!({
+            "base_class_sla_milli": base_class_sla.raw(),
+            "billable_parts_base_sum_milli": billable_parts_base_sum,
+            "avg_rel_mult_bp": raw_avg_rel_mult_bp,
+            "has_degraded_part": has_degraded_part,
+            "peacetime_scale_bp": peacetime_scale_bp,
+        });
+        let hull_step = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "shipbuilding/maintenance_and_trials.lua",
+            "evaluate_monthly_hull_maintenance_step",
+            &hull_step_ctx,
+        )?;
+        rec.base_hull_sla_fee = Milli(
+            hull_step["base_hull_sla_milli"]
+                .as_i64()
+                .unwrap_or(base_class_sla.raw()),
+        );
+        let sla_due = Milli(hull_step["sla_due_milli"].as_i64().unwrap_or(0));
+        let inhouse_rate_bp = hull_step["inhouse_part_service_rate_bp"]
+            .as_i64()
+            .unwrap_or(4_500);
+        let unpaid_wear_add = hull_step["unpaid_sla_wear_add_bp"]
+            .as_i64()
+            .unwrap_or(1_100)
+            .max(0) as u16;
+        let unpaid_wear_cap = hull_step["unpaid_sla_wear_cap_bp"]
+            .as_i64()
+            .unwrap_or(9_500)
+            .max(0) as u16;
+        let paid_wear_rec = hull_step["paid_sla_active_wear_recovery_bp"]
+            .as_i64()
+            .unwrap_or(250)
+            .max(0) as u16;
 
         let buyer_acc: Option<AccountId> = match &ship_owner {
             OwnerId::Polity(pid)
@@ -2397,14 +2818,14 @@ pub fn settle_fleet_and_component_maintenance_month(
             rec.deferred_months = rec.deferred_months.saturating_add(1);
             for p in &mut rec.active_parts {
                 if p.condition.bills_monthly_upkeep() {
-                    p.wear_bp = (p.wear_bp + 1_100).min(9_500);
+                    p.wear_bp = p.wear_bp.saturating_add(unpaid_wear_add).min(unpaid_wear_cap);
                 }
             }
         } else {
             rec.deferred_months = 0;
             for p in &mut rec.active_parts {
                 if p.condition == InstalledPartCondition::Active {
-                    p.wear_bp = p.wear_bp.saturating_sub(250);
+                    p.wear_bp = p.wear_bp.saturating_sub(paid_wear_rec);
                 }
             }
         }
@@ -2413,9 +2834,9 @@ pub fn settle_fleet_and_component_maintenance_month(
         let is_own_builder_hull =
             matches!(&ship_owner, OwnerId::Corp(cid) if cid == &builder_corp_id);
         let op_gain: u32 = if matches!(ship_location, LocationId::InTransit { .. }) {
-            2
+            transit_op_gain
         } else {
-            1
+            docked_op_gain
         };
 
         // Precompute full-scale part maintenance demand & resolved vendor per part BEFORE convex rationing!
@@ -2429,12 +2850,8 @@ pub fn settle_fleet_and_component_maintenance_month(
                 continue;
             }
             let qty = part.quantity.max(1);
-            let p_mult_bp = (reliability_upkeep_mult_bp_with_bundle(
-                &data,
-                &luts,
-                part.reliability_bp,
-                part.wear_bp,
-            ) * part.condition.condition_upkeep_mult_bp_with_data(&data))
+            let p_mult_bp = (upkeep(part.reliability_bp, part.wear_bp)?
+                * part.condition.condition_upkeep_mult_bp_with_data(&data))
                 / 10_000;
             let raw_fee = Milli(
                 ((part.base_unit_upkeep_milli as i128 * qty as i128 * p_mult_bp as i128) / 10_000)
@@ -2448,7 +2865,7 @@ pub fn settle_fleet_and_component_maintenance_month(
             let fee = if valid_vendor.is_some() {
                 raw_fee
             } else {
-                raw_fee.mul_bp(4_500)
+                raw_fee.mul_bp(inhouse_rate_bp)
             };
             total_full_part_cost += fee;
             full_fees.push(fee);
@@ -2530,14 +2947,14 @@ pub fn settle_fleet_and_component_maintenance_month(
                 .get(&builder_corp_id)
                 .map(|c| {
                     (Milli(
-                        crate::v2::vic3_economy::fixed_operating_costs(c, false)
+                        crate::v2::vic3_economy::fixed_operating_costs_with_data(&rules_data, c, false)
                             .2
                             .raw()
-                            .saturating_mul(2),
+                            .saturating_mul(opex_res_months.max(0)),
                     ) + c.wages_payable)
-                        .max(Milli::from_int(300))
+                        .max(Milli::from_int(min_opex_res_cr))
                 })
-                .unwrap_or_else(|| Milli::from_int(300));
+                .unwrap_or_else(|| Milli::from_int(min_opex_res_cr));
             let corp_avail = (world.ledger.balance(&corp_acc) - opex_reserve).max(Milli::ZERO);
 
             let paid = if let Some(ref vid) = resolved_vendors[idx] {
@@ -2612,9 +3029,10 @@ pub fn settle_fleet_and_component_maintenance_month(
             part.operating_months = part.operating_months.saturating_add(op_gain);
 
             // Under-maintained parts accumulate deferred wear & pause reliability maturation!
-            if actual_funding_bp < 8_000 {
-                let wear_add = ((8_000 - actual_funding_bp) / 10).min(800) as u16;
-                part.wear_bp = part.wear_bp.saturating_add(wear_add).min(8_500);
+            if actual_funding_bp < underfunded_thr_bp {
+                let wear_add =
+                    ((underfunded_thr_bp - actual_funding_bp) / underfunded_div).min(underfunded_max_add) as u16;
+                part.wear_bp = part.wear_bp.saturating_add(wear_add).min(underfunded_cap);
             }
 
             let pm = (op_gain as u64) * (qty as u64);
@@ -2631,11 +3049,14 @@ pub fn settle_fleet_and_component_maintenance_month(
                     )
                 {
                     if rec.deferred_months == 0
-                        && actual_funding_bp >= 8_500
+                        && actual_funding_bp >= maturation_min_fund_bp
                         && part.condition == InstalledPartCondition::Active
                     {
                         // Continuous adequately-funded maintenance + real operating months mature reliability!
-                        let service_aged_rel = part.reliability_bp.saturating_add(14).min(9_920);
+                        let service_aged_rel = part
+                            .reliability_bp
+                            .saturating_add(part_rel_creep_bp)
+                            .min(part_rel_max_bp);
                         part.reliability_bp = part.reliability_bp.max(new_rel).max(service_aged_rel);
                     }
                 }
@@ -2647,26 +3068,34 @@ pub fn settle_fleet_and_component_maintenance_month(
             _ => compute_hull_deferred_maint_perf_bp_with_data(&data, &rec.active_parts),
         };
 
-        let weighted_rel =
-            compute_weighted_hull_reliability_bp(&rec.active_parts, rec.hull_reliability_bp);
+        let weighted_rel = compute_weighted_hull_reliability_bp_with_world(
+            world,
+            &rec.active_parts,
+            rec.hull_reliability_bp,
+        );
         let ship_age = world
             .assets
             .ships
             .get(&ship_id)
             .map(|s| s.age_months)
             .unwrap_or(0);
-        // Active well-maintained veteran hulls accumulate service-proven integration reliability over years
-        // (lowering ongoing monthly SLA upkeep and making modernization refits strictly more reliable than green hulls!).
-        rec.hull_reliability_bp = if rec.deferred_months == 0 && rec.deferred_maint_perf_bp >= 9_000
-        {
-            let veteran_floor = (8_950u32 + ship_age.saturating_mul(10).min(850)).min(9_920);
-            weighted_rel
-                .max(rec.hull_reliability_bp.saturating_add(8))
-                .max(veteran_floor.min(weighted_rel.saturating_add(160)))
-                .clamp(6_500, 9_920)
-        } else {
-            weighted_rel
-        };
+        let post_ctx = serde_json::json!({
+            "weighted_rel_bp": i64::from(weighted_rel),
+            "current_hull_rel_bp": i64::from(rec.hull_reliability_bp),
+            "deferred_months": i64::from(rec.deferred_months),
+            "deferred_maint_perf_bp": i64::from(rec.deferred_maint_perf_bp),
+            "ship_age_months": i64::from(ship_age),
+        });
+        let post_res = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "shipbuilding/maintenance_and_trials.lua",
+            "evaluate_post_payment_reliability_step",
+            &post_ctx,
+        )?;
+        rec.hull_reliability_bp = post_res["next_hull_reliability_bp"]
+            .as_i64()
+            .unwrap_or(i64::from(weighted_rel))
+            .max(0) as u32;
         if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
             sh.specs.reliability_bp = rec.hull_reliability_bp;
         }

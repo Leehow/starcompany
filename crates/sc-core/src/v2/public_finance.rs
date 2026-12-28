@@ -1,9 +1,5 @@
 //! Sovereign operating reserves and settlement of completed subcontract lots.
-use super::{
-    banking, mobilization,
-    types::*,
-    vic3_economy::{domestic_price, mul_milli},
-};
+use super::{banking, mobilization, types::*, vic3_economy::domestic_price};
 use crate::{hooks::CoreError, milli::Milli};
 
 pub(super) fn settle_yard(
@@ -14,44 +10,71 @@ pub(super) fn settle_yard(
     supplier: Option<(OwnerId, Milli)>,
     prepaid: Option<Milli>,
 ) -> Result<(), CoreError> {
+    let rules_data = w.data_arc();
     let id = &super::contracts::producer(contract).to_owned();
     let yard = AccountId::NpcEco(contract.seller_id.clone());
     let households = AccountId::Households(id.clone());
     let avail_yard = w.ledger.balance(&yard);
-    let (rem_proceeds, cost) = if let Some((OwnerId::Corp(cid), price)) = supplier {
-        let pay_price = price.min(avail_yard);
-        let rem = proceeds.min(avail_yard).max(pay_price);
-        if pay_price > Milli::ZERO {
+    let sector = FirmSector::HeavyAlloy;
+    let rate = w
+        .polities
+        .get(id)
+        .and_then(|p| p.fiscal.sector_tax_bp.get(&sector).copied())
+        .unwrap_or_else(|| sector.default_tax_bp_with_data(&rules_data));
+
+    let (has_supplier, sup_cid_opt, sup_price) = match supplier {
+        Some((OwnerId::Corp(cid), price)) => (true, Some(cid), price),
+        _ => (false, None, Milli::ZERO),
+    };
+    let (has_prepaid, prepaid_val) = match prepaid {
+        Some(materials) => (true, materials),
+        None => (false, Milli::ZERO),
+    };
+
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_npc_yard_settlement",
+        &serde_json::json!({
+            "avail_yard_milli": avail_yard.raw(),
+            "proceeds_milli": proceeds.raw(),
+            "estimated_cost_milli": specs.estimated_cost.raw(),
+            "labor_hours": specs.labor_hours,
+            "has_supplier": has_supplier,
+            "supplier_price_milli": sup_price.raw(),
+            "has_prepaid": has_prepaid,
+            "prepaid_milli": prepaid_val.raw(),
+            "sector_tax_bp": rate,
+        }),
+    )?;
+
+    let pay_supplier = Milli(lua_out["pay_supplier_milli"].as_i64().unwrap_or(0));
+    let wages = Milli(lua_out["wages_milli"].as_i64().unwrap_or(0));
+    let local_parts = Milli(lua_out["local_parts_milli"].as_i64().unwrap_or(0));
+    let tax = Milli(lua_out["tax_milli"].as_i64().unwrap_or(0));
+    let dividend = Milli(lua_out["dividend_milli"].as_i64().unwrap_or(0));
+
+    if let Some(cid) = sup_cid_opt {
+        if pay_supplier > Milli::ZERO {
             w.ledger.transfer(
                 yard.clone(),
                 AccountId::Corp(cid.clone()),
-                pay_price,
+                pay_supplier,
                 "总包船厂采购现舰",
                 None,
             )?;
         }
         if let Some(c) = w.corps.get_mut(&cid) {
-            c.monthly_revenue_acc += pay_price;
+            c.monthly_revenue_acc += pay_supplier;
             c.total_deliveries += 1;
         }
-        (rem, pay_price)
-    } else if let Some(materials) = prepaid {
-        // The lot consumed paid stock. Its vendors were already credited.
-        let mat_paid = materials.min(proceeds);
-        let rem = (proceeds - mat_paid).max(Milli::ZERO).min(avail_yard);
-        let labor = Milli(specs.labor_hours as i64 * 60).min(rem);
-        if labor > Milli::ZERO {
-            w.ledger.transfer(yard.clone(), households.clone(), labor, "长单总装与检验", None)?;
-            mobilization::withhold(w, id, labor)?;
+    } else if has_prepaid {
+        if wages > Milli::ZERO {
+            w.ledger
+                .transfer(yard.clone(), households.clone(), wages, "长单总装与检验", None)?;
+            mobilization::withhold(w, id, wages)?;
         }
-        (rem, labor)
     } else {
-        // The generic yard represents an integrated local industry. Its frozen
-        // tender cost includes slow-tempo labour at 0.06 credits per hour and local inputs.
-        let rem = proceeds.min(avail_yard);
-        let cost = specs.estimated_cost.min(rem);
-        let wages = Milli(specs.labor_hours as i64 * 60).min(cost);
-        let local_parts = (cost - wages).max(Milli::ZERO);
         if local_parts > Milli::ZERO {
             w.ledger.transfer(
                 yard.clone(),
@@ -71,16 +94,8 @@ pub(super) fn settle_yard(
             )?;
             mobilization::withhold(w, id, wages)?;
         }
-        (rem, cost)
-    };
-    let profit = (rem_proceeds - cost).max(Milli::ZERO);
-    let sector = FirmSector::HeavyAlloy;
-    let rate = w
-        .polities
-        .get(id)
-        .and_then(|p| p.fiscal.sector_tax_bp.get(&sector).copied())
-        .unwrap_or_else(|| sector.default_tax_bp());
-    let tax = profit.mul_bp_floor(rate as i64);
+    }
+
     if tax > Milli::ZERO {
         w.ledger.transfer(
             yard.clone(),
@@ -90,7 +105,6 @@ pub(super) fn settle_yard(
             None,
         )?;
     }
-    let dividend = (profit - tax).max(Milli::ZERO);
     if dividend > Milli::ZERO {
         w.ledger
             .transfer(yard, households, dividend, "总包船厂税后分红", None)?;
@@ -119,32 +133,18 @@ pub(super) fn remit_yard_tax(w: &mut WorldV2) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
+fn compute_sla_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
     let owner = OwnerId::Polity(p.id.clone());
     let data = w.data();
     let luts = w.luts();
-    let mut food = Milli::ZERO;
-    let mut energy = Milli::ZERO;
-    let mut alloys = Milli::ZERO;
-    for ship in w
-        .assets
-        .ships
-        .values()
-        .filter(|s| s.owner == owner && s.fleet_id.is_some())
-    {
-        let specs = &ship.specs;
-        let supply = specs.supply_per_day_milli;
-        energy += Milli((supply / 12).max(50));
-        food += Milli(((specs.crew_nominal as i64 * 8) + 999) / 1_000);
-        alloys += Milli(
-            (supply * 10_000u32.saturating_sub(specs.reliability_bp) as i64 + 40_000) / 80_000,
-        );
-    }
-    let daily = mul_milli(food, domestic_price(w, &p.id, "food"))
-        + mul_milli(energy, domestic_price(w, &p.id, "energy"))
-        + mul_milli(alloys, domestic_price(w, &p.id, "alloys"));
-    let sla_upkeep = w
-        .assets
+    let parts_floor_bp = luts.rule_i64(
+        "/banking_daily/pf_parts_sla_floor_bp",
+        data.i64_at(
+            "/economy/finance_contracts_supply/public_finance/parts_sla_floor_bp",
+            13_500,
+        ),
+    );
+    w.assets
         .ship_maintenance
         .iter()
         .filter_map(|(sid, m)| {
@@ -164,15 +164,70 @@ fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
                 .sum();
             let data_base_sla =
                 base_hull_monthly_sla_milli_with_data(data, ship.specs.hull_class, is_titan).max(
-                    Milli(((billable_parts_base_sum as i128 * 13_500) / 10_000) as i64),
+                    Milli(((billable_parts_base_sum as i128 * parts_floor_bp as i128) / 10_000) as i64),
                 );
             let rel_mult_bp =
                 reliability_upkeep_mult_bp_with_bundle(data, luts, m.hull_reliability_bp, 0);
             let projected_sla = data_base_sla.mul_bp(rel_mult_bp);
             Some(m.last_month_sla_due.max(data_base_sla).max(projected_sla))
         })
-        .fold(Milli::ZERO, |acc, v| acc + v);
-    Milli(daily.raw() * 30) + sla_upkeep
+        .fold(Milli::ZERO, |acc, v| acc + v)
+}
+
+fn fleet_ships_json(w: &WorldV2, p: &PolityState) -> Vec<serde_json::Value> {
+    let owner = OwnerId::Polity(p.id.clone());
+    w.assets
+        .ships
+        .values()
+        .filter(|s| s.owner == owner && s.fleet_id.is_some())
+        .map(|ship| {
+            serde_json::json!({
+                "supply_per_day_milli": ship.specs.supply_per_day_milli,
+                "crew_nominal": ship.specs.crew_nominal,
+                "reliability_bp": ship.specs.reliability_bp,
+            })
+        })
+        .collect()
+}
+
+/// Zero-Lua daily-safe fleet upkeep projection consuming pre-baked `/banking_daily/pf_*` rules
+/// from `scripts/v2/formulas/baked_finance_science.lua` (`DailyLuaCalls == 0` inside `ai::react_daily`).
+fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
+    use super::vic3_economy::mul_milli;
+    let sla_upkeep = compute_sla_upkeep(w, p);
+    let luts = w.luts();
+    let e_div = luts
+        .rule_i64("/banking_daily/pf_ship_daily_energy_supply_div", 12)
+        .max(1);
+    let e_min = luts.rule_i64("/banking_daily/pf_ship_daily_min_energy_milli", 50);
+    let f_per_1k = luts.rule_i64("/banking_daily/pf_ship_daily_food_per_1k_crew_milli", 8);
+    let a_add = luts.rule_i64("/banking_daily/pf_ship_daily_alloys_round_add", 40_000);
+    let a_div = luts
+        .rule_i64("/banking_daily/pf_ship_daily_alloys_div", 80_000)
+        .max(1);
+    let month_days = luts.rule_i64("/banking_daily/pf_month_days", 30).max(1);
+
+    let owner = OwnerId::Polity(p.id.clone());
+    let mut food = Milli::ZERO;
+    let mut energy = Milli::ZERO;
+    let mut alloys = Milli::ZERO;
+    for ship in w
+        .assets
+        .ships
+        .values()
+        .filter(|s| s.owner == owner && s.fleet_id.is_some())
+    {
+        let sup = ship.specs.supply_per_day_milli;
+        let crew = i64::from(ship.specs.crew_nominal);
+        let rel = i64::from(ship.specs.reliability_bp.min(10_000));
+        energy += Milli((sup / e_div).max(e_min));
+        food += Milli((crew * f_per_1k + 999) / 1_000);
+        alloys += Milli((sup * (10_000 - rel) + a_add) / a_div);
+    }
+    let daily = mul_milli(food, domestic_price(w, &p.id, "food"))
+        + mul_milli(energy, domestic_price(w, &p.id, "energy"))
+        + mul_milli(alloys, domestic_price(w, &p.id, "alloys"));
+    Milli(daily.raw().saturating_mul(month_days)) + sla_upkeep
 }
 
 pub(super) fn recurring_expense(w: &WorldV2, p: &PolityState) -> Milli {
@@ -241,15 +296,34 @@ pub(super) fn payroll_plan(
     if gross <= 0 {
         return None;
     }
+    let sla_upkeep = compute_sla_upkeep(w, p);
+    let ships = fleet_ships_json(w, p);
     let cash = w.ledger.balance(&AccountId::Polity(p.id.clone()));
-    let gap = (floor + next_order - cash).max(Milli::ZERO);
-    let target = monthly_upkeep(w, p) + Milli(gap.raw() / 3);
-    let ordinary = (p.last_monthly_tax_revenue - b.last_tax).max(Milli::ZERO);
-    let need = (target - ordinary)
-        .max(Milli::ZERO)
-        .min(banking::surplus(w, &p.id));
-    let tax_bp = (need.raw() as i128 * 10000 / gross as i128)
-        .min(FirmSector::HeavyAlloy.default_tax_bp() as i128) as u16;
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_polity_upkeep_and_payroll",
+        &serde_json::json!({
+            "ships": ships,
+            "food_price_milli": domestic_price(w, &p.id, "food").raw(),
+            "energy_price_milli": domestic_price(w, &p.id, "energy").raw(),
+            "alloys_price_milli": domestic_price(w, &p.id, "alloys").raw(),
+            "sla_upkeep_milli": sla_upkeep.raw(),
+            "gross_wages_milli": gross,
+            "polity_cash_milli": cash.raw(),
+            "floor_milli": floor.raw(),
+            "next_order_milli": next_order.raw(),
+            "last_monthly_tax_milli": p.last_monthly_tax_revenue.raw(),
+            "last_payroll_tax_milli": b.last_tax.raw(),
+            "household_surplus_milli": banking::surplus(w, &p.id).raw(),
+            "max_tax_bp": FirmSector::HeavyAlloy.default_tax_bp_with_data(w.data()),
+        }),
+    )
+    .ok()?;
+    if lua_out["has_payroll_plan"].as_bool() != Some(true) {
+        return None;
+    }
+    let tax_bp = lua_out["payroll_tax_bp"].as_u64()? as u16;
     (b.tax_bp != tax_bp).then_some(SeatCommand::SetPayrollPlan {
         tax_bp,
         monthly_offer: b.monthly_offer,

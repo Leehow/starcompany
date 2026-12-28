@@ -1,17 +1,24 @@
 //! StarCompany V2 Independent Deep-Space Survey / Exploration Agency & Survey Ship Procurement.
 //!
 //! Hard invariants:
-//! - 100% pure-integer fixed-point arithmetic (`Milli(i64)` / `u128` / `i128` / `bp`), ZERO `f64`, ZERO Lua.
+//! - 100% pure-integer fixed-point arithmetic (`Milli(i64)` / `u128` / `i128` / `bp`), ZERO `f64`.
+//! - Daily ticks read pre-baked `world.luts().baked_rules["survey_daily"]` (`DailyLuaCalls == 0`).
+//! - Command quotes, order pricing, and vessel capability formulas run in `scripts/v2/world/survey_and_galaxy.lua`.
 //! - Deterministic `BTreeMap` / `BTreeSet` iteration only (ZERO `HashMap`).
-//! - All monetary flows strictly via `world.ledger` honoring SFC I1–I4
-//!   (`Polity -> SurveyAgency`, `SurveyAgency -> Corp`, `SurveyAgency -> DomesticCorpPool`).
-//! - All IDs via `world.ids.alloc(...)` (ZERO `Uuid::new_v4()`).
+//! - All monetary flows strictly via `world.ledger` honoring SFC I1–I4.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use sc_v2_data::ops::lut::BakedLutBank;
+use sc_v2_data::types::CompiledV2Data;
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::corp_industry;
+use crate::v2::policy_host::{
+    eval_data_lua_policy, eval_world_lua_policy, NullPolicyHost, PolicyHost,
+};
 use crate::v2::types::{
     AccountId, BlueprintV2, EmpireWonderKind, EscrowSubAccount, FrozenShipSpecs, HullClass,
     JitProcurementChannel, SurveyAgencyState, SurveyOrder, SurveyShip, SurveyShipOrderOffer,
@@ -63,37 +70,52 @@ fn default_agency_name(world: &WorldV2, polity_id: &str) -> String {
     "星海深空勘探公司".to_string()
 }
 
-fn apply_astral_beacon_discount(world: &WorldV2, polity_id: &str, base_fee: Milli) -> Milli {
-    if crate::v2::planetary::has_completed_wonder(world, polity_id, EmpireWonderKind::AstralBeacon)
-    {
-        base_fee.mul_bp(6_000).max(Milli::from_int(10))
-    } else {
-        base_fee
-    }
+fn survey_daily_rule(luts: &BakedLutBank, key: &str, fallback: i64) -> i64 {
+    luts.rule_i64(&format!("/survey_daily/{key}"), fallback)
 }
 
-fn compute_rate_bp(ship_cap: u32, crew_skill_bp: u32, funding_mult_bp: u32) -> u32 {
-    let ship_bp = ship_cap.max(5_000) as u128;
-    let skill_bp = crew_skill_bp.max(5_000) as u128;
+fn compute_rate_bp_with_luts(
+    luts: &BakedLutBank,
+    ship_cap: u32,
+    crew_skill_bp: u32,
+    funding_mult_bp: u32,
+) -> u32 {
+    let base = survey_daily_rule(luts, "base_daily_rate_bp", BASE_SURVEY_DAILY_RATE_BP as i64)
+        .max(1) as u128;
+    let min_ship = survey_daily_rule(luts, "min_ship_cap_bp", 5_000).max(1) as u32;
+    let min_skill = survey_daily_rule(luts, "min_skill_bp", 5_000).max(1) as u32;
+    let min_rate = survey_daily_rule(luts, "min_daily_rate_bp", 250).max(1) as u32;
+    let max_rate = survey_daily_rule(luts, "max_daily_rate_bp", 5_000).max(min_rate as i64) as u32;
+
+    let ship_bp = ship_cap.max(min_ship) as u128;
+    let skill_bp = crew_skill_bp.max(min_skill) as u128;
     let fund_bp = funding_mult_bp.max(10_000) as u128;
-    let rate = (BASE_SURVEY_DAILY_RATE_BP as u128 * ship_bp / 10_000 * skill_bp / 10_000 * fund_bp
-        / 10_000) as u32;
-    rate.clamp(250, 5_000)
+    let rate = (base * ship_bp / 10_000 * skill_bp / 10_000 * fund_bp / 10_000) as u32;
+    rate.clamp(min_rate, max_rate)
 }
 
-fn best_ship_cap_bp(agency: &SurveyAgencyState) -> u32 {
+fn best_ship_cap_bp_with_luts(luts: &BakedLutBank, agency: &SurveyAgencyState) -> u32 {
+    let init_cap = survey_daily_rule(luts, "initial_ship_cap_bp", 10_000).max(1) as u32;
+    let min_ship = survey_daily_rule(luts, "min_ship_cap_bp", 5_000).max(1) as u32;
     agency
         .ships
         .iter()
         .map(|s| s.capability_bp)
         .max()
-        .unwrap_or(10_000)
-        .max(5_000)
+        .unwrap_or(init_cap)
+        .max(min_ship)
 }
 
-fn best_available_ship_and_skill(agency: Option<&SurveyAgencyState>) -> (u32, u32) {
+fn best_available_ship_and_skill_with_luts(
+    luts: &BakedLutBank,
+    agency: Option<&SurveyAgencyState>,
+) -> (u32, u32) {
+    let init_cap = survey_daily_rule(luts, "initial_ship_cap_bp", 10_000).max(1) as u32;
+    let init_skill = survey_daily_rule(luts, "initial_crew_skill_bp", 10_000).max(1) as u32;
+    let min_ship = survey_daily_rule(luts, "min_ship_cap_bp", 5_000).max(1) as u32;
+    let min_skill = survey_daily_rule(luts, "min_skill_bp", 5_000).max(1) as u32;
     let Some(a) = agency else {
-        return (10_000, 10_000);
+        return (init_cap, init_skill);
     };
     let cap = a
         .ships
@@ -102,12 +124,12 @@ fn best_available_ship_and_skill(agency: Option<&SurveyAgencyState>) -> (u32, u3
         .map(|s| s.capability_bp)
         .max()
         .or_else(|| a.ships.iter().map(|s| s.capability_bp).max())
-        .unwrap_or(10_000)
-        .max(5_000);
+        .unwrap_or(init_cap)
+        .max(min_ship);
     let skill = if a.crew_skill_bp == 0 {
-        10_000
+        init_skill
     } else {
-        a.crew_skill_bp.max(5_000)
+        a.crew_skill_bp.max(min_skill)
     };
     (cap, skill)
 }
@@ -188,11 +210,14 @@ pub fn ensure_survey_agency(world: &mut WorldV2, polity_id: &str) {
         return;
     }
 
+    let luts = world.luts();
+    let init_cap = survey_daily_rule(luts, "initial_ship_cap_bp", 10_000).max(1) as u32;
+    let init_skill = survey_daily_rule(luts, "initial_crew_skill_bp", 10_000).max(1) as u32;
     let name = default_agency_name(world, polity_id);
     let initial_ship = SurveyShip {
         id: format!("sv_{polity_id}_0"),
         name: "初航号深空测绘艇".into(),
-        capability_bp: 10_000,
+        capability_bp: init_cap,
         origin: "initial".into(),
         assigned_system_id: None,
     };
@@ -206,7 +231,7 @@ pub fn ensure_survey_agency(world: &mut WorldV2, polity_id: &str) {
                 agency.name = name;
             }
             if agency.crew_skill_bp == 0 {
-                agency.crew_skill_bp = 10_000;
+                agency.crew_skill_bp = init_skill;
             }
             if agency.ships.is_empty() {
                 agency.ships.push(initial_ship);
@@ -218,7 +243,7 @@ pub fn ensure_survey_agency(world: &mut WorldV2, polity_id: &str) {
                 SurveyAgencyState {
                     polity_id: polity_id.to_string(),
                     name,
-                    crew_skill_bp: 10_000,
+                    crew_skill_bp: init_skill,
                     ships: vec![initial_ship],
                     orders: Vec::new(),
                     completed_surveys: 0,
@@ -230,50 +255,102 @@ pub fn ensure_survey_agency(world: &mut WorldV2, polity_id: &str) {
     }
 }
 
-/// Compute pure-integer daily survey progress rate in bp (`250..=5_000`) for a `SurveyOrder`.
-pub fn compute_order_daily_rate_bp(agency: &SurveyAgencyState, order: &SurveyOrder) -> u32 {
+/// Compute pure-integer daily survey progress rate in bp using pre-baked `BakedLutBank` (`0` Lua calls).
+pub fn compute_order_daily_rate_bp_with_luts(
+    luts: &BakedLutBank,
+    agency: &SurveyAgencyState,
+    order: &SurveyOrder,
+) -> u32 {
     let ship_cap = order
         .assigned_ship_id
         .as_deref()
         .and_then(|sid| agency.ships.iter().find(|s| s.id == sid))
         .map(|s| s.capability_bp)
-        .unwrap_or_else(|| best_ship_cap_bp(agency));
-    compute_rate_bp(ship_cap, agency.crew_skill_bp, order.funding_mult_bp)
+        .unwrap_or_else(|| best_ship_cap_bp_with_luts(luts, agency));
+    compute_rate_bp_with_luts(luts, ship_cap, agency.crew_skill_bp, order.funding_mult_bp)
 }
 
-/// Compute the 3 authoritative survey budget tier quotes `(tier, label, fee, funding_mult_bp, est_days)`.
+/// Compute pure-integer daily survey progress rate in bp (`250..=5_000`) for a `SurveyOrder`.
+pub fn compute_order_daily_rate_bp(agency: &SurveyAgencyState, order: &SurveyOrder) -> u32 {
+    let base_luts = NullPolicyHost::official_base().luts();
+    compute_order_daily_rate_bp_with_luts(&base_luts, agency, order)
+}
+
+/// Compute the 3 authoritative survey budget tier quotes `(tier, label, fee, funding_mult_bp, est_days)` via Lua.
 pub fn compute_survey_tier_quotes(
     world: &WorldV2,
     polity_id: &str,
 ) -> Vec<(String, String, Milli, u32, u32)> {
-    let (ship_cap, skill_bp) = best_available_ship_and_skill(world.survey_agencies.get(polity_id));
-    let tiers = [
-        ("standard", "标准测绘", SURVEY_STANDARD_FEE, 10_000u32),
-        ("expedited", "加急勘探", SURVEY_EXPEDITED_FEE, 16_000u32),
-        ("royal_rush", "皇家特快", SURVEY_ROYAL_RUSH_FEE, 24_000u32),
-    ];
-    tiers
-        .into_iter()
-        .map(|(tier, label, base_cr, mult_bp)| {
-            let fee = apply_astral_beacon_discount(world, polity_id, Milli::from_int(base_cr));
-            let daily_rate = compute_rate_bp(ship_cap, skill_bp, mult_bp);
-            let est_days = 10_000u32.div_ceil(daily_rate.max(1));
-            (tier.to_string(), label.to_string(), fee, mult_bp, est_days)
-        })
-        .collect()
+    let (ship_cap, skill_bp) =
+        best_available_ship_and_skill_with_luts(world.luts(), world.survey_agencies.get(polity_id));
+    let has_beacon = crate::v2::planetary::has_completed_wonder(
+        world,
+        polity_id,
+        EmpireWonderKind::AstralBeacon,
+    );
+    let ctx = serde_json::json!({
+        "op": "quotes",
+        "has_astral_beacon": has_beacon,
+        "ship_cap_bp": ship_cap,
+        "crew_skill_bp": skill_bp,
+    });
+    if let Ok(out) = eval_world_lua_policy(
+        world,
+        "world/survey_and_galaxy.lua",
+        "evaluate_survey_quotes_and_order",
+        &ctx,
+    ) {
+        if let Some(arr) = out.get("quotes").and_then(|v| v.as_array()) {
+            let parsed: Vec<(String, String, Milli, u32, u32)> = arr
+                .iter()
+                .filter_map(|item| {
+                    let tier = item.get("tier")?.as_str()?.to_string();
+                    let label = item.get("label_zh")?.as_str()?.to_string();
+                    let fee_milli = item.get("fee_milli")?.as_i64()?;
+                    let mult_bp = item.get("funding_mult_bp")?.as_u64()? as u32;
+                    let est_days = item.get("est_days")?.as_u64()? as u32;
+                    Some((tier, label, Milli(fee_milli), mult_bp, est_days))
+                })
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Compute survey vessel capability in bp bound to `data` via `world/survey_and_galaxy.lua`.
+pub fn compute_blueprint_survey_capability_bp_with_data(
+    data: &Arc<CompiledV2Data>,
+    specs: &FrozenShipSpecs,
+) -> u32 {
+    let ctx = serde_json::json!({
+        "delta_v_milli": specs.delta_v_milli,
+        "accel_milli": specs.accel_milli,
+        "ew_power_bp": specs.ew_power_bp,
+        "reliability_bp": specs.reliability_bp,
+    });
+    if let Ok(out) = eval_data_lua_policy(
+        data,
+        "world/survey_and_galaxy.lua",
+        "compute_blueprint_survey_capability",
+        &ctx,
+    ) {
+        if let Some(cap) = out.get("capability_bp").and_then(|v| v.as_u64()) {
+            return cap as u32;
+        }
+    }
+    10_500
 }
 
 /// Compute survey vessel capability in bp (`10_500..=18_000`) derived strictly from real ship specs.
 pub fn compute_blueprint_survey_capability_bp(specs: &FrozenShipSpecs) -> u32 {
-    let dv_bonus = ((specs.delta_v_milli - 3_500).max(0) / 2).min(3_000);
-    let accel_bonus = ((specs.accel_milli - 1_200).max(0) / 2).min(1_500);
-    let ew_bonus = ((specs.ew_power_bp as i64) / 2).min(1_500);
-    let rel_bonus = ((specs.reliability_bp as i64 - 8_000).max(0) / 2).min(1_500);
-    (10_500 + dv_bonus + accel_bonus + ew_bonus + rel_bonus).clamp(10_500, 18_000) as u32
+    compute_blueprint_survey_capability_bp_with_data(&CompiledV2Data::official_base(), specs)
 }
 
 /// Emit a survey ship order offer to the host MegaCorp (or purchase a commercial vessel for AI polities)
-/// once the agency has sufficient accumulated fees and active workload.
+/// once the agency has sufficient accumulated fees and active workload (`0` Lua calls — uses `survey_daily` LUTs).
 pub fn maybe_emit_survey_ship_offer(
     world: &mut WorldV2,
     polity_id: &str,
@@ -296,13 +373,23 @@ pub fn maybe_emit_survey_ship_offer(
         return Ok(None);
     };
 
-    let min_price = Milli::from_int(SURVEY_SHIP_MIN_PRICE_TRADE);
+    let luts = world.luts().clone();
+    let max_agency_ships = survey_daily_rule(&luts, "max_agency_ships", 4).max(1) as usize;
+    let ai_max_ships = survey_daily_rule(&luts, "ai_commercial_max_ships", 3).max(1) as usize;
+    let min_price_cr = survey_daily_rule(&luts, "min_price_cr", SURVEY_SHIP_MIN_PRICE_TRADE);
+    let max_reward_cr = survey_daily_rule(&luts, "max_offer_reward_cr", 480);
+    let expiry_days = survey_daily_rule(&luts, "offer_expiry_days", 90).max(1) as u64;
+    let min_cap_bp = survey_daily_rule(&luts, "min_capability_bp", 11_000).max(1) as u32;
+    let comm_cap_bp = survey_daily_rule(&luts, "commercial_ship_cap_bp", 11_500).max(1) as u32;
+
+    let min_price = Milli::from_int(min_price_cr);
     let bal = world
         .ledger
         .balance(&AccountId::SurveyAgency(polity_id.to_string()));
     let workload_ready = orders_len >= ships_len || (completed as usize) >= ships_len;
 
-    if ships_len >= 4 || has_offer || pending > 0 || !workload_ready || bal < min_price {
+    if ships_len >= max_agency_ships || has_offer || pending > 0 || !workload_ready || bal < min_price
+    {
         return Ok(None);
     }
 
@@ -312,15 +399,15 @@ pub fn maybe_emit_survey_ship_offer(
         .is_some_and(|c| c.host_polity_id == polity_id);
 
     if has_host_corp {
-        let reward_trade = bal.min(Milli::from_int(480)).max(min_price);
+        let reward_trade = bal.min(Milli::from_int(max_reward_cr)).max(min_price);
         let offer_id = world.ids.alloc("svord");
-        let expires_day = world.clock.day + 90;
+        let expires_day = world.clock.day + expiry_days;
         let offer = SurveyShipOrderOffer {
             id: offer_id,
             polity_id: polity_id.to_string(),
             agency_name: agency_name.clone(),
             hull_class: HullClass::Survey,
-            min_capability_bp: 11_000,
+            min_capability_bp: min_cap_bp,
             reward_trade,
             expires_day,
         };
@@ -328,10 +415,10 @@ pub fn maybe_emit_survey_ship_offer(
             agency.active_ship_offer = Some(offer);
         }
         return Ok(Some(format!(
-            "🛸 「{agency_name}」资金充裕，向星港特许公司发出新探测船采购意向（预算 {} 信用币，90 日内有效）",
+            "🛸 「{agency_name}」资金充裕，向星港特许公司发出新探测船采购意向（预算 {} 信用币，{expiry_days} 日内有效）",
             fmt_milli(reward_trade)
         )));
-    } else if ships_len < 3 {
+    } else if ships_len < ai_max_ships {
         world.ledger.transfer(
             AccountId::SurveyAgency(polity_id.to_string()),
             AccountId::DomesticCorpPool(polity_id.to_string()),
@@ -345,7 +432,7 @@ pub fn maybe_emit_survey_ship_offer(
             agency.ships.push(SurveyShip {
                 id: sv_id,
                 name: format!("远望-{num}号商用测绘艇"),
-                capability_bp: 11_500,
+                capability_bp: comm_cap_bp,
                 origin: "commercial".into(),
                 assigned_system_id: None,
             });
@@ -414,29 +501,63 @@ pub fn order_survey_expedition(
         ));
     }
 
-    let (tier_key, tier_label, base_cr, base_mult_bp) = match budget_tier.unwrap_or("standard") {
-        "standard" | "" => ("standard", "标准测绘", SURVEY_STANDARD_FEE, 10_000u32),
-        "expedited" => ("expedited", "加急勘探", SURVEY_EXPEDITED_FEE, 16_000u32),
-        "royal_rush" => ("royal_rush", "皇家特快", SURVEY_ROYAL_RUSH_FEE, 24_000u32),
-        other => {
-            return Err(CoreError::InvalidAction(format!(
-                "未知勘探档位 `{other}`（可选：standard / expedited / royal_rush）"
-            )));
-        }
-    };
-
-    let extra_milli = match extra_funding {
+    let raw_extra = match extra_funding {
         Some(m) if m.raw() < 0 => {
             return Err(CoreError::InvalidAction("额外追加勘探经费不能为负".into()));
         }
-        Some(m) => m.min(Milli::from_int(500)),
-        None => Milli::ZERO,
+        Some(m) => m.raw(),
+        None => 0,
     };
-    let extra_boost_bp = (((extra_milli.raw() as i128) * 16) / 1_000).min(8_000) as u32;
-    let funding_mult_bp = base_mult_bp.saturating_add(extra_boost_bp).min(32_000);
-
-    let base_fee = apply_astral_beacon_discount(world, polity_id, Milli::from_int(base_cr));
-    let total_fee = base_fee + extra_milli;
+    let req_tier = budget_tier.unwrap_or("standard");
+    let (ship_cap, skill_bp) =
+        best_available_ship_and_skill_with_luts(world.luts(), world.survey_agencies.get(polity_id));
+    let has_beacon = crate::v2::planetary::has_completed_wonder(
+        world,
+        polity_id,
+        EmpireWonderKind::AstralBeacon,
+    );
+    let order_eval = eval_world_lua_policy(
+        world,
+        "world/survey_and_galaxy.lua",
+        "evaluate_survey_quotes_and_order",
+        &serde_json::json!({
+            "op": "order",
+            "tier": req_tier,
+            "extra_funding_milli": raw_extra,
+            "has_astral_beacon": has_beacon,
+            "ship_cap_bp": ship_cap,
+            "crew_skill_bp": skill_bp,
+        }),
+    )?;
+    if !order_eval
+        .get("valid_tier")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err(CoreError::InvalidAction(format!(
+            "未知勘探档位 `{req_tier}`（可选：standard / expedited / royal_rush）"
+        )));
+    }
+    let tier_key = order_eval
+        .get("tier_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("standard")
+        .to_string();
+    let tier_label = order_eval
+        .get("tier_label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("标准测绘")
+        .to_string();
+    let funding_mult_bp = order_eval
+        .get("funding_mult_bp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10_000) as u32;
+    let total_fee = Milli(
+        order_eval
+            .get("total_fee_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(40_000),
+    );
 
     // Validate & settle fee atomically BEFORE mutating agency orders.
     world.ledger.transfer(
@@ -450,6 +571,7 @@ pub fn order_survey_expedition(
     ensure_survey_agency(world, polity_id);
     let order_id = world.ids.alloc("svexp");
     let now_day = world.clock.day;
+    let luts = world.luts().clone();
 
     let (agency_name, assigned_ship_name, est_days) = {
         let agency = world.survey_agencies.get_mut(polity_id).unwrap();
@@ -478,14 +600,14 @@ pub fn order_survey_expedition(
         let order = SurveyOrder {
             id: order_id,
             system_id: system_id.to_string(),
-            tier: tier_key.to_string(),
+            tier: tier_key,
             fee_paid: total_fee,
             funding_mult_bp,
             progress_bp: 0,
             assigned_ship_id,
             ordered_day: now_day,
         };
-        let daily_rate = compute_order_daily_rate_bp(agency, &order);
+        let daily_rate = compute_order_daily_rate_bp_with_luts(&luts, agency, &order);
         let est_days = 10_000u32.div_ceil(daily_rate.max(1));
         agency.orders.push(order);
         (agency.name.clone(), ship_name_opt, est_days)
@@ -549,6 +671,9 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             .unwrap_or_default();
 
         // 2. Assign idle vessels, advance active orders, finalize completions, expire stale offers.
+        let luts = world.luts().clone();
+        let skill_gain_bp = survey_daily_rule(&luts, "skill_gain_per_survey_bp", 250).max(0) as u32;
+        let max_skill_bp = survey_daily_rule(&luts, "max_crew_skill_bp", 22_000).max(5_000) as u32;
         let completed_systems: Vec<(String, u32)> = {
             let agency = world.survey_agencies.get_mut(&pid).unwrap();
 
@@ -585,7 +710,7 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                 .iter()
                 .map(|o| {
                     if o.assigned_ship_id.is_some() {
-                        compute_order_daily_rate_bp(agency, o)
+                        compute_order_daily_rate_bp_with_luts(&luts, agency, o)
                     } else {
                         0
                     }
@@ -605,7 +730,7 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                         freed_ships.insert(sid);
                     }
                     agency.completed_surveys = agency.completed_surveys.saturating_add(1);
-                    agency.crew_skill_bp = (agency.crew_skill_bp + 250).min(22_000);
+                    agency.crew_skill_bp = (agency.crew_skill_bp + skill_gain_bp).min(max_skill_bp);
                     done_sys.push((order.system_id, agency.crew_skill_bp));
                 } else {
                     remaining_orders.push(order);
@@ -726,8 +851,9 @@ fn start_survey_build(
     offer: SurveyShipOrderOffer,
     blueprint_id: Option<&str>,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     let rng_secret = world.rng_secret.clone();
-    corp_industry::migrate_corp_v23(world.corps.get_mut(corp_id).unwrap(), &rng_secret);
+    corp_industry::migrate_corp_v23_with_data(&world.data_arc(), world.corps.get_mut(corp_id).unwrap(), &rng_secret);
 
     // Select a valid blueprint matching `offer.hull_class` (or Corvette/Freighter/Mining), or synthesize one.
     let clean_bp_req = blueprint_id.map(str::trim).filter(|s| !s.is_empty());
@@ -796,12 +922,14 @@ fn start_survey_build(
         if let Some(found_bp) = existing {
             found_bp
         } else {
-            let slots = corp_industry::synthesize_slots_for_role(
+            let slots = crate::v2::corp_industry::synthesize_slots_for_role_with_data(
+                &rules_data,
                 world.corps.get(corp_id),
                 HullClass::Survey,
                 "survey_scout",
             );
-            let specs = corp_industry::evaluate_modular_blueprint_specs(
+            let specs = crate::v2::corp_industry::evaluate_modular_blueprint_specs_with_data(
+                &rules_data,
                 world.corps.get(corp_id),
                 HullClass::Survey,
                 &slots,
@@ -967,7 +1095,8 @@ pub fn complete_survey_ship_delivery(
     settle_legacy_order(world, corp_id, escrow_key)?;
     world.corps.get_mut(corp_id).unwrap().total_deliveries += 1;
 
-    let capability_bp = compute_blueprint_survey_capability_bp(&bp.specs);
+    let capability_bp =
+        compute_blueprint_survey_capability_bp_with_data(&world.data_arc(), &bp.specs);
     world.assets.ships.remove(ship_id);
     world.assets.ship_cohorts.remove(ship_id);
 
@@ -1299,5 +1428,54 @@ mod tests {
             built_ship.capability_bp
         );
         world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn survey_hot_reload_override_updates_tier_quotes_and_baked_daily_rate() {
+        use crate::v2::policy_host::V2LuaPolicyHost;
+
+        let mut w = make_world();
+        let pid = w.player_polity_id.clone();
+        let base_quotes = compute_survey_tier_quotes(&w, &pid);
+        assert_eq!(base_quotes[0].2, Milli::from_int(40));
+
+        let mut custom = (*CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = "test_survey_hot_reload_override".to_string();
+        if let Some(sv) = custom
+            .merged_json_root
+            .pointer_mut("/world/survey_and_galaxy/survey")
+            .and_then(|v| v.as_object_mut())
+        {
+            sv.insert("base_daily_rate_bp".to_string(), serde_json::json!(1400));
+        }
+        if let Some(std_t) = custom
+            .merged_json_root
+            .pointer_mut("/world/survey_and_galaxy/survey/tiers/standard")
+            .and_then(|v| v.as_object_mut())
+        {
+            std_t.insert("base_fee_cr".to_string(), serde_json::json!(55));
+        }
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let new_quotes = compute_survey_tier_quotes(&w, &pid);
+        assert_eq!(new_quotes[0].2, Milli::from_int(55));
+        assert!(new_quotes[0].4 < base_quotes[0].4);
+
+        let dummy_order = SurveyOrder {
+            id: "svexp_test".into(),
+            system_id: "sys_001".into(),
+            tier: "standard".into(),
+            fee_paid: Milli::from_int(55),
+            funding_mult_bp: 10_000,
+            progress_bp: 0,
+            assigned_ship_id: None,
+            ordered_day: 1,
+        };
+        let baked_rate =
+            compute_order_daily_rate_bp_with_luts(w.luts(), &w.survey_agencies[&pid], &dummy_order);
+        assert_eq!(baked_rate, 1400);
     }
 }

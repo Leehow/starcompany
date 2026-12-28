@@ -66,6 +66,13 @@ pub struct Report {
     pub freight_return_day: Option<u64>,
 }
 
+#[inline]
+fn mob_rule_i64(w: &WorldV2, baked_ptr: &str, data_ptr: &str, fallback: i64) -> i64 {
+    w.try_luts()
+        .map(|l| l.rule_i64(baked_ptr, fallback))
+        .unwrap_or_else(|| w.data().i64_at(data_ptr, fallback))
+}
+
 fn limit(w: &WorldV2, id: &str) -> Milli {
     let Some(p) = w.polities.get(id) else {
         return Milli::ZERO;
@@ -85,8 +92,15 @@ fn limit(w: &WorldV2, id: &str) -> Milli {
     let cash = banking::surplus(w, id);
     let weight =
         ((bp - inflation).max(0) * 10000 / (bp.max(1) + (bp - inflation).max(0))).clamp(0, 10000);
+    let mandate_den = mob_rule_i64(
+        w,
+        "/intel_mob/mobilization/mandate_weight_den",
+        "/combat/intel_and_mobilization/mobilization/mandate_weight_den",
+        20_000,
+    )
+    .max(1);
     // A household can devote more of its surplus to defence, never its living reserve.
-    let weight = weight + (10000 - weight) * super::policy::mandate_bp(w, id) / 20000;
+    let weight = weight + (10000 - weight) * super::policy::mandate_bp(w, id) / mandate_den;
     let target = (cash + p.war_bonds_issued).mul_bp_floor(weight);
     room.min(cash)
         .min((target - p.war_bonds_issued).max(Milli::ZERO))
@@ -127,13 +141,19 @@ pub fn report(w: &WorldV2, id: &str) -> Report {
     }
 }
 fn migrate(w: &mut WorldV2, id: &str) {
+    let mig_bp = mob_rule_i64(
+        w,
+        "/intel_mob/mobilization/legacy_migration_coupon_bp",
+        "/combat/intel_and_mobilization/mobilization/legacy_migration_coupon_bp",
+        100,
+    );
     let outstanding = w.polities[id].war_bonds_issued;
     let b = w.ledger.mobilization.entry(id.into()).or_default();
     if outstanding.raw() > 0 && b.lots.is_empty() {
         b.lots.push(Lot {
             due: w.clock.month_index() + w.rules_cfg.bond_months,
             principal: outstanding,
-            bp: 100,
+            bp: mig_bp,
         });
     }
 }
@@ -196,6 +216,13 @@ pub(crate) fn has_unpaid_interest(w: &WorldV2, id: &str) -> bool {
 /// Restructure overdue matured domestic war bonds & unpaid coupon arrears for a distressed sovereign
 /// (100% SFC-pure internal IOU haircut: 0 External cash creation/destruction).
 pub(crate) fn restructure_overdue_domestic_bonds(w: &mut WorldV2, id: &str) -> Milli {
+    let haircut_bp = mob_rule_i64(
+        w,
+        "/intel_mob/mobilization/unmatured_haircut_bp",
+        "/combat/intel_and_mobilization/mobilization/unmatured_haircut_bp",
+        4_000,
+    )
+    .clamp(0, 10_000);
     let now_m = w.clock.month_index();
     let mut written_down = Milli::ZERO;
     if let Some(b) = w.ledger.mobilization.get_mut(id) {
@@ -211,9 +238,8 @@ pub(crate) fn restructure_overdue_domestic_bonds(w: &mut WorldV2, id: &str) -> M
             }
         });
         if principal_cut == Milli::ZERO && !b.lots.is_empty() {
-            // If all lots are unmatured yet total debt exceeds cap after territory loss, haircut 40% pro-rata.
             for l in &mut b.lots {
-                let cut = l.principal.mul_bp_floor(4_000);
+                let cut = l.principal.mul_bp_floor(haircut_bp);
                 l.principal -= cut;
                 principal_cut += cut;
             }
@@ -233,6 +259,24 @@ pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     let basket = domestic_price(w, id, "food") + domestic_price(w, id, "consumer_goods");
     let a = AccountId::Polity(id.into());
     let cash = w.ledger.balance(&a);
+    let next_tax_rev = {
+        let b = w.ledger.mobilization.get(id).unwrap();
+        w.polities[id].last_monthly_tax_revenue + b.tax
+    };
+    let lua_mob = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "combat/combat_rules.lua",
+        "evaluate_mobilization_month",
+        &serde_json::json!({
+            "last_monthly_tax_milli": next_tax_rev.raw(),
+            "households_balance_milli": w.ledger.balance(&AccountId::Households(id.into())).raw(),
+        }),
+    )?;
+    let cap_milli = lua_mob
+        .get("war_bond_cap_milli")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| next_tax_rev.raw().saturating_mul(12).max(5_000_000));
+
     let b = w.ledger.mobilization.get_mut(id).unwrap();
     b.inflation_bp = if b.basket.raw() > 0 {
         (((basket - b.basket).raw() as i128 * 10000) / b.basket.raw() as i128).clamp(-10000, 10000)
@@ -245,8 +289,7 @@ pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     let offer = b.monthly_offer.min(std::mem::take(&mut b.net));
     let p = w.polities.get_mut(id).unwrap();
     p.last_monthly_tax_revenue += b.last_tax;
-    p.war_bond_cap =
-        Milli(p.last_monthly_tax_revenue.raw().saturating_mul(12)).max(Milli::from_int(5000));
+    p.war_bond_cap = Milli(cap_milli.max(0));
     let interest = b
         .lots
         .iter()
@@ -367,12 +410,32 @@ pub fn all_polity_capacities(w: &WorldV2) -> BTreeMap<String, Milli> {
         let hull_cargo = if sh.specs.cargo_cap_milli > 0 {
             sh.specs.cargo_cap_milli
         } else if is_titan {
-            4_800_000
+            mob_rule_i64(
+                w,
+                "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/titan",
+                "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/titan",
+                4_800_000,
+            )
         } else {
             match sh.specs.hull_class.yard_scale() {
-                super::types::YardScale::Capital => 1_200_000,
-                super::types::YardScale::Medium => 420_000,
-                super::types::YardScale::Small => 0,
+                super::types::YardScale::Capital => mob_rule_i64(
+                    w,
+                    "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/capital",
+                    "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/capital",
+                    1_200_000,
+                ),
+                super::types::YardScale::Medium => mob_rule_i64(
+                    w,
+                    "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/medium",
+                    "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/medium",
+                    420_000,
+                ),
+                super::types::YardScale::Small => mob_rule_i64(
+                    w,
+                    "/intel_mob/mobilization/armed_charter_fallback_cargo_milli/small",
+                    "/combat/intel_and_mobilization/mobilization/armed_charter_fallback_cargo_milli/small",
+                    0,
+                ),
             }
         };
         if hull_cargo > 0 {
@@ -457,7 +520,7 @@ pub(super) fn available(w: &WorldV2, id: &str, res: &str) -> Milli {
         &ItemKey::resource(res),
         None,
     );
-    let Some(sector) = super::corporate_market::sector_for_commodity(res) else {
+    let Some(sector) = crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res) else {
         return market;
     };
     w.galaxy
@@ -531,12 +594,19 @@ pub(super) fn request(w: &mut WorldV2, cid: &str, bp: &str, quote: &ShipBuildQuo
         filled(w, cid, bp);
         return;
     }
+    let exp_months = mob_rule_i64(
+        w,
+        "/intel_mob/mobilization/staging_request_expiry_months",
+        "/combat/intel_and_mobilization/mobilization/staging_request_expiry_months",
+        2,
+    )
+    .max(1) as u64;
     let book = w.ledger.mobilization.entry(id).or_default();
     book.requests.retain(|_, r| r.expires > w.clock.day);
     book.requests.insert(
         format!("{cid}/{bp}"),
         Request {
-            expires: w.clock.day + 2 * DAYS_PER_MONTH_V2,
+            expires: w.clock.day + exp_months * DAYS_PER_MONTH_V2,
             quantities,
         },
     );
@@ -589,10 +659,17 @@ pub fn plan(
             return Err("贸易伙伴首都现货不足".into());
         }
         *space -= left;
+        let days_per_hop = mob_rule_i64(
+            w,
+            "/intel_mob/mobilization/freight_days_per_hop",
+            "/combat/intel_and_mobilization/mobilization/freight_days_per_hop",
+            8,
+        )
+        .max(1) as u64;
         return Ok(vec![Load {
             planet: None,
             qty: left,
-            days: hops as u64 * 8,
+            days: hops as u64 * days_per_hop,
             seller: AccountId::DomesticCorpPool(partner),
         }]);
     }
@@ -669,9 +746,9 @@ fn domestic_loads(
     mut left: Milli,
     space: &mut Milli,
 ) -> Result<(Vec<Load>, Milli), String> {
-    use super::corporate_market::{sector_for_commodity, system_hop_distance};
+    use super::corporate_market::{system_hop_distance};
     let cap = &w.polities[id].capital_system_id;
-    let sector = sector_for_commodity(res).ok_or("未知原料")?;
+    let sector = crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res).ok_or("未知原料")?;
     let mut sources = vec![];
     let stock = w.assets.stock(
         &OwnerId::Market(id.into()),
@@ -703,6 +780,13 @@ fn domestic_loads(
         }
     }
     sources.sort_by_key(|s| s.0);
+    let days_per_hop = mob_rule_i64(
+        w,
+        "/intel_mob/mobilization/freight_days_per_hop",
+        "/combat/intel_and_mobilization/mobilization/freight_days_per_hop",
+        8,
+    )
+    .max(1) as u64;
     let mut manifest = Vec::new();
     for (h, planet, have, seller) in sources {
         let mut qty = have.min(left);
@@ -714,7 +798,7 @@ fn domestic_loads(
             manifest.push(Load {
                 planet,
                 qty,
-                days: h as u64 * 8,
+                days: h as u64 * days_per_hop,
                 seller,
             });
             left -= qty;
@@ -1140,5 +1224,29 @@ mod tests {
         assert_eq!(w.polities[&id].war_bonds_issued, Milli::ZERO);
         assert_eq!(w.ledger.balance(&a), Milli::ZERO);
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn mobilization_close_month_respects_hot_reloaded_war_bond_cap_floor() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let mut w = world();
+        let id = w.player_polity_id.clone();
+        w.polities.get_mut(&id).unwrap().last_monthly_tax_revenue = Milli::from_int(100);
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-mob-override", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/intel_and_mobilization/mobilization/war_bond_cap_floor_milli")
+            .unwrap() = serde_json::json!(9_500_000);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        close_month(&mut w, &id).unwrap();
+        assert_eq!(w.polities[&id].war_bond_cap, Milli(9_500_000));
     }
 }

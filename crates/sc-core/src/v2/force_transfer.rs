@@ -125,6 +125,7 @@ pub fn normalize_ground_slices(slices: &mut Vec<GroundUnitSlice>) {
 
 /// Synchronize `ship_deck_states[ship_id].cell_cohorts` with authoritative `world.assets.ship_cohorts[ship_id]`.
 pub fn sync_ship_deck_cell_cohorts(world: &mut WorldV2, ship_id: &str) {
+    let rules_data = world.data_arc();
     let cohorts = world
         .assets
         .ship_cohorts
@@ -132,7 +133,7 @@ pub fn sync_ship_deck_cell_cohorts(world: &mut WorldV2, ship_id: &str) {
         .cloned()
         .unwrap_or_default();
     if let Some(rt) = world.assets.ship_deck_states.get_mut(ship_id) {
-        let geo = crate::v2::ship::geometry::build_deck_geometry(rt.layout.chassis);
+        let geo = crate::v2::ship::build_deck_geometry_with_data(&rules_data, rt.layout.chassis);
         rt.cell_cohorts = distribute_cohorts_to_cells(&geo, &rt.layout, &cohorts);
     }
 }
@@ -843,13 +844,24 @@ pub fn evacuate_human_ship_for_wild_capture(world: &mut WorldV2, ship_id: &str) 
         ship.crew_assigned = 0;
     }
 
+    let evac_loss_bp = world
+        .try_luts()
+        .map(|l| l.rule_i64("/intel_mob/wild_capture_evac_loss_bp", 1_500))
+        .unwrap_or_else(|| {
+            world.data().i64_at(
+                "/combat/intel_and_mobilization/force_transfer/wild_capture_evac_loss_bp",
+                1_500,
+            )
+        })
+        .clamp(0, 10_000);
+
     let mut total_dead: i64 = 0;
     let mut total_evacuated: i64 = 0;
     for c in cohorts {
         if c.persons <= 0 {
             continue;
         }
-        let dead = (c.persons * 1_500 + 5_000) / 10_000;
+        let dead = (c.persons * evac_loss_bp + 5_000) / 10_000;
         let surv = (c.persons - dead).max(0);
         if dead > 0 {
             deduct_origin_pool_casualties(world, &c.origin_planet, dead, false);
@@ -960,4 +972,57 @@ pub fn finalize_ship_removal(world: &mut WorldV2, ship_id: &str, reason: &str) {
     world.assets.space_cities.remove(ship_id);
     world.assets.peacetime_ship_ops.remove(ship_id);
     crate::v2::ship_intel::cleanup_ship_intel_on_removal(world, ship_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::engine::new_world_v2;
+    use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+    use crate::v2::types::{GalaxySpec, V2RulesConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn wild_capture_evac_loss_rate_respects_baked_lua_override_and_conserves_cohorts() {
+        let mut w = new_world_v2(
+            "ft_evac_override".into(),
+            &GalaxySpec {
+                map_seed: "ft_evac_seed".into(),
+                system_count: 32,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "皇室".into(),
+            "巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+        let ship_id = w
+            .assets
+            .ships
+            .values()
+            .find(|s| s.owner == OwnerId::Polity(pid.clone()) && s.crew_assigned >= 1_000)
+            .unwrap()
+            .id
+            .clone();
+        let crew_before = w.assets.ships[&ship_id].crew_assigned as i64;
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-evac-override", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/intel_and_mobilization/force_transfer/wild_capture_evac_loss_bp")
+            .unwrap() = serde_json::json!(2_500);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let (dead, evac) = evacuate_human_ship_for_wild_capture(&mut w, &ship_id);
+        assert_eq!(dead, (crew_before * 2_500 + 5_000) / 10_000);
+        assert_eq!(dead + evac, crew_before);
+    }
 }

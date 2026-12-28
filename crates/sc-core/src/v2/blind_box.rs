@@ -3,8 +3,7 @@
 //! `MacroBlockLayout` × `StructuralGraph` Topology Resolution).
 //!
 //! Strict Engineering Invariants (`AGENTS.md` & Master Spec §5.3, §7.2):
-//! - 100% pure-integer fixed-point arithmetic (`Milli(i64)` / `i64` / `i128` / `bp`),
-//!   ZERO `f64`, ZERO `f32`, ZERO `HashMap` / `HashSet`.
+//! - Pure integer fixed-point arithmetic with ordered maps and sets.
 //! - Zero static map monster/creep icons: deep-space transit legs deterministically roll
 //!   hidden weights from `(route_remoteness_bp, ship_and_cargo_value, thermal_signature_from_blocks,
 //!   self_gravity_mass_from_blocks, sensor_rating_bp)` with a high safe-passage weight and
@@ -20,7 +19,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::v2::policy_host::{eval_world_lua_policy, official_base_luts};
+use sc_v2_data::{ops::lut::BakedLutBank, types::CompiledV2Data};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
@@ -50,9 +52,11 @@ pub const VESSEL_BLIND_BOX_COOLDOWN_DAYS: u64 = 120;
 /// before automatic doctrine resolution engages.
 pub const ANOMALY_DECISION_WINDOW_DAYS: u64 = 3;
 
-/// Maximum retained historical encounter reports in `BlindBoxBook`.
-#[allow(dead_code)]
-const MAX_RESOLVED_HISTORY: usize = 48;
+fn blind_box_rules(data: &CompiledV2Data) -> &Value {
+    data.merged_json_root
+        .pointer("/world/voyagers_blindbox_rebellion/blind_box")
+        .expect("blind box rules")
+}
 
 pub fn void_salvage_pool_account() -> AccountId {
     AccountId::NpcEco("void_salvage_pool".to_string())
@@ -230,12 +234,16 @@ impl RelicSampleKind {
 
     /// Base frontier R&D work points granted when redeemed (1.35x synergy bonus on recommended frontier!).
     pub fn base_rd_work_bonus(self) -> Milli {
-        match self {
-            Self::LeviathanBioLattice => Milli::from_int(320),
-            Self::ExoticGravityMarrow => Milli::from_int(360),
-            Self::AncientFireControlCore => Milli::from_int(300),
-            Self::ExoticRadiationFluxSample => Milli::from_int(280),
-        }
+        self.base_rd_work_bonus_with_data(&CompiledV2Data::official_base())
+    }
+    pub fn base_rd_work_bonus_with_data(self, data: &CompiledV2Data) -> Milli {
+        let key = serde_json::to_value(self).unwrap();
+        let key = format!("{}_work_cr", key.as_str().unwrap());
+        Milli::from_int(
+            blind_box_rules(data)["relic_samples"][&key]
+                .as_i64()
+                .unwrap(),
+        )
     }
 }
 
@@ -382,21 +390,22 @@ impl BlindBoxWeightTable {
 /// - Unowned neutral frontier systems, outer-rim borderlands (`capital_hops >= 2`), and sparsely
 ///   settled regions return `2_500..=10_000 bp`.
 pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str) -> u32 {
+    let rules = world.luts();
     let score_sys = |sid: &str| -> u32 {
         let Some(sys) = world.galaxy.systems.get(sid) else {
-            return 6_000;
+            return rules.rule_i64("/blind_box_daily/rem_missing_sys_bp", 0) as u32;
         };
         let is_capital = world
             .polities
             .values()
             .any(|p| !p.defeated && p.capital_system_id == sid);
         if is_capital {
-            return 300;
+            return rules.rule_i64("/blind_box_daily/rem_capital_score_bp", 0) as u32;
         }
         let mut score: u32 = if sys.owner_polity.is_none() {
-            5_600
+            rules.rule_i64("/blind_box_daily/rem_unowned_base_bp", 0) as u32
         } else {
-            1_400
+            rules.rule_i64("/blind_box_daily/rem_owned_base_bp", 0) as u32
         };
         let has_operational_planet = sys.planet_ids.iter().any(|pid| {
             world
@@ -406,7 +415,9 @@ pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str
                 .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
         });
         if !has_operational_planet {
-            score = score.saturating_add(1_800);
+            score = score.saturating_add(
+                rules.rule_i64("/blind_box_daily/rem_no_op_planet_add_bp", 0) as u32,
+            );
         }
         let max_gov_hops = sys
             .planet_ids
@@ -414,9 +425,17 @@ pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str
             .filter_map(|pid| world.governance.planets.get(pid))
             .map(|g| g.cached_hops)
             .max()
-            .unwrap_or(if sys.owner_polity.is_none() { 3 } else { 1 });
+            .unwrap_or(if sys.owner_polity.is_none() {
+                rules.rule_i64("/blind_box_daily/rem_unowned_hops", 1) as u32
+            } else {
+                1
+            });
         if max_gov_hops >= 2 {
-            score = score.saturating_add(((max_gov_hops - 1).min(5)) * 950);
+            score = score.saturating_add(
+                ((max_gov_hops - 1)
+                    .min(rules.rule_i64("/blind_box_daily/rem_max_extra_hops", 0) as u32))
+                    * rules.rule_i64("/blind_box_daily/rem_per_extra_hop_bp", 0) as u32,
+            );
         }
         let unowned_neighbors = sys
             .neighbors
@@ -429,40 +448,54 @@ pub fn compute_route_remoteness_bp(world: &WorldV2, from_sys: &str, to_sys: &str
                     .is_none_or(|ns| ns.owner_polity.is_none())
             })
             .count() as u32;
-        score = score.saturating_add(unowned_neighbors.min(4) * 550);
+        score = score.saturating_add(
+            unowned_neighbors
+                .min(rules.rule_i64("/blind_box_daily/rem_max_unowned_nbrs", 0) as u32)
+                * rules.rule_i64("/blind_box_daily/rem_per_unowned_nbr_bp", 0) as u32,
+        );
         score.min(10_000)
     };
 
     let a = score_sys(from_sys);
     let b = score_sys(to_sys);
     // Dominated by the more remote endpoint so outbound frontier expeditions feel remote immediately.
-    ((a.max(b) * 7 + a.min(b) * 3) / 10).min(10_000)
+    let high = rules
+        .rule_i64("/blind_box_daily/rem_max_endpoint_weight", 0)
+        .max(0) as u64;
+    let low = rules
+        .rule_i64("/blind_box_daily/rem_min_endpoint_weight", 0)
+        .max(0) as u64;
+    ((u64::from(a.max(b)) * high + u64::from(a.min(b)) * low) / (high + low).max(1)).min(10_000)
+        as u32
 }
 
-fn fallback_layout_for_hull_class(hc: HullClass) -> MacroBlockLayout {
-    match hc {
-        HullClass::Corvette | HullClass::Survey => {
-            ship_blocks::synthesize_preset_layout(BlockChassisTier::Small, "escort")
-        }
-        HullClass::Destroyer => {
-            ship_blocks::synthesize_preset_layout(BlockChassisTier::Small, "escort")
-        }
-        HullClass::Mining => {
-            ship_blocks::synthesize_preset_layout(BlockChassisTier::Small, "industrial_ark")
-        }
-        HullClass::Freighter => {
-            ship_blocks::synthesize_preset_layout(BlockChassisTier::Medium, "armed_merchantman")
-        }
-        HullClass::Colony => {
-            ship_blocks::synthesize_preset_layout(BlockChassisTier::Medium, "armed_star_liner")
-        }
-        HullClass::Cruiser => {
-            ship_blocks::synthesize_preset_layout(BlockChassisTier::Medium, "cruiser")
-        }
-        HullClass::Battleship => {
-            ship_blocks::synthesize_preset_layout(BlockChassisTier::Capital, "dreadnought")
-        }
-    }
+fn fallback_layout_for_hull_class(data: &CompiledV2Data, hc: HullClass) -> MacroBlockLayout {
+    let row = &blind_box_rules(data)["fallback_layouts"][hc.key()];
+    let chassis = BlockChassisTier::from_key(row[0].as_str().unwrap()).unwrap();
+    ship_blocks::synthesize_preset_layout_with_data(data, chassis, row[1].as_str().unwrap())
+}
+
+// The daily scanner reads frozen topology and ship telemetry. An uncached legacy hull
+// can be scanned without synthesizing a blueprint or invoking a policy VM.
+struct Contact {
+    chassis: BlockChassisTier,
+    ship_and_cargo_value: Milli,
+    thermal_signature_from_blocks: i64,
+    self_gravity_mass_from_blocks: i64,
+    sensor_rating_bp: u32,
+    point_defense_cells: u32,
+    honeycomb_cells: u32,
+    open_megabay_cells: u32,
+    outer_open_megabay_cells: u32,
+    citadel_vault_cells: u32,
+    radiator_wing_cells: u32,
+    bio_lab_cells: u32,
+    marine_barracks_cells: u32,
+    shuttle_hangar_cells: u32,
+    heavy_turret_cells: u32,
+    fire_control_cells: u32,
+    empty_corridor_cells: u32,
+    max_edge_util_bp: u32,
 }
 
 /// Extract authoritative `VesselBlindBoxProfile` from a `MacroBlockLayout` + `MacroBlockEvaluation`,
@@ -477,7 +510,80 @@ pub fn build_profile_from_macro_layout(
     embarked_naval_crew: i64,
     embarked_civilians: i64,
 ) -> VesselBlindBoxProfile {
-    let catalog = ship_blocks::chassis_cell_catalog(layout.chassis);
+    build_profile_from_macro_layout_with_data(
+        &CompiledV2Data::official_base(),
+        layout,
+        eval,
+        ship_and_cargo_value,
+        ew_bonus_bp,
+        is_survey_hull,
+        embarked_marines,
+        embarked_naval_crew,
+        embarked_civilians,
+    )
+}
+
+pub fn build_profile_from_macro_layout_with_data(
+    data: &CompiledV2Data,
+    layout: MacroBlockLayout,
+    eval: MacroBlockEvaluation,
+    ship_and_cargo_value: Milli,
+    ew_bonus_bp: u32,
+    is_survey_hull: bool,
+    embarked_marines: i64,
+    embarked_naval_crew: i64,
+    embarked_civilians: i64,
+) -> VesselBlindBoxProfile {
+    let contact = scan_layout(
+        data,
+        &layout,
+        Some(&eval),
+        &eval.synthesized_specs,
+        ship_and_cargo_value,
+        ew_bonus_bp,
+        is_survey_hull,
+    );
+    VesselBlindBoxProfile {
+        keel_material: layout.keel_material,
+        reinforce_steel_girders: layout.reinforce_steel_girders,
+        layout,
+        eval,
+        embarked_marines,
+        embarked_naval_crew,
+        embarked_civilians,
+        ship_and_cargo_value: contact.ship_and_cargo_value,
+        thermal_signature_from_blocks: contact.thermal_signature_from_blocks,
+        self_gravity_mass_from_blocks: contact.self_gravity_mass_from_blocks,
+        sensor_rating_bp: contact.sensor_rating_bp,
+        point_defense_cells: contact.point_defense_cells,
+        honeycomb_cells: contact.honeycomb_cells,
+        open_megabay_cells: contact.open_megabay_cells,
+        outer_open_megabay_cells: contact.outer_open_megabay_cells,
+        citadel_vault_cells: contact.citadel_vault_cells,
+        radiator_wing_cells: contact.radiator_wing_cells,
+        bio_lab_cells: contact.bio_lab_cells,
+        marine_barracks_cells: contact.marine_barracks_cells,
+        shuttle_hangar_cells: contact.shuttle_hangar_cells,
+        heavy_turret_cells: contact.heavy_turret_cells,
+        fire_control_cells: contact.fire_control_cells,
+        empty_corridor_cells: contact.empty_corridor_cells,
+        max_edge_util_bp: contact.max_edge_util_bp,
+    }
+}
+
+fn scan_layout(
+    data: &CompiledV2Data,
+    layout: &MacroBlockLayout,
+    eval: Option<&MacroBlockEvaluation>,
+    specs: &crate::v2::types::FrozenShipSpecs,
+    ship_and_cargo_value: Milli,
+    ew_bonus_bp: u32,
+    is_survey_hull: bool,
+) -> Contact {
+    let cfg = &blind_box_rules(data)["signature"];
+    let coeff = |key: &str| cfg[key].as_i64().unwrap();
+    let sensor = |key: &str| coeff(key) as u32;
+    let catalog = ship_blocks::chassis_cell_catalog_with_data(data, layout.chassis);
     let mut perimeter_cells = BTreeSet::new();
     for c in &catalog {
         if c.is_exterior_perimeter {
@@ -502,18 +608,19 @@ pub fn build_profile_from_macro_layout(
     let mut bridge_cells = 0u32;
 
     let mut total_cell_mass_units: i128 = 0;
-    let mass_scale = layout.chassis.mass_scale();
+    let mass_scale = layout.chassis.mass_scale_with_data(data);
 
     for blk in &layout.blocks {
         let covered = blk
-            .covered_cells(layout.chassis)
+            .covered_cells_with_data(data, layout.chassis)
             .unwrap_or_else(|_| vec![blk.anchor_cell]);
         let n = covered.len() as u32;
         let fo = blk
             .fitout
-            .unwrap_or_else(|| FitOutKind::default_for_shell(blk.shell));
-        let (eq_m, pay_m) = fo.equip_and_payload_mass_units();
-        let frame_m = (blk.shell.frame_mass_units() * layout.keel_material.frame_mass_mult_bp())
+            .unwrap_or_else(|| FitOutKind::default_for_shell_with_data(data, blk.shell));
+        let (eq_m, pay_m) = fo.equip_and_payload_mass_units_with_data(data);
+        let frame_m = (blk.shell.frame_mass_units_with_data(data)
+            * layout.keel_material.frame_mass_mult_bp_with_data(data))
             / 10_000;
         total_cell_mass_units += (frame_m + eq_m + pay_m) * mass_scale * (n as i128);
 
@@ -551,52 +658,55 @@ pub fn build_profile_from_macro_layout(
         }
     }
 
-    let hot_bulkhead_links = eval
-        .adjacency_links
-        .iter()
-        .filter(|l| matches!(l.kind, AdjacencyLinkKind::HabitatHeatDiscomfort))
-        .count() as i64;
-
-    // 1. Unshielded thermal signature:
-    // High-power reactors, magnetic torches, and onboard smelters emit strong IR plumes,
-    // especially when heat generation approaches/exceeds radiator baffling or leaks into hot bulkheads!
-    let raw_heat_flux = eval.base_heat_gen_milli.max(0) + (eval.weapon_heat_gen_milli.max(0) / 2);
-    let baffled_cooling = (eval.heat_diss_milli.max(0) * 65) / 100
-        + (radiator_wing_cells as i64) * (mass_scale as i64) * 380;
+    let hot_bulkhead_links = eval.map_or(0, |ev| {
+        ev.adjacency_links
+            .iter()
+            .filter(|l| matches!(l.kind, AdjacencyLinkKind::HabitatHeatDiscomfort))
+            .count() as i64
+    });
+    let raw_heat_flux = eval.map_or(specs.heat_gen_milli.max(0), |ev| {
+        ev.base_heat_gen_milli.max(0)
+            + ev.weapon_heat_gen_milli.max(0) / coeff("weapon_heat_div").max(1)
+    });
+    let baffled_cooling = (eval
+        .map_or(specs.heat_diss_milli, |ev| ev.heat_diss_milli)
+        .max(0)
+        * coeff("cooling_pct"))
+        / 100
+        + (radiator_wing_cells as i64) * (mass_scale as i64) * coeff("radiator_cooling");
     let unshielded_excess_heat = (raw_heat_flux - baffled_cooling).max(0);
     let plume_base = ((reactor_cells + torch_cells + industrial_heat_cells) as i64)
         * (mass_scale as i64)
-        * 260;
-    let thermal_signature_from_blocks =
-        (plume_base + unshielded_excess_heat * 2 + hot_bulkhead_links * 1_800).max(100);
+        * coeff("plume_per_cell");
+    let thermal_signature_from_blocks = (plume_base
+        + unshielded_excess_heat * coeff("excess_heat_mult")
+        + hot_bulkhead_links * coeff("hot_link_heat"))
+    .max(coeff("min_heat"));
 
     // 2. Self-gravity tidal mass signature:
     // Combines `StructuralGraphEval::self_gravity_total_load` with chassis-scaled wet mass,
     // damped by `InertialGravityMesh` (-35% tidal gravity signature!).
-    let raw_grav_mass = (eval.structural.self_gravity_total_load as i128) * 3 + total_cell_mass_units;
+    let raw_grav_mass = eval.map_or(0, |ev| ev.structural.self_gravity_total_load as i128)
+        * i128::from(coeff("gravity_mult"))
+        + total_cell_mass_units;
     let damped_grav_mass =
-        (raw_grav_mass * layout.keel_material.gravity_damping_bp()) / 10_000;
-    let self_gravity_mass_from_blocks = damped_grav_mass.clamp(50, i64::MAX as i128) as i64;
+        (raw_grav_mass * layout.keel_material.gravity_damping_bp_with_data(data)) / 10_000;
+    let self_gravity_mass_from_blocks =
+        damped_grav_mass.clamp(i128::from(coeff("min_gravity")), i64::MAX as i128) as i64;
 
-    // 3. Sensor & deep-space pre-warning rating (`1_500..=10_000 bp`):
-    let mut sensor_bp: u32 = 2_400
-        + bridge_cells.min(2) * 1_300
-        + fire_control_cells.min(3) * 2_100
-        + point_defense_cells.min(3) * 500
-        + ew_bonus_bp.min(2_000);
+    let mut sensor_bp = sensor("base_bp")
+        + bridge_cells.min(sensor("bridge_cap")) * sensor("bridge_bp")
+        + fire_control_cells.min(sensor("fc_cap")) * sensor("fc_bp")
+        + point_defense_cells.min(sensor("pd_cap")) * sensor("pd_bp")
+        + ew_bonus_bp.min(sensor("ew_cap_bp"));
     if is_survey_hull {
-        sensor_bp = sensor_bp.saturating_add(2_200);
+        sensor_bp = sensor_bp.saturating_add(sensor("survey_bonus_bp"));
     }
-    let sensor_rating_bp = sensor_bp.clamp(1_500, 10_000);
-
-    let empty_corridor_cells = eval.empty_corridor_cells.len() as u32;
-    let max_edge_util_bp = eval.structural.max_edge_util_bp;
-    let keel_material = layout.keel_material;
-    let reinforce_steel_girders = layout.reinforce_steel_girders;
-
-    VesselBlindBoxProfile {
-        layout,
-        eval,
+    let sensor_rating_bp = sensor_bp.clamp(sensor("min_sensor_bp"), 10_000);
+    let empty_corridor_cells = eval.map_or(0, |ev| ev.empty_corridor_cells.len() as u32);
+    let max_edge_util_bp = eval.map_or(0, |ev| ev.structural.max_edge_util_bp);
+    Contact {
+        chassis: layout.chassis,
         ship_and_cargo_value,
         thermal_signature_from_blocks,
         self_gravity_mass_from_blocks,
@@ -614,11 +724,6 @@ pub fn build_profile_from_macro_layout(
         fire_control_cells,
         empty_corridor_cells,
         max_edge_util_bp,
-        keel_material,
-        reinforce_steel_girders,
-        embarked_marines,
-        embarked_naval_crew,
-        embarked_civilians,
     }
 }
 
@@ -633,8 +738,9 @@ pub fn extract_vessel_blind_box_profile(
     let (layout, eval) = match ship_blocks::resolve_ship_macro_state(world, primary_ship_id) {
         Some(pair) => pair,
         None => {
-            let fb = fallback_layout_for_hull_class(primary_ship.specs.hull_class);
-            let ev = ship_blocks::evaluate_macro_block_layout(
+            let fb = fallback_layout_for_hull_class(world.data(), primary_ship.specs.hull_class);
+            let ev = ship_blocks::evaluate_macro_block_layout_with_data(
+                &world.data_arc(),
                 world.corps.get(&world.player_corp_id),
                 &fb,
             );
@@ -642,6 +748,71 @@ pub fn extract_vessel_blind_box_profile(
         }
     };
 
+    let (total_val, marines, naval_crew, civilians) = group_manifest(
+        world,
+        primary_ship_id,
+        group_ship_ids,
+        extra_cargo_value,
+        &layout,
+    )?;
+    Some(build_profile_from_macro_layout_with_data(
+        world.data(),
+        layout,
+        eval,
+        total_val,
+        primary_ship.specs.ew_power_bp,
+        primary_ship.specs.hull_class == HullClass::Survey,
+        marines,
+        naval_crew,
+        civilians,
+    ))
+}
+
+fn daily_contact(world: &WorldV2, cand: &InTransitCandidate) -> Option<Contact> {
+    let id = &cand.primary_ship_id;
+    let ship = world.assets.ships.get(id)?;
+    let bp = || {
+        world
+            .corps
+            .values()
+            .find_map(|c| c.blueprints.get(&ship.blueprint_id))
+    };
+    let fallback;
+    let (layout, eval) = if let Some(layout) = world.assets.ship_block_layouts.get(id) {
+        (layout, world.assets.ship_block_evals.get(id))
+    } else if let Some(b) = bp().filter(|b| b.block_layout.is_some()) {
+        (b.block_layout.as_ref()?, b.block_eval.as_ref())
+    } else {
+        fallback = fallback_layout_for_hull_class(world.data(), ship.specs.hull_class);
+        (&fallback, None)
+    };
+    let (total, ..) = group_manifest(
+        world,
+        id,
+        &cand.group_ship_ids,
+        cand.extra_cargo_value,
+        layout,
+    )?;
+    Some(scan_layout(
+        world.data(),
+        layout,
+        eval,
+        &ship.specs,
+        total,
+        ship.specs.ew_power_bp,
+        ship.specs.hull_class == HullClass::Survey,
+    ))
+}
+
+fn group_manifest(
+    world: &WorldV2,
+    primary_ship_id: &str,
+    group_ship_ids: &[ShipId],
+    extra_cargo_value: Milli,
+    layout: &MacroBlockLayout,
+) -> Option<(Milli, i64, i64, i64)> {
+    let primary_ship = world.assets.ships.get(primary_ship_id)?;
+    let sig = &blind_box_rules(world.data())["signature"];
     let mut total_val = extra_cargo_value.max(Milli::ZERO);
     let mut marines: i64 = 0;
     let mut naval_crew: i64 = 0;
@@ -655,7 +826,10 @@ pub fn extract_vessel_blind_box_profile(
 
     for sid in ship_iter {
         if let Some(sh) = world.assets.ships.get(sid) {
-            total_val += sh.specs.estimated_cost.max(Milli::from_int(350));
+            total_val += sh
+                .specs
+                .estimated_cost
+                .max(Milli::from_int(sig["min_ship_cr"].as_i64().unwrap()));
         }
         if let Some(city) = world.assets.space_cities.get(sid) {
             for (res, &qty) in &city.trade_cargo_hold.commodities {
@@ -665,7 +839,7 @@ pub fn extract_vessel_blind_box_profile(
                     .prices
                     .get(res)
                     .copied()
-                    .unwrap_or(Milli::from_int(6));
+                    .unwrap_or(Milli::from_int(sig["trade_price_cr"].as_i64().unwrap()));
                 total_val += Milli(((qty.raw() as i128 * p.raw() as i128) / 1_000) as i64);
             }
         }
@@ -683,21 +857,17 @@ pub fn extract_vessel_blind_box_profile(
     if naval_crew == 0 {
         naval_crew = primary_ship.crew_assigned as i64;
     }
-    if marines == 0 && layout.blocks.iter().any(|b| b.fitout == Some(FitOutKind::HeavyMarineBarracks))
+    if marines == 0
+        && layout
+            .blocks
+            .iter()
+            .any(|b| b.fitout == Some(FitOutKind::HeavyMarineBarracks))
     {
-        marines = (naval_crew / 5).max(12);
+        marines = (naval_crew / sig["marine_div"].as_i64().unwrap().max(1))
+            .max(sig["min_marines"].as_i64().unwrap());
     }
 
-    Some(build_profile_from_macro_layout(
-        layout,
-        eval,
-        total_val,
-        primary_ship.specs.ew_power_bp,
-        primary_ship.specs.hull_class == HullClass::Survey,
-        marines,
-        naval_crew,
-        civilians,
-    ))
+    Some((total_val, marines, naval_crew, civilians))
 }
 
 /// Deterministically compute hidden deep-space blind-box encounter weights from the 5-tuple
@@ -707,60 +877,117 @@ pub fn compute_blind_box_weights_with_data(
     route_remoteness_bp: u32,
     cfg: &sc_v2_data::types::BlindBoxData,
 ) -> BlindBoxWeightTable {
-    if route_remoteness_bp < cfg.min_remoteness_bp {
+    let bank = official_base_luts();
+    encounter_weights(
+        &bank,
+        Some(cfg),
+        route_remoteness_bp,
+        profile.ship_and_cargo_value,
+        profile.thermal_signature_from_blocks,
+        profile.self_gravity_mass_from_blocks,
+        profile.sensor_rating_bp,
+    )
+}
+
+fn encounter_weights(
+    bank: &BakedLutBank,
+    overrides: Option<&sc_v2_data::types::BlindBoxData>,
+    route_remoteness_bp: u32,
+    value: Milli,
+    thermal: i64,
+    gravity: i64,
+    sensor: u32,
+) -> BlindBoxWeightTable {
+    let min = overrides.map_or_else(
+        || bank.rule_i64("/blind_box_daily/min_remoteness_bp", 0) as u32,
+        |c| c.min_remoteness_bp,
+    );
+    if route_remoteness_bp < min {
         return BlindBoxWeightTable {
-            safe_passage_weight: 100_000,
+            safe_passage_weight: bank.rule_i64("/blind_box_daily/safe_below_min_weight", 1) as u64,
             pirate_ambush_weight: 0,
             void_leviathan_weight: 0,
             ancient_derelict_weight: 0,
             radiation_storm_weight: 0,
         };
     }
-
-    let rem = route_remoteness_bp.min(10_000) as u64;
-    let val_cr = (profile.ship_and_cargo_value.raw().max(0) / 1_000) as u64;
-    let therm = profile.thermal_signature_from_blocks.max(0) as u64;
-    let grav = profile.self_gravity_mass_from_blocks.max(0) as u64;
-    let sens = profile.sensor_rating_bp.clamp(1_500, 10_000) as u64;
-
-    // Scale against official Layer-1 `BlindBoxData` base weights (`7200 / 950 / 750 / 600 / 500`)
-    // so official base stays bit-exact while mod JSON overrides linearly modulate every archetype!
-    let safe_passage_weight: u64 =
-        ((cfg.safe_passage_base_weight.max(1) as u64).saturating_mul(96_000)) / 7_200;
-
-    // 1. Pirate Disguised Merchant Ambush: drawn to high ship+cargo value on remote routes
-    let cargo_attract = (val_cr / 45).min(1_150);
-    let pirate_raw = (((260 + cargo_attract) * rem) / 10_000).clamp(45, 1_400);
-    let pirate_ambush_weight =
-        (pirate_raw.saturating_mul(cfg.pirate_base_weight.max(0) as u64)) / 950;
-
-    // 2. Thermotactic / Gravitactic Void Leviathan: drawn strongly to unshielded thermal plumes
-    //    AND massive Capital/Titan self-gravity signatures!
-    let therm_term = (therm / 1_200).min(1_550);
-    let grav_term = (grav / 35_000).min(1_850);
-    let leviathan_raw = 35 + therm_term + grav_term;
-    let lev_base = ((leviathan_raw * rem) / 10_000).clamp(20, 3_200);
-    let void_leviathan_weight =
-        (lev_base.saturating_mul(cfg.leviathan_base_weight.max(0) as u64)) / 750;
-
-    // 3. Ancient Derelict Ghost-Ark: high-resolution deep-space sensors pick up faint ancient beacon echoes
-    let sensor_discovery = (sens * 580) / 10_000;
-    let derelict_raw = (((110 + sensor_discovery) * rem) / 10_000).clamp(30, 720);
-    let ancient_derelict_weight =
-        (derelict_raw.saturating_mul(cfg.derelict_base_weight.max(0) as u64)) / 600;
-
-    // 4. Exotic Radiation & Gravity-Shear Storm: remote gravitational shear corridors
-    let shear_coupling = (grav / 140).min(450);
-    let storm_raw = (((180 + shear_coupling) * rem) / 10_000).clamp(40, 680);
-    let radiation_storm_weight =
-        (storm_raw.saturating_mul(cfg.storm_base_weight.max(0) as u64)) / 500;
-
+    let rem = u64::from(route_remoteness_bp.min(10_000));
+    let val_cr = value.raw().max(0) as u64 / 1_000;
+    let therm = thermal.max(0) as u64;
+    let grav = gravity.max(0) as u64;
+    let sens = u64::from(sensor).clamp(
+        bank.rule_i64("/blind_box_daily/min_sensor_bp", 0) as u64,
+        10_000,
+    );
+    let safe_passage_weight = if let Some(c) = overrides {
+        (c.safe_passage_base_weight.max(1) as u64)
+            .saturating_mul(bank.rule_i64("/blind_box_daily/safe_scale_target", 0) as u64)
+            / bank.rule_i64("/blind_box_daily/safe_ref_base", 1) as u64
+    } else {
+        bank.rule_i64("/blind_box_daily/safe_passage_weight_scaled", 1) as u64
+    };
+    let weighted = |raw: u64, lo: u64, hi: u64, base: i64, reference: u64| {
+        let scaled = raw.saturating_mul(rem) / 10_000;
+        scaled
+            .clamp(lo, hi.max(lo))
+            .saturating_mul(base.max(0) as u64)
+            / reference.max(1)
+    };
+    let pirate = bank.rule_i64("/blind_box_daily/pirate_base_term", 0) as u64
+        + (val_cr / bank.rule_i64("/blind_box_daily/pirate_val_div_cr", 1) as u64)
+            .min(bank.rule_i64("/blind_box_daily/pirate_val_cap", 0) as u64);
+    let leviathan = bank.rule_i64("/blind_box_daily/lev_base_term", 0) as u64
+        + (therm / bank.rule_i64("/blind_box_daily/lev_therm_div", 1) as u64)
+            .min(bank.rule_i64("/blind_box_daily/lev_therm_cap", 0) as u64)
+        + (grav / bank.rule_i64("/blind_box_daily/lev_grav_div", 1) as u64)
+            .min(bank.rule_i64("/blind_box_daily/lev_grav_cap", 0) as u64);
+    let derelict = bank.rule_i64("/blind_box_daily/der_base_term", 0) as u64
+        + (sens * bank.rule_i64("/blind_box_daily/der_sensor_mult", 0) as u64) / 10_000;
+    let storm = bank.rule_i64("/blind_box_daily/storm_base_term", 0) as u64
+        + (grav / bank.rule_i64("/blind_box_daily/storm_grav_div", 1) as u64)
+            .min(bank.rule_i64("/blind_box_daily/storm_grav_cap", 0) as u64);
     BlindBoxWeightTable {
         safe_passage_weight,
-        pirate_ambush_weight,
-        void_leviathan_weight,
-        ancient_derelict_weight,
-        radiation_storm_weight,
+        pirate_ambush_weight: weighted(
+            pirate,
+            bank.rule_i64("/blind_box_daily/pirate_min", 0) as u64,
+            bank.rule_i64("/blind_box_daily/pirate_max", 0) as u64,
+            overrides.map_or_else(
+                || bank.rule_i64("/blind_box_daily/pirate_base_weight", 0),
+                |c| c.pirate_base_weight,
+            ),
+            bank.rule_i64("/blind_box_daily/pirate_ref_base", 1) as u64,
+        ),
+        void_leviathan_weight: weighted(
+            leviathan,
+            bank.rule_i64("/blind_box_daily/lev_min", 0) as u64,
+            bank.rule_i64("/blind_box_daily/lev_max", 0) as u64,
+            overrides.map_or_else(
+                || bank.rule_i64("/blind_box_daily/leviathan_base_weight", 0),
+                |c| c.leviathan_base_weight,
+            ),
+            bank.rule_i64("/blind_box_daily/lev_ref_base", 1) as u64,
+        ),
+        ancient_derelict_weight: weighted(
+            derelict,
+            bank.rule_i64("/blind_box_daily/der_min", 0) as u64,
+            bank.rule_i64("/blind_box_daily/der_max", 0) as u64,
+            overrides.map_or_else(
+                || bank.rule_i64("/blind_box_daily/derelict_base_weight", 0),
+                |c| c.derelict_base_weight,
+            ),
+            bank.rule_i64("/blind_box_daily/der_ref_base", 1) as u64,
+        ),
+        radiation_storm_weight: weighted(
+            storm,
+            bank.rule_i64("/blind_box_daily/storm_min", 0) as u64,
+            bank.rule_i64("/blind_box_daily/storm_max", 0) as u64,
+            overrides.map_or_else(
+                || bank.rule_i64("/blind_box_daily/storm_base_weight", 0),
+                |c| c.storm_base_weight,
+            ),
+            bank.rule_i64("/blind_box_daily/storm_ref_base", 1) as u64,
+        ),
     }
 }
 
@@ -773,7 +1000,7 @@ pub fn compute_blind_box_weights(
     compute_blind_box_weights_with_data(
         profile,
         route_remoteness_bp,
-        &sc_v2_data::types::CompiledV2Data::official_base_static()
+        &sc_v2_data::types::CompiledV2Data::official_base()
             .world_systems
             .blind_box,
     )
@@ -848,7 +1075,22 @@ pub fn synthesize_fuzzy_sensor_warning(
     thermal_sig: i64,
     gravity_sig: i64,
 ) -> (String, String, String) {
-    if sensor_rating_bp >= 7_200 {
+    synthesize_fuzzy_sensor_warning_with_luts(
+        &official_base_luts(),
+        archetype,
+        sensor_rating_bp,
+        thermal_sig,
+        gravity_sig,
+    )
+}
+fn synthesize_fuzzy_sensor_warning_with_luts(
+    bank: &BakedLutBank,
+    archetype: BlindBoxArchetype,
+    sensor_rating_bp: u32,
+    thermal_sig: i64,
+    gravity_sig: i64,
+) -> (String, String, String) {
+    if sensor_rating_bp >= bank.rule_i64("/blind_box_daily/detour_high_sensor_bp", 0) as u32 {
         // High-precision FireControlSupercomputer / Survey array: narrowed dual-hypothesis fuzzy signature
         let (title, hint) = match archetype {
             BlindBoxArchetype::PirateBoardingAmbush => (
@@ -871,8 +1113,12 @@ pub fn synthesize_fuzzy_sensor_warning(
                 "前方深空扇区出现强伽马辐射跃升与空间曲率梯度畸变，预计对无装甲遮蔽的通高巨舱与散热干线构成严峻考验。".to_string(),
             ),
         };
-        (title, hint, "高分辨火控传感锁定 (双假设模糊研判)".to_string())
-    } else if sensor_rating_bp >= 4_200 {
+        (
+            title,
+            hint,
+            "高分辨火控传感锁定 (双假设模糊研判)".to_string(),
+        )
+    } else if sensor_rating_bp >= bank.rule_i64("/blind_box_daily/detour_mid_sensor_bp", 0) as u32 {
         // Standard naval bridge sensor: broad category hint
         let (title, hint) = match archetype {
             BlindBoxArchetype::PirateBoardingAmbush
@@ -935,8 +1181,8 @@ fn collect_in_transit_candidates(world: &WorldV2) -> Vec<InTransitCandidate> {
                 .max_by(|a, b| {
                     a.specs
                         .hull_class
-                        .command_size()
-                        .cmp(&b.specs.hull_class.command_size())
+                        .command_size_with_data(world.data())
+                        .cmp(&b.specs.hull_class.command_size_with_data(world.data()))
                         .then_with(|| a.specs.max_hp_milli.cmp(&b.specs.max_hp_milli))
                         .then_with(|| b.id.cmp(&a.id))
                 })
@@ -982,7 +1228,11 @@ fn collect_in_transit_candidates(world: &WorldV2) -> Vec<InTransitCandidate> {
                 .prices
                 .get(&cv.item.item_id)
                 .copied()
-                .unwrap_or(Milli::from_int(5));
+                .unwrap_or(Milli::from_int(
+                    blind_box_rules(world.data())["signature"]["convoy_price_cr"]
+                        .as_i64()
+                        .unwrap(),
+                ));
             let cargo_val =
                 Milli(((cv.quantity.raw() as i128 * unit_p.raw() as i128) / 1_000) as i64);
             out.push(InTransitCandidate {
@@ -1098,76 +1348,94 @@ fn is_human_controlled_owner(world: &WorldV2, owner: &OwnerId) -> bool {
     }
 }
 
-fn choose_ai_default_tactic(world: &WorldV2, anom: &PendingBlindBoxAnomaly) -> BlindBoxTactic {
+fn choose_ai_default_tactic(
+    world: &WorldV2,
+    anom: &PendingBlindBoxAnomaly,
+) -> Result<BlindBoxTactic, CoreError> {
     let Some(profile) = extract_vessel_blind_box_profile(
         world,
         &anom.primary_ship_id,
         &anom.group_ship_ids,
         Milli::ZERO,
     ) else {
-        return BlindBoxTactic::SealBulkheadsAndBrace;
+        return Ok(BlindBoxTactic::SealBulkheadsAndBrace);
     };
-    let need_fuel = u32::from(anom.detour_extra_fuel_bp);
+    let need_fuel = u32::from(anom.detour_extra_fuel_bp).saturating_add(
+        world
+            .luts()
+            .rule_i64("/blind_box_daily/ai_fuel_margin_bp", 0) as u32,
+    );
     let fuel_ok = !anom.group_ship_ids.is_empty()
         && anom.group_ship_ids.iter().all(|sid| {
             world
                 .assets
                 .ships
                 .get(sid)
-                .is_none_or(|s| s.hp_milli <= 0 || s.fuel_ratio_bp > need_fuel + 1_500)
+                .is_none_or(|s| s.hp_milli <= 0 || s.fuel_ratio_bp > need_fuel)
         })
         && world
             .assets
             .ships
             .get(&anom.primary_ship_id)
-            .is_some_and(|s| s.fuel_ratio_bp > need_fuel + 1_500);
+            .is_some_and(|s| s.fuel_ratio_bp > need_fuel);
 
-    let well_armed_or_scientific = (profile.heavy_turret_cells + profile.point_defense_cells >= 2
-        && profile.max_edge_util_bp <= 8_800)
-        || profile.bio_lab_cells > 0;
-
-    if well_armed_or_scientific {
-        BlindBoxTactic::InvestigateAndEngage
-    } else if fuel_ok && profile.outer_open_megabay_cells >= 2 {
-        BlindBoxTactic::EvasiveDetour
-    } else {
-        BlindBoxTactic::SealBulkheadsAndBrace
-    }
+    // No hidden encounter kind enters the choice.
+    let out = eval_world_lua_policy(
+        world,
+        "world/blind_box_and_voyagers.lua",
+        "choose_ai_anomaly_option",
+        &json!({
+            "has_vessel_profile": true,
+            "fuel_ok": fuel_ok,
+            "heavy_turret_cells": profile.heavy_turret_cells,
+            "point_defense_cells": profile.point_defense_cells,
+            "max_edge_util_bp": profile.max_edge_util_bp,
+            "bio_lab_cells": profile.bio_lab_cells,
+            "outer_open_megabay_cells": profile.outer_open_megabay_cells
+        }),
+    )?;
+    BlindBoxTactic::parse_str(out["option"].as_str().unwrap_or_default())
 }
 
-/// Daily step wired into `step_day_v2`:
-/// 1. Auto-resolves unattended timed-out anomalies or AI/NPC anomalies;
-/// 2. Deterministically rolls hidden weights on remote deep-space transit legs and emits
-///    `【深空奇遇】` pre-warnings (auto-slowing Phase-0 smart keyframe clock to `1×` for players!).
-pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+/// Resolve unattended contacts at the policy boundary before voyager accounting and R&D.
+pub(super) fn settle_automatic_anomalies(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
-    let now_day = world.clock.day;
-    let bcfg = world.data().world_systems.blind_box.clone();
-
-    // 1. Auto-resolve timed-out or AI-controlled pending anomalies
-    let auto_ids: Vec<(String, BlindBoxTactic)> = world
+    let ids: Vec<_> = world
         .contracts
         .blind_box_book
         .pending_anomalies
         .values()
-        .filter_map(|anom| {
-            let human = is_human_controlled_owner(world, &anom.owner);
-            if !human || now_day >= anom.expires_day {
-                Some((anom.id.clone(), choose_ai_default_tactic(world, anom)))
-            } else {
-                None
-            }
-        })
+        .filter(|a| !is_human_controlled_owner(world, &a.owner) || world.clock.day >= a.expires_day)
+        .map(|a| a.id.clone())
         .collect();
-
-    for (aid, tactic) in auto_ids {
-        let msg = execute_resolve_blind_box_anomaly_internal(world, &aid, tactic, true)?;
+    for id in ids {
+        let tactic = choose_ai_default_tactic(
+            world,
+            &world.contracts.blind_box_book.pending_anomalies[&id],
+        )?;
+        let msg = execute_resolve_blind_box_anomaly_internal(world, &id, tactic, true)?;
         if !msg.is_empty() {
             notes.push(msg);
         }
     }
+    Ok(notes)
+}
 
-    // 2. Scan active deep-space transit legs for new hidden encounters
+/// Scan routes and emit bounded decision windows using only frozen facts and baked rules.
+pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    let now_day = world.clock.day;
+    let min_remoteness_bp = world
+        .luts()
+        .rule_i64("/blind_box_daily/min_remoteness_bp", 0) as u32;
+    let decision_days = world
+        .luts()
+        .rule_i64("/blind_box_daily/anomaly_decision_window_days", 0)
+        .max(0) as u64;
+    let cooldown_days = world
+        .luts()
+        .rule_i64("/blind_box_daily/vessel_cooldown_days", 0)
+        .max(0) as u64;
     let active_pending_ships: BTreeSet<String> = world
         .contracts
         .blind_box_book
@@ -1192,19 +1460,21 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
         }
 
         let remoteness_bp = compute_route_remoteness_bp(world, &cand.from_sys, &cand.to_sys);
-        if remoteness_bp < bcfg.min_remoteness_bp {
+        if remoteness_bp < min_remoteness_bp {
             continue;
         }
-        let Some(profile) = extract_vessel_blind_box_profile(
-            world,
-            &cand.primary_ship_id,
-            &cand.group_ship_ids,
-            cand.extra_cargo_value,
-        ) else {
+        let Some(profile) = daily_contact(world, &cand) else {
             continue;
         };
-
-        let weights = compute_blind_box_weights_with_data(&profile, remoteness_bp, &bcfg);
+        let weights = encounter_weights(
+            world.luts(),
+            None,
+            remoteness_bp,
+            profile.ship_and_cargo_value,
+            profile.thermal_signature_from_blocks,
+            profile.self_gravity_mass_from_blocks,
+            profile.sensor_rating_bp,
+        );
         let total_w = weights.total_weight();
         if total_w == 0 || weights.non_safe_weight() == 0 {
             continue;
@@ -1241,24 +1511,30 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
         };
 
         let anom_id = world.ids.alloc("bbx");
-        let (fuzzy_title, fuzzy_hint, conf_band) = synthesize_fuzzy_sensor_warning(
+        let (fuzzy_title, fuzzy_hint, conf_band) = synthesize_fuzzy_sensor_warning_with_luts(
+            world.luts(),
             archetype,
             profile.sensor_rating_bp,
             profile.thermal_signature_from_blocks,
             profile.self_gravity_mass_from_blocks,
         );
         // Larger/slower ships spend slightly less fuel % on high-Isp torch vector detour
-        let detour_extra_fuel_bp: u16 = match profile.layout.chassis {
-            BlockChassisTier::Small => 1_800,
-            BlockChassisTier::Medium => 1_500,
-            BlockChassisTier::Capital => 1_300,
-            BlockChassisTier::Titan => 1_100,
-        };
-        let detour_extra_days: u32 = if profile.sensor_rating_bp >= 7_200 {
-            2
+        let rules = world.luts();
+        let detour_extra_fuel_bp = match profile.chassis {
+            BlockChassisTier::Small => rules.rule_i64("/blind_box_daily/detour_small_fuel_bp", 0),
+            BlockChassisTier::Medium => rules.rule_i64("/blind_box_daily/detour_medium_fuel_bp", 0),
+            BlockChassisTier::Capital => {
+                rules.rule_i64("/blind_box_daily/detour_capital_fuel_bp", 0)
+            }
+            BlockChassisTier::Titan => rules.rule_i64("/blind_box_daily/detour_titan_fuel_bp", 0),
+        } as u16;
+        let detour_extra_days = if i64::from(profile.sensor_rating_bp)
+            >= rules.rule_i64("/blind_box_daily/detour_high_sensor_bp", 0)
+        {
+            rules.rule_i64("/blind_box_daily/detour_high_sensor_days", 0)
         } else {
-            3
-        };
+            rules.rule_i64("/blind_box_daily/detour_low_sensor_days", 0)
+        } as u32;
 
         let pending = PendingBlindBoxAnomaly {
             id: anom_id.clone(),
@@ -1280,7 +1556,7 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
             detour_extra_fuel_bp,
             detour_extra_days,
             detected_day: now_day,
-            expires_day: now_day + bcfg.anomaly_decision_window_days,
+            expires_day: now_day.saturating_add(decision_days),
             hidden_archetype: archetype,
         };
 
@@ -1288,7 +1564,7 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
             .contracts
             .blind_box_book
             .vessel_cooldown_until_day
-            .insert(cand.carrier_key, now_day + bcfg.vessel_cooldown_days);
+            .insert(cand.carrier_key, now_day.saturating_add(cooldown_days));
         world.contracts.blind_box_book.total_encounters_triggered += 1;
         world
             .contracts
@@ -1498,12 +1774,13 @@ fn apply_hull_damage_and_conserved_casualties(
     ship_id: &str,
     damage_bp: u32,
     raw_casualties: i64,
+    max_survivable_casualty_pct: i64,
 ) -> Result<(i64, i64), CoreError> {
     let mut hp_lost: i64 = 0;
     if damage_bp > 0 {
         if let Some(sh) = world.assets.ships.get_mut(ship_id) {
-            let loss = ((sh.specs.max_hp_milli as i128 * damage_bp.min(8_500) as i128) / 10_000)
-                as i64;
+            let loss =
+                ((sh.specs.max_hp_milli as i128 * damage_bp.min(10_000) as i128) / 10_000) as i64;
             let next_hp = (sh.hp_milli - loss).max(1);
             hp_lost = (sh.hp_milli - next_hp).max(0);
             sh.hp_milli = next_hp;
@@ -1514,7 +1791,7 @@ fn apply_hull_damage_and_conserved_casualties(
     if raw_casualties > 0 && world.assets.ship_cohorts.contains_key(ship_id) {
         let total_onboard = ship_cohorts::total_shipboard_persons(world, ship_id);
         // Never wipe out the operating watch crew in a survivable blind-box hazard
-        let max_survivable_loss = (total_onboard * 35) / 100;
+        let max_survivable_loss = (total_onboard * max_survivable_casualty_pct.clamp(0, 100)) / 100;
         let capped = raw_casualties.min(max_survivable_loss).max(0);
         if capped > 0 {
             let lost_map = ship_cohorts::apply_cohort_casualties_by_origin(world, ship_id, capped)?;
@@ -1532,14 +1809,9 @@ fn mint_relic_sample(
     ship_name: &str,
     sys_id: &str,
     bio_lab_catalyzed: bool,
+    bonus_work: Milli,
 ) -> BlindBoxRelicSample {
     let sample_id = world.ids.alloc("relic");
-    let base_work = kind.base_rd_work_bonus();
-    let bonus_work = if bio_lab_catalyzed {
-        base_work.mul_bp(12_500)
-    } else {
-        base_work
-    };
     let sample = BlindBoxRelicSample {
         id: sample_id.clone(),
         kind,
@@ -1584,7 +1856,73 @@ pub fn resolve_blind_box_anomaly(
             "无权处置其他势力或企业的深空盲盒预警".into(),
         ));
     }
+    if world.clock.day >= anom.expires_day {
+        return Err(CoreError::InvalidAction(
+            "深空奇遇战术决策窗口已关闭".into(),
+        ));
+    }
     execute_resolve_blind_box_anomaly_internal(world, anomaly_id, tactic, false)
+}
+
+#[derive(Deserialize)]
+struct AnomalyOutcome {
+    outcome_tag: String,
+    post_impact_util_bp: u32,
+    damage_bp: u32,
+    max_survivable_casualty_pct: i64,
+    raw_casualties: i64,
+    bounty_milli: i64,
+    raid_loss_bp: i64,
+    raid_loss_cap_milli: i64,
+    physical_loot: Vec<(String, i64)>,
+    relic_kind: String,
+    relic_work_milli: i64,
+    bio_lab_catalyzed: bool,
+}
+
+fn anomaly_outcome(
+    world: &WorldV2,
+    prof: &VesselBlindBoxProfile,
+    archetype: BlindBoxArchetype,
+    tactic: BlindBoxTactic,
+) -> Result<AnomalyOutcome, CoreError> {
+    let mut out = eval_world_lua_policy(
+        world,
+        "world/blind_box_and_voyagers.lua",
+        "resolve_anomaly_outcome",
+        &json!({
+            "archetype": archetype.as_str(),
+            "brace_mode": tactic==BlindBoxTactic::SealBulkheadsAndBrace,
+            "chassis": prof.layout.chassis.as_str(),
+            "keel_material": prof.keel_material.as_str(),
+            "reinforce_steel_girders": prof.reinforce_steel_girders,
+            "point_defense_cells": prof.point_defense_cells,
+            "honeycomb_cells": prof.honeycomb_cells,
+            "open_megabay_cells": prof.open_megabay_cells,
+            "outer_open_megabay_cells": prof.outer_open_megabay_cells,
+            "citadel_vault_cells": prof.citadel_vault_cells,
+            "radiator_wing_cells": prof.radiator_wing_cells,
+            "bio_lab_cells": prof.bio_lab_cells,
+            "marine_barracks_cells": prof.marine_barracks_cells,
+            "shuttle_hangar_cells": prof.shuttle_hangar_cells,
+            "heavy_turret_cells": prof.heavy_turret_cells,
+            "fire_control_cells": prof.fire_control_cells,
+            "empty_corridor_cells": prof.empty_corridor_cells,
+            "max_edge_util_bp": prof.max_edge_util_bp,
+            "embarked_marines": prof.embarked_marines,
+            "embarked_naval_crew": prof.embarked_naval_crew,
+            "embarked_civilians": prof.embarked_civilians
+        }),
+    )?;
+    // An empty Lua table is decoded as an object by the VM.
+    if out["physical_loot"]
+        .as_object()
+        .is_some_and(|v| v.is_empty())
+    {
+        out["physical_loot"] = json!([]);
+    }
+    serde_json::from_value(out)
+        .map_err(|e| CoreError::InvalidAction(format!("深空奇遇结算无效: {e}")))
 }
 
 fn execute_resolve_blind_box_anomaly_internal(
@@ -1608,12 +1946,6 @@ fn execute_resolve_blind_box_anomaly_internal(
         apply_detour_transit_delay_and_fuel(world, &anom)?;
     }
 
-    world
-        .contracts
-        .blind_box_book
-        .pending_anomalies
-        .remove(anomaly_id);
-
     let now_day = world.clock.day;
     let profile = extract_vessel_blind_box_profile(
         world,
@@ -1623,6 +1955,11 @@ fn execute_resolve_blind_box_anomaly_internal(
     );
 
     if tactic == BlindBoxTactic::EvasiveDetour {
+        world
+            .contracts
+            .blind_box_book
+            .pending_anomalies
+            .remove(anomaly_id);
         world.contracts.blind_box_book.total_detours_taken += 1;
         let max_util = profile.as_ref().map_or(0, |p| p.max_edge_util_bp);
         let summary = format!(
@@ -1661,417 +1998,143 @@ fn execute_resolve_blind_box_anomaly_internal(
     }
 
     let Some(prof) = profile else {
+        world
+            .contracts
+            .blind_box_book
+            .pending_anomalies
+            .remove(anomaly_id);
         return Ok(String::new());
     };
 
-    let brace_mode = tactic == BlindBoxTactic::SealBulkheadsAndBrace;
-    let mut highlights: Vec<String> = Vec::new();
-    let mut bounty_cash = Milli::ZERO;
-    let mut physical_loot: BTreeMap<String, Milli> = BTreeMap::new();
-    let mut relic_dropped_id: Option<String> = None;
-    let mut post_impact_util_bp = prof.max_edge_util_bp;
-    let hull_damage_milli: i64;
-    let casualties_persons: i64;
-
-    match anom.hidden_archetype {
-        // ==================== ARCHETYPE 1: PIRATE DISGUISED MERCHANT BOARDING AMBUSH ====================
-        BlindBoxArchetype::PirateBoardingAmbush => {
-            let pd_shield = prof.point_defense_cells * 1_650 + prof.heavy_turret_cells * 850;
-            let corridor_def = (prof.honeycomb_cells * 1_250 + prof.marine_barracks_cells * 2_400)
-                .saturating_sub(
-                    prof.outer_open_megabay_cells * 850 + prof.empty_corridor_cells * 1_100,
-                );
-            let marine_bonus = ((prof.embarked_marines.min(40_000) * 2_500) / 5_000)
-                .clamp(0, 3_500) as u32;
-            let brace_bonus = if brace_mode { 1_800 } else { 0 };
-            let total_defense_score =
-                3_200u32.saturating_add(pd_shield + corridor_def + marine_bonus + brace_bonus);
-
-            if prof.point_defense_cells > 0 {
-                highlights.push(format!(
-                    "外舷近防阵列 ({} 格) 在接舷前凌空击毁多艘海盗破舱突击艇",
-                    prof.point_defense_cells
-                ));
-            } else {
-                highlights.push("外舷缺乏近防反导网，海盗强袭接舷舱直接贴靠船壳".into());
+    let decision = anomaly_outcome(world, &prof, anom.hidden_archetype, tactic)?;
+    let post_impact_util_bp = decision.post_impact_util_bp;
+    let mut highlights = vec![match decision.outcome_tag.as_str() {
+        "repelled" => format!(
+            "{} 格近防阵列和 {} 格蜂窝隔舱协同击退海盗",
+            prof.point_defense_cells, prof.honeycomb_cells
+        ),
+        "breached" => format!(
+            "海盗突入舰体，{} 格外缘通高巨舱暴露在接舷火力下",
+            prof.outer_open_megabay_cells
+        ),
+        "shrugged_off" => "承重龙骨与蜂窝隔舱抵御了巨兽撞击".into(),
+        "sheared" => format!("巨兽冲击造成龙骨剪切，应力峰值 {} bp", post_impact_util_bp),
+        "silent_pass" => "封舱静默通过远古残骸区".into(),
+        "boarded" => format!(
+            "突击艇登上远古残骸，{} 格穿梭机库参与打捞",
+            prof.shuttle_hangar_cells
+        ),
+        "buffered" => "核心装甲井与散热翼有效屏蔽高能粒子流".into(),
+        "penetrated" => format!(
+            "高能粒子穿透通高巨舱，{} 格开放舱室受到辐射",
+            prof.open_megabay_cells
+        ),
+        _ => return Err(CoreError::InvalidAction("未知深空奇遇结算结果".into())),
+    }];
+    let kind = if decision.relic_kind.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_value::<RelicSampleKind>(json!(decision.relic_kind))
+                .map_err(|e| CoreError::InvalidAction(format!("深空样本类型无效: {e}")))?,
+        )
+    };
+    let (hull_damage_milli, casualties_persons) = apply_hull_damage_and_conserved_casualties(
+        world,
+        &anom.primary_ship_id,
+        decision.damage_bp,
+        decision.raw_casualties,
+        decision.max_survivable_casualty_pct,
+    )?;
+    let mut physical_loot = BTreeMap::new();
+    if !decision.physical_loot.is_empty() {
+        let (owner, loc) = deposit_stock_target_for_owner(world, &anom.owner, &anom.to_system_id);
+        for (res, raw) in decision.physical_loot {
+            if raw <= 0 {
+                continue;
             }
-            if prof.honeycomb_cells >= prof.open_megabay_cells {
-                highlights.push(format!(
-                    "多分隔蜂窝舱 ({} 格) 与陆战兵营 ({} 格 · 驻舰陆战队 {} 人) 构筑层层防爆街垒",
-                    prof.honeycomb_cells, prof.marine_barracks_cells, prof.embarked_marines
-                ));
-            } else {
-                highlights.push(format!(
-                    "大跨度通高巨舱 ({} 格) 缺乏内部掩体，接舷走廊防御吃紧",
-                    prof.open_megabay_cells
-                ));
-            }
-
-            let repelled = total_defense_score >= 6_200;
-            let base_dmg_bp = if repelled {
-                if brace_mode { 220 } else { 380 }
-            } else if brace_mode {
-                850
-            } else {
-                1_650
-            };
-            let mut raw_cas = if repelled {
-                (prof.embarked_naval_crew + prof.embarked_marines) / 140
-            } else {
-                (prof.embarked_naval_crew + prof.embarked_marines + prof.embarked_civilians / 8)
-                    / 32
-            };
-            if prof.bio_lab_cells > 0 {
-                raw_cas = (raw_cas * 55) / 100;
-                highlights.push("战地医院与异星生物实验室抢救重伤员，接舷伤亡率下降 45%".into());
-            }
-            if brace_mode {
-                raw_cas = (raw_cas * 45) / 100;
-            }
-            let (hp_lost, cas_lost) = apply_hull_damage_and_conserved_casualties(
-                world,
-                &anom.primary_ship_id,
-                base_dmg_bp,
-                raw_cas,
+            let quantity = Milli(raw);
+            world.assets.add_stock(
+                owner.clone(),
+                loc.clone(),
+                ItemKey::resource(&res),
+                None,
+                quantity,
             )?;
-            hull_damage_milli = hp_lost;
-            casualties_persons = cas_lost;
-
-            if repelled && !brace_mode {
-                // Seize physical contraband cargo + conserved bounty from genesis-seeded `void_salvage_pool`!
-                let scale_mult: i64 = match prof.layout.chassis {
-                    BlockChassisTier::Small => 1,
-                    BlockChassisTier::Medium => 2,
-                    BlockChassisTier::Capital => 4,
-                    BlockChassisTier::Titan => 7,
-                };
-                let (stock_owner, stock_loc) =
-                    deposit_stock_target_for_owner(world, &anom.owner, &anom.to_system_id);
-                for (res, base_q) in [("rare_gas", 14i64), ("luxury_goods", 10), ("alloys", 18)] {
-                    let q = Milli::from_int(base_q * scale_mult);
-                    world.assets.add_stock(
-                        stock_owner.clone(),
-                        stock_loc.clone(),
-                        ItemKey::resource(res),
-                        None,
-                        q,
-                    )?;
-                    physical_loot.insert(res.to_string(), q);
-                }
-
-                if let Some(owner_acc) = owner_account_for(&anom.owner) {
-                    let salvage_pool = void_salvage_pool_account();
-                    let pool_avail = world.ledger.balance(&salvage_pool);
-                    let target_bounty = Milli::from_int(180 * scale_mult).min(pool_avail);
-                    if target_bounty > Milli::ZERO && owner_acc != salvage_pool {
-                        world.ledger.transfer(
-                            salvage_pool,
-                            owner_acc,
-                            target_bounty,
-                            format!("blind_box_pirate_contraband_bounty:{}", anom.id),
-                            None,
-                        )?;
-                        bounty_cash = target_bounty;
-                    }
-                }
-            } else if !repelled && !brace_mode {
-                // Pirates raid a modest cash ransom back into `void_salvage_pool` (keeping galaxy salvage pool liquid!)
-                if let Some(owner_acc) = owner_account_for(&anom.owner) {
-                    let salvage_pool = void_salvage_pool_account();
-                    let raid_loss = world
-                        .ledger
-                        .balance(&owner_acc)
-                        .mul_bp_floor(250)
-                        .min(Milli::from_int(220));
-                    if raid_loss > Milli::ZERO && owner_acc != salvage_pool {
-                        world.ledger.transfer(
-                            owner_acc,
-                            salvage_pool,
-                            raid_loss,
-                            format!("blind_box_pirate_raid_loss:{}", anom.id),
-                            None,
-                        )?;
-                    }
-                }
-            }
-        }
-
-        // ==================== ARCHETYPE 2: THERMOTACTIC / GRAVITACTIC VOID LEVIATHAN IMPACT ====================
-        BlindBoxArchetype::VoidLeviathanImpact => {
-            // Directly evaluates impact shear against `StructuralGraph` `max_edge_util_bp`,
-            // `HoneycombCellDeck` shear-walls, `KeelMaterialTier`, and outer `OpenMegaBay` fragility!
-            let keel_relief_bp: i32 = match prof.keel_material {
-                KeelMaterialTier::StandardSteel => 0,
-                KeelMaterialTier::CarbonNanoKeel => 1_850,
-                KeelMaterialTier::InertialGravityMesh => 3_100,
-            } + if prof.reinforce_steel_girders {
-                750
-            } else {
-                0
-            };
-            let honeycomb_shear_relief = (prof.honeycomb_cells.min(6) as i32) * 420;
-            let outer_megabay_penalty = (prof.outer_open_megabay_cells.min(6) as i32) * 980;
-            let impact_surge_bp = (2_900 + outer_megabay_penalty
-                - keel_relief_bp
-                - honeycomb_shear_relief
-                - if brace_mode { 900 } else { 0 })
-            .max(350) as u32;
-
-            post_impact_util_bp = prof.max_edge_util_bp.saturating_add(impact_surge_bp);
-            let shrugged_off = post_impact_util_bp <= 9_600 && prof.outer_open_megabay_cells == 0;
-
-            if shrugged_off {
-                highlights.push(format!(
-                    "{} 配合多分隔蜂窝承重墙 ({} 格) 稳稳卸开巨兽撞击剪切（撞击峰值应力 {}.{}% ≤ 安全阈值）！",
-                    prof.keel_material.label_zh(),
-                    prof.honeycomb_cells,
-                    post_impact_util_bp / 100,
-                    (post_impact_util_bp % 100) / 10,
-                ));
-            } else {
-                highlights.push(format!(
-                    "巨兽趋热/趋引力猛烈撞击引发龙骨峰值剪切应力飙至 {}.{}%（外圈大跨度通高巨舱 {} 格受冲击波破损）！",
-                    post_impact_util_bp / 100,
-                    (post_impact_util_bp % 100) / 10,
-                    prof.outer_open_megabay_cells,
-                ));
-            }
-
-            let dmg_bp: u32 = if shrugged_off {
-                210
-            } else {
-                let over_bp = post_impact_util_bp.saturating_sub(8_500);
-                let raw = 950 + (over_bp / 3) + prof.outer_open_megabay_cells * 420;
-                if brace_mode {
-                    (raw * 48) / 100
-                } else {
-                    raw.min(3_800)
-                }
-            };
-
-            let mut raw_cas: i64 = if shrugged_off {
-                0
-            } else {
-                let onboard =
-                    prof.embarked_naval_crew + prof.embarked_marines + prof.embarked_civilians;
-                let outer_breach_factor = (1 + prof.outer_open_megabay_cells as i64).min(5);
-                ((onboard * outer_breach_factor) / 220).max(2)
-            };
-            if prof.bio_lab_cells > 0 {
-                raw_cas = (raw_cas * 50) / 100;
-            }
-            if brace_mode {
-                raw_cas = (raw_cas * 45) / 100;
-            }
-            let (hp_lost, cas_lost) = apply_hull_damage_and_conserved_casualties(
-                world,
-                &anom.primary_ship_id,
-                dmg_bp,
-                raw_cas,
-            )?;
-            hull_damage_milli = hp_lost;
-            casualties_persons = cas_lost;
-
-            // Exclusive Relic Sample Drop: defeating Leviathan with HeavyTurretOrSpinalMount on engage,
-            // OR surviving impact with onboard `FieldHospitalBioLab`!
-            let defeated_with_guns = !brace_mode && prof.heavy_turret_cells >= 2;
-            let harvested_with_biolab = prof.bio_lab_cells > 0;
-            if defeated_with_guns || harvested_with_biolab {
-                let sample_kind = if harvested_with_biolab {
-                    RelicSampleKind::LeviathanBioLattice
-                } else {
-                    RelicSampleKind::ExoticGravityMarrow
-                };
-                let sample = mint_relic_sample(
-                    world,
-                    sample_kind,
-                    &anom.owner,
-                    &anom.primary_ship_id,
-                    &anom.primary_ship_name,
-                    &anom.to_system_id,
-                    harvested_with_biolab,
-                );
-                highlights.push(format!(
-                    "成功截获深空盲盒限定珍稀样本【{}】(`{}` · 可兑换 +{} 专精前沿科研突破点)！",
-                    sample_kind.label_zh(),
-                    sample.id,
-                    fmt_milli(sample.rd_work_bonus),
-                ));
-                relic_dropped_id = Some(sample.id);
-            }
-        }
-
-        // ==================== ARCHETYPE 3: ANCIENT DERELICT GHOST-ARK ====================
-        BlindBoxArchetype::AncientDerelictGhostArk => {
-            if brace_mode {
-                highlights.push(
-                    "全舰封舱静默擦过远古幽灵残骸外围，未派登舰队进入异星孢子污染舱段".into(),
-                );
-                hull_damage_milli = 0;
-                casualties_persons = 0;
-            } else {
-                // Embarked Marine & Civilian tech teams board the ancient hull!
-                let hangar_mult_bp: i64 = if prof.shuttle_hangar_cells > 0 {
-                    13_500
-                } else {
-                    10_000
-                };
-                let scale_mult: i64 = match prof.layout.chassis {
-                    BlockChassisTier::Small => 1,
-                    BlockChassisTier::Medium => 2,
-                    BlockChassisTier::Capital => 4,
-                    BlockChassisTier::Titan => 6,
-                };
-                let (stock_owner, stock_loc) =
-                    deposit_stock_target_for_owner(world, &anom.owner, &anom.to_system_id);
-                for (res, base_q) in [("superconductors", 12i64), ("composites", 16)] {
-                    let q = Milli::from_int(base_q * scale_mult).mul_bp(hangar_mult_bp);
-                    world.assets.add_stock(
-                        stock_owner.clone(),
-                        stock_loc.clone(),
-                        ItemKey::resource(res),
-                        None,
-                        q,
-                    )?;
-                    physical_loot.insert(res.to_string(), q);
-                }
-
-                // `FieldHospitalBioLab` completely prevents alien pathogen casualties!
-                let pathogen_cas = if prof.bio_lab_cells > 0 {
-                    highlights.push(
-                        "战地医院与异星生物实验室启动三级负压洗消隔离，登舰队实现零异星病原体减员！"
-                            .into(),
-                    );
-                    0
-                } else {
-                    let boarding_pool = (prof.embarked_marines + prof.embarked_civilians / 10)
-                        .max(prof.embarked_naval_crew);
-                    let loss = (boarding_pool / 45).max(3);
-                    highlights.push(
-                        "舰上未配置异星生物实验室，登舰工程队遭遇远古休眠孢子感染出现非战斗减员"
-                            .into(),
-                    );
-                    loss
-                };
-
-                let (hp_lost, cas_lost) = apply_hull_damage_and_conserved_casualties(
-                    world,
-                    &anom.primary_ship_id,
-                    160,
-                    pathogen_cas,
-                )?;
-                hull_damage_milli = hp_lost;
-                casualties_persons = cas_lost;
-
-                let sample = mint_relic_sample(
-                    world,
-                    RelicSampleKind::AncientFireControlCore,
-                    &anom.owner,
-                    &anom.primary_ship_id,
-                    &anom.primary_ship_name,
-                    &anom.to_system_id,
-                    prof.bio_lab_cells > 0,
-                );
-                highlights.push(format!(
-                    "陆战与工程队从幽灵舰中央主脑井拆回【{}】(`{}` · +{} 科研突破点)！",
-                    sample.kind.label_zh(),
-                    sample.id,
-                    fmt_milli(sample.rd_work_bonus),
-                ));
-                relic_dropped_id = Some(sample.id);
-            }
-        }
-
-        // ==================== ARCHETYPE 4: EXOTIC RADIATION & GRAVITY-SHEAR STORM ====================
-        BlindBoxArchetype::ExoticRadiationGravityStorm => {
-            let shielding_score = prof.citadel_vault_cells * 1_500
-                + prof.radiator_wing_cells * 1_350
-                + prof.honeycomb_cells * 850
-                + prof.bio_lab_cells * 1_600
-                + if brace_mode { 1_800 } else { 0 };
-            let exposure_penalty =
-                prof.open_megabay_cells * 1_150 + prof.empty_corridor_cells * 900;
-
-            let well_buffered = shielding_score >= exposure_penalty + 3_200;
-            if well_buffered {
-                highlights.push(format!(
-                    "重装甲核心井 ({} 格)、散热翼阵 ({} 格) 与蜂窝隔舱有效屏蔽高能粒子流",
-                    prof.citadel_vault_cells, prof.radiator_wing_cells
-                ));
-            } else {
-                highlights.push(format!(
-                    "无隔墙通高巨舱 ({} 格) 遭异星强辐射与引力湍流穿透，舱内人员发病率与热应力上升",
-                    prof.open_megabay_cells
-                ));
-            }
-
-            let dmg_bp: u32 = if well_buffered {
-                180
-            } else if brace_mode {
-                620
-            } else {
-                1_280
-            };
-
-            let mut raw_cas: i64 = if well_buffered {
-                0
-            } else {
-                let onboard =
-                    prof.embarked_naval_crew + prof.embarked_marines + prof.embarked_civilians;
-                ((onboard * (1 + prof.open_megabay_cells as i64)) / 180).max(2)
-            };
-            if prof.bio_lab_cells > 0 {
-                raw_cas = (raw_cas * 30) / 100;
-                highlights.push("战地医院辐射病特效血浆救治使辐射致死率直降 70%".into());
-            }
-            if brace_mode {
-                raw_cas = (raw_cas * 45) / 100;
-            }
-            let (hp_lost, cas_lost) = apply_hull_damage_and_conserved_casualties(
-                world,
-                &anom.primary_ship_id,
-                dmg_bp,
-                raw_cas,
-            )?;
-            hull_damage_milli = hp_lost;
-            casualties_persons = cas_lost;
-
-            if !brace_mode && (prof.fire_control_cells > 0 || prof.bio_lab_cells > 0) {
-                let sample = mint_relic_sample(
-                    world,
-                    RelicSampleKind::ExoticRadiationFluxSample,
-                    &anom.owner,
-                    &anom.primary_ship_id,
-                    &anom.primary_ship_name,
-                    &anom.to_system_id,
-                    prof.bio_lab_cells > 0,
-                );
-                highlights.push(format!(
-                    "实测捕获风暴奇点频谱，封存【{}】(`{}`)！",
-                    sample.kind.label_zh(),
-                    sample.id
-                ));
-                relic_dropped_id = Some(sample.id);
-            }
+            *physical_loot.entry(res).or_insert(Milli::ZERO) += quantity;
         }
     }
+    let mut bounty_cash = Milli::ZERO;
+    let salvage_pool = void_salvage_pool_account();
+    if let Some(owner) = owner_account_for(&anom.owner).filter(|a| a != &salvage_pool) {
+        let bounty = Milli(decision.bounty_milli).min(world.ledger.balance(&salvage_pool));
+        let balance = world.ledger.balance(&owner);
+        let ransom = balance
+            .mul_bp_floor(decision.raid_loss_bp)
+            .min(Milli(decision.raid_loss_cap_milli))
+            .min(balance);
+        if bounty > Milli::ZERO {
+            world.ledger.transfer(
+                salvage_pool,
+                owner,
+                bounty,
+                format!("blind_box_pirate_contraband_bounty:{}", anom.id),
+                None,
+            )?;
+            bounty_cash = bounty;
+        } else if ransom > Milli::ZERO {
+            world.ledger.transfer(
+                owner,
+                salvage_pool,
+                ransom,
+                format!("blind_box_pirate_raid_loss:{}", anom.id),
+                None,
+            )?;
+        }
+    }
+    if prof.bio_lab_cells > 0 && decision.raw_casualties > 0 {
+        highlights.push("随舰战地医院参与救治伤员".into());
+    }
+    let relic_dropped_id = kind.map(|kind| {
+        let sample = mint_relic_sample(
+            world,
+            kind,
+            &anom.owner,
+            &anom.primary_ship_id,
+            &anom.primary_ship_name,
+            &anom.to_system_id,
+            decision.bio_lab_catalyzed,
+            Milli(decision.relic_work_milli),
+        );
+        highlights.push(format!(
+            "封存【{}】(`{}`)",
+            sample.kind.label_zh(),
+            sample.id
+        ));
+        sample.id
+    });
+    world
+        .contracts
+        .blind_box_book
+        .pending_anomalies
+        .remove(anomaly_id);
 
-    let loot_desc = if physical_loot.is_empty() && bounty_cash == Milli::ZERO && relic_dropped_id.is_none()
-    {
-        "无额外战利品".to_string()
-    } else {
-        let mut parts = Vec::new();
-        if bounty_cash > Milli::ZERO {
-            parts.push(format!("缉私赏金 +{} Cr", fmt_milli(bounty_cash)));
-        }
-        for (k, v) in &physical_loot {
-            parts.push(format!("{k} +{}", fmt_milli(*v)));
-        }
-        if let Some(ref rid) = relic_dropped_id {
-            parts.push(format!("稀有科研样本 `{rid}`"));
-        }
-        parts.join(" · ")
-    };
+    let loot_desc =
+        if physical_loot.is_empty() && bounty_cash == Milli::ZERO && relic_dropped_id.is_none() {
+            "无额外战利品".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if bounty_cash > Milli::ZERO {
+                parts.push(format!("缉私赏金 +{} Cr", fmt_milli(bounty_cash)));
+            }
+            for (k, v) in &physical_loot {
+                parts.push(format!("{k} +{}", fmt_milli(*v)));
+            }
+            if let Some(ref rid) = relic_dropped_id {
+                parts.push(format!("稀有科研样本 `{rid}`"));
+            }
+            parts.join(" · ")
+        };
 
     let mode_prefix = if is_auto_timeout {
         "【深空奇遇自动结算】"
@@ -2099,7 +2162,12 @@ fn execute_resolve_blind_box_anomaly_internal(
             relic_dropped_id.is_some(),
         );
     } else if let OwnerId::NobleHouse(ref house_id) = anom.owner {
-        if world.governance.voyager_book.charters.contains_key(house_id) {
+        if world
+            .governance
+            .voyager_book
+            .charters
+            .contains_key(house_id)
+        {
             crate::v2::voyagers::grant_voyager_blind_box_rd(
                 world,
                 house_id,
@@ -2195,17 +2263,22 @@ pub fn redeem_blind_box_sample_for_rd(
         Seat::Lord { .. } | Seat::System => world.player_corp_id.clone(),
     };
 
-    // 1.35x domain resonance bonus when matched to the sample's primary physical/biological frontier!
-    let effective_work = if target_frontier == sample.kind.recommended_frontier() {
-        sample.rd_work_bonus.mul_bp(13_500)
-    } else {
-        sample.rd_work_bonus
-    };
+    let data = world.data_arc();
+    let reward = eval_world_lua_policy(
+        world,
+        "world/blind_box_and_voyagers.lua",
+        "redeem_relic_sample",
+        &json!({
+            "rd_work_bonus_milli": sample.rd_work_bonus.raw(),
+            "is_recommended_frontier": target_frontier==sample.kind.recommended_frontier()
+        }),
+    )?;
+    let effective_work = Milli(reward["effective_work_milli"].as_i64().unwrap());
 
     // Ensure `patent_ecosystem` frontier plan is initialized even on bare unit-test worlds
     patent_ecosystem::ensure_patent_ecosystem_initialized(world);
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
-    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let thresholds = patent_ecosystem::resolve_world_rd_gen_thresholds_bp(world);
     let (gen_before, gen_after) = {
         let plan = world
             .contracts
@@ -2221,8 +2294,8 @@ pub fn redeem_blind_box_sample_for_rd(
         let entry = plan.frontiers.get_mut(&target_frontier).unwrap();
         let before = entry.own_gen;
         entry.progress += effective_work;
-        while entry.own_gen < 6 {
-            let req = patent_ecosystem::frontier_work_required(entry.own_gen);
+        while usize::from(entry.own_gen) <= thresholds.len() {
+            let req = patent_ecosystem::frontier_work_required_with_data(entry.own_gen, &data);
             if entry.progress >= req {
                 entry.progress -= req;
                 entry.own_gen += 1;
@@ -2231,10 +2304,12 @@ pub fn redeem_blind_box_sample_for_rd(
                 break;
             }
         }
-        let add_fom_bp = ((effective_work.raw() / 1_000) * 18) / 10;
+        let add_fom_bp = reward["add_fom_bp"].as_i64().unwrap();
         entry.figure_of_merit_bp =
             (entry.figure_of_merit_bp.max(10_000) + add_fom_bp).min(spec_cap);
-        entry.empirical_samples = entry.empirical_samples.saturating_add(6);
+        entry.empirical_samples = entry
+            .empirical_samples
+            .saturating_add(reward["empirical_samples_add"].as_u64().unwrap() as u32);
         let fom_gen =
             patent_ecosystem::classify_gen_from_fom_bp(entry.figure_of_merit_bp, &thresholds);
         if fom_gen > entry.own_gen {
@@ -2267,15 +2342,19 @@ pub fn redeem_blind_box_sample_for_rd(
 
     // Also boost `corp_science` physical law fitting precision, material characterization,
     // unlocked keel/process tags, and any active R&D project!
-    let (cat, _sub, mat_fam, proc_id) = target_frontier.component_mapping();
+    let (cat, _sub, mat_fam, proc_id) = target_frontier.component_mapping_with_data(&data);
     let law_dom = cat.governing_law();
     if let Some(corp) = world.corps.get_mut(&target_corp_id) {
         if let Some(law) = corp.science.physics_laws.get_mut(&law_dom) {
-            law.fit_precision_bp = (law.fit_precision_bp + 950).min(10_000);
+            law.fit_precision_bp = (law.fit_precision_bp
+                + reward["law_precision_add_bp"].as_u64().unwrap() as u32)
+                .min(10_000);
             law.empirical_test_count += 1;
         }
         if let Some(mat) = corp.science.materials.get_mut(&mat_fam) {
-            mat.characterization_bp = (mat.characterization_bp + 1_100).min(10_000);
+            mat.characterization_bp = (mat.characterization_bp
+                + reward["mat_char_add_bp"].as_u64().unwrap() as u32)
+                .min(10_000);
             if gen_after > mat.grade_unlocked {
                 mat.grade_unlocked = gen_after.min(5);
             }
@@ -2294,7 +2373,7 @@ pub fn redeem_blind_box_sample_for_rd(
         }
         for proj in &mut corp.rd_projects {
             if !proj.completed {
-                proj.progress += Milli::from_int(55);
+                proj.progress += Milli(reward["active_rd_proj_add_milli"].as_i64().unwrap());
                 if proj.progress >= proj.work_required {
                     proj.completed = true;
                     proj.assigned_teams = 0;
@@ -2441,15 +2520,13 @@ pub fn project_blind_box_book(world: &WorldV2, seat: &Seat) -> ViewBlindBoxBook 
 
     let mut pending_anomalies = Vec::new();
     for a in book.pending_anomalies.values() {
-        if !seat_owns_blind_box_item(world, seat, &a.owner) {
+        if world.clock.day >= a.expires_day || !seat_owns_blind_box_item(world, seat, &a.owner) {
             continue;
         }
         let can_afford_detour_fuel = a.group_ship_ids.iter().all(|sid| {
-            world
-                .assets
-                .ships
-                .get(sid)
-                .is_none_or(|sh| sh.hp_milli <= 0 || sh.fuel_ratio_bp >= u32::from(a.detour_extra_fuel_bp))
+            world.assets.ships.get(sid).is_none_or(|sh| {
+                sh.hp_milli <= 0 || sh.fuel_ratio_bp >= u32::from(a.detour_extra_fuel_bp)
+            })
         });
         pending_anomalies.push(ViewPendingBlindBoxAnomaly {
             id: a.id.clone(),
@@ -2542,9 +2619,17 @@ pub fn project_blind_box_book(world: &WorldV2, seat: &Seat) -> ViewBlindBoxBook 
 /// Optional AI monthly helper: automatically redeem unredeemed `BlindBoxRelicSample`s
 /// for AI-controlled `Corp` or `Lord` seats (including chartered `NobleHouse` voyager arks
 /// under `player_polity_id`) onto their highest-synergy `TechFrontier`.
-pub fn plan_ai_blind_box_sample_redemptions(world: &WorldV2) -> Vec<(Seat, crate::v2::types::SeatCommand)> {
+pub fn plan_ai_blind_box_sample_redemptions(
+    world: &WorldV2,
+) -> Vec<(Seat, crate::v2::types::SeatCommand)> {
     let mut cmds = Vec::new();
+    let limit = blind_box_rules(world.data())["relic_samples"]["max_ai_redemptions_per_month"]
+        .as_u64()
+        .expect("AI sample redemption limit") as usize;
     for sample in world.contracts.blind_box_book.relic_samples.values() {
+        if cmds.len() >= limit {
+            break;
+        }
         if sample.redeemed {
             continue;
         }
@@ -2565,17 +2650,12 @@ pub fn plan_ai_blind_box_sample_redemptions(world: &WorldV2) -> Vec<(Seat, crate
                             target_frontier,
                         },
                     ));
-                    if cmds.len() >= 2 {
-                        break;
-                    }
                 }
             }
             OwnerId::Polity(pid) => {
-                if world
-                    .polities
-                    .get(pid)
-                    .is_some_and(|p| !p.defeated && matches!(p.controller, ControllerKind::Ai { .. }))
-                {
+                if world.polities.get(pid).is_some_and(|p| {
+                    !p.defeated && matches!(p.controller, ControllerKind::Ai { .. })
+                }) {
                     cmds.push((
                         Seat::Lord {
                             polity_id: pid.clone(),
@@ -2585,9 +2665,6 @@ pub fn plan_ai_blind_box_sample_redemptions(world: &WorldV2) -> Vec<(Seat, crate
                             target_frontier,
                         },
                     ));
-                    if cmds.len() >= 2 {
-                        break;
-                    }
                 }
             }
             OwnerId::NobleHouse(hid) => {
@@ -2612,9 +2689,6 @@ pub fn plan_ai_blind_box_sample_redemptions(world: &WorldV2) -> Vec<(Seat, crate
                             target_frontier,
                         },
                     ));
-                    if cmds.len() >= 2 {
-                        break;
-                    }
                 }
             }
             _ => {}
@@ -3123,6 +3197,77 @@ mod tests {
                 > Milli::from_int(40),
             "Ghost-Ark salvage must deposit real superconductors stock"
         );
+    }
+
+    #[test]
+    fn blind_box_reload_changes_daily_weights_and_command_outcomes() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        let mut w = make_blind_box_test_world("s5_contact");
+        let mut data = (*w.data_arc()).clone();
+        data.bundle_hash = "s5_blind_box_override".into();
+        let bb = &mut data.merged_json_root["world"]["voyagers_blindbox_rebellion"]["blind_box"];
+        bb["weights"]["safe_scale_target"] = json!(123456);
+        bb["archetype_resolution"]["derelict"]["base_dmg_bp"] = json!(123);
+        bb["relic_samples"]["ancient_fire_control_core_work_cr"] = json!(999);
+        bb["relic_samples"]["empirical_samples_add"] = json!(33);
+        let data = std::sync::Arc::new(data);
+        let host = V2LuaPolicyHost::compile_and_bake(data.clone()).unwrap();
+        w.bundle_hash = data.bundle_hash.clone();
+        w.bind_runtime(data, host.luts());
+        let layout = ship_blocks::synthesize_preset_layout(BlockChassisTier::Small, "escort");
+        let eval = evaluate_macro_block_layout(None, &layout);
+        let mut prof = build_profile_from_macro_layout_with_data(
+            w.data(),
+            layout,
+            eval,
+            Milli::ZERO,
+            0,
+            false,
+            0,
+            10,
+            0,
+        );
+        prof.bio_lab_cells = 0;
+        let weights = encounter_weights(w.luts(), None, 8000, Milli::ZERO, 0, 0, 0);
+        assert_eq!(weights.safe_passage_weight, 123456);
+        let outcome = anomaly_outcome(
+            &w,
+            &prof,
+            BlindBoxArchetype::AncientDerelictGhostArk,
+            BlindBoxTactic::InvestigateAndEngage,
+        )
+        .unwrap();
+        assert_eq!(outcome.damage_bp, 123);
+        assert_eq!(outcome.relic_work_milli, 999000);
+        let cid = w.player_corp_id.clone();
+        let kind = RelicSampleKind::AncientFireControlCore;
+        let target = kind.recommended_frontier();
+        let before =
+            w.contracts.patent_ecosystem.corp_rd_plans[&cid].frontiers[&target].empirical_samples;
+        let sample = mint_relic_sample(
+            &mut w,
+            kind,
+            &OwnerId::Corp(cid.clone()),
+            "s5",
+            "深空探测舰",
+            "sys",
+            false,
+            Milli(outcome.relic_work_milli),
+        );
+        redeem_blind_box_sample_for_rd(
+            &mut w,
+            &Seat::Corp {
+                corp_id: cid.clone(),
+            },
+            &sample.id,
+            target.as_str(),
+        )
+        .unwrap();
+        assert_eq!(
+            w.contracts.patent_ecosystem.corp_rd_plans[&cid].frontiers[&target].empirical_samples,
+            before + 33
+        );
+        w.ledger.verify_invariants().unwrap();
     }
 
     #[cfg(feature = "lua-runtime")]

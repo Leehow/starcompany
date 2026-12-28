@@ -28,6 +28,23 @@ pub struct Row {
     #[serde(default)]
     pub influence_bp: i32,
 }
+fn fmt_milli_plain(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let whole = abs / 1_000;
+    let frac = abs % 1_000;
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else if frac % 100 == 0 {
+        format!("{sign}{whole}.{}", frac / 100)
+    } else if frac % 10 == 0 {
+        format!("{sign}{whole}.{:02}", frac / 10)
+    } else {
+        format!("{sign}{whole}.{frac:03}")
+    }
+}
+
 pub fn roll(w: &WorldV2) -> Vec<Row> {
     let book = &w.ledger.exchange;
     let mut rows = vec![];
@@ -65,7 +82,7 @@ pub fn roll(w: &WorldV2) -> Vec<Row> {
             "未获属地经营权 · 可进行被动投资".to_owned()
         };
         if parcel_income != Milli::ZERO {
-            detail.push_str(&format!(" · 地块收益调整 {}", parcel_income.to_f64()))
+            detail.push_str(&format!(" · 地块收益调整 {}", fmt_milli_plain(parcel_income)))
         }
         rows.push(Row {
             id: id.clone(),

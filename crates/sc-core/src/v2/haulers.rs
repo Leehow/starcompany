@@ -1,6 +1,6 @@
 //! A domestic carrier has its own cash, receipts, orders and delivered hulls.
 //! The initial common capacity is unchanged. Only delivered assets add slots.
-use super::{buyers, corporate_market, military, mobilization, types::*};
+use super::{buyers, corporate_market, mobilization, types::*};
 use crate::{hooks::CoreError, milli::Milli};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -46,17 +46,28 @@ fn assembly_account(id: &str) -> AccountId {
     AccountId::NpcEco(format!("freighter_yard:{id}"))
 }
 
-fn quote_assembly(w: &WorldV2, id: &str, missing: &BTreeMap<String, Milli>, labor: Milli) -> Milli {
-    // Price at replacement cost with a fixed-price contractor's margin.
+fn quote_assembly_raw_cost(
+    w: &WorldV2,
+    id: &str,
+    missing: &BTreeMap<String, Milli>,
+    labor: Milli,
+) -> Milli {
     let cap = &w.galaxy.planets[&w.polities[id].capital_planet_id];
-    let cost = missing.iter().fold(labor, |sum, (res, qty)| {
+    missing.iter().fold(labor, |sum, (res, qty)| {
         let market = super::vic3_economy::domestic_price(w, id, res);
-        let ask = corporate_market::sector_for_commodity(res)
+        let ask = crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res)
             .and_then(|sec| cap.dev.firms.get(&sec))
             .map_or(market, |f| corporate_market::firm_ask_price(w, f, res, id));
         sum + super::vic3_economy::mul_milli(*qty, market.max(ask))
-    });
-    cost.mul_bp(12000)
+    })
+}
+
+fn quote_assembly(w: &WorldV2, id: &str, missing: &BTreeMap<String, Milli>, labor: Milli) -> Milli {
+    let cost = quote_assembly_raw_cost(w, id, missing, labor);
+    let margin_bp = w
+        .data()
+        .i64_at("/economy/finance_contracts_supply/haulers/contractor_margin_bp", 12_000);
+    cost.mul_bp(margin_bp)
 }
 
 fn pay_assembly(w: &mut WorldV2, id: &str, price: Milli) -> Result<(), CoreError> {
@@ -119,10 +130,19 @@ fn resolve_player_freighter_quote(
     w: &WorldV2,
     id: &str,
 ) -> Option<(String, String, i64, Milli, bool)> {
+    let data = w.data();
+    let default_bp_id = data.str_at(
+        "/economy/finance_contracts_supply/haulers/default_freighter_blueprint_id",
+        "bp_freighter_mk1",
+    );
+    let probe_cr = data.i64_at(
+        "/economy/finance_contracts_supply/haulers/player_quote_advance_probe_cr",
+        1_000_000,
+    );
     let yard = w.corps.values().find(|y| y.host_polity_id == id)?;
     let bp = yard
         .blueprints
-        .get("bp_freighter_mk1")
+        .get(default_bp_id)
         .filter(|b| b.specs.valid && super::ship_blocks::blueprint_capabilities(b).can_haul)
         .or_else(|| {
             yard.blueprints
@@ -135,7 +155,7 @@ fn resolve_player_freighter_quote(
                         .then_with(|| a.id.cmp(&b.id))
                 })
         })?;
-    let advance_probe = Milli::from_int(1_000_000);
+    let advance_probe = Milli::from_int(probe_cr);
     let q_auto = super::corp_industry::quote_with_advance(
         w,
         &yard.id,
@@ -155,10 +175,21 @@ fn resolve_player_freighter_quote(
         advance_probe,
     );
     let jit_due = q_auto.grand_total_cash_due.max(q_dom.grand_total_cash_due);
-    let labor = Milli(bp.specs.labor_hours as i64 * 16);
-    let quote = (jit_due + labor)
-        .mul_bp(12_000)
-        .max(bp.specs.estimated_cost.mul_bp(11_800));
+    let quote_val = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_hauler_economics",
+        &serde_json::json!({
+            "mode": "player_quote",
+            "jit_due_milli": jit_due.raw(),
+            "labor_hours": bp.specs.labor_hours,
+            "estimated_cost_milli": bp.specs.estimated_cost.raw(),
+        }),
+    )
+    .ok()
+    .and_then(|v| v["quote_milli"].as_i64())
+    .unwrap_or(0);
+    let quote = Milli(quote_val);
     let yard_can_accept = quote > Milli::ZERO && q_auto.valid;
     Some((
         yard.id.clone(),
@@ -173,11 +204,22 @@ fn resolve_player_freighter_quote(
 // a conservative contribution, never more than today's whole route earnings.
 fn pays_back(w: &WorldV2, id: &str, profit: Milli, cargo: i64, price: Milli) -> bool {
     let cap = mobilization::capacity(w, id).raw();
-    if cap <= 0 || cargo <= 0 || price <= Milli::ZERO || profit <= Milli::ZERO {
-        return false;
-    }
-    profit.raw() as i128 * cargo.min(cap) as i128 * 10000
-        > price.raw() as i128 * w.rules_cfg.bond_coupon_bp.max(1) as i128 * cap as i128
+    crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_hauler_economics",
+        &serde_json::json!({
+            "mode": "pays_back",
+            "profit_milli": profit.raw(),
+            "cargo_milli": cargo,
+            "cap_milli": cap,
+            "price_milli": price.raw(),
+            "bond_coupon_bp": w.rules_cfg.bond_coupon_bp,
+        }),
+    )
+    .ok()
+    .and_then(|v| v["pays_back"].as_bool())
+    .unwrap_or(false)
 }
 
 pub(super) fn settle(w: &mut WorldV2, id: &str) -> Result<(), CoreError> {
@@ -190,17 +232,54 @@ pub(super) fn settle(w: &mut WorldV2, id: &str) -> Result<(), CoreError> {
     result
 }
 fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreError> {
+    let rules_data = w.data_arc();
     let acc = account(id);
     let opening = w.ledger.balance(&acc);
-    c.revenue = (opening - c.closing).max(Milli::ZERO);
-    // Account separately for ongoing loading and maintenance. Only actual
-    // receipts can be spent, so the reserve for a hull cannot fund itself.
+    let (wage_per_hr, min_peak_buy, home_priority_months) = {
+        let data = w.data();
+        (
+            data.i64_at("/economy/finance_contracts_supply/haulers/labor_wage_per_hour_milli", 16),
+            data.u32_at("/economy/finance_contracts_supply/haulers/min_peak_months_to_buy", 2),
+            data.u32_at(
+                "/economy/finance_contracts_supply/haulers/home_yard_priority_peak_months",
+                4,
+            ),
+        )
+    };
+    let ind_tax_bp = w.galaxy.planets[&w.polities[id].capital_planet_id]
+        .tax
+        .industry_tax_bp;
+    let specs =
+        crate::v2::military::compute_frozen_blueprint_specs_for_data(&rules_data, HullClass::Freighter, 1, 1, 1, 0, "proc_standard");
+    let yard_quote = resolve_player_freighter_quote(w, id);
+    let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
+    let labor = Milli(specs.labor_hours as i64 * wage_per_hr);
+    let raw_contractor_cost = quote_assembly_raw_cost(w, id, &specs.material_bom, labor);
+
+    let wf = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_hauler_economics",
+        &serde_json::json!({
+            "mode": "monthly_waterfall",
+            "opening_milli": opening.raw(),
+            "closing_milli": c.closing.raw(),
+            "capital_industry_tax_bp": ind_tax_bp,
+            "prior_profit_milli": c.prior_profit.raw(),
+            "player_quote_milli": quote.raw(),
+            "contractor_cost_raw_milli": raw_contractor_cost.raw(),
+            "std_estimated_cost_milli": specs.estimated_cost.raw(),
+            "balance_after_tax_milli": 0,
+        }),
+    )?;
+
+    c.revenue = Milli(wf["revenue_milli"].as_i64().unwrap_or(0));
     c.earning_months = if c.revenue > Milli::ZERO {
         c.earning_months.saturating_add(1)
     } else {
         0
     };
-    let operating = c.revenue.mul_bp_floor(2500);
+    let operating = Milli(wf["operating_milli"].as_i64().unwrap_or(0));
     w.ledger.transfer(
         acc.clone(),
         AccountId::Households(id.into()),
@@ -209,11 +288,8 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
         None,
     )?;
     mobilization::withhold(w, id, operating)?;
-    // The carrier is domiciled in the capital. Its operating surplus is
-    // taxed once, independently of the manufacturers that supply the fleet.
-    let cap = &w.galaxy.planets[&w.polities[id].capital_planet_id];
-    let rate = cap.tax.industry_tax_bp.min(4500);
-    let tax = (c.revenue - operating).mul_bp_floor(i64::from(rate));
+
+    let tax = Milli(wf["tax_milli"].as_i64().unwrap_or(0));
     w.ledger.transfer(
         acc.clone(),
         AccountId::Polity(id.into()),
@@ -224,15 +300,12 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
     let pol = w.polities.get_mut(id).unwrap();
     pol.last_monthly_tax_revenue += tax;
     pol.last_domestic_corp_tax += tax;
-    let profit = c.revenue - operating - tax;
-    let sustainable = profit.min(std::mem::replace(&mut c.prior_profit, profit));
-    let specs =
-        military::compute_frozen_blueprint_specs(HullClass::Freighter, 1, 1, 1, 0, "proc_standard");
-    let yard_quote = resolve_player_freighter_quote(w, id);
-    let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
-    let labor = Milli(specs.labor_hours as i64 * 16);
-    let price = quote_assembly(w, id, &specs.material_bom, labor).max(specs.estimated_cost);
-    let reserve = quote.max(price) + operating.mul_bp(30000);
+
+    let profit = Milli(wf["profit_milli"].as_i64().unwrap_or(0));
+    c.prior_profit = profit;
+    let sustainable = Milli(wf["sustainable_milli"].as_i64().unwrap_or(0));
+    let price = Milli(wf["contractor_price_milli"].as_i64().unwrap_or(0));
+    let reserve = Milli(wf["reserve_milli"].as_i64().unwrap_or(0));
     let dividend = (w.ledger.balance(&acc) - reserve).max(Milli::ZERO);
     w.ledger.transfer(
         acc.clone(),
@@ -265,7 +338,7 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
                 w,
                 id,
                 &order.missing,
-                Milli(order.specs.labor_hours as i64 * 16),
+                Milli(order.specs.labor_hours as i64 * wage_per_hr),
             );
             if cash < remaining {
                 return Ok(());
@@ -275,7 +348,7 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
         }
         return advance_order(w, id, c);
     }
-    if c.prepaid_job.is_some() || c.peak_months < 2 {
+    if c.prepaid_job.is_some() || c.peak_months < min_peak_buy {
         return Ok(());
     }
     let offer = w
@@ -326,21 +399,14 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
                         return Ok(());
                     }
                 } else {
-                    // Home shipyard can accept the order; preserve savings until `cash >= quote`.
                     return Ok(());
                 }
             }
         }
-        // Give the home shipyard priority during short bursts (`peak_months < 4`); after 4+
-        // consecutive saturated months where the player yard cannot accept the commission
-        // (e.g. Medium drydock occupied or no valid freighter blueprint), fall back to the
-        // carrier's domestic contractor `Order` rather than paralyzing national freight.
-        if c.peak_months < 4 {
+        if c.peak_months < home_priority_months {
             return Ok(());
         }
     }
-    // A binding commission is created only after the entire hull price
-    // has cleared. All further spending is the contractor's responsibility.
     if cash >= price && pays_back(w, id, profit, specs.cargo_cap_milli, price) {
         pay_assembly(w, id, price)?;
         c.order = Some(Order {
@@ -354,6 +420,7 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
 }
 
 fn advance_order(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreError> {
+    let rules_data = w.data_arc();
     let order = c.order.as_mut().unwrap();
     let p = &w.polities[id];
     let sys = p.capital_system_id.clone();
@@ -388,7 +455,7 @@ fn advance_order(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreE
                 .sector_tax_bp
                 .get(&sector)
                 .copied()
-                .unwrap_or_else(|| sector.default_tax_bp());
+                .unwrap_or_else(|| sector.default_tax_bp_with_data(&rules_data));
             let tax = profit.mul_bp_floor(i64::from(rate));
             w.ledger.transfer(
                 yard.clone(),
@@ -443,7 +510,22 @@ pub(super) fn stage(
         return Ok(());
     };
     let acc = assembly_account(id);
-    let labor = Milli(order.specs.labor_hours as i64 * 16);
+    let batch_div = w
+        .data()
+        .i64_at("/economy/finance_contracts_supply/haulers/stage_batch_bom_div", 3)
+        .max(1);
+    let sched = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_hauler_economics",
+        &serde_json::json!({
+            "mode": "stage_schedule",
+            "labor_hours": order.specs.labor_hours,
+            "ship_build_time_scale_bp": w.rules_cfg.ship_build_time_scale_bp,
+        }),
+    )?;
+    let labor = Milli(sched["labor_cost_milli"].as_i64().unwrap_or(0));
+    let build_days = sched["build_days"].as_u64().unwrap_or(1).max(1);
     let result = (|| {
         if order.ready.is_some() || order.prepaid == Milli::ZERO {
             return Ok(());
@@ -455,7 +537,9 @@ pub(super) fn stage(
                 continue;
             }
             let cash = (w.ledger.balance(&acc) - labor).max(Milli::ZERO);
-            let batch = (*left).min(Milli((order.specs.material_bom[res].raw() + 2) / 3));
+            let batch = (*left).min(Milli(
+                (order.specs.material_bom[res].raw() + batch_div - 1) / batch_div,
+            ));
             let fill = corporate_market::execute_domestic_fill(
                 w, id, &planet, &acc, res, batch, cash, false, None, true,
             )?;
@@ -472,11 +556,7 @@ pub(super) fn stage(
                     None,
                 )?;
                 mobilization::withhold(w, id, labor)?;
-                let time_scale_bp =
-                    (w.rules_cfg.ship_build_time_scale_bp as u64).clamp(500, 30_000);
-                let scaled_labor =
-                    ((order.specs.labor_hours as u64) * time_scale_bp / 10_000).max(40);
-                order.ready = Some(w.clock.day + scaled_labor.div_ceil(15).max(1));
+                order.ready = Some(w.clock.day + build_days);
             }
         }
         Ok(())

@@ -261,6 +261,15 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     if (ok) {
       // Lightweight feedback only on ack or failure
     }
+    return ok;
+  }
+
+  function sendCustomAction(actionId, params = {}) {
+    return sendCmd({
+      type: 'custom_action',
+      action_id: String(actionId || ''),
+      params: params && typeof params === 'object' ? params : {},
+    });
   }
 
   function sendClockVote(paused, speed) {
@@ -488,6 +497,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     const roleMount = bodyEl.querySelector('[data-v2-role-mount]');
     const commonDeps = {
       sendCmd,
+      sendCustomAction,
       getView: () => currentView,
       getRoomAuth: () => ({ roomId, token }),
       onOpenOtherRole: () => openOtherRoleTab(roomId, role),
@@ -1388,6 +1398,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     openLobby,
     joinRoom,
     startLordTutorial,
+    sendCustomAction,
     destroy() {
       nobleRoll.close();
       planetView.close();

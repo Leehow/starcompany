@@ -21,10 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::milli::Milli;
-use crate::v2::corp_industry::{hull_slot_layout, TOOLING_CATALOG};
+use crate::v2::corp_industry::hull_slot_layout_with_data;
 use crate::v2::corp_science::{
-    estimated_law_sweet_spot_bp, estimated_safe_intensity_bp, is_process_unlocked,
-    law_uncertainty_band_bp, sample_law_curve_for_view, LawCurveSampleView,
+    estimated_law_sweet_spot_bp_with_data,
+    sample_law_curve_for_view_with_data, LawCurveSampleView,
 };
 use crate::v2::military::is_warship;
 use crate::v2::types::{
@@ -87,6 +87,10 @@ pub struct SeatView {
     #[serde(default)]
     pub deck_geometries: BTreeMap<String, crate::v2::ship::DeckGeometryCanvas>,
     pub lord_tutorial: ViewLordTutorial,
+    /// Zero-recompile Lua-projected UI panel extensions (`scripts/v2/ui/view_extensions.lua`),
+    /// strictly isolated per seat and diffed via `"ui_ext"` WebSocket patches!
+    #[serde(default)]
+    pub ui_ext: BTreeMap<String, serde_json::Value>,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
 }
@@ -1609,13 +1613,19 @@ fn project_ship_maintenance_status(
         .get(&rec.builder_corp_id)
         .map(|c| c.name.clone())
         .unwrap_or_else(|| rec.builder_corp_id.clone());
+    let data = world.data();
+    let luts = world.luts();
     let parts: Vec<ViewInstalledPartStatus> = rec
         .active_parts
         .iter()
         .map(|p| {
             let mult = if p.condition.bills_monthly_upkeep() {
-                (crate::v2::types::reliability_upkeep_mult_bp(p.reliability_bp, p.wear_bp)
-                    * p.condition.condition_upkeep_mult_bp())
+                (crate::v2::types::reliability_upkeep_mult_bp_with_bundle(
+                    data,
+                    luts,
+                    p.reliability_bp,
+                    p.wear_bp,
+                ) * p.condition.condition_upkeep_mult_bp_with_data(data))
                     / 10_000
             } else {
                 0
@@ -1639,10 +1649,13 @@ fn project_ship_maintenance_status(
                 last_month_upkeep_paid: p.last_month_upkeep_paid,
                 maint_funding_bp: p.maint_funding_bp,
                 effective_perf_bp: p.effective_perf_bp,
-                dynamic_marginal_weight: crate::v2::types::part_maint_dynamic_marginal_weight(
-                    p.category,
-                    p.maint_funding_bp,
-                ),
+                dynamic_marginal_weight:
+                    crate::v2::types::part_maint_dynamic_marginal_weight_with_bundle(
+                        data,
+                        luts,
+                        p.category,
+                        p.maint_funding_bp,
+                    ),
             }
         })
         .collect();
@@ -1650,7 +1663,12 @@ fn project_ship_maintenance_status(
         builder_corp_id: rec.builder_corp_id.clone(),
         builder_corp_name: builder_name,
         hull_reliability_bp: rec.hull_reliability_bp,
-        upkeep_mult_bp: crate::v2::types::reliability_upkeep_mult_bp(rec.hull_reliability_bp, 0),
+        upkeep_mult_bp: crate::v2::types::reliability_upkeep_mult_bp_with_bundle(
+            data,
+            luts,
+            rec.hull_reliability_bp,
+            0,
+        ),
         base_hull_sla_fee: rec.base_hull_sla_fee,
         last_month_sla_due: rec.last_month_sla_due,
         last_month_sla_paid: rec.last_month_sla_paid,
@@ -2307,14 +2325,16 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         &pl.dev,
                         PlanetBuildingKind::AdminSpire,
                     ) > 0;
-                    let p_direct_eff = crate::v2::planetary::direct_rule_efficiency_bp(
+                    let p_direct_eff = crate::v2::planetary::direct_rule_efficiency_bp_with_data(
+                        &world.data_arc(),
                         p_hops,
                         p_has_spire,
                         p_domain.over_domain,
                         0,
                         &world.rules_cfg,
                     ) as u32;
-                    let p_direct_admin = crate::v2::planetary::direct_rule_admin_cost(
+                    let p_direct_admin = crate::v2::planetary::direct_rule_admin_cost_with_data(
+                        &world.data_arc(),
                         p_hops,
                         pl.population,
                         p_has_spire,
@@ -2329,15 +2349,17 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         .get(owner_pid_str)
                         .is_some_and(|pol| pol.capital_planet_id == pl.id);
                     let eff_hops_for_dev = if is_cap_planet { 0 } else { p_hops };
-                    let p_direct_dev_eff = crate::v2::planetary::direct_rule_dev_efficiency_bp(
+                    let p_direct_dev_eff = crate::v2::planetary::direct_rule_dev_efficiency_bp_with_data(
+                        &world.data_arc(),
                         eff_hops_for_dev,
                         p_domain.over_domain as u32,
                         p_domain.direct_limit as u32,
                     ) as u32;
                     let p_direct_freight_bp =
-                        crate::v2::planetary::direct_rule_build_freight_bp(eff_hops_for_dev) as u32;
+                        crate::v2::planetary::direct_rule_build_freight_bp_with_data(&world.data_arc(), eff_hops_for_dev) as u32;
                     let p_direct_lag_months =
-                        crate::v2::planetary::direct_rule_remote_approval_lag_months(
+                        crate::v2::planetary::direct_rule_remote_approval_lag_months_with_data(
+                            &world.data_arc(),
                             eff_hops_for_dev,
                             p_domain.over_domain as u32,
                             p_domain.direct_limit as u32,
@@ -2354,7 +2376,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                             )
                         });
                     let p_enfeoff_fee_default = if can_preview_enfeoff {
-                        crate::v2::governance::compute_operational_fief_charter_fee(
+                        crate::v2::governance::compute_operational_fief_charter_fee_with_bundle(
+                            &world.data_arc(),
                             p_district_cnt,
                             crate::v2::governance::DEFAULT_NEW_FIEF_DUE_BP,
                         )
@@ -2367,7 +2390,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                                 let bp = pct * 100;
                                 (
                                     bp,
-                                    crate::v2::governance::compute_operational_fief_charter_fee(
+                                    crate::v2::governance::compute_operational_fief_charter_fee_with_bundle(
+                                        &world.data_arc(),
                                         p_district_cnt,
                                         bp,
                                     ),
@@ -2504,7 +2528,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         let viewer_domain =
             crate::v2::planetary::compute_polity_domain_stats(world, viewer_polity_id);
         let eff_bp = cap_hops.map(|h| {
-            crate::v2::planetary::direct_rule_efficiency_bp(
+            crate::v2::planetary::direct_rule_efficiency_bp_with_data(
+                &world.data_arc(),
                 h,
                 false,
                 viewer_domain.over_domain,
@@ -2570,16 +2595,18 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     Milli::from_int(150)
                 };
                 let reclamation_cost = Milli::from_int(PLANET_RECLAMATION_COST_TRADE);
-                let freight_cost = crate::v2::planetary::initial_colony_freight_cost(h);
+                let freight_cost = crate::v2::planetary::initial_colony_freight_cost_with_data(&world.data_arc(), h);
                 let direct_total_cost = claim_cost + reclamation_cost + freight_cost;
-                let direct_eff_bp = crate::v2::planetary::direct_rule_efficiency_bp(
+                let direct_eff_bp = crate::v2::planetary::direct_rule_efficiency_bp_with_data(
+                    &world.data_arc(),
                     h,
                     false,
                     viewer_domain.over_domain,
                     0,
                     &world.rules_cfg,
                 ) as u32;
-                let gov_min_eff_bp = crate::v2::planetary::governor_efficiency_bp(
+                let gov_min_eff_bp = crate::v2::planetary::governor_efficiency_bp_with_data(
+                    &world.data_arc(),
                     h,
                     0,
                     10_000,
@@ -2588,7 +2615,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     0,
                     &world.rules_cfg,
                 ) as u32;
-                let gov_max_eff_bp = crate::v2::planetary::governor_efficiency_bp(
+                let gov_max_eff_bp = crate::v2::planetary::governor_efficiency_bp_with_data(
+                    &world.data_arc(),
                     h,
                     MAX_GOV_RETENTION_BP,
                     10_000,
@@ -2598,10 +2626,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     &world.rules_cfg,
                 ) as u32;
                 let feudal_eff_bp =
-                    crate::v2::planetary::feudal_efficiency_bp(false, 0) as u32;
+                    crate::v2::planetary::feudal_efficiency_bp_with_data(&world.data_arc(), false, 0) as u32;
                 // --- [gov-charter-dev] ---
                 let feudal_charter_fee_to_lord =
-                    crate::v2::governance::compute_feudal_charter_fee(
+                    crate::v2::governance::compute_feudal_charter_fee_with_bundle(
+                        &world.data_arc(),
                         claim_cost,
                         crate::v2::governance::DEFAULT_NEW_FIEF_DUE_BP,
                     );
@@ -2612,7 +2641,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         let bp = pct * 100;
                         (
                             bp,
-                            crate::v2::governance::compute_feudal_charter_fee(claim_cost, bp),
+                            crate::v2::governance::compute_feudal_charter_fee_with_bundle(&world.data_arc(), claim_cost, bp),
                         )
                     })
                     .collect();
@@ -2785,7 +2814,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 sector: sec,
                 name: sec.zh_name().to_string(),
                 company_suffix: sec.company_suffix().to_string(),
-                default_tax_bp: sec.default_tax_bp(),
+                default_tax_bp: sec.default_tax_bp_with_data(world.data()),
                 inputs: sp.inputs.iter().map(|&(r, q)| (r.to_string(), q)).collect(),
                 outputs: sp.outputs.iter().map(|&(r, q)| (r.to_string(), q)).collect(),
             }
@@ -2974,7 +3003,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         };
         let p_domain = crate::v2::planetary::compute_polity_domain_stats(world, owner_pid);
         let feudal_eff_bp =
-            crate::v2::planetary::feudal_efficiency_bp(has_admin_spire, turnover_pen) as u32;
+            crate::v2::planetary::feudal_efficiency_bp_with_data(&world.data_arc(), has_admin_spire, turnover_pen) as u32;
         let feudal_locked = matches!(
             rec.governance,
             PlanetGovernance::FeudalFief { .. } | PlanetGovernance::Revolt { .. }
@@ -3022,7 +3051,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     .get(gov_id)
                     .map(|g| g.ability_bp)
                     .unwrap_or(10_000);
-                let cur_eff = crate::v2::planetary::governor_efficiency_bp(
+                let cur_eff = crate::v2::planetary::governor_efficiency_bp_with_data(
+                    &world.data_arc(),
                     rec.effective_hops,
                     ret,
                     ability_bp,
@@ -3031,7 +3061,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     turnover_pen,
                     &world.rules_cfg,
                 );
-                let min_eff = crate::v2::planetary::governor_efficiency_bp(
+                let min_eff = crate::v2::planetary::governor_efficiency_bp_with_data(
+                    &world.data_arc(),
                     rec.effective_hops,
                     0,
                     ability_bp,
@@ -3040,7 +3071,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     turnover_pen,
                     &world.rules_cfg,
                 );
-                let max_eff = crate::v2::planetary::governor_efficiency_bp(
+                let max_eff = crate::v2::planetary::governor_efficiency_bp_with_data(
+                    &world.data_arc(),
                     rec.effective_hops,
                     MAX_GOV_RETENTION_BP,
                     ability_bp,
@@ -4071,7 +4103,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 "proc_mil_spec",
                 "proc_cryo_thermal",
             ] {
-                if is_process_unlocked(&c.science, &c.unlocked_tags, pid) {
+                if crate::v2::corp_science::is_process_unlocked_with_data(world.data(), &c.science, &c.unlocked_tags, pid) {
                     unlocked_processes.push(pid.to_string());
                 }
             }
@@ -4085,9 +4117,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     fit_precision_bp: law.fit_precision_bp,
                     allocated_weight_bp: law.allocated_weight_bp,
                     empirical_test_count: law.empirical_test_count,
-                    uncertainty_band_bp: law_uncertainty_band_bp(law),
-                    estimated_sweet_spot_bp: estimated_law_sweet_spot_bp(law),
-                    curve_points: sample_law_curve_for_view(law),
+                    uncertainty_band_bp: crate::v2::corp_science::law_uncertainty_band_bp_with_data(&world.data_arc(), law),
+                    estimated_sweet_spot_bp: estimated_law_sweet_spot_bp_with_data(&world.data_arc(),law),
+                    curve_points: sample_law_curve_for_view_with_data(&world.data_arc(),law),
                     samples: law.samples.clone(),
                 })
                 .collect();
@@ -4103,10 +4135,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     grade_unlocked: mat.grade_unlocked,
                     allocated_weight_bp: mat.allocated_weight_bp,
                     empirical_test_count: mat.empirical_test_count,
-                    estimated_safe_intensity_bp: estimated_safe_intensity_bp(
+                    estimated_safe_intensity_bp: crate::v2::corp_science::estimated_safe_intensity_bp_with_data(
+                        &world.data_arc(),
                         mat,
                         "proc_standard",
-                        false,
                     ),
                     samples: mat.samples.clone(),
                 })
@@ -4157,7 +4189,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         } else {
                             eff_rel
                         },
-                        upkeep_mult_bp: crate::v2::types::reliability_upkeep_mult_bp(eff_rel, 0),
+                        upkeep_mult_bp: crate::v2::types::reliability_upkeep_mult_bp_with_bundle(
+                            world.data(),
+                            world.luts(),
+                            eff_rel,
+                            0,
+                        ),
                         bench_test_cycles: tel.bench_test_cycles.max(d.tests_run as u32),
                         sea_trial_cycles: tel.sea_trial_cycles,
                         combat_stress_cycles: tel.combat_stress_cycles,
@@ -4273,7 +4310,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         .unwrap_or(AssemblyYardState {
                             scale: *scale,
                             berths: 0,
-                            daily_labor_per_berth: scale.base_daily_labor_per_berth(),
+                            daily_labor_per_berth: scale.base_daily_labor_per_berth_with_data(world.data()),
                         })
                 })
                 .collect()
@@ -4282,16 +4319,16 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         };
 
         let tooling_catalog: Vec<ViewToolingItem> = if can_see_corp_private {
-            TOOLING_CATALOG
+            world.data().workshops_and_yards.tooling_catalog
                 .iter()
                 .map(|e| ViewToolingItem {
                     id: e.id.to_string(),
                     name: e.name.to_string(),
                     summary: e.summary.to_string(),
-                    cash_cost: e.cash_cost,
+                    cash_cost: e.cash_cost_cr,
                     material_id: e.material_id.to_string(),
                     material_qty: e.material_qty,
-                    unlocked: c.unlocked_tooling.contains(e.id),
+                    unlocked: c.unlocked_tooling.contains(&e.id),
                 })
                 .collect()
         } else {
@@ -4310,7 +4347,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 ("colony", HullClass::Colony),
                 ("survey", HullClass::Survey),
             ] {
-                hull_layouts.insert(k.to_string(), hull_slot_layout(hc));
+                hull_layouts.insert(
+                    k.to_string(),
+                    hull_slot_layout_with_data(world.data(), hc),
+                );
             }
         }
 
@@ -4375,6 +4415,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 })
                 .collect();
 
+            let overhaul_wear_thresh = world.data().u16_at(
+                "/rules/genesis_and_engine/projection_rules/overhaul_wear_threshold_bp",
+                2_500,
+            );
             let pol_owner = OwnerId::Polity(c.host_polity_id.clone());
             let dns: Vec<ViewDamagedNavalShip> = world
                 .assets
@@ -4399,7 +4443,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                                 p.condition != crate::v2::types::InstalledPartCondition::Scrapped
                                     && (p.condition
                                         != crate::v2::types::InstalledPartCondition::Active
-                                        || p.wear_bp >= 2_500)
+                                        || p.wear_bp >= overhaul_wear_thresh)
                             })
                         });
                     hp_damaged || reg_damaged || part_damaged
@@ -4423,7 +4467,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                                         dmg = dmg.saturating_add(p.quantity);
                                     }
                                     crate::v2::types::InstalledPartCondition::Active
-                                        if p.wear_bp >= 2_500 =>
+                                        if p.wear_bp >= overhaul_wear_thresh =>
                                     {
                                         dmg = dmg.saturating_add(p.quantity);
                                     }
@@ -4436,10 +4480,28 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                             (dmg, dst)
                         })
                         .unwrap_or((0, 0));
-                    let cmd = s.specs.hull_class.command_size() as i64;
-                    let dmg_bp = (((s.specs.max_hp_milli - s.hp_milli).max(0) as i128 * 10_000)
-                        / (s.specs.max_hp_milli.max(1) as i128))
-                    .clamp(800, 9_500) as i64;
+                    let cmd = s.specs.hull_class.command_size_with_data(world.data()) as i64;
+                    let est = super::policy_host::eval_world_lua_policy(
+                        world,
+                        "ui/projection_rules.lua",
+                        "compute_damaged_ship_overhaul_estimate",
+                        &serde_json::json!({
+                            "command_size": cmd,
+                            "hp_milli": s.hp_milli,
+                            "max_hp_milli": s.specs.max_hp_milli,
+                        }),
+                    )
+                    .ok();
+                    let est_alloys_need = Milli(
+                        est.as_ref()
+                            .and_then(|v| v.get("est_alloys_milli").and_then(|x| x.as_i64()))
+                            .unwrap_or(2_000),
+                    );
+                    let est_armor_need = Milli(
+                        est.as_ref()
+                            .and_then(|v| v.get("est_armor_milli").and_then(|x| x.as_i64()))
+                            .unwrap_or(1_000),
+                    );
                     Some(ViewDamagedNavalShip {
                         id: s.id.clone(),
                         name: s.name.clone(),
@@ -4447,12 +4509,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         system_id: sys_id,
                         hp_milli: s.hp_milli,
                         max_hp_milli: s.specs.max_hp_milli,
-                        est_alloys_need: Milli::from_int(cmd * 8)
-                            .mul_bp(dmg_bp)
-                            .max(Milli::from_int(2)),
-                        est_armor_need: Milli::from_int(cmd * 5)
-                            .mul_bp(dmg_bp)
-                            .max(Milli::from_int(1)),
+                        est_alloys_need,
+                        est_armor_need,
                         damaged_parts_count,
                         destroyed_parts_count,
                     })
@@ -4470,55 +4528,56 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 .components
                 .values()
                 .any(|d| !d.is_baseline_gen0 && d.stage == ComponentDevStage::Certified);
-            let steps = vec![
-                ViewCorpTutorialStep {
-                    id: "science_budget".into(),
-                    title: "配置基础科学与材料科学经费".into(),
-                    hint: "前往「物理与原型院」，调整四大物理定律与材料系的月度科研预算，推动本构曲线收敛！".into(),
-                    target_tab: "science".into(),
-                    done: t.science_configured,
-                },
-                ViewCorpTutorialStep {
-                    id: "prototype_bench".into(),
-                    title: "设计部件原型机并点火台架试车".into(),
-                    hint: "在「部件原型试车台」设定运行强度与谐振调谐，立项新一代子系统并送上台架实测拟合定律！".into(),
-                    target_tab: "science".into(),
-                    done: t.prototype_tested || has_custom_cert,
-                },
-                ViewCorpTutorialStep {
-                    id: "modular_blueprint".into(),
-                    title: "在模块化槽位设计院定型舰船蓝图".into(),
-                    hint: "前往「蓝图设计院」，校验反应堆发电、外壁散热与龙骨承重平衡，保存定型首款自定义蓝图。".into(),
-                    target_tab: "blueprints".into(),
-                    done: t.blueprint_saved,
-                },
-                ViewCorpTutorialStep {
-                    id: "workshop_supply".into(),
-                    title: "规划七大组件车间产线模式".into(),
-                    hint: "在「车间与总装厂」为推进/反应堆/船壳/舱室/飞控/热控/武备配置专精流水线、柔性工坊或外包接口（无需囤货）！".into(),
-                    target_tab: "shipyard".into(),
-                    done: t.workshop_or_trade_done || !c.workshop_tasks.is_empty(),
-                },
-                ViewCorpTutorialStep {
-                    id: "drydock_launch".into(),
-                    title: "实时核价直订并启动分级总装厂造船".into(),
-                    hint: "按实时物价与关税 JIT 核价确认后直订开造：小舰走流水滑道享量产学习曲线，中/巨舰走干船坞一舰一型！".into(),
-                    target_tab: "shipyard".into(),
-                    done: t.order_or_build_done || c.total_deliveries > 0 || !c.shipyard_jobs.is_empty(),
-                },
-                ViewCorpTutorialStep {
-                    id: "patent_or_mine".into(),
-                    title: "注册技术专利收版税或竞拍外环矿权".into(),
-                    hint: "定型部件达标后可在「物理与原型院」申请帝国专利赚取月度版税，或在「矿权·政商·财报」竞拍星球矿脉！".into(),
-                    target_tab: "concessions".into(),
-                    done: t.patent_or_concession_done || !c.science.patents.is_empty(),
-                },
-            ];
-            let current_step = steps
+            let eval_out = super::policy_host::eval_world_lua_policy(
+                world,
+                "ui/tutorials_and_keyframes.lua",
+                "evaluate_corp_tutorial",
+                &serde_json::json!({
+                    "science_configured": t.science_configured,
+                    "prototype_tested": t.prototype_tested,
+                    "has_custom_cert": has_custom_cert,
+                    "blueprint_saved": t.blueprint_saved,
+                    "workshop_or_trade_done": t.workshop_or_trade_done,
+                    "workshop_tasks_count": c.workshop_tasks.len(),
+                    "order_or_build_done": t.order_or_build_done,
+                    "total_deliveries": c.total_deliveries,
+                    "shipyard_jobs_count": c.shipyard_jobs.len(),
+                    "patent_or_concession_done": t.patent_or_concession_done,
+                    "patents_count": c.science.patents.len(),
+                }),
+            )
+            .ok();
+            let done_flags: Vec<bool> = eval_out
+                .as_ref()
+                .and_then(|v| v.get("step_done").and_then(|a| a.as_array()))
+                .map(|arr| arr.iter().map(|x| x.as_bool().unwrap_or(false)).collect())
+                .unwrap_or_default();
+            let cfg_steps = &world.data().ux_and_tutorials.corp_tutorial.steps;
+            let steps: Vec<ViewCorpTutorialStep> = cfg_steps
                 .iter()
-                .position(|s| !s.done)
-                .unwrap_or(steps.len() - 1) as u8;
-            let all_core_done = steps.iter().all(|s| s.done);
+                .enumerate()
+                .map(|(idx, st)| ViewCorpTutorialStep {
+                    id: st.id.clone(),
+                    title: st.title.clone(),
+                    hint: st.hint.clone(),
+                    target_tab: st.target_tab.clone(),
+                    done: done_flags.get(idx).copied().unwrap_or(false),
+                })
+                .collect();
+            let current_step = eval_out
+                .as_ref()
+                .and_then(|v| v.get("current_step").and_then(|x| x.as_u64()))
+                .map(|x| x as u8)
+                .unwrap_or_else(|| {
+                    steps
+                        .iter()
+                        .position(|s| !s.done)
+                        .unwrap_or(steps.len().saturating_sub(1)) as u8
+                });
+            let all_core_done = eval_out
+                .as_ref()
+                .and_then(|v| v.get("all_core_done").and_then(|x| x.as_bool()))
+                .unwrap_or_else(|| steps.iter().all(|s| s.done));
             Some(ViewCorpTutorial {
                 active: t.active && !t.skipped && !t.completed,
                 skipped: t.skipped,
@@ -5177,7 +5236,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 .ship_ids
                 .iter()
                 .filter_map(|sid| world.assets.ships.get(sid))
-                .map(|s| s.specs.hull_class.command_size())
+                .map(|s| s.specs.hull_class.command_size_with_data(world.data()))
                 .sum();
             let hide_route = !can_see_lord_private && flt.owner_polity == viewer_polity_id
                 || (is_lord && flt.owner_polity != viewer_polity_id);
@@ -5247,13 +5306,19 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 crew_assigned: s.crew_assigned,
                 crew_nominal: s.specs.crew_nominal,
                 crew_min: s.specs.crew_min,
-                crew_efficiency_bp: if s.crew_assigned < s.specs.crew_min || s.specs.crew_nominal == 0 {
-                    0
-                } else {
-                    let x = ((s.crew_assigned.min(s.specs.crew_nominal) as u64) * 10_000)
-                        / (s.specs.crew_nominal as u64);
-                    ((x * x) / 10_000) as u32
-                },
+                crew_efficiency_bp: super::policy_host::eval_world_lua_policy(
+                    world,
+                    "ui/projection_rules.lua",
+                    "compute_crew_efficiency_bp",
+                    &serde_json::json!({
+                        "crew_assigned": s.crew_assigned,
+                        "crew_min": s.specs.crew_min,
+                        "crew_nominal": s.specs.crew_nominal,
+                    }),
+                )
+                .ok()
+                .and_then(|v| v.get("efficiency_bp").and_then(|x| x.as_u64()))
+                .unwrap_or(0) as u32,
                 training_bp: s.training_bp,
                 fuel_ratio_bp: s.fuel_ratio_bp,
                 supply_ratio_bp: s.supply_ratio_bp,
@@ -5414,31 +5479,30 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 Vec::new()
             };
 
-            let (rec_aim, rec_lbl, rec_reason) = if enemy_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
-                (
-                    "weapon_mounts",
-                    "主炮塔与发射管 (压制虫潮火力)",
-                    "噬星虫群不可跳帮且无干坞返修，优先压制其酸蚀/生物武器囊大幅降低我方损耗",
-                )
-            } else if enemy_has_cap && !crate::v2::wild_factions::is_non_civilized_polity(enemy_pid) {
-                (
-                    "point_defense_airlocks",
-                    "近防阵与登舰气闸 (破防备跳帮)",
-                    "敌阵含高价值主力舰/泰坦，击毁气闸近防网后即可派陆战队/基因禁卫破舱夺舰",
-                )
-            } else if enemy_ev >= 1_600 {
-                (
-                    "thruster_nozzles",
-                    "尾喷管与推进器 (截瘫高机动舰)",
-                    "敌舰高机动高闪避，打断其推进尾喷管可立即锁死闪避并阻止脱战逃逸",
-                )
-            } else {
-                (
-                    "thermal_power_trunk",
-                    "散热翼与主配电干线 (热瘫痪)",
-                    "压制敌舰散热与配电干线可使其武器充能占空比暴跌，加速全线击溃",
-                )
-            };
+            let aim_out = super::policy_host::eval_world_lua_policy(
+                world,
+                "ui/projection_rules.lua",
+                "recommend_battle_aim_region",
+                &serde_json::json!({
+                    "enemy_is_void_swarm": enemy_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID,
+                    "enemy_is_non_civilized": crate::v2::wild_factions::is_non_civilized_polity(enemy_pid),
+                    "enemy_has_capital": enemy_has_cap,
+                    "enemy_evasion_bp": enemy_ev,
+                }),
+            )
+            .ok();
+            let rec_aim = aim_out
+                .as_ref()
+                .and_then(|v| v.get("region").and_then(|x| x.as_str()))
+                .unwrap_or("thermal_power_trunk");
+            let rec_lbl = aim_out
+                .as_ref()
+                .and_then(|v| v.get("label_zh").and_then(|x| x.as_str()))
+                .unwrap_or("散热翼与主配电干线 (热瘫痪)");
+            let rec_reason = aim_out
+                .as_ref()
+                .and_then(|v| v.get("reason_zh").and_then(|x| x.as_str()))
+                .unwrap_or("压制敌舰散热与配电干线可使其武器充能占空比暴跌，加速全线击溃");
 
             let intel_mods = crate::v2::combat_intel::compute_intel_volley_modifiers(
                 world,
@@ -5572,7 +5636,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         }),
     };
 
-    // 9b. Authoritative Rust Evaluation of the 6-Step Space Lord Tutorial (ZERO JS completion math!)
+    // 9b. Authoritative Lua+JSON Evaluation of the Space Lord Tutorial (ZERO hardcoded Rust steps!)
     let lord_tutorial = {
         let lt = &world.lord_tutorial;
         let player_pid = world.player_polity_id.as_str();
@@ -5598,66 +5662,57 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             .filter(|p| p.owner_polity.as_deref() == Some(player_pid))
             .count();
 
-        let s0_done = player_surveyed >= 2;
-        let s1_done = player_owned_sys >= 2 && player_owned_or_col_planets >= 2;
-        let s2_done = lt.fiscal_action_done
-            || !world.contracts.auctions.is_empty()
-            || !world.contracts.concessions.is_empty();
-        let s3_done = !world.contracts.tenders.is_empty()
-            || !world.contracts.procurements.is_empty();
-        let s4_done = lt.draft_or_sortie_done;
-        let s5_done = lt.court_action_done || lt.completed || lt.reward_claimed;
-
-        let steps = vec![
-            ViewTutorialStep {
-                id: "survey_frontier".into(),
-                title: "拨开星海迷雾：深空勘探".into(),
-                hint: "点击母星旁带「?」的相邻未知星系，发射深空勘探探测器（25 信用），即可揭开迷雾并在星图直接显示其矿脉资源与宜居星！".into(),
-                target_tab: "map".into(),
-                done: s0_done,
-            },
-            ViewTutorialStep {
-                id: "claim_and_colonize".into(),
-                title: "从母星拓荒：宣称与殖民".into(),
-                hint: "选中已探明且含宜居星（🌍）的邻近无主星系，点击「宣称星系主权」并对其宜居行星下达「派遣殖民团建城」令。".into(),
-                target_tab: "map".into(),
-                done: s1_done,
-            },
-            ViewTutorialStep {
-                id: "fiscal_and_concession".into(),
-                title: "帝国财政：税制调节与海关税则".into(),
-                hint: "前往「财政海关」调节帝国税率与单商品独立关税/禁运，或在「星球种田」定制单星独立税率与基建开发。".into(),
-                target_tab: "treasury".into(),
-                done: s2_done,
-            },
-            ViewTutorialStep {
-                id: "charter_and_rfq".into(),
-                title: "帝国军工：发布定制战舰招标".into(),
-                hint: "前往「宪章招标」检视皇室与垄断公司的《帝国宪章》，并公开发布 1 份定制战舰军购招标，由搭档垄断公司设计报价。".into(),
-                target_tab: "charter".into(),
-                done: s3_done,
-            },
-            ViewTutorialStep {
-                id: "warroom_sortie".into(),
-                title: "整军经武：征召新兵或舰队出征".into(),
-                hint: "前往「军务战区」征召一批帝国新兵（60日结业入预备役），或直接调遣皇家第1近卫舰队出航巡逻/探索未知航道！".into(),
-                target_tab: "warroom".into(),
-                done: s4_done,
-            },
-            ViewTutorialStep {
-                id: "court_graduation".into(),
-                title: "御前治国：宫廷封臣与毕业领奖".into(),
-                hint: "前往「宫廷封臣」了解世袭贵族（自主长远种田但换代忠诚衰减）与流官总督（当代忠诚但防贪腐）的制衡，确认领悟后即可领取 +500 国库毕业嘉奖！".into(),
-                target_tab: "court".into(),
-                done: s5_done,
-            },
-        ];
-
-        let all_core_done = s0_done && s1_done && s2_done && s3_done && s4_done;
-        let current_step = steps
+        let eval_out = super::policy_host::eval_world_lua_policy(
+            world,
+            "ui/tutorials_and_keyframes.lua",
+            "evaluate_lord_tutorial",
+            &serde_json::json!({
+                "player_surveyed": player_surveyed,
+                "player_owned_sys": player_owned_sys,
+                "player_owned_or_col_planets": player_owned_or_col_planets,
+                "fiscal_action_done": lt.fiscal_action_done,
+                "auctions_count": world.contracts.auctions.len(),
+                "concessions_count": world.contracts.concessions.len(),
+                "tenders_count": world.contracts.tenders.len(),
+                "procurements_count": world.contracts.procurements.len(),
+                "draft_or_sortie_done": lt.draft_or_sortie_done,
+                "court_action_done": lt.court_action_done,
+                "completed": lt.completed,
+                "reward_claimed": lt.reward_claimed,
+            }),
+        )
+        .ok();
+        let done_flags: Vec<bool> = eval_out
+            .as_ref()
+            .and_then(|v| v.get("step_done").and_then(|a| a.as_array()))
+            .map(|arr| arr.iter().map(|x| x.as_bool().unwrap_or(false)).collect())
+            .unwrap_or_default();
+        let cfg_steps = &world.data().ux_and_tutorials.lord_tutorial.steps;
+        let steps: Vec<ViewTutorialStep> = cfg_steps
             .iter()
-            .position(|st| !st.done)
-            .unwrap_or(steps.len().saturating_sub(1)) as u8;
+            .enumerate()
+            .map(|(idx, st)| ViewTutorialStep {
+                id: st.id.clone(),
+                title: st.title.clone(),
+                hint: st.hint.clone(),
+                target_tab: st.target_tab.clone(),
+                done: done_flags.get(idx).copied().unwrap_or(false),
+            })
+            .collect();
+        let all_core_done = eval_out
+            .as_ref()
+            .and_then(|v| v.get("all_core_done").and_then(|x| x.as_bool()))
+            .unwrap_or_else(|| steps.iter().take(steps.len().saturating_sub(1)).all(|s| s.done));
+        let current_step = eval_out
+            .as_ref()
+            .and_then(|v| v.get("current_step").and_then(|x| x.as_u64()))
+            .map(|x| x as u8)
+            .unwrap_or_else(|| {
+                steps
+                    .iter()
+                    .position(|st| !st.done)
+                    .unwrap_or(steps.len().saturating_sub(1)) as u8
+            });
 
         ViewLordTutorial {
             active: is_lord && lt.active,
@@ -5668,6 +5723,74 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             all_core_done,
             steps,
         }
+    };
+
+    // 9c. Zero-recompile seat-isolated Lua UI panel extensions (`scripts/v2/ui/view_extensions.lua`)
+    let ui_ext: BTreeMap<String, serde_json::Value> = {
+        let mut seat_custom = world
+            .custom_state()
+            .get("shared")
+            .cloned()
+            .unwrap_or_default();
+        let seat_scope_key = if is_corp {
+            format!("corp:{viewer_corp_id}")
+        } else {
+            format!("lord:{viewer_polity_id}")
+        };
+        if let Some(own_custom) = world.custom_state().get(&seat_scope_key) {
+            for (k, v) in own_custom {
+                seat_custom.insert(k.clone(), v.clone());
+            }
+        }
+        let ui_ctx = if is_corp {
+            let corp_ref = world.corps.get(viewer_corp_id);
+            let maint = corp_ref.map(|c| &c.science.maintenance_summary);
+            serde_json::json!({
+                "seat_role": "corp",
+                "corp_cash_milli": world.ledger.balance(&AccountId::Corp(viewer_corp_id.to_string())).raw(),
+                "last_month_sla_rev_milli": maint.map(|m| m.last_month_sla_revenue.raw()).unwrap_or(0),
+                "last_month_part_cost_milli": maint
+                    .map(|m| (m.last_month_vendor_part_upkeep + m.last_month_inhouse_service_cost).raw())
+                    .unwrap_or(0),
+                "testbed_count": world
+                    .contracts
+                    .pitch_book
+                    .testbed_ships
+                    .values()
+                    .filter(|t| t.corp_id == viewer_corp_id)
+                    .count(),
+                "active_outfitting_count": world
+                    .contracts
+                    .pitch_book
+                    .bare_hull_outfitting_jobs
+                    .values()
+                    .filter(|o| o.corp_id == viewer_corp_id)
+                    .count(),
+                "seat_custom_state": seat_custom,
+            })
+        } else {
+            let pol_ref = world.polities.get(viewer_polity_id);
+            serde_json::json!({
+                "seat_role": "lord",
+                "treasury_milli": world.ledger.balance(&AccountId::Polity(viewer_polity_id.to_string())).raw(),
+                "monthly_tax_milli": pol_ref
+                    .map(|p| (p.last_monthly_tax_revenue + p.last_monthly_tariff_revenue).raw())
+                    .unwrap_or(0),
+                "monthly_expense_milli": pol_ref.map(|p| p.last_monthly_expense.raw()).unwrap_or(0),
+                "owned_systems": owned_sys.len(),
+                "fleet_count": pol_ref.map(|p| p.fleets.len()).unwrap_or(0),
+                "seat_custom_state": seat_custom,
+            })
+        };
+        super::policy_host::eval_world_lua_policy(
+            world,
+            "ui/view_extensions.lua",
+            "project_seat_ui",
+            &ui_ctx,
+        )
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
     };
 
     // 10. Recent logs (last 40 entries, strictly filtered by seat visibility / fog-of-war!)
@@ -5734,22 +5857,35 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         deck_geometries: BTreeMap::from([
             (
                 "small".to_string(),
-                crate::v2::ship::build_deck_geometry(crate::v2::ship_blocks::BlockChassisTier::Small),
+                crate::v2::ship::build_deck_geometry_with_data(
+                    world.data(),
+                    crate::v2::ship_blocks::BlockChassisTier::Small,
+                ),
             ),
             (
                 "medium".to_string(),
-                crate::v2::ship::build_deck_geometry(crate::v2::ship_blocks::BlockChassisTier::Medium),
+                crate::v2::ship::build_deck_geometry_with_data(
+                    world.data(),
+                    crate::v2::ship_blocks::BlockChassisTier::Medium,
+                ),
             ),
             (
                 "capital".to_string(),
-                crate::v2::ship::build_deck_geometry(crate::v2::ship_blocks::BlockChassisTier::Capital),
+                crate::v2::ship::build_deck_geometry_with_data(
+                    world.data(),
+                    crate::v2::ship_blocks::BlockChassisTier::Capital,
+                ),
             ),
             (
                 "titan".to_string(),
-                crate::v2::ship::build_deck_geometry(crate::v2::ship_blocks::BlockChassisTier::Titan),
+                crate::v2::ship::build_deck_geometry_with_data(
+                    world.data(),
+                    crate::v2::ship_blocks::BlockChassisTier::Titan,
+                ),
             ),
         ]),
         lord_tutorial,
+        ui_ext,
         recent_logs,
         view_hash: String::new(),
     };
@@ -5837,8 +5973,14 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     if prev.wild_factions != next.wild_factions {
         dirty.push("wild_factions".to_string());
     }
+    if prev.deck_geometries != next.deck_geometries {
+        dirty.push("deck_geometries".to_string());
+    }
     if prev.lord_tutorial != next.lord_tutorial {
         dirty.push("lord_tutorial".to_string());
+    }
+    if prev.ui_ext != next.ui_ext {
+        dirty.push("ui_ext".to_string());
     }
     if prev.recent_logs != next.recent_logs {
         dirty.push("logs".to_string());

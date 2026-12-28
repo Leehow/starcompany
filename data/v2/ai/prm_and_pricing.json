@@ -99,5 +99,29 @@
     "low_cash_discount_bp": -600,
     "min_margin_bp": 800,
     "max_margin_bp": 4500
+  },
+  "prm_regret_config": {
+    "discount_bp": 8500,
+    "history_report_cap": 12,
+    "uniform_weight_bp": 2000,
+    "invalid_specs_utility_bp": -50000,
+    "counter_utility_eff_scale": 18,
+    "counter_utility_eff_min_bp": 200,
+    "counter_utility_eff_max_bp": 3800,
+    "duty_cycle_baseline_bp": 7500,
+    "duty_cycle_div": 5,
+    "edge_headroom_div": 10,
+    "doc_payoff_mult": 2,
+    "tech_per_gen_bp": 135,
+    "tech_frontier_cap_bp": 1050,
+    "tech_empirical_y_floor_bp": 10600,
+    "tech_empirical_y_div": 8,
+    "tech_empirical_per_domain_cap_bp": 300,
+    "tech_empirical_total_cap_bp": 550,
+    "tech_cert_comp_bonus_bp": 85,
+    "tech_cert_comp_cap_bp": 300,
+    "tech_total_scale_num": 145,
+    "tech_total_scale_den": 100,
+    "tech_total_cap_bp": 2600
   }
 }

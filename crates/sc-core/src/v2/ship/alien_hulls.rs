@@ -1,19 +1,26 @@
 //! Deterministic pure-integer generator for Asymmetric Non-Human Wild Faction &
 //! Living Void Bio-Swarm Ship Interior Architectures (`06_final_design.md §2–§3`).
 //!
-//! Invariants:
-//! - ZERO `HashMap`/`HashSet`, ZERO `f32`/`f64`, 100% deterministic SplitMix64 PRNG.
-//! - Every generated `AlienLayout` persists a normalized infantry-passable spanning tree `T`
-//!   inside `base_edges` so all cells are provably connected on EVERY seed and EVERY Rift phase
-//!   without requiring vertical bulkhead drilling (closes Codex B3).
-//! - `VoidOrganism` strictly enforces `boarding_entry_mask ⊆ exposed_cells_mask` with verified
-//!   minimum-hop distance (`>= 2` Medium, `>= 3` Capital) to `SwarmSynapticNucleus`, and puts
-//!   exactly `1 Heart + 1 SynapticNucleus` inside Capital's 2 enclosed core cells (closes Codex B4).
+//! Architecture split:
+//! - Layer-3 Rust topological operators: SplitMix64 PRNG, Union-Find spanning tree `T`,
+//!   BFS minimum-hop distance solver, and topological invariant verifier.
+//! - Layer-2 Data + Lua procedural grammar: all faction room quotas, edge probabilities,
+//!   Rift phase fold counts, VoidOrganism immune/entry hop requirements, and internal reserve heads
+//!   are read from `BakedLutBank.baked_rules["/alien_hulls/grammar/..."]`
+//!   (`data/v2/shipbuilding/alien_and_damage.json` + `scripts/v2/formulas/baked_ship_damage.lua`),
+//!   preserving `DailyLuaCalls == 0` during daily brood/raider spawns!
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use sc_v2_data::ops::lut::BakedLutBank;
+use sc_v2_data::types::CompiledV2Data;
+use serde_json::Value;
 
 use crate::v2::ship::boarding_graph::{canonical_edge, BoardingGraph};
-use crate::v2::ship::geometry::{build_3d_structural_edges, build_deck_geometry, DeckGeometryCanvas};
+use crate::v2::ship::geometry::{
+    build_3d_structural_edges_with_data, build_deck_geometry_with_data, DeckGeometryCanvas,
+};
 use crate::v2::ship::layout::{
     AlienCellKind, AlienLayout, AlienRuntime, CellId, DeckBlockPlacement, DeckLayout,
     HullArchitectureStyle, MobilityState, PhaseEdge, PowerHeatGear, ShipDeckRuntimeState,
@@ -57,6 +64,13 @@ impl DetRng {
     }
 }
 
+#[inline]
+fn lut_bool(luts: &BakedLutBank, pointer: &str, fallback: bool) -> bool {
+    luts.rule_at(pointer)
+        .and_then(Value::as_bool)
+        .unwrap_or(fallback)
+}
+
 /// Deterministic FNV-1a 64-bit hash for `(world_seed, ship_id, style)` seeding.
 pub fn alien_hull_seed(world_seed: &str, ship_id: &str, style: HullArchitectureStyle) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -67,7 +81,7 @@ pub fn alien_hull_seed(world_seed: &str, ship_id: &str, style: HullArchitectureS
         .chain([0xfe])
         .chain(style.as_str().bytes())
     {
-        h ^= b as u64;
+        h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01B3);
     }
     h
@@ -197,33 +211,58 @@ fn exposed_mask_from_geo(geo: &DeckGeometryCanvas) -> u64 {
     mask
 }
 
-/// Compile a deterministic non-human `DeckLayout` with `alien: Some(AlienLayout)`.
-pub fn compile_alien_deck_layout(
+/// Compile a deterministic non-human `DeckLayout` with `alien: Some(AlienLayout)` bound to `(data, luts)`.
+pub fn compile_alien_deck_layout_with_data(
+    data: &Arc<CompiledV2Data>,
+    luts: &BakedLutBank,
     style: HullArchitectureStyle,
     chassis: BlockChassisTier,
     seed: u64,
 ) -> DeckLayout {
     if style == HullArchitectureStyle::ImperialModular {
-        return crate::v2::ship::synthesize_multideck_preset(chassis, "balanced");
+        return crate::v2::ship::synthesize_multideck_preset_with_data(data, chassis, "balanced");
     }
 
-    let geo = build_deck_geometry(chassis);
+    let geo = build_deck_geometry_with_data(data, chassis);
     let n = geo.cells.len();
-    let all_edges = build_3d_structural_edges(chassis, false);
+    let all_edges = build_3d_structural_edges_with_data(data, chassis, false);
     let exposed_mask = exposed_mask_from_geo(&geo);
     let mut rng = DetRng::new(seed);
 
     let (cells, base_edges, blocked_edges, phase_edges, phase_offset, boarding_entry_mask) =
         match style {
             HullArchitectureStyle::IronfangScrap => {
-                let (tree, leftovers) = build_spanning_tree(&geo, &all_edges, &mut rng, false);
+                let prefer_spine = lut_bool(
+                    luts,
+                    "/alien_hulls/grammar/ironfang_scrap/prefer_spine_shafts",
+                    false,
+                );
+                let extra_prob = luts.rule_i64(
+                    "/alien_hulls/grammar/ironfang_scrap/extra_base_edge_prob_bp",
+                    3_500,
+                ) as u32;
+                let blocked_cum_prob = luts.rule_i64(
+                    "/alien_hulls/grammar/ironfang_scrap/blocked_edge_cum_prob_bp",
+                    6_000,
+                ) as u32;
+                let boiler_div = luts
+                    .rule_i64("/alien_hulls/grammar/ironfang_scrap/boiler_div", 5)
+                    .max(1) as usize;
+                let barricade_div = luts
+                    .rule_i64("/alien_hulls/grammar/ironfang_scrap/barricade_div", 5)
+                    .max(1) as usize;
+                let bilge_div = luts
+                    .rule_i64("/alien_hulls/grammar/ironfang_scrap/bilge_div", 7)
+                    .max(1) as usize;
+
+                let (tree, leftovers) = build_spanning_tree(&geo, &all_edges, &mut rng, prefer_spine);
                 let mut base_edges = tree.clone();
                 let mut blocked_edges = Vec::new();
                 for (u, v, _cross) in leftovers {
                     let r = rng.next_bp();
-                    if r < 3_500 {
+                    if r < extra_prob {
                         base_edges.push(canonical_edge(u, v));
-                    } else if r < 6_000 {
+                    } else if r < blocked_cum_prob {
                         blocked_edges.push(canonical_edge(u, v));
                     }
                 }
@@ -233,7 +272,6 @@ pub fn compile_alien_deck_layout(
                 blocked_edges.dedup();
 
                 let mut cells = vec![AlienCellKind::IronfangShantyWarren; n];
-                // Place Warboss Throne in enclosed core if present, else deepest stern spine cell
                 let throne_cell = geo
                     .cells
                     .iter()
@@ -245,9 +283,9 @@ pub fn compile_alien_deck_layout(
 
                 let mut pool: Vec<CellId> = (0..n as u8).filter(|&c| c != throne_cell).collect();
                 rng.shuffle(&mut pool);
-                let boiler_cnt = (n / 5).max(1);
-                let barricade_cnt = (n / 5).max(1);
-                let bilge_cnt = (n / 7).max(1);
+                let boiler_cnt = (n / boiler_div).max(1);
+                let barricade_cnt = (n / barricade_div).max(1);
+                let bilge_cnt = (n / bilge_div).max(1);
                 for (i, cid) in pool.into_iter().enumerate() {
                     cells[cid as usize] = if i < boiler_cnt {
                         AlienCellKind::IronfangSlagBoiler
@@ -263,11 +301,19 @@ pub fn compile_alien_deck_layout(
             }
 
             HullArchitectureStyle::StarweaveCrystal => {
-                let (tree, leftovers) = build_spanning_tree(&geo, &all_edges, &mut rng, true);
+                let prefer_spine = lut_bool(
+                    luts,
+                    "/alien_hulls/grammar/starweave_crystal/prefer_spine_shafts",
+                    true,
+                );
+                let cross_prob = luts.rule_i64(
+                    "/alien_hulls/grammar/starweave_crystal/cross_deck_edge_prob_bp",
+                    2_500,
+                ) as u32;
+                let (tree, leftovers) = build_spanning_tree(&geo, &all_edges, &mut rng, prefer_spine);
                 let mut base_edges = tree;
                 for (u, v, cross) in leftovers {
-                    // Graceful open crystal galleries on each deck + spine light-shafts
-                    if !cross || rng.next_bp() < 2_500 {
+                    if !cross || rng.next_bp() < cross_prob {
                         base_edges.push(canonical_edge(u, v));
                     }
                 }
@@ -284,7 +330,12 @@ pub fn compile_alien_deck_layout(
                 let spire_cell = core_ids
                     .first()
                     .copied()
-                    .or_else(|| geo.cells.iter().find(|c| c.is_spine && c.is_bow_row).map(|c| c.cell_id))
+                    .or_else(|| {
+                        geo.cells
+                            .iter()
+                            .find(|c| c.is_spine && c.is_bow_row)
+                            .map(|c| c.cell_id)
+                    })
                     .unwrap_or(0);
                 let sanctum_cell = core_ids
                     .get(1)
@@ -309,10 +360,18 @@ pub fn compile_alien_deck_layout(
                 cells[sail_cell as usize] = AlienCellKind::StarweaveSailHeart;
 
                 let prism_target = match chassis {
-                    BlockChassisTier::Small => 1,
-                    BlockChassisTier::Medium => 2,
-                    BlockChassisTier::Capital | BlockChassisTier::Titan => 4,
-                };
+                    BlockChassisTier::Small => {
+                        luts.rule_i64("/alien_hulls/grammar/starweave_crystal/prisms_small", 1)
+                    }
+                    BlockChassisTier::Medium => {
+                        luts.rule_i64("/alien_hulls/grammar/starweave_crystal/prisms_medium", 2)
+                    }
+                    BlockChassisTier::Capital | BlockChassisTier::Titan => luts.rule_i64(
+                        "/alien_hulls/grammar/starweave_crystal/prisms_capital_plus",
+                        4,
+                    ),
+                }
+                .max(0) as usize;
                 let mut prism_cands: Vec<CellId> = (0..n as u8)
                     .filter(|&c| c != spire_cell && c != sanctum_cell && c != sail_cell)
                     .collect();
@@ -324,7 +383,6 @@ pub fn compile_alien_deck_layout(
             }
 
             HullArchitectureStyle::SilicantForge => {
-                // Rigid bilateral symmetry: all same-deck corridors + spine coolant vertical conduits
                 let mut base_edges = Vec::new();
                 for &(u, v, cross) in &all_edges {
                     let spine_pair = geo.cells.get(u as usize).is_some_and(|c| c.is_spine)
@@ -346,7 +404,12 @@ pub fn compile_alien_deck_layout(
                 let nexus_cell = core_ids
                     .first()
                     .copied()
-                    .or_else(|| geo.cells.iter().find(|c| c.is_spine && c.is_bow_row).map(|c| c.cell_id))
+                    .or_else(|| {
+                        geo.cells
+                            .iter()
+                            .find(|c| c.is_spine && c.is_bow_row)
+                            .map(|c| c.cell_id)
+                    })
                     .unwrap_or(0);
                 let vault_cell = core_ids
                     .get(1)
@@ -363,21 +426,24 @@ pub fn compile_alien_deck_layout(
                 cells[vault_cell as usize] = AlienCellKind::SilicantRelicVault;
 
                 let furnace_target = match chassis {
-                    BlockChassisTier::Small => 1,
-                    BlockChassisTier::Medium => 2,
-                    BlockChassisTier::Capital | BlockChassisTier::Titan => 4,
-                };
-                // Place induction furnaces symmetrically on stern/lower spine & flanks
+                    BlockChassisTier::Small => {
+                        luts.rule_i64("/alien_hulls/grammar/silicant_forge/furnaces_small", 1)
+                    }
+                    BlockChassisTier::Medium => {
+                        luts.rule_i64("/alien_hulls/grammar/silicant_forge/furnaces_medium", 2)
+                    }
+                    BlockChassisTier::Capital | BlockChassisTier::Titan => luts.rule_i64(
+                        "/alien_hulls/grammar/silicant_forge/furnaces_capital_plus",
+                        4,
+                    ),
+                }
+                .max(0) as usize;
                 let mut furnace_cands: Vec<CellId> = geo
                     .cells
                     .iter()
                     .filter(|c| c.cell_id != nexus_cell && c.cell_id != vault_cell)
-                    .map(|c| (if c.is_stern_row { 0u8 } else { 1u8 }, c.z, c.cell_id))
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|(_, _, cid)| cid)
+                    .map(|c| c.cell_id)
                     .collect();
-                // Deterministic stern-first ordering
                 furnace_cands.sort_by_key(|&cid| {
                     let c = &geo.cells[cid as usize];
                     (
@@ -392,7 +458,6 @@ pub fn compile_alien_deck_layout(
                     cells[cid as usize] = AlienCellKind::SilicantInductionFurnace;
                     placed_furnaces.insert(cid);
                 }
-                // Spine non-core remaining cells become vertical coolant conduits
                 for c in &geo.cells {
                     if c.is_spine
                         && c.cell_id != nexus_cell
@@ -406,7 +471,38 @@ pub fn compile_alien_deck_layout(
             }
 
             HullArchitectureStyle::InversewakeRift => {
-                let (tree, mut leftovers) = build_spanning_tree(&geo, &all_edges, &mut rng, true);
+                let prefer_spine = lut_bool(
+                    luts,
+                    "/alien_hulls/grammar/inversewake_rift/prefer_spine_shafts",
+                    true,
+                );
+                let phase_count = luts
+                    .rule_i64("/alien_hulls/grammar/inversewake_rift/phase_count", 3)
+                    .max(1) as usize;
+                let cap_min_cells = luts
+                    .rule_i64("/alien_hulls/grammar/inversewake_rift/capital_min_cells", 36)
+                    .max(1) as usize;
+                let med_min_cells = luts
+                    .rule_i64("/alien_hulls/grammar/inversewake_rift/medium_min_cells", 18)
+                    .max(1) as usize;
+                let wells_cap = luts
+                    .rule_i64("/alien_hulls/grammar/inversewake_rift/wells_capital_plus", 2)
+                    .max(0) as usize;
+                let wells_def = luts
+                    .rule_i64("/alien_hulls/grammar/inversewake_rift/wells_default", 1)
+                    .max(0) as usize;
+                let gates_cap = luts
+                    .rule_i64("/alien_hulls/grammar/inversewake_rift/gates_capital_plus", 6)
+                    .max(0) as usize;
+                let gates_med = luts
+                    .rule_i64("/alien_hulls/grammar/inversewake_rift/gates_medium", 4)
+                    .max(0) as usize;
+                let gates_sm = luts
+                    .rule_i64("/alien_hulls/grammar/inversewake_rift/gates_small", 2)
+                    .max(0) as usize;
+
+                let (tree, mut leftovers) =
+                    build_spanning_tree(&geo, &all_edges, &mut rng, prefer_spine);
                 let mut base_edges = tree;
                 let mut phase_edges = Vec::new();
                 rng.shuffle(&mut leftovers);
@@ -415,10 +511,9 @@ pub fn compile_alien_deck_layout(
                     phase_edges.push(PhaseEdge {
                         a,
                         b,
-                        open_phase: (i % 3) as u8,
+                        open_phase: (i % phase_count) as u8,
                     });
                 }
-                // Add up to 3 long-range subspace phase shortcuts (non-adjacent deck fold gates!)
                 let mut gates: Vec<CellId> = Vec::new();
                 let mut cells = vec![AlienCellKind::InversewakeEntropyHall; n];
                 let core_ids: Vec<CellId> = geo
@@ -430,7 +525,12 @@ pub fn compile_alien_deck_layout(
                 let helm_cell = core_ids
                     .first()
                     .copied()
-                    .or_else(|| geo.cells.iter().find(|c| c.is_spine && c.is_bow_row).map(|c| c.cell_id))
+                    .or_else(|| {
+                        geo.cells
+                            .iter()
+                            .find(|c| c.is_spine && c.is_bow_row)
+                            .map(|c| c.cell_id)
+                    })
                     .unwrap_or(0);
                 let altar_cell = core_ids
                     .get(1)
@@ -450,8 +550,18 @@ pub fn compile_alien_deck_layout(
                     .filter(|&c| c != helm_cell && c != altar_cell)
                     .collect();
                 rng.shuffle(&mut rem);
-                let well_cnt = if n >= 36 { 2 } else { 1 };
-                let gate_cnt = if n >= 36 { 6 } else if n >= 18 { 4 } else { 2 };
+                let well_cnt = if n >= cap_min_cells {
+                    wells_cap
+                } else {
+                    wells_def
+                };
+                let gate_cnt = if n >= cap_min_cells {
+                    gates_cap
+                } else if n >= med_min_cells {
+                    gates_med
+                } else {
+                    gates_sm
+                };
                 for (i, cid) in rem.into_iter().enumerate() {
                     if i < well_cnt {
                         cells[cid as usize] = AlienCellKind::InversewakeRiftWell;
@@ -460,7 +570,6 @@ pub fn compile_alien_deck_layout(
                         gates.push(cid);
                     }
                 }
-                // Pair phase gates with additive 3-phase fold shortcuts (strictly additive on top of T!)
                 let existing: BTreeSet<(CellId, CellId)> = base_edges
                     .iter()
                     .copied()
@@ -472,7 +581,7 @@ pub fn compile_alien_deck_layout(
                         phase_edges.push(PhaseEdge {
                             a: e.0,
                             b: e.1,
-                            open_phase: (pair_idx % 3) as u8,
+                            open_phase: (pair_idx % phase_count) as u8,
                         });
                     }
                 }
@@ -480,12 +589,57 @@ pub fn compile_alien_deck_layout(
                 base_edges.dedup();
                 phase_edges.sort();
                 phase_edges.dedup();
-                let phase_offset = (seed % 3) as u8;
+                let phase_offset = (seed % (phase_count as u64)) as u8;
                 (cells, base_edges, Vec::new(), phase_edges, phase_offset, exposed_mask)
             }
 
             HullArchitectureStyle::VoidOrganism => {
-                // Organic vascular tree + arterial bridges; Capital enclosed core (2 cells) = 1 Nucleus + 1 Heart!
+                let prefer_spine = lut_bool(
+                    luts,
+                    "/alien_hulls/grammar/void_organism/prefer_spine_shafts",
+                    true,
+                );
+                let same_deck_prob = luts.rule_i64(
+                    "/alien_hulls/grammar/void_organism/same_deck_extra_prob_bp",
+                    5_000,
+                ) as u32;
+                let imm_cap = luts
+                    .rule_i64(
+                        "/alien_hulls/grammar/void_organism/immune_nodes_capital_plus",
+                        4,
+                    )
+                    .max(0) as usize;
+                let imm_med = luts
+                    .rule_i64("/alien_hulls/grammar/void_organism/immune_nodes_medium", 2)
+                    .max(0) as usize;
+                let hops_cap = luts
+                    .rule_i64(
+                        "/alien_hulls/grammar/void_organism/min_entry_hops_capital_plus",
+                        3,
+                    )
+                    .max(1) as u8;
+                let hops_med = luts
+                    .rule_i64(
+                        "/alien_hulls/grammar/void_organism/min_entry_hops_medium",
+                        2,
+                    )
+                    .max(1) as u8;
+                let des_cap = luts
+                    .rule_i64(
+                        "/alien_hulls/grammar/void_organism/desired_entries_capital_plus",
+                        8,
+                    )
+                    .max(1) as usize;
+                let des_med = luts
+                    .rule_i64(
+                        "/alien_hulls/grammar/void_organism/desired_entries_medium",
+                        5,
+                    )
+                    .max(1) as usize;
+                let fallback_entries = luts
+                    .rule_i64("/alien_hulls/grammar/void_organism/fallback_entries", 4)
+                    .max(1) as usize;
+
                 let mut cells = vec![AlienCellKind::SwarmDigestiveCavity; n];
                 let core_ids: Vec<CellId> = geo
                     .cells
@@ -494,57 +648,59 @@ pub fn compile_alien_deck_layout(
                     .map(|c| c.cell_id)
                     .collect();
 
-                let (nucleus_cell, heart_cells, immune_target, min_entry_hops) = match chassis {
-                    BlockChassisTier::Capital | BlockChassisTier::Titan => {
-                        let nuc = core_ids.first().copied().unwrap_or(16);
-                        let heart_core = core_ids.get(1).copied().unwrap_or(19);
-                        // 2nd Heart in inner non-core lower/mid spine cell behind immune defense ring
-                        let heart_inner = geo
-                            .cells
-                            .iter()
-                            .find(|c| {
-                                !c.is_enclosed_core
-                                    && c.is_spine
-                                    && !c.is_bow_row
-                                    && !c.is_stern_row
-                                    && c.z <= 0
-                                    && c.cell_id != nuc
-                                    && c.cell_id != heart_core
-                            })
-                            .map(|c| c.cell_id)
-                            .unwrap_or((n.saturating_sub(2)) as u8);
-                        (nuc, vec![heart_core, heart_inner], 4usize, 3u8)
-                    }
-                    _ => {
-                        // Medium (18c, 2 decks): deepest stern lower spine = Nucleus, mid lower spine = Heart
-                        let nuc = geo
-                            .cells
-                            .iter()
-                            .find(|c| c.z == 0 && c.is_spine && c.is_stern_row)
-                            .map(|c| c.cell_id)
-                            .unwrap_or((n.saturating_sub(2)) as u8);
-                        let heart = geo
-                            .cells
-                            .iter()
-                            .find(|c| c.z == 0 && c.is_spine && !c.is_stern_row && !c.is_bow_row && c.cell_id != nuc)
-                            .map(|c| c.cell_id)
-                            .unwrap_or((n.saturating_sub(5)) as u8);
-                        (nuc, vec![heart], 2usize, 2u8)
-                    }
-                };
+                let (nucleus_cell, heart_cells, immune_target, min_entry_hops, desired_entries) =
+                    match chassis {
+                        BlockChassisTier::Capital | BlockChassisTier::Titan => {
+                            let nuc = core_ids.first().copied().unwrap_or(16);
+                            let heart_core = core_ids.get(1).copied().unwrap_or(19);
+                            let heart_inner = geo
+                                .cells
+                                .iter()
+                                .find(|c| {
+                                    !c.is_enclosed_core
+                                        && c.is_spine
+                                        && !c.is_bow_row
+                                        && !c.is_stern_row
+                                        && c.z <= 0
+                                        && c.cell_id != nuc
+                                        && c.cell_id != heart_core
+                                })
+                                .map(|c| c.cell_id)
+                                .unwrap_or((n.saturating_sub(2)) as u8);
+                            (nuc, vec![heart_core, heart_inner], imm_cap, hops_cap, des_cap)
+                        }
+                        _ => {
+                            let nuc = geo
+                                .cells
+                                .iter()
+                                .find(|c| c.z == 0 && c.is_spine && c.is_stern_row)
+                                .map(|c| c.cell_id)
+                                .unwrap_or((n.saturating_sub(2)) as u8);
+                            let heart = geo
+                                .cells
+                                .iter()
+                                .find(|c| {
+                                    c.z == 0
+                                        && c.is_spine
+                                        && !c.is_stern_row
+                                        && !c.is_bow_row
+                                        && c.cell_id != nuc
+                                })
+                                .map(|c| c.cell_id)
+                                .unwrap_or((n.saturating_sub(5)) as u8);
+                            (nuc, vec![heart], imm_med, hops_med, des_med)
+                        }
+                    };
 
-                // Build clean anatomical vascular graph: spanning tree + selective same-deck & spine artery edges
-                let (tree, leftovers) = build_spanning_tree(&geo, &all_edges, &mut rng, true);
+                let (tree, leftovers) = build_spanning_tree(&geo, &all_edges, &mut rng, prefer_spine);
                 let mut base_edges = tree;
                 for (u, v, cross) in leftovers {
-                    let touches_nuc = u == nucleus_cell || v == nucleus_cell;
-                    // Keep nucleus approach narrow & guarded (never shortcut directly from outer skin!)
-                    if touches_nuc {
+                    if u == nucleus_cell || v == nucleus_cell {
                         continue;
                     }
                     let spine_pair = geo.cells.get(u as usize).is_some_and(|c| c.is_spine)
                         && geo.cells.get(v as usize).is_some_and(|c| c.is_spine);
-                    if spine_pair || (!cross && rng.next_bp() < 5_000) {
+                    if spine_pair || (!cross && rng.next_bp() < same_deck_prob) {
                         base_edges.push(canonical_edge(u, v));
                     }
                 }
@@ -553,7 +709,6 @@ pub fn compile_alien_deck_layout(
 
                 let dist_to_nuc = bfs_distances_from(n, &base_edges, nucleus_cell);
 
-                // Select SwarmChitinWall exterior entry cells strictly >= min_entry_hops from Nucleus!
                 let mut entry_cells: Vec<CellId> = geo
                     .cells
                     .iter()
@@ -566,29 +721,31 @@ pub fn compile_alien_deck_layout(
                     })
                     .map(|c| c.cell_id)
                     .collect();
-                // Sort descending by distance from nucleus so outer carapace breach points are deepest-shielded
                 entry_cells.sort_by(|&a, &b| {
                     dist_to_nuc[b as usize]
                         .cmp(&dist_to_nuc[a as usize])
                         .then_with(|| a.cmp(&b))
                 });
-                let desired_entries = match chassis {
-                    BlockChassisTier::Capital | BlockChassisTier::Titan => 8,
-                    _ => 5,
-                };
                 if entry_cells.len() > desired_entries {
                     entry_cells.truncate(desired_entries);
                 }
-                // Safety fallback if a rare small seed had fewer nodes at min_entry_hops: pick farthest exposed cells
                 if entry_cells.is_empty() {
                     let mut fallback: Vec<CellId> = geo
                         .cells
                         .iter()
-                        .filter(|c| !c.is_enclosed_core && c.cell_id != nucleus_cell && !heart_cells.contains(&c.cell_id))
+                        .filter(|c| {
+                            !c.is_enclosed_core
+                                && c.cell_id != nucleus_cell
+                                && !heart_cells.contains(&c.cell_id)
+                        })
                         .map(|c| c.cell_id)
                         .collect();
-                    fallback.sort_by(|&a, &b| dist_to_nuc[b as usize].cmp(&dist_to_nuc[a as usize]).then_with(|| a.cmp(&b)));
-                    entry_cells = fallback.into_iter().take(4).collect();
+                    fallback.sort_by(|&a, &b| {
+                        dist_to_nuc[b as usize]
+                            .cmp(&dist_to_nuc[a as usize])
+                            .then_with(|| a.cmp(&b))
+                    });
+                    entry_cells = fallback.into_iter().take(fallback_entries).collect();
                 }
 
                 let mut boarding_entry_mask = 0u64;
@@ -597,13 +754,11 @@ pub fn compile_alien_deck_layout(
                     cells[ec as usize] = AlienCellKind::SwarmChitinWall;
                 }
 
-                // Assign Nucleus & Hearts
                 cells[nucleus_cell as usize] = AlienCellKind::SwarmSynapticNucleus;
                 for &hc in &heart_cells {
                     cells[hc as usize] = AlienCellKind::SwarmBioPlasmaHeart;
                 }
 
-                // Place Immune Nodes at intermediate distance (1..=2 hops from Nucleus, NEVER in entry_cells!)
                 let mut immune_cands: Vec<CellId> = (0..n as u8)
                     .filter(|&cid| {
                         cid != nucleus_cell
@@ -618,7 +773,6 @@ pub fn compile_alien_deck_layout(
                     placed_immune.insert(cid);
                 }
 
-                // Spine cells not yet special become pulsing Vascular Arteries; remaining alternate DigestiveCavity & AcidSac
                 for c in &geo.cells {
                     let cid = c.cell_id;
                     if cid == nucleus_cell
@@ -651,7 +805,7 @@ pub fn compile_alien_deck_layout(
             anchor_cell: idx as u8,
             span_rows: 1,
             span_cols: 1,
-            compartment: ak.compat_fixed_compartment(),
+            compartment: ak.compat_fixed_compartment_with_data(data),
         })
         .collect();
 
@@ -679,22 +833,45 @@ pub fn compile_alien_deck_layout(
     }
 }
 
-/// Initialize a lightweight `ShipDeckRuntimeState` for a Wild Faction or Void Bio-Swarm ship.
-/// Skips human network/physics evaluation completely (`O(cells)` microseconds on spawn!).
-pub fn init_alien_ship_deck_runtime(
+/// Compile a deterministic non-human `DeckLayout` with `alien: Some(AlienLayout)`.
+pub fn compile_alien_deck_layout(
+    style: HullArchitectureStyle,
+    chassis: BlockChassisTier,
+    seed: u64,
+) -> DeckLayout {
+    compile_alien_deck_layout_with_data(
+        &CompiledV2Data::official_base(),
+        &crate::v2::policy_host::official_base_luts(),
+        style,
+        chassis,
+        seed,
+    )
+}
+
+/// Initialize a lightweight `ShipDeckRuntimeState` for a Wild Faction or Void Bio-Swarm ship bound to `(data, luts)`.
+pub fn init_alien_ship_deck_runtime_with_data(
+    data: &Arc<CompiledV2Data>,
+    luts: &BakedLutBank,
     style: HullArchitectureStyle,
     chassis: BlockChassisTier,
     seed: u64,
     starweave_soul_quota: i64,
     registered_salvage_bom: BTreeMap<String, i64>,
 ) -> ShipDeckRuntimeState {
-    let layout = compile_alien_deck_layout(style, chassis, seed);
-    let n = layout.chassis.cell_count() as usize;
+    let layout = compile_alien_deck_layout_with_data(data, luts, style, chassis, seed);
+    let n = crate::v2::ship::geometry::chassis_total_cells_with_data(data, layout.chassis) as usize;
     let internal_reserve_heads = match (style, chassis) {
-        (HullArchitectureStyle::VoidOrganism, BlockChassisTier::Medium) => 3_600,
-        (HullArchitectureStyle::VoidOrganism, BlockChassisTier::Capital | BlockChassisTier::Titan) => {
-            7_200
-        }
+        (HullArchitectureStyle::VoidOrganism, BlockChassisTier::Medium) => luts.rule_i64(
+            "/alien_hulls/grammar/void_organism/reserve_heads_medium",
+            3_600,
+        ),
+        (
+            HullArchitectureStyle::VoidOrganism,
+            BlockChassisTier::Capital | BlockChassisTier::Titan,
+        ) => luts.rule_i64(
+            "/alien_hulls/grammar/void_organism/reserve_heads_capital_plus",
+            7_200,
+        ),
         _ => 0,
     };
     ShipDeckRuntimeState {
@@ -729,18 +906,35 @@ pub fn init_alien_ship_deck_runtime(
     }
 }
 
-/// Verify all mathematical topological invariants of an `AlienLayout` (used by contract tests!):
-/// 1. `cells.len() == chassis.cell_count()`
-/// 2. `base_edges` alone connects 100% of cells without vertical drilling (across all 3 Rift phases!).
-/// 3. `blocked_edges` is strictly disjoint from `base_edges`.
-/// 4. `boarding_entry_mask != 0` and `boarding_entry_mask ⊆ exposed_cells_mask`.
-/// 5. For `VoidOrganism`: Capital enclosed core has exactly 1 Nucleus + 1 Heart, and min hop from
-///    every entry cell to `SwarmSynapticNucleus` is `>= 2` (Medium) / `>= 3` (Capital).
-pub fn verify_alien_layout_invariants(layout: &DeckLayout) -> Result<(), String> {
+/// Initialize a lightweight `ShipDeckRuntimeState` for a Wild Faction or Void Bio-Swarm ship.
+pub fn init_alien_ship_deck_runtime(
+    style: HullArchitectureStyle,
+    chassis: BlockChassisTier,
+    seed: u64,
+    starweave_soul_quota: i64,
+    registered_salvage_bom: BTreeMap<String, i64>,
+) -> ShipDeckRuntimeState {
+    init_alien_ship_deck_runtime_with_data(
+        &CompiledV2Data::official_base(),
+        &crate::v2::policy_host::official_base_luts(),
+        style,
+        chassis,
+        seed,
+        starweave_soul_quota,
+        registered_salvage_bom,
+    )
+}
+
+/// Verify all mathematical topological invariants of an `AlienLayout` bound to `(data, luts)`.
+pub fn verify_alien_layout_invariants_with_data(
+    data: &CompiledV2Data,
+    luts: &BakedLutBank,
+    layout: &DeckLayout,
+) -> Result<(), String> {
     let Some(alien) = layout.alien.as_ref() else {
         return Err("expected alien layout".to_string());
     };
-    let geo = build_deck_geometry(layout.chassis);
+    let geo = build_deck_geometry_with_data(data, layout.chassis);
     let n = geo.cells.len();
     if alien.cells.len() != n {
         return Err(format!("cell count mismatch: {} != {n}", alien.cells.len()));
@@ -758,7 +952,6 @@ pub fn verify_alien_layout_invariants(layout: &DeckLayout) -> Result<(), String>
             return Err(format!("blocked edge {:?} overlaps base_edges", e));
         }
     }
-    // Check base_edges connectivity (zero drill needed!)
     let dist = bfs_distances_from(n, &alien.base_edges, 0);
     if dist.iter().any(|&d| d == u8::MAX) {
         return Err(format!("disconnected base_edges for {:?}", alien.style));
@@ -771,10 +964,17 @@ pub fn verify_alien_layout_invariants(layout: &DeckLayout) -> Result<(), String>
             .ok_or_else(|| "VoidOrganism missing SwarmSynapticNucleus".to_string())?
             as u8;
         let d_nuc = bfs_distances_from(n, &alien.base_edges, nuc);
-        let min_req = if matches!(layout.chassis, BlockChassisTier::Capital | BlockChassisTier::Titan) {
-            3u8
+        let min_req = if matches!(layout.chassis, BlockChassisTier::Capital | BlockChassisTier::Titan)
+        {
+            luts.rule_i64(
+                "/alien_hulls/grammar/void_organism/min_entry_hops_capital_plus",
+                3,
+            ) as u8
         } else {
-            2u8
+            luts.rule_i64(
+                "/alien_hulls/grammar/void_organism/min_entry_hops_medium",
+                2,
+            ) as u8
         };
         let mut m = alien.boarding_entry_mask;
         while m != 0 {
@@ -805,6 +1005,15 @@ pub fn verify_alien_layout_invariants(layout: &DeckLayout) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Verify all mathematical topological invariants of an `AlienLayout` (used by contract tests!).
+pub fn verify_alien_layout_invariants(layout: &DeckLayout) -> Result<(), String> {
+    verify_alien_layout_invariants_with_data(
+        CompiledV2Data::official_base_static(),
+        &crate::v2::policy_host::official_base_luts(),
+        layout,
+    )
 }
 
 #[cfg(test)]
@@ -849,7 +1058,6 @@ mod tests {
                         crate::v2::ship::geometry::chassis_total_cells(chassis) as usize
                     );
 
-                    // Verify 100% non-drill reachability via `active_neighbors` across ALL 3 Rift phases
                     for phase in 0u8..=2 {
                         let mut visited = 1u64;
                         let mut frontier = 1u64;
@@ -872,11 +1080,26 @@ mod tests {
             }
         }
 
-        // Verify Ironfang hulls randomize interior topology per individual ship seed
-        let s1 = alien_hull_seed("iron_test", "iron_hulk_alpha", HullArchitectureStyle::IronfangScrap);
-        let s2 = alien_hull_seed("iron_test", "iron_hulk_beta", HullArchitectureStyle::IronfangScrap);
-        let l1 = compile_alien_deck_layout(HullArchitectureStyle::IronfangScrap, BlockChassisTier::Capital, s1);
-        let l2 = compile_alien_deck_layout(HullArchitectureStyle::IronfangScrap, BlockChassisTier::Capital, s2);
+        let s1 = alien_hull_seed(
+            "iron_test",
+            "iron_hulk_alpha",
+            HullArchitectureStyle::IronfangScrap,
+        );
+        let s2 = alien_hull_seed(
+            "iron_test",
+            "iron_hulk_beta",
+            HullArchitectureStyle::IronfangScrap,
+        );
+        let l1 = compile_alien_deck_layout(
+            HullArchitectureStyle::IronfangScrap,
+            BlockChassisTier::Capital,
+            s1,
+        );
+        let l2 = compile_alien_deck_layout(
+            HullArchitectureStyle::IronfangScrap,
+            BlockChassisTier::Capital,
+            s2,
+        );
         assert_ne!(
             l1.alien.as_ref().unwrap().cells,
             l2.alien.as_ref().unwrap().cells,
@@ -898,14 +1121,12 @@ mod tests {
         }
         assert_eq!(seen_keys.len(), 13);
 
-        // Heart vs Nucleus MUST use two visually distinct assets
         assert_ne!(
             AlienCellKind::SwarmBioPlasmaHeart.art_asset(),
             AlienCellKind::SwarmSynapticNucleus.art_asset(),
             "SwarmBioPlasmaHeart and SwarmSynapticNucleus must have distinct art assets!"
         );
 
-        // Verify all 26 offline .webp files referenced by backdrops & tiles exist on disk
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -955,14 +1176,17 @@ mod tests {
             let p = web_root.join(tile.trim_start_matches('/'));
             assert!(p.exists(), "missing alien tile asset: {}", p.display());
         }
-        assert_eq!(unique_assets.len(), 26, "expected exact 26 unique alien .webp assets");
+        assert_eq!(
+            unique_assets.len(),
+            26,
+            "expected exact 26 unique alien .webp assets"
+        );
     }
 
     #[test]
     fn starweave_2hop_prism_ironfang_unpowered_flak_and_silicant_furnace_eval() {
         let def_st = ShipInternalDefenseState::default();
 
-        // 1. Ironfang flak stays Active even when ship weapon_gear == Offline0
         let mut iron_rt = init_alien_ship_deck_runtime(
             HullArchitectureStyle::IronfangScrap,
             BlockChassisTier::Medium,
@@ -992,15 +1216,13 @@ mod tests {
             Some(&DailyAlienBattleSnap::default()),
         );
         assert!(
-            eval_iron
-                .badges
-                .iter()
-                .any(|b| b.kind == InternalDefenseKind::JuryRiggedFlakNest
-                    && b.state == crate::v2::ship::boarding_graph::DefenseOperationalState::Active),
+            eval_iron.badges.iter().any(|b| {
+                b.kind == InternalDefenseKind::JuryRiggedFlakNest
+                    && b.state == crate::v2::ship::boarding_graph::DefenseOperationalState::Active
+            }),
             "Ironfang flak nest must stay Active without grid power!"
         );
 
-        // 2. Starweave 2-hop prism bonus drops once prisms are seized
         let sw_rt = init_alien_ship_deck_runtime(
             HullArchitectureStyle::StarweaveCrystal,
             BlockChassisTier::Capital,
@@ -1020,14 +1242,22 @@ mod tests {
             starweave_sail_powered: true,
             ..Default::default()
         };
-        let d_on = effective_defense_with_snap(&sw_g, Some(&sw_rt), &def_st, prism_cid, 0, 0, Some(&snap_on));
-        let d_off = effective_defense_with_snap(&sw_g, Some(&sw_rt), &def_st, prism_cid, 0, 0, Some(&snap_off));
+        let d_on =
+            effective_defense_with_snap(&sw_g, Some(&sw_rt), &def_st, prism_cid, 0, 0, Some(&snap_on));
+        let d_off = effective_defense_with_snap(
+            &sw_g,
+            Some(&sw_rt),
+            &def_st,
+            prism_cid,
+            0,
+            0,
+            Some(&snap_off),
+        );
         assert!(
             d_on.defender_mult_bp > d_off.defender_mult_bp,
             "Seizing Starweave ResonancePrisms must reduce 2-hop crystal defense multiplier!"
         );
 
-        // 3. Silicant vacuum/thermal hazard scales down when InductionFurnaces fall
         let sil_rt = init_alien_ship_deck_runtime(
             HullArchitectureStyle::SilicantForge,
             BlockChassisTier::Capital,
@@ -1062,7 +1292,10 @@ mod tests {
             }),
         );
         assert!(h_full.hazard_loss_bp > h_zero.hazard_loss_bp);
-        assert!(h_zero.hazard_loss_bp > 0, "Permanent vacuum baseline must persist even at 0 furnace power!");
+        assert!(
+            h_zero.hazard_loss_bp > 0,
+            "Permanent vacuum baseline must persist even at 0 furnace power!"
+        );
     }
 
     #[test]

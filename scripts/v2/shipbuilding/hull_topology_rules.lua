@@ -5,16 +5,33 @@
 
 local M = {}
 
--- 校验由 Lua 动态定义的额外摆舱/拓扑用户体验规则
--- 输入 ctx: { chassis = "small"|"medium"|"capital"|"titan", legacy_topology_v1 = bool,
---             engine_count, energy_count, bridge_count, service_trunk_count, bridge_adjacent_to_magazine }
--- 输出: { extra_errors = [ "错误提示1", ... ] }
 function M.validate_custom_deck_constraints(ctx)
   if ctx.legacy_topology_v1 == true then
     return { extra_errors = {} }
   end
   local rules = DATA.shipbuilding.hull_topologies.placement_rules
   local errs = {}
+
+  if ctx.engine_count ~= nil then
+    local min_eng = rules.min_engines or 1
+    if ctx.engine_count < min_eng then
+      errs[#errs + 1] = "全舰至少需要 " .. tostring(min_eng) .. " 座位于舰尾的动力推进室"
+    end
+  end
+
+  if ctx.energy_count ~= nil then
+    local min_en = rules.min_energy_pools or 1
+    if ctx.energy_count < min_en then
+      errs[#errs + 1] = "全舰至少需要 " .. tostring(min_en) .. " 座聚变能量池提供能源"
+    end
+  end
+
+  if ctx.bridge_count ~= nil then
+    local min_br = rules.min_bridges or 1
+    if ctx.bridge_count < min_br then
+      errs[#errs + 1] = "全舰至少需要 " .. tostring(min_br) .. " 座中央装甲舰桥作为指挥核心"
+    end
+  end
 
   if rules.forbid_bridge_adjacent_to_magazine == true and ctx.bridge_adjacent_to_magazine == true then
     errs[#errs + 1] = "安全规范约束：中央装甲舰桥禁止与弹药专舱直接相邻（请用走廊竖井或蜂窝舱隔离）"

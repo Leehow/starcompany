@@ -1,4 +1,5 @@
 //! Pure-integer deterministic Rust simulation kernel for StarCompany V2.
+#![recursion_limit = "256"]
 
 pub mod hooks;
 pub mod milli;

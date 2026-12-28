@@ -1,5 +1,5 @@
--- StarCompany V2 战斗克制、残骸取证、活体切除与星港围城规则脚本 (`scripts/v2/combat/combat_rules.lua`)
--- 全部数值均从冻结 `DATA.combat.combat_formulas` 读取，纯整数确定性运算，支持热重载与 Mod 覆盖。
+-- StarCompany V2 战斗克制、残骸取证、活体切除、外交战争指令、情报与战时动员规则脚本 (`scripts/v2/combat/combat_rules.lua`)
+-- 全部数值均从冻结 `DATA.combat.*` 读取，纯整数确定性运算，零浮点，支持热重载与 Mod 覆盖。
 
 local M = {}
 
@@ -24,7 +24,7 @@ function M.classify_counter_strategy(ctx)
   end
 end
 
--- 2. 人类列强残骸情报矛/盾克制倍率计算
+-- 2. 人类列强残骸情报矛与盾克制倍率计算
 function M.compute_human_intel_modifiers(ctx)
   local cfg = DATA.combat.combat_formulas.human_wreckage_intel
   local depth = CTX.clamp(ctx.intel_depth_bp or 0, 0, 10000)
@@ -108,17 +108,19 @@ function M.compute_bio_excision_gain(ctx)
   }
 end
 
--- 4. 单回合残骸取证深度增长计算
+-- 4. 单回合残骸取证深度增长计算 (同时支持科技表征观测乘数 `obs_mult_bp`)
 function M.compute_wreckage_depth_gain(ctx)
   local cfg = DATA.combat.combat_formulas.human_wreckage_intel
   local kills = ctx.enemy_hulls_destroyed or 0
   local losses = ctx.own_hulls_lost or 0
+  local obs_mult_bp = ctx.obs_mult_bp or 10000
   local samples_added = 1 + kills * 2 + CTX.clamp(losses, 0, 2)
   if ctx.is_void_swarm == true then
     local raw = cfg.swarm_round_base_depth_gain
       + kills * cfg.swarm_round_kill_depth_gain
       + losses * cfg.swarm_round_loss_depth_gain
-    local depth_gain = CTX.clamp(raw, 0, cfg.swarm_round_depth_cap)
+    local scaled = (raw * obs_mult_bp) // 10000
+    local depth_gain = CTX.clamp(scaled, 1, cfg.swarm_round_depth_cap)
     local global_gain = (depth_gain * cfg.swarm_global_share_pct) // 100
     if global_gain < cfg.swarm_global_min_gain then
       global_gain = cfg.swarm_global_min_gain
@@ -127,21 +129,26 @@ function M.compute_wreckage_depth_gain(ctx)
       samples_added = samples_added,
       depth_gain_bp = depth_gain,
       global_gain_bp = global_gain,
+      smooth_old_pct = cfg.smooth_old_weight_pct,
+      smooth_new_pct = cfg.smooth_new_weight_pct,
     }
   else
     local raw = cfg.human_round_base_depth_gain
       + kills * cfg.human_round_kill_depth_gain
       + losses * cfg.human_round_loss_depth_gain
-    local depth_gain = CTX.clamp(raw, 0, cfg.human_round_depth_cap)
+    local scaled = (raw * obs_mult_bp) // 10000
+    local depth_gain = CTX.clamp(scaled, 1, cfg.human_round_depth_cap)
     return {
       samples_added = samples_added,
       depth_gain_bp = depth_gain,
       global_gain_bp = 0,
+      smooth_old_pct = cfg.smooth_old_weight_pct,
+      smooth_new_pct = cfg.smooth_new_weight_pct,
     }
   end
 end
 
--- 5. 星港月度和平重建与首都围城/迁都规则
+-- 5. 星港月度和平重建与首都围城与迁都规则
 function M.evaluate_starbase_and_siege_policy(ctx)
   local cfg = DATA.combat.combat_formulas.starbase_and_siege
   local cap_swarm_occ = ctx.cap_swarm_occ == true
@@ -183,29 +190,221 @@ end
 -- 6. 跳帮战术计划选择规则 (`select_boarding_assault_plan`)
 function M.select_boarding_assault_plan(ctx)
   local cfg = DATA.combat.combat_formulas.boarding_tactics
+  local bio = DATA.combat.combat_formulas.bio_excision
   if ctx.is_void_swarm == true then
+    local sample_done = ctx.sample_done == true
+    local eff_intel = ctx.eff_swarm_intel_bp or 0
+    local gal_excision = ctx.galaxy_bio_excision_bp or 0
+    if (not sample_done) and eff_intel < bio.act2_threshold_bp and gal_excision < bio.galaxy_crisis_cap_bp then
+      return { plan = "visceral_sample" }
+    end
     return { plan = "destroy_magazine" }
   end
+
   local cmd_sz = ctx.target_cmd_size or 1
   local target_accel = ctx.target_accel_milli or 0
   local enemy_fp_ratio_bp = ctx.enemy_fp_ratio_bp or 10000
   local attacker_is_wild = ctx.attacker_is_wild == true
+  local already_sabotaged = ctx.already_sabotaged == true
+  local can_capture = true
+  if ctx.can_capture_hull == false then
+    can_capture = false
+  end
 
   if attacker_is_wild then
-    if cmd_sz >= cfg.capture_min_cmd_size then
+    if can_capture and cmd_sz >= cfg.capture_min_cmd_size then
       return { plan = "capture_intact" }
     end
     return { plan = "destroy_magazine" }
   end
-  if cmd_sz >= cfg.capture_min_cmd_size and enemy_fp_ratio_bp < cfg.destroy_magazine_fp_ratio_bp then
+  if can_capture and cmd_sz >= cfg.capture_min_cmd_size and enemy_fp_ratio_bp < cfg.destroy_magazine_fp_ratio_bp then
     return { plan = "capture_intact" }
-  elseif target_accel >= cfg.sabotage_accel_threshold_milli then
+  elseif (not already_sabotaged) and target_accel >= cfg.sabotage_accel_threshold_milli then
     return { plan = "sabotage_propulsion" }
   elseif enemy_fp_ratio_bp >= cfg.destroy_magazine_fp_ratio_bp then
     return { plan = "destroy_magazine" }
   else
     return { plan = "delay_and_attrit" }
   end
+end
+
+-- 7. 月度战斗情报院精炼与盟友共享规则
+function M.evaluate_intel_lab_month(ctx)
+  local lab = DATA.combat.combat_formulas.intel_lab_and_sharing
+  local swarm_active = ctx.swarm_active == true
+  local samples = ctx.wreckage_samples_collected or 0
+  local max_lab_obs_bp = ctx.max_lab_obs_bp or 10000
+  local swarm_passive_gain_bp = 0
+  if swarm_active and samples > 0 then
+    local sample_bonus = samples * lab.swarm_lab_per_sample_gain_bp
+    if sample_bonus > lab.swarm_lab_per_sample_cap_bp then
+      sample_bonus = lab.swarm_lab_per_sample_cap_bp
+    end
+    local raw = ((lab.swarm_lab_passive_base_gain_bp + sample_bonus) * max_lab_obs_bp) // 10000
+    swarm_passive_gain_bp = CTX.clamp(raw, 25, lab.swarm_lab_monthly_cap_bp)
+  end
+  return {
+    swarm_passive_gain_bp = swarm_passive_gain_bp,
+    act1_milestone_bp = lab.swarm_act1_milestone_bp,
+    act2_milestone_bp = lab.swarm_act2_milestone_bp,
+    act3_milestone_bp = lab.swarm_act3_milestone_bp,
+    trade_pact_share_num = lab.trade_pact_swarm_share_num,
+    trade_pact_share_den = lab.trade_pact_swarm_share_den,
+    human_decay_with_lab_bp = lab.human_monthly_decay_with_lab_bp,
+    human_decay_no_lab_bp = lab.human_monthly_decay_no_lab_bp,
+    human_refinement_min_samples = lab.human_lab_refinement_min_samples,
+    human_refinement_max_depth_bp = lab.human_lab_refinement_max_depth_bp,
+    human_refinement_gain_bp = lab.human_lab_refinement_gain_bp,
+  }
+end
+
+-- 8. 征兵训练与退伍复员指令规则 (`draft_and_train_crew` / `demobilize_reserve_crew`)
+function M.evaluate_draft_and_demob_policy(ctx)
+  local cd = DATA.combat.naval_and_regional.commands_and_diplomacy
+  local total_persons = ctx.total_persons or 0
+  local civilian_persons = ctx.civilian_persons or 0
+  local already_drafted = ctx.monthly_drafted_persons or 0
+  local max_draft_rate_bp = ctx.max_draft_rate_bp or 500
+  local reserved_labor_bp = ctx.reserved_labor_bp or cd.ai_default_reserved_labor_bp
+  if reserved_labor_bp < cd.survival_workforce_floor_bp then
+    reserved_labor_bp = cd.survival_workforce_floor_bp
+  end
+
+  local monthly_cap = (total_persons * max_draft_rate_bp) // 10000
+  local remaining_cap = monthly_cap - already_drafted
+  if remaining_cap < 0 then
+    remaining_cap = 0
+  end
+  local protected_floor = (total_persons * reserved_labor_bp) // 10000
+  local draftable_civ = civilian_persons - protected_floor
+  if draftable_civ < 0 then
+    draftable_civ = 0
+  end
+  local req = ctx.requested_persons or 0
+  local actual = req
+  if remaining_cap < actual then actual = remaining_cap end
+  if draftable_civ < actual then actual = draftable_civ end
+  actual = (actual // 1000) * 1000
+  if actual < 0 then actual = 0 end
+
+  local fee_milli = 0
+  if actual > 0 then
+    fee_milli = (actual * cd.training_cost_per_1k_persons_milli + 999) // 1000
+    if fee_milli < 1000 then
+      fee_milli = 1000
+    end
+  end
+
+  return {
+    monthly_cap = monthly_cap,
+    protected_floor = protected_floor,
+    actual_persons = actual,
+    fee_milli = fee_milli,
+    training_duration_days = cd.training_duration_days,
+    demob_duration_days = cd.demob_duration_days,
+  }
+end
+
+-- 9. 勘探、宣称与殖民指令成本及参数规则
+function M.evaluate_frontier_expansion_cost(ctx)
+  local cd = DATA.combat.naval_and_regional.commands_and_diplomacy
+  local survey_milli = cd.system_survey_cost_trade * 1000
+  if ctx.has_astral_beacon == true then
+    survey_milli = (survey_milli * cd.astral_beacon_survey_mult_bp) // 10000
+    if survey_milli < cd.astral_beacon_survey_min_milli then
+      survey_milli = cd.astral_beacon_survey_min_milli
+    end
+  end
+  return {
+    survey_fee_milli = survey_milli,
+    claim_fee_milli = cd.system_claim_cost_trade * 1000,
+    colonize_fee_milli = cd.planet_colonize_cost_trade * 1000,
+    colony_init_months = cd.colony_init_months,
+    colony_init_population = cd.colony_init_population,
+  }
+end
+
+-- 10. 外交停战、附庸与战争目标切换规则
+function M.evaluate_diplomacy_and_peace(ctx)
+  local cd = DATA.combat.naval_and_regional.commands_and_diplomacy
+  local war_score_bp = ctx.actor_war_score_bp or 0
+  return {
+    truce_duration_months = cd.truce_duration_months,
+    vassal_eligible = war_score_bp >= cd.vassal_war_score_threshold_bp,
+    vassal_war_score_threshold_bp = cd.vassal_war_score_threshold_bp,
+    vassal_tribute_bp = cd.vassal_tribute_bp,
+    vassal_duration_months = cd.vassal_duration_months,
+    peace_starbase_restore_div = cd.peace_starbase_restore_div,
+    liberation_starbase_restore_div = cd.liberation_starbase_restore_div,
+    liberation_starbase_min_hp = cd.liberation_starbase_min_hp,
+    war_goal_switch_initiator_shock_bp = cd.war_goal_switch_initiator_shock_bp,
+    war_goal_switch_defender_shock_bp = cd.war_goal_switch_defender_shock_bp,
+  }
+end
+
+-- 11. 敌舰内部蓝图间谍渗透规则 (`infiltrate_ship_intel`)
+function M.evaluate_espionage_probe(ctx)
+  local esp = DATA.combat.intel_and_mobilization.ship_espionage
+  local deep = ctx.deep_core_focus == true
+  local fee_milli = esp.standard_fee_milli
+  local max_reveal = esp.standard_reveal_cells
+  if deep then
+    fee_milli = esp.deep_core_fee_milli
+    max_reveal = esp.deep_core_reveal_cells
+  end
+  return {
+    fee_milli = fee_milli,
+    max_reveal_cells = max_reveal,
+    cooldown_days = esp.cooldown_days,
+  }
+end
+
+-- 12. 战时金融与前线集结月结规则 (`mobilization::close_month`)
+function M.evaluate_mobilization_month(ctx)
+  local mob = DATA.combat.intel_and_mobilization.mobilization
+  local gdp_milli = ctx.monthly_gdp_milli or 1
+  if gdp_milli < 1 then gdp_milli = 1 end
+  local mandate_milli = ctx.mandate_spending_milli or 0
+  local mandate_bp = CTX.clamp((mandate_milli * 10000) // gdp_milli, 0, 10000)
+  local base_infl = ctx.base_inflation_bp or 0
+  local max_infl = ctx.max_inflation_bp or 2500
+  local inflation_bp = CTX.clamp(
+    base_infl + (mandate_bp * base_infl) // mob.mandate_weight_den,
+    0,
+    max_infl
+  )
+
+  local tax_milli = ctx.last_monthly_tax_milli or 0
+  local cap_milli = tax_milli * mob.war_bond_cap_tax_months
+  if cap_milli < mob.war_bond_cap_floor_milli then
+    cap_milli = mob.war_bond_cap_floor_milli
+  end
+
+  local hh_bal_milli = ctx.households_balance_milli or 0
+  local max_sub_bp = ctx.max_household_sub_bp or 3500
+  local sub_limit_milli = (hh_bal_milli * max_sub_bp) // 10000
+
+  return {
+    inflation_bp = inflation_bp,
+    war_bond_cap_milli = cap_milli,
+    household_sub_limit_milli = sub_limit_milli,
+    unmatured_haircut_bp = mob.unmatured_haircut_bp,
+    legacy_migration_coupon_bp = mob.legacy_migration_coupon_bp,
+    staging_request_expiry_months = mob.staging_request_expiry_months,
+  }
+end
+
+-- 13. 星港击毁后占领或制轨战果分判定 (`occupation::on_starbase_destroyed`)
+function M.evaluate_starbase_destroyed_war_score(ctx)
+  local occ = DATA.combat.intel_and_mobilization.occupation
+  local has_inhabited = ctx.has_inhabited_planets == true
+  local score_bp = occ.starbase_capture_empty_war_score_bp
+  if has_inhabited then
+    score_bp = occ.orbital_supremacy_war_score_bp
+  end
+  return {
+    war_score_delta_bp = score_bp,
+  }
 end
 
 return M

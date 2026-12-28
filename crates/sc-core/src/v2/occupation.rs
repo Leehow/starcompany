@@ -314,7 +314,21 @@ pub fn on_starbase_destroyed(
     }
 
     let req_planets = required_ground_planets_in_system(world, sys_id);
-    if !world.rules_cfg.require_ground_invasion_for_operational_planets || req_planets.is_empty() {
+    let has_inhabited =
+        world.rules_cfg.require_ground_invasion_for_operational_planets && !req_planets.is_empty();
+    let score_delta_bp = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/combat_rules.lua",
+        "evaluate_starbase_destroyed_war_score",
+        &serde_json::json!({
+            "has_inhabited_planets": has_inhabited,
+        }),
+    )
+    .ok()
+    .and_then(|v| v.get("war_score_delta_bp").and_then(serde_json::Value::as_i64))
+    .unwrap_or(if has_inhabited { 500 } else { 1_500 }) as i32;
+
+    if !has_inhabited {
         let occ = derive_system_occupation(world, sys_id);
         let full = occ.as_deref() == Some(attacker_polity);
         award_unique_war_score(
@@ -323,7 +337,7 @@ pub fn on_starbase_destroyed(
             owner_polity,
             sys_id,
             "starbase_capture_empty",
-            1_500,
+            score_delta_bp,
         );
         return (
             full,
@@ -340,7 +354,7 @@ pub fn on_starbase_destroyed(
         owner_polity,
         sys_id,
         "orbital_supremacy",
-        500,
+        score_delta_bp,
     );
     let occ = derive_system_occupation(world, sys_id);
     let full = occ.as_deref() == Some(attacker_polity);
@@ -467,4 +481,62 @@ pub fn set_orbital_operation(
         "星系「{sys_name}」轨道行动切换为「{}」",
         stance.label_zh()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::engine::new_world_v2;
+    use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+    use crate::v2::types::{DiplomaticState, GalaxySpec, V2RulesConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn starbase_destroyed_war_score_respects_hot_reloaded_json_and_lua() {
+        let mut w = new_world_v2(
+            "occ_score_override".into(),
+            &GalaxySpec {
+                map_seed: "occ_score_seed".into(),
+                system_count: 32,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "皇室".into(),
+            "巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let a = "empire_0".to_string();
+        let b = "empire_1".to_string();
+        w.polities
+            .get_mut(&a)
+            .unwrap()
+            .diplomacy
+            .insert(b.clone(), DiplomaticState::War { war_score_bp: 0 });
+        w.polities
+            .get_mut(&b)
+            .unwrap()
+            .diplomacy
+            .insert(a.clone(), DiplomaticState::War { war_score_bp: 0 });
+        let b_cap = w.polities[&b].capital_system_id.clone();
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-occ-override", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/intel_and_mobilization/occupation/orbital_supremacy_war_score_bp")
+            .unwrap() = serde_json::json!(925);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let _ = on_starbase_destroyed(&mut w, &b_cap, &a, &b, 100_000, 0);
+        assert_eq!(
+            w.polities[&a].diplomacy[&b],
+            DiplomaticState::War { war_score_bp: 925 }
+        );
+    }
 }

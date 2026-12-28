@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
-use crate::v2::ship::boarding_graph::{build_boarding_graph_from_deck_layout, BoardingGraph};
+use crate::v2::ship::boarding_graph::{BoardingGraph};
 use crate::v2::types::{AccountId, BlueprintId, DetRng, OwnerId, PolityId, ShipId, WorldV2};
 
 /// Per-ship rival intel delta (tracks fitout revision for refit deception!).
@@ -73,10 +73,11 @@ impl CellIntelFogState {
 /// Refresh peacetime civilian-accessible public exposure for `ship_id`.
 /// Called when a ship enters `PortCommercialLease` / `ArmedMerchantCharter` or visits a foreign port.
 pub fn refresh_public_civilian_exposure(world: &mut WorldV2, ship_id: &str) {
+    let rules_data = world.data_arc();
     let Some(rt) = world.assets.ship_deck_states.get(ship_id) else {
         return;
     };
-    let graph = build_boarding_graph_from_deck_layout(&rt.layout);
+    let graph = crate::v2::ship::build_boarding_graph_from_deck_layout_with_data(&rules_data, &rt.layout);
     let exposed_mask = graph.civilian_public_intel_mask();
     if exposed_mask != 0 {
         world
@@ -92,11 +93,12 @@ pub fn refresh_public_civilian_exposure(world: &mut WorldV2, ship_id: &str) {
 /// Mark all rival intel on a ship's `SpaceBay` cells as `stale_intel` whenever its interior is refitted at port!
 /// Fixed engineering rooms (`CitadelBridge`, `EngineRoom`, `EnergyPool`, `OrdnanceMagazine`) remain accurate.
 pub fn on_ship_interior_refitted(world: &mut WorldV2, ship_id: &str) {
+    let rules_data = world.data_arc();
     let spacebay_mask = world
         .assets
         .ship_deck_states
         .get(ship_id)
-        .map(|rt| build_boarding_graph_from_deck_layout(&rt.layout).space_bay_mask)
+        .map(|rt| crate::v2::ship::build_boarding_graph_from_deck_layout_with_data(&rules_data, &rt.layout).space_bay_mask)
         .unwrap_or(0);
     let next_rev = world
         .governance
@@ -141,6 +143,7 @@ pub fn record_combat_cell_discovery(
     ship_id: &str,
     discovered_mask: u64,
 ) {
+    let rules_data = world.data_arc();
     if discovered_mask == 0 {
         return;
     }
@@ -153,10 +156,10 @@ pub fn record_combat_cell_discovery(
         .ship_deck_states
         .get(ship_id)
         .map(|rt| {
-            let g = build_boarding_graph_from_deck_layout(&rt.layout);
+            let g = crate::v2::ship::build_boarding_graph_from_deck_layout_with_data(&rules_data, &rt.layout);
             (
                 g.valid_cells_mask & !g.space_bay_mask,
-                g.architecture_style.allows_class_intel(),
+                g.architecture_style.allows_class_intel_with_data(&rules_data),
             )
         })
         .unwrap_or((0, true));
@@ -227,7 +230,7 @@ pub fn visible_structure_masks(
     let book = &world.governance.ship_intel;
     let pub_m = book.public_civilian_masks.get(ship_id).copied().unwrap_or(0);
     // Disable BOTH read AND write of `class_intel` for per-hull unique alien/bio hulls (closes Codex B8!).
-    let class_m = if graph.architecture_style.allows_class_intel() {
+    let class_m = if graph.architecture_style.allows_class_intel_with_data(world.data()) {
         book.class_intel
             .get(&(viewer_polity.to_string(), ship.blueprint_id.clone()))
             .copied()
@@ -256,6 +259,7 @@ pub fn infiltrate_ship_intel(
     target_ship_id: &str,
     deep_core_probe: bool,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     let (target_name, bp_id, owner_polity_opt) = {
         let ship = world
             .assets
@@ -284,7 +288,7 @@ pub fn infiltrate_ship_intel(
             "目标舰船尚未装配三维多甲板结构，无法进行舱室蓝图渗透".into(),
         ));
     };
-    let graph = build_boarding_graph_from_deck_layout(&rt.layout);
+    let graph = crate::v2::ship::build_boarding_graph_from_deck_layout_with_data(&rules_data, &rt.layout);
     let (known_before, _) = visible_structure_masks(world, actor_polity, target_ship_id, &graph);
     let unknown_mask = graph.valid_cells_mask & !known_before;
     if unknown_mask == 0 {
@@ -314,11 +318,30 @@ pub fn infiltrate_ship_intel(
         )));
     }
 
-    let fee = if deep_core_probe {
-        Milli::from_int(520)
-    } else {
-        Milli::from_int(280)
-    };
+    let esp_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/combat_rules.lua",
+        "evaluate_espionage_probe",
+        &serde_json::json!({
+            "deep_core_focus": deep_core_probe,
+        }),
+    )?;
+    let fee_milli = esp_out
+        .get("fee_milli")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(if deep_core_probe { 520_000 } else { 280_000 })
+        .max(0);
+    let want = esp_out
+        .get("max_reveal_cells")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(if deep_core_probe { 4 } else { 3 })
+        .max(1) as usize;
+    let cooldown_days = esp_out
+        .get("cooldown_days")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(180);
+
+    let fee = Milli(fee_milli);
     let pol_acc = AccountId::Polity(actor_polity.to_string());
     if world.ledger.balance(&pol_acc) < fee {
         return Err(CoreError::InvalidAction(format!(
@@ -360,7 +383,6 @@ pub fn infiltrate_ship_intel(
     };
     let mut primary_cells = BoardingGraph::mask_to_cells(priority_mask);
     let mut secondary_cells = BoardingGraph::mask_to_cells(unknown_mask & !priority_mask);
-    let want = if deep_core_probe { 4usize } else { 3usize };
     let mut revealed_mask = 0u64;
     let mut revealed_count = 0usize;
 
@@ -381,12 +403,12 @@ pub fn infiltrate_ship_intel(
         .governance
         .ship_intel
         .espionage_cooldown_until_day
-        .insert(cd_key, world.clock.day + 180);
+        .insert(cd_key, world.clock.day + cooldown_days);
 
     let (known_after, _) = visible_structure_masks(world, actor_polity, target_ship_id, &graph);
     let cov_pct = (known_after.count_ones() * 100) / (graph.cell_count.max(1) as u32);
     Ok(format!(
-        "间谍渗透成功：揭露「{target_name}」{revealed_count} 个关键内部舱室（总结构情报覆盖率 {cov_pct}%，同型蓝图 180 日冷却）"
+        "间谍渗透成功：揭露「{target_name}」{revealed_count} 个关键内部舱室（总结构情报覆盖率 {cov_pct}%，同型蓝图 {cooldown_days} 日冷却）"
     ))
 }
 
@@ -403,4 +425,62 @@ pub fn cleanup_ship_intel_on_removal(world: &mut WorldV2, ship_id: &str) {
         .ship_intel
         .ship_deltas
         .retain(|(_, sid), _| sid != ship_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::engine::new_world_v2;
+    use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+    use crate::v2::types::{GalaxySpec, V2RulesConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn ship_espionage_hot_reload_override_changes_fee_and_cooldown() {
+        let mut w = new_world_v2(
+            "ship_spy_override".into(),
+            &GalaxySpec {
+                map_seed: "ship_spy_seed".into(),
+                system_count: 32,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "皇室".into(),
+            "巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+        let rival_ship = w
+            .assets
+            .ships
+            .values()
+            .find(|s| s.owner != OwnerId::Polity(pid.clone()))
+            .unwrap()
+            .id
+            .clone();
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-spy-override", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/intel_and_mobilization/ship_espionage/standard_fee_milli")
+            .unwrap() = serde_json::json!(111_000);
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/intel_and_mobilization/ship_espionage/cooldown_days")
+            .unwrap() = serde_json::json!(45);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let bal_before = w.ledger.balance(&AccountId::Polity(pid.clone()));
+        let msg = infiltrate_ship_intel(&mut w, &pid, &rival_ship, false).unwrap();
+        let bal_after = w.ledger.balance(&AccountId::Polity(pid));
+        assert_eq!(bal_before.raw() - bal_after.raw(), 111_000);
+        assert!(msg.contains("45 日冷却"));
+    }
 }

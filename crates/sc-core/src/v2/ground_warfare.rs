@@ -44,6 +44,37 @@ fn round_div_i128(num: i128, den: i128) -> i128 {
     }
 }
 
+#[inline]
+fn fmt_milli_tenths(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let tenths = (abs + 50) / 100;
+    format!("{sign}{}.{}", tenths / 10, tenths % 10)
+}
+
+#[inline]
+fn gw_data_i64(data: &sc_v2_data::types::CompiledV2Data, rel_ptr: &str, default_val: i64) -> i64 {
+    data.merged_json_root
+        .pointer(&format!("/combat/boarding_and_ground/ground_warfare/{rel_ptr}"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(default_val)
+}
+
+#[inline]
+fn gw_world_i64(world: &WorldV2, rel_ptr: &str, default_val: i64) -> i64 {
+    if let Some(luts) = world.try_luts() {
+        if let Some(v) = luts
+            .baked_rules
+            .pointer(&format!("/ground/rules/{rel_ptr}"))
+            .and_then(|v| v.as_i64())
+        {
+            return v;
+        }
+    }
+    gw_data_i64(world.data(), rel_ptr, default_val)
+}
+
 // ============================= 1. Complete 19-Unit Catalog =============================
 
 #[derive(
@@ -231,7 +262,6 @@ impl GroundUnitKind {
     ) -> &'a sc_v2_data::types::GroundUnitDef {
         data.ground_units
             .get(self.as_str())
-            .or_else(|| sc_v2_data::types::CompiledV2Data::official_base_static().ground_units.get(self.as_str()))
             .expect("unit definition must exist")
     }
 }
@@ -275,20 +305,43 @@ impl CombatTheater {
         }
     }
 
-    pub fn default_frontage_limit(self) -> i64 {
-        match self {
+    pub fn default_frontage_limit_for_data(
+        self,
+        data: &sc_v2_data::types::CompiledV2Data,
+    ) -> i64 {
+        let fallback = match self {
             Self::ShipCorridorZeroG => 6,
             Self::UrbanMetropolis => 30,
             Self::OpenPlainsArid => 40,
             Self::ExtremeCold => 26,
             Self::ExtremeHeatVolcanic => 24,
             Self::SubterraneanCavern => 18,
-        }
+        };
+        gw_data_i64(
+            data,
+            &format!("theater_default_frontage/{}", self.as_str()),
+            fallback,
+        )
+    }
+
+    pub fn default_frontage_limit(self) -> i64 {
+        self.default_frontage_limit_for_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 }
 
-/// Deterministically resolve `(CombatTheater, vacuum_toxic)` from a planet's real `planet_class` & `PlanetSurfaceProfile`.
-pub fn resolve_planet_theater(planet: &PlanetNode) -> (CombatTheater, bool) {
+/// Deterministically resolve `(CombatTheater, vacuum_toxic)` from a planet's real `planet_class` & `PlanetSurfaceProfile`
+/// using thresholds from `data/v2/combat/boarding_and_ground.json`.
+pub fn resolve_planet_theater_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    planet: &PlanetNode,
+) -> (CombatTheater, bool) {
+    let volcanic_min =
+        gw_data_i64(data, "planet_theater_thresholds/volcanic_rift_min_regions", 3).max(1) as usize;
+    let urban_min_pop =
+        gw_data_i64(data, "planet_theater_thresholds/urban_arcology_min_pop", 1_500);
+    let glacial_min =
+        gw_data_i64(data, "planet_theater_thresholds/glacial_min_regions", 6).max(1) as usize;
+
     let cls = planet.planet_class.trim().to_ascii_lowercase();
     let vacuum_toxic = matches!(cls.as_str(), "barren" | "asteroid" | "gas_giant")
         || planet.surface.as_ref().is_some_and(|s| {
@@ -308,7 +361,7 @@ pub fn resolve_planet_theater(planet: &PlanetNode) -> (CombatTheater, bool) {
                     .iter()
                     .filter(|r| r.terrain == SurfaceTerrainKind::VolcanicRift)
                     .count()
-                    >= 3
+                    >= volcanic_min
             });
             if volcanic_dom {
                 CombatTheater::ExtremeHeatVolcanic
@@ -317,7 +370,7 @@ pub fn resolve_planet_theater(planet: &PlanetNode) -> (CombatTheater, bool) {
             }
         }
         _ => {
-            if planet.population >= 1_500 {
+            if planet.population >= urban_min_pop {
                 CombatTheater::UrbanMetropolis
             } else if planet.surface.as_ref().is_some_and(|s| {
                 s.regions
@@ -329,7 +382,7 @@ pub fn resolve_planet_theater(planet: &PlanetNode) -> (CombatTheater, bool) {
                         )
                     })
                     .count()
-                    >= 6
+                    >= glacial_min
             }) {
                 CombatTheater::ExtremeCold
             } else {
@@ -338,6 +391,14 @@ pub fn resolve_planet_theater(planet: &PlanetNode) -> (CombatTheater, bool) {
         }
     };
     (theater, vacuum_toxic)
+}
+
+/// Deterministically resolve `(CombatTheater, vacuum_toxic)` from a planet's real `planet_class` & `PlanetSurfaceProfile`.
+pub fn resolve_planet_theater(planet: &PlanetNode) -> (CombatTheater, bool) {
+    resolve_planet_theater_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        planet,
+    )
 }
 
 /// Clone the `Arc<CompiledV2Data>` handle from `world` (zero allocation, avoids `&world` / `&mut world` split-borrow friction).
@@ -355,11 +416,7 @@ pub fn lookup_ground_unit_def<'a>(
     data: &'a sc_v2_data::types::CompiledV2Data,
     unit_id: &str,
 ) -> Option<&'a sc_v2_data::types::GroundUnitDef> {
-    data.ground_units.get(unit_id).or_else(|| {
-        sc_v2_data::types::CompiledV2Data::official_base_static()
-            .ground_units
-            .get(unit_id)
-    })
+    data.ground_units.get(unit_id)
 }
 
 /// Resolve any canonical unit string ID directly against `data.ground_units` FIRST,
@@ -429,8 +486,8 @@ pub fn theater_adaptability_bp(unit: GroundUnitKind, theater: CombatTheater) -> 
     )
 }
 
-/// Independent vacuum/toxic survival gate (`11_000` for sealed units; `3_500` emergency penalty for unsealed!)
-/// read directly from `data.ground_units`.
+/// Independent vacuum/toxic survival gate (`vacuum_sealed_mult_bp` for sealed units; `vacuum_unsealed_mult_bp` for unsealed!)
+/// read directly from `data.ground_units` + `boarding_and_ground.json`.
 pub fn unit_vacuum_survival_bp(
     data: &sc_v2_data::types::CompiledV2Data,
     unit_id: &str,
@@ -440,9 +497,9 @@ pub fn unit_vacuum_survival_bp(
         return 10_000;
     }
     if lookup_ground_unit_def(data, unit_id).is_some_and(|d| d.vacuum_sealed) {
-        11_000 // Sealed suits gain edge in hostile airless zones
+        gw_data_i64(data, "vacuum_sealed_mult_bp", 11_000) as i128
     } else {
-        3_500 // Unsealed formations suffer brutal vacuum/toxic attrition & combat degradation
+        gw_data_i64(data, "vacuum_unsealed_mult_bp", 3_500) as i128
     }
 }
 
@@ -505,19 +562,35 @@ impl GroundTrainingRigor {
             _ => Err(CoreError::InvalidAction(format!("未知训练强度: {s}"))),
         }
     }
-    pub fn combat_mult_bp(self) -> i128 {
-        match self {
+    pub fn combat_mult_bp_for_data(self, data: &sc_v2_data::types::CompiledV2Data) -> i128 {
+        let fallback = match self {
             Self::Standard => 10_000,
             Self::Hardened => 11_500,
             Self::Crucible => 13_000,
-        }
+        };
+        gw_data_i64(
+            data,
+            &format!("training_rigor/{}/combat_mult_bp", self.as_str()),
+            fallback,
+        ) as i128
     }
-    pub fn time_and_cost_mult_bp(self) -> i128 {
-        match self {
+    pub fn time_and_cost_mult_bp_for_data(self, data: &sc_v2_data::types::CompiledV2Data) -> i128 {
+        let fallback = match self {
             Self::Standard => 10_000,
             Self::Hardened => 13_500,
             Self::Crucible => 17_500,
-        }
+        };
+        gw_data_i64(
+            data,
+            &format!("training_rigor/{}/time_and_cost_mult_bp", self.as_str()),
+            fallback,
+        ) as i128
+    }
+    pub fn combat_mult_bp(self) -> i128 {
+        self.combat_mult_bp_for_data(sc_v2_data::types::CompiledV2Data::official_base_static())
+    }
+    pub fn time_and_cost_mult_bp(self) -> i128 {
+        self.time_and_cost_mult_bp_for_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 }
 
@@ -549,14 +622,39 @@ impl GroundEnvKitFocus {
             _ => Err(CoreError::InvalidAction(format!("未知环境装备倾向: {s}"))),
         }
     }
+    pub fn theater_bonus_bp_for_data(
+        self,
+        data: &sc_v2_data::types::CompiledV2Data,
+        theater: CombatTheater,
+    ) -> i128 {
+        let is_match = match (self, theater) {
+            (Self::Balanced, _) => true,
+            (Self::ZeroGBoarding, CombatTheater::ShipCorridorZeroG) => true,
+            (Self::CryoThermal, CombatTheater::ExtremeCold | CombatTheater::ExtremeHeatVolcanic) => true,
+            (
+                Self::SubterraneanSiege,
+                CombatTheater::SubterraneanCavern | CombatTheater::UrbanMetropolis,
+            ) => true,
+            _ => false,
+        };
+        let (field, fallback) = if is_match {
+            let fb = match self {
+                Self::Balanced => 10_000,
+                Self::ZeroGBoarding => 12_000,
+                Self::CryoThermal => 12_200,
+                Self::SubterraneanSiege => 11_800,
+            };
+            ("matching_mult_bp", fb)
+        } else {
+            ("off_focus_mult_bp", 9_400)
+        };
+        gw_data_i64(data, &format!("env_kits/{}/{field}", self.as_str()), fallback) as i128
+    }
     pub fn theater_bonus_bp(self, theater: CombatTheater) -> i128 {
-        match (self, theater) {
-            (Self::Balanced, _) => 10_000,
-            (Self::ZeroGBoarding, CombatTheater::ShipCorridorZeroG) => 12_000,
-            (Self::CryoThermal, CombatTheater::ExtremeCold | CombatTheater::ExtremeHeatVolcanic) => 12_200,
-            (Self::SubterraneanSiege, CombatTheater::SubterraneanCavern | CombatTheater::UrbanMetropolis) => 11_800,
-            _ => 9_400,
-        }
+        self.theater_bonus_bp_for_data(
+            sc_v2_data::types::CompiledV2Data::official_base_static(),
+            theater,
+        )
     }
 }
 
@@ -921,9 +1019,19 @@ fn allocate_frontage_open(
 }
 
 /// Resolve ONE simultaneous pure-integer combat round across finite frontage `W` using compiled Layer-1
-/// `data.ground_units` (supporting all 128 base & modded units!), tracking participating branches in `UnitBitSet([u64; 2])`.
+/// `data.ground_units` + Lua-baked `BakedLutBank` (`fort_def_power_lut`, `fort_def_stat_lut`, `DailyLuaCalls == 0`).
 pub fn resolve_front_round_with_data(
     data: &sc_v2_data::types::CompiledV2Data,
+    input: &OpenFrontCombatInput,
+    att_rem: &mut BTreeMap<String, i64>,
+    def_rem: &mut BTreeMap<String, i64>,
+) -> OpenFrontRoundOutcome {
+    resolve_front_round_with_data_and_luts(data, None, input, att_rem, def_rem)
+}
+
+pub fn resolve_front_round_with_data_and_luts(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
     input: &OpenFrontCombatInput,
     att_rem: &mut BTreeMap<String, i64>,
     def_rem: &mut BTreeMap<String, i64>,
@@ -962,6 +1070,38 @@ pub fn resolve_front_round_with_data(
         .keys()
         .any(|id| lookup_ground_unit_def(data, id).is_some_and(|d| d.inflicts_entropy_dread));
 
+    let fort_max_lv = gw_data_i64(data, "fort_max_level", 5).clamp(0, 10) as u8;
+    let clamped_fort_lv = input.defender_fort_level.min(fort_max_lv) as usize;
+    let def_fort_power_bp: i128 = luts
+        .and_then(|l| {
+            l.baked_rules
+                .pointer(&format!("/ground/fort_def_power_lut/{clamped_fort_lv}"))
+                .and_then(|v| v.as_i64())
+        })
+        .unwrap_or_else(|| {
+            10_000 + (clamped_fort_lv as i64) * gw_data_i64(data, "fort_def_power_per_level_bp", 1_200)
+        }) as i128;
+    let def_fort_stat_bp: i128 = luts
+        .and_then(|l| {
+            l.baked_rules
+                .pointer(&format!("/ground/fort_def_stat_lut/{clamped_fort_lv}"))
+                .and_then(|v| v.as_i64())
+        })
+        .unwrap_or_else(|| {
+            10_000 + (clamped_fort_lv as i64) * gw_data_i64(data, "fort_def_stat_per_level_bp", 1_000)
+        }) as i128;
+
+    let paladin_unsupplied_bp = gw_data_i64(data, "paladin_unsupplied_mult_bp", 6_000) as i128;
+    let pal_vanguard_bp =
+        gw_data_i64(data, "paladin_lineages/boarding_vanguard_corridor_bp", 12_200) as i128;
+    let pal_bastion_bp =
+        gw_data_i64(data, "paladin_lineages/iron_bastion_defender_bp", 12_200) as i128;
+    let pal_slayer_bp =
+        gw_data_i64(data, "paladin_lineages/relic_slayer_non_human_bp", 12_000) as i128;
+    let entropy_dread_bp = gw_data_i64(data, "entropy_dread_mult_bp", 7_500) as i128;
+    let lethality_denom_mult =
+        gw_data_i64(data, "combat_lethality_denom_mult", 18).max(1) as i128;
+
     let side_power = |eng: &BTreeMap<String, i64>,
                       enemy_eng: &BTreeMap<String, i64>,
                       doc: &GroundDoctrineConfig,
@@ -986,7 +1126,7 @@ pub fn resolve_front_round_with_data(
             .max(1);
 
         let fort_mult_bp: i128 = if is_defender {
-            10_000 + (input.defender_fort_level.min(5) as i128) * 1_200
+            def_fort_power_bp
         } else {
             10_000
         };
@@ -998,24 +1138,26 @@ pub fn resolve_front_round_with_data(
             let adapt_bp = def.adaptability_bp(input.theater.as_str());
             let vac_bp = unit_vacuum_survival_bp(data, uid, input.vacuum_toxic);
             let rigor_bp = if def.is_human_recruitable {
-                doc.training_rigor.combat_mult_bp()
+                doc.training_rigor.combat_mult_bp_for_data(data)
             } else {
                 10_000
             };
             let kit_bp = if def.is_human_recruitable {
-                doc.env_kit.theater_bonus_bp(input.theater)
+                doc.env_kit.theater_bonus_bp_for_data(data, input.theater)
             } else {
                 10_000
             };
             let paladin_bp: i128 = if uid.as_str() == "gene_paladin" {
-                let supply_m = if paladin_ok { 10_000 } else { 6_000 };
+                let supply_m = if paladin_ok { 10_000 } else { paladin_unsupplied_bp };
                 let enemy_has_non_human = enemy_eng.keys().any(|ek| {
                     lookup_ground_unit_def(data, ek).is_some_and(|ed| !ed.is_human_recruitable)
                 });
                 let lin_m = match (doc.paladin_lineage, input.theater, is_defender) {
-                    (PaladinGeneLineage::BoardingVanguard, CombatTheater::ShipCorridorZeroG, _) => 12_200,
-                    (PaladinGeneLineage::IronBastion, _, true) => 12_200,
-                    (PaladinGeneLineage::RelicSlayer, _, _) if enemy_has_non_human => 12_000,
+                    (PaladinGeneLineage::BoardingVanguard, CombatTheater::ShipCorridorZeroG, _) => {
+                        pal_vanguard_bp
+                    }
+                    (PaladinGeneLineage::IronBastion, _, true) => pal_bastion_bp,
+                    (PaladinGeneLineage::RelicSlayer, _, _) if enemy_has_non_human => pal_slayer_bp,
                     _ => 10_000,
                 };
                 round_div_i128(supply_m * lin_m, 10_000)
@@ -1023,12 +1165,11 @@ pub fn resolve_front_round_with_data(
                 10_000
             };
             let dread_bp: i128 = if enemy_dread && !def.entropy_immune {
-                7_500 // -25% entropy morale shock!
+                entropy_dread_bp
             } else {
                 10_000
             };
 
-            // Step-by-step integer `/ 10_000` scaling (ZERO dimension explosion!)
             let mut unit_pow: i128 = (heads as i128) * (def.attack_per_100 as i128);
             unit_pow = round_div_i128(unit_pow * adapt_bp, 10_000);
             unit_pow = round_div_i128(unit_pow * vac_bp, 10_000);
@@ -1042,7 +1183,6 @@ pub fn resolve_front_round_with_data(
             total_pow = total_pow.saturating_add(unit_pow);
             total_ctrl = total_ctrl.saturating_add((heads as i128) * (def.control_per_100 as i128));
 
-            // Distribute finite firepower across enemy engaged branches by frontage share, applying exact JSON counter edge!
             for (ek, &eh) in enemy_eng {
                 let ef = lookup_ground_unit_def(data, ek)
                     .map(|d| d.frontage_per_100.max(1))
@@ -1090,12 +1230,10 @@ pub fn resolve_front_round_with_data(
             let Some(def) = lookup_ground_unit_def(data, uid) else {
                 continue;
             };
-            // Calibrated daily lethality denominator: `Defense * 18` (~5–12% daily loss in peer engagement).
-            // Unsealed formations in vacuum/toxic zones also lose physical armor survivability (`vac_def_bp`)!
             let vac_def_bp = unit_vacuum_survival_bp(data, uid, input.vacuum_toxic).min(10_000);
             let def_after_vac = round_div_i128((def.defense_per_100 as i128) * vac_def_bp, 10_000);
             let def_stat = round_div_i128(def_after_vac * fort_bonus_bp, 10_000).max(3);
-            let denom = def_stat * 18;
+            let denom = def_stat * lethality_denom_mult;
             let prev_rem = rem_map
                 .get(uid)
                 .copied()
@@ -1112,8 +1250,7 @@ pub fn resolve_front_round_with_data(
         losses
     };
 
-    let def_fort_bp = 10_000 + (input.defender_fort_level.min(5) as i128) * 1_000;
-    let defender_losses = compute_losses(&def_eng, &dmg_to_def, def_rem, def_fort_bp);
+    let defender_losses = compute_losses(&def_eng, &dmg_to_def, def_rem, def_fort_stat_bp);
     let attacker_losses = compute_losses(&att_eng, &dmg_to_att, att_rem, 10_000);
 
     OpenFrontRoundOutcome {
@@ -1362,8 +1499,9 @@ pub fn evaluate_boarding_unit_multipliers(
 
     let mut dummy_a = BTreeMap::new();
     let mut dummy_d = BTreeMap::new();
-    let res = resolve_front_round_with_data(
+    let res = resolve_front_round_with_data_and_luts(
         &data,
+        world.try_luts(),
         &OpenFrontCombatInput {
             theater: CombatTheater::ShipCorridorZeroG,
             vacuum_toxic: any_depressurized,
@@ -1382,12 +1520,13 @@ pub fn evaluate_boarding_unit_multipliers(
         &mut dummy_d,
     );
 
-    // Baseline LineInfantry per-head power = 10 -> scale relative to generic Marine baseline!
-    let att_mult = round_div_i128(res.attacker_engaged_power * 1_000, att_heads as i128).clamp(4_500, 32_000);
+    let min_m = gw_data_i64(&data, "boarding_unit_mult_min_bp", 4_500) as i128;
+    let max_m = gw_data_i64(&data, "boarding_unit_mult_max_bp", 32_000).max(min_m as i64) as i128;
+    let att_mult = round_div_i128(res.attacker_engaged_power * 1_000, att_heads as i128).clamp(min_m, max_m);
     let def_mult = if def_total.is_empty() {
         10_000
     } else {
-        round_div_i128(res.defender_engaged_power * 1_000, def_heads as i128).clamp(4_500, 32_000)
+        round_div_i128(res.defender_engaged_power * 1_000, def_heads as i128).clamp(min_m, max_m)
     };
     (att_mult, def_mult)
 }
@@ -1697,6 +1836,55 @@ pub fn recruit_ground_regiment(
         (pl.name.clone(), pl.system_id.clone())
     };
 
+    let doctrine = world
+        .governance
+        .ground_warfare
+        .doctrines
+        .get(polity_id)
+        .cloned()
+        .unwrap_or_default();
+
+    let rec_policy = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/boarding_and_ground.lua",
+        "evaluate_ground_recruitment",
+        &serde_json::json!({
+            "is_gene_paladin": is_gene_paladin,
+            "training_rigor": doctrine.training_rigor.as_str(),
+            "requested_batches": count_k,
+            "person_quantum": MILITARY_PERSON_QUANTUM,
+            "base_recruit_cost_mcr": def.recruit_cost_mcr,
+            "base_train_days": def.train_days,
+        }),
+    )?;
+    let max_concurrent = rec_policy
+        .get("max_concurrent_batches")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(if is_gene_paladin { 1 } else { 3 }) as usize;
+    let eff_batches = rec_policy
+        .get("eff_batches")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(if is_gene_paladin { 1 } else { batches as u64 }) as u32;
+    let draft_persons = rec_policy
+        .get("draft_persons")
+        .and_then(|v| v.as_i64())
+        .unwrap_or((eff_batches as i64) * MILITARY_PERSON_QUANTUM);
+    let output_heads = rec_policy
+        .get("output_heads")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(if is_gene_paladin { 100 } else { draft_persons });
+    let total_cost = Milli(
+        rec_policy
+            .get("total_cost_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(def.recruit_cost_mcr),
+    );
+    let total_days = rec_policy
+        .get("train_days")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(def.train_days as u64)
+        .max(1) as u32;
+
     // Per-planet training slot cap (preventing infinite parallel GenePaladin spam — Codex M3!)
     let (active_paladin, active_std) = world
         .governance
@@ -1718,25 +1906,16 @@ pub fn recruit_ground_regiment(
         })
         .unwrap_or((0, 0));
     if is_gene_paladin {
-        if active_paladin >= 1 {
+        if active_paladin >= max_concurrent {
             return Err(CoreError::InvalidAction(
                 "每颗星球同时仅允许运转 1 座「曜髓基因淬炼修院」队列".into(),
             ));
         }
-    } else if active_std >= 3 {
-        return Err(CoreError::InvalidAction(
-            "该星球兵营整编队列已满（最多 3 批并行）".into(),
-        ));
+    } else if active_std >= max_concurrent {
+        return Err(CoreError::InvalidAction(format!(
+            "该星球兵营整编队列已满（最多 {max_concurrent} 批并行）"
+        )));
     }
-
-    let eff_batches = if is_gene_paladin { 1 } else { batches };
-    let draft_persons = (eff_batches as i64) * MILITARY_PERSON_QUANTUM;
-    let output_heads = if is_gene_paladin {
-        // 1,000 candidates enter Crucible -> 100 GenePaladins graduate, 900 wash back to free naval_reserve_persons!
-        100
-    } else {
-        draft_persons
-    };
 
     let avail_reserve = world
         .polities
@@ -1752,26 +1931,11 @@ pub fn recruit_ground_regiment(
         )));
     }
 
-    let doctrine = world
-        .governance
-        .ground_warfare
-        .doctrines
-        .get(polity_id)
-        .cloned()
-        .unwrap_or_default();
-    let mult_bp = doctrine.training_rigor.time_and_cost_mult_bp();
-    let total_cost = Milli(
-        round_div_i128((def.recruit_cost_mcr as i128) * (eff_batches as i128) * mult_bp, 10_000)
-            as i64,
-    );
-    let total_days =
-        round_div_i128((def.train_days as i128) * mult_bp, 10_000).clamp(1, 900) as u32;
-
     let pol_acc = AccountId::Polity(polity_id.to_string());
     if world.ledger.balance(&pol_acc) < total_cost {
         return Err(CoreError::InvalidAction(format!(
-            "国库余额不足以支付兵种装备与整编经费（需 {:.1} Cr）",
-            total_cost.to_f64()
+            "国库余额不足以支付兵种装备与整编经费（需 {} Cr）",
+            fmt_milli_tenths(total_cost)
         )));
     }
 
@@ -1840,12 +2004,12 @@ pub fn recruit_ground_regiment(
     });
 
     Ok(format!(
-        "已在「{pl_name}」立项整编 {}（抽调预备役 {}k → 编成 {} 人，工期 {} 日，拨款 {:.1} Cr）",
+        "已在「{pl_name}」立项整编 {}（抽调预备役 {}k → 编成 {} 人，工期 {} 日，拨款 {} Cr）",
         def.label_zh,
         draft_persons / 1_000,
         output_heads,
         total_days,
-        total_cost.to_f64()
+        fmt_milli_tenths(total_cost)
     ))
 }
 
@@ -1973,6 +2137,7 @@ pub fn launch_planetary_invasion(
     planet_id: &str,
     attacker_fleet_id: &str,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     if world
         .governance
         .ground_warfare
@@ -1987,7 +2152,7 @@ pub fn launch_planetary_invasion(
             .planets
             .get(planet_id)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到目标星球: {planet_id}")))?;
-        let (th, vt) = resolve_planet_theater(pl);
+        let (th, vt) = resolve_planet_theater_with_data(&rules_data, pl);
         (
             pl.name.clone(),
             pl.system_id.clone(),
@@ -2173,6 +2338,7 @@ pub fn launch_wild_planetary_invasion(
     attacker_units: BTreeMap<GroundUnitKind, i64>,
     is_domestic_uprising: bool,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     if !crate::v2::wild_factions::is_wild_faction_polity(wild_polity_id) {
         return Err(CoreError::InvalidAction(format!(
             "非野生阵营政权不可调用野生登陆接口: {wild_polity_id}"
@@ -2195,7 +2361,7 @@ pub fn launch_wild_planetary_invasion(
         if !matches!(pl.stage, ColonizationStage::Operational) {
             return Err(CoreError::InvalidAction("目标星球尚未建成运营，无法发动野生登陆".into()));
         }
-        let (th, vt) = resolve_planet_theater(pl);
+        let (th, vt) = resolve_planet_theater_with_data(&rules_data, pl);
         (pl.name.clone(), pl.system_id.clone(), th, vt)
     };
     let Some(eff_def) = crate::v2::occupation::effective_planet_defender(world, planet_id) else {
@@ -2597,14 +2763,23 @@ pub fn conclude_ground_campaign(
                     normalize_slices(&mut pf.garrison_slices);
                 }
 
-                // Deduplicated +800 bp war score via single occupation ledger
+                // Deduplicated war score via boarding_and_ground.lua::evaluate_planet_surface_captured
+                let surface_ws_bp = crate::v2::policy_host::eval_world_lua_policy(
+                    world,
+                    "combat/boarding_and_ground.lua",
+                    "evaluate_planet_surface_captured",
+                    &serde_json::json!({ "planet_id": pl_id }),
+                )
+                .ok()
+                .and_then(|v| v.get("war_score_delta_bp").and_then(|x| x.as_i64()))
+                .unwrap_or(800) as i32;
                 crate::v2::occupation::award_unique_war_score(
                     world,
                     &camp.attacker_polity,
                     &camp.defender_polity,
                     &pl_id,
                     "planet_surface_capture",
-                    800,
+                    surface_ws_bp,
                 );
                 world.governance.occupation.blockade_days_by_planet.remove(&pl_id);
                 world.governance.occupation.fort_damage_bp_by_planet.remove(&pl_id);
@@ -2796,6 +2971,7 @@ pub fn conclude_ground_campaigns_for_war_pair(world: &mut WorldV2, pol_a: &str, 
 // ============================= 8. Daily & Monthly Loops =============================
 
 pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let rules_data = world.data_arc();
     let mut notes = Vec::new();
     let data = world_data_arc(world);
     // Clean up ground slices for destroyed ships
@@ -2934,7 +3110,7 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 Some(pl) => {
                     let operational = matches!(pl.stage, ColonizationStage::Operational);
                     let enclave = is_active_wild_enclave_planet(world, &pl_id, &eff_def);
-                    (operational || enclave, pl.name.clone(), resolve_planet_theater(pl).0)
+                    (operational || enclave, pl.name.clone(), resolve_planet_theater_with_data(&rules_data, pl).0)
                 }
                 None => continue,
             };
@@ -2951,16 +3127,21 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 .or_insert(0);
             *b_days = b_days.saturating_add(1);
 
-            // Orbital bombardment fort attrition under `SelectiveBombard` / `HeavySiege`
+            // Orbital bombardment fort attrition under `SelectiveBombard` / `HeavySiege` (driven by baked_combat.lua!)
+            let max_ships = gw_world_i64(world, "bombard_max_counted_ships", 20).max(1) as u32;
+            let sel_base = gw_world_i64(world, "selective_bombard_base", 180).max(0) as u32;
+            let sel_ship = gw_world_i64(world, "selective_bombard_per_ship", 18).max(0) as u32;
+            let hvy_base = gw_world_i64(world, "heavy_siege_bombard_base", 340).max(0) as u32;
+            let hvy_ship = gw_world_i64(world, "heavy_siege_bombard_per_ship", 32).max(0) as u32;
+            let cavern_mult = gw_world_i64(world, "cavern_bombard_mult_bp", 2_500).max(1) as u64;
             let base_fort_dmg_bp: u32 = match stance {
                 OrbitalStance::BlockadeOnly => 0,
-                OrbitalStance::SelectiveBombard => 180 + orb_warships.min(20) * 18,
-                OrbitalStance::HeavySiege => 340 + orb_warships.min(20) * 32,
+                OrbitalStance::SelectiveBombard => sel_base + orb_warships.min(max_ships) * sel_ship,
+                OrbitalStance::HeavySiege => hvy_base + orb_warships.min(max_ships) * hvy_ship,
             };
             if base_fort_dmg_bp > 0 {
                 let eff_fort_dmg_bp = if theater == CombatTheater::SubterraneanCavern {
-                    // SubterraneanVaults / SubterraneanCavern resists 75% of orbital bombardment!
-                    ((base_fort_dmg_bp as u64 * 2_500) / 10_000).max(1) as u32
+                    ((base_fort_dmg_bp as u64 * cavern_mult) / 10_000).max(1) as u32
                 } else {
                     base_fort_dmg_bp
                 };
@@ -3175,7 +3356,7 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             .copied()
             .unwrap_or(true);
 
-        // Apply -35% defender supply/combat penalty after >= 180 days of orbital blockade!
+        // Apply defender supply/combat penalty after `blockade_starvation_days` of orbital blockade!
         let blockade_days = world
             .governance
             .occupation
@@ -3183,14 +3364,21 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             .get(&pl_id)
             .copied()
             .unwrap_or(0);
-        let defender_extra_mult_bp: i128 = if blockade_days >= 180 { 6_500 } else { 10_000 };
+        let starve_days = gw_world_i64(world, "blockade_starvation_days", 180).max(1) as u32;
+        let starved_mult_bp = gw_world_i64(world, "blockade_starved_def_mult_bp", 6_500) as i128;
+        let defender_extra_mult_bp: i128 = if blockade_days >= starve_days {
+            starved_mult_bp
+        } else {
+            10_000
+        };
 
-        let outcome = resolve_front_round_with_data(
+        let outcome = resolve_front_round_with_data_and_luts(
             &data,
+            world.try_luts(),
             &OpenFrontCombatInput {
                 theater: camp.theater,
                 vacuum_toxic: camp.vacuum_toxic,
-                frontage_limit: camp.theater.default_frontage_limit(),
+                frontage_limit: camp.theater.default_frontage_limit_for_data(&data),
                 defender_fort_level: fort_lvl,
                 attacker_units: att_units,
                 defender_units: def_units.clone(),
@@ -3267,17 +3455,25 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let def_remaining: i64 = def_units.values().sum::<i64>().saturating_sub(def_dead);
 
         // Hard `control_power > 0` gate: occupation_progress_bp ONLY advances when `att_remaining > 0 && outcome.attacker_control_power > 0`!
+        let unc_div = gw_world_i64(world, "uncontested_progress_power_div", 25).max(1) as i128;
+        let unc_min = gw_world_i64(world, "uncontested_progress_min_bp", 450) as i128;
+        let unc_max = gw_world_i64(world, "uncontested_progress_max_bp", 3_500).max(unc_min as i64) as i128;
+        let con_scale = gw_world_i64(world, "contested_progress_scale_bp", 1_800) as i128;
+        let con_min = gw_world_i64(world, "contested_progress_min_bp", 80) as i128;
+        let con_max = gw_world_i64(world, "contested_progress_max_bp", 950).max(con_min as i64) as i128;
+        let timeout_days = gw_world_i64(world, "campaign_timeout_days", 180).max(1) as u32;
+
         if att_remaining > 0 && outcome.attacker_control_power > 0 {
             if def_remaining <= 0 {
-                let ctrl_step = (outcome.attacker_control_power / 25).clamp(450, 3_500) as u32;
+                let ctrl_step = (outcome.attacker_control_power / unc_div).clamp(unc_min, unc_max) as u32;
                 camp.occupation_progress_bp =
                     camp.occupation_progress_bp.saturating_add(ctrl_step).min(10_000);
             } else if outcome.attacker_engaged_power > outcome.defender_engaged_power {
                 let adv_bp = round_div_i128(
-                    (outcome.attacker_engaged_power - outcome.defender_engaged_power) * 1_800,
+                    (outcome.attacker_engaged_power - outcome.defender_engaged_power) * con_scale,
                     (outcome.attacker_engaged_power + outcome.defender_engaged_power).max(1),
                 )
-                .clamp(80, 950) as u32;
+                .clamp(con_min, con_max) as u32;
                 camp.occupation_progress_bp =
                     camp.occupation_progress_bp.saturating_add(adv_bp).min(10_000);
             }
@@ -3296,7 +3492,7 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 camp,
                 GroundCampaignExit::AttackerVictory,
             )?);
-        } else if camp.days_elapsed >= 180 {
+        } else if camp.days_elapsed >= timeout_days {
             notes.extend(conclude_ground_campaign(
                 world,
                 camp,
@@ -3373,7 +3569,34 @@ pub fn settle_ground_warfare_month(world: &mut WorldV2) -> Result<Vec<String>, C
             continue;
         }
         let pol_acc = AccountId::Polity(pid.clone());
-        let pay = Milli(due_mcr).min(world.ledger.balance(&pol_acc).max(Milli::ZERO));
+        let treas_bal = world.ledger.balance(&pol_acc).max(Milli::ZERO).raw();
+        let upkeep_out = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "combat/boarding_and_ground.lua",
+            "evaluate_ground_month_upkeep",
+            &serde_json::json!({
+                "due_milli": due_mcr,
+                "treasury_balance_milli": treas_bal,
+            }),
+        )
+        .unwrap_or_else(|_| {
+            let p = due_mcr.min(treas_bal).max(0);
+            serde_json::json!({
+                "pay_milli": p,
+                "paladin_supplied": p * 100 >= due_mcr * 85,
+            })
+        });
+        let pay = Milli(
+            upkeep_out
+                .get("pay_milli")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| due_mcr.min(treas_bal).max(0))
+                .clamp(0, treas_bal),
+        );
+        let fully_paid = upkeep_out
+            .get("paladin_supplied")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(pay.raw() * 100 >= due_mcr * 85);
         if pay > Milli::ZERO {
             world.ledger.transfer(
                 pol_acc,
@@ -3386,7 +3609,6 @@ pub fn settle_ground_warfare_month(world: &mut WorldV2) -> Result<Vec<String>, C
                 p.last_monthly_expense += pay;
             }
         }
-        let fully_paid = pay.raw() * 100 >= due_mcr * 85;
         if paladins_by_polity.get(&pid).copied().unwrap_or(0) > 0 {
             world
                 .governance
@@ -3433,6 +3655,7 @@ pub fn polity_has_active_invasion_lock(
     {
         return true;
     }
+    let lock_days = gw_world_i64(world, "ai_invasion_lock_days", 90).max(1) as u64;
     world
         .governance
         .ground_warfare
@@ -3447,7 +3670,7 @@ pub fn polity_has_active_invasion_lock(
                             | AiInvasionTaskStage::SuppressOrbit
                             | AiInvasionTaskStage::Land
                     )
-                    && world.clock.day.saturating_sub(t.stage_started_day) < 90
+                    && world.clock.day.saturating_sub(t.stage_started_day) < lock_days
             })
         })
 }
@@ -5066,7 +5289,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         {
             continue;
         }
-        let (th, vt) = resolve_planet_theater(pl);
+        let (th, vt) = resolve_planet_theater_with_data(world.data(), pl);
         let pf = book.planet_forces.get(&pl.id);
         let mut by_id: BTreeMap<String, i64> = BTreeMap::new();
         if let Some(f) = pf {
@@ -5111,7 +5334,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             theater: th.as_str().to_string(),
             theater_label_zh: th.label_zh().to_string(),
             vacuum_toxic: vt,
-            frontage_limit: th.default_frontage_limit(),
+            frontage_limit: th.default_frontage_limit_for_data(world.data()),
             fort_level: pf.map(|f| f.fort_level).unwrap_or(1),
             total_garrison_heads: tot,
             units_summary_zh,
@@ -5121,7 +5344,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             recommended_unit_kind: rec_kind.as_str().to_string(),
             recommended_unit_label_zh: lookup_ground_unit_def(data, rec_kind.as_str())
                 .map(|d| d.label_zh.clone())
-                .unwrap_or_else(|| rec_kind.spec().label_zh.to_string()),
+                .unwrap_or_else(|| rec_kind.as_str().to_owned()),
             recommended_adapt_bp: rec_adapt_bp,
             recommended_reason_zh: rec_reason,
         });
@@ -5204,7 +5427,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
     target_planets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
 
     for (_, pl, def_pid, is_wild_enclave) in target_planets.into_iter().take(6) {
-        let (th, vt) = resolve_planet_theater(pl);
+        let (th, vt) = resolve_planet_theater_with_data(world.data(), pl);
         let def_is_wild_occupier =
             !is_wild_enclave && crate::v2::wild_factions::is_wild_faction_polity(&def_pid);
         let (def_units, fort_lvl): (BTreeMap<String, i64>, u8) = if is_wild_enclave {
@@ -5303,7 +5526,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             &OpenFrontCombatInput {
                 theater: th,
                 vacuum_toxic: vt,
-                frontage_limit: th.default_frontage_limit(),
+                frontage_limit: th.default_frontage_limit_for_data(world.data()),
                 defender_fort_level: fort_lvl,
                 attacker_units: att_units,
                 defender_units: def_units,
@@ -5342,7 +5565,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
 
         let rec_branch_label = lookup_ground_unit_def(data, rec_branch.as_str())
             .map(|d| d.label_zh.as_str())
-            .unwrap_or_else(|| rec_branch.spec().label_zh);
+            .unwrap_or_else(|| rec_branch.as_str());
         let advice = if att_heads <= 0 {
             format!("请先在本国行星征募「{rec_branch_label}」并登舰编入突击舱。{rec_reason}")
         } else if !at_war {
@@ -5372,7 +5595,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             is_wild_enclave,
             theater_label_zh: th.label_zh().to_string(),
             vacuum_toxic: vt,
-            frontage_limit: th.default_frontage_limit(),
+            frontage_limit: th.default_frontage_limit_for_data(world.data()),
             fort_level: fort_lvl,
             defender_heads: def_heads,
             defender_summary_zh: def_summary,
@@ -6612,6 +6835,75 @@ mod tests {
             "exact natural-person conservation across recruit -> embark -> land -> combat (0 persons drift)"
         );
         verify_all_ship_cohorts_conserved(&w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn boarding_and_ground_lua_hot_reload_drives_ground_recruitment_and_baked_fort_luts() {
+        use crate::v2::engine::new_world_v2;
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use crate::v2::types::{GalaxySpec, V2RulesConfig};
+        use std::sync::Arc;
+
+        let mut w = new_world_v2(
+            "gw_lua_override_room".into(),
+            &GalaxySpec {
+                map_seed: "gw_lua_override_seed".into(),
+                system_count: 32,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "星穹皇室".into(),
+            "天枢巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+        let cap_pl = w.polities[&pid].capital_planet_id.clone();
+        if let Some(pool) = w
+            .polities
+            .get_mut(&pid)
+            .and_then(|p| p.pop_pools.get_mut(&cap_pl))
+        {
+            pool.civilian_persons -= 5_000;
+            pool.naval_reserve_persons += 5_000;
+        }
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-ground-lua-override", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/combat/boarding_and_ground/ground_warfare/paladin_crucible_output_heads",
+            )
+            .expect("paladin_crucible_output_heads pointer must exist") = serde_json::json!(250);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/combat/boarding_and_ground/ground_warfare/fort_def_power_per_level_bp",
+            )
+            .expect("fort_def_power_per_level_bp pointer must exist") = serde_json::json!(2_500);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        assert_eq!(
+            w.luts()
+                .baked_rules
+                .pointer("/ground/fort_def_power_lut/2")
+                .and_then(|v| v.as_i64()),
+            Some(15_000),
+            "baked_combat.lua must rebuild fort_def_power_lut on hot-reload"
+        );
+        let msg = recruit_ground_regiment(&mut w, &pid, &cap_pl, "gene_paladin", 1).unwrap();
+        assert!(
+            msg.contains("250 人"),
+            "recruit_ground_regiment must reflect overridden paladin_crucible_output_heads via boarding_and_ground.lua: {msg}"
+        );
         w.ledger.verify_invariants().unwrap();
     }
 }

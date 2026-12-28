@@ -21,16 +21,64 @@ pub struct Book {
     pub delivered: u64,
 }
 pub(super) fn physical(w: &WorldV2, p: &ProcurementContract) -> bool {
+    let min_days = w
+        .data()
+        .i64_at(
+            "/shipbuilding/workshops_and_yards/public_yard_wip/min_delivery_days_over_month",
+            DAYS_PER_MONTH_V2 as i64,
+        )
+        .max(0) as u64;
     !p.seller_is_player_corp
         && p.status == ProcurementStatus::Active
         && w.contracts
             .tenders
             .get(&p.id)
-            .is_some_and(|t| t.npc_anchor.delivery_days_per_ship as u64 > DAYS_PER_MONTH_V2)
+            .is_some_and(|t| t.npc_anchor.delivery_days_per_ship as u64 > min_days)
         && w.polities
             .get(super::contracts::producer(p))
             .and_then(|pol| w.galaxy.planets.get(&pol.capital_planet_id))
             .is_some_and(|pl| !pl.dev.firms.is_empty())
+}
+
+fn eval_public_yard_lot_line(
+    w: &WorldV2,
+    months: i64,
+    cash: Milli,
+    total_missing_value: i64,
+    line_value: Milli,
+    line_qty: Milli,
+) -> (Milli, Milli, Milli) {
+    let m = months.max(1);
+    let tot = total_missing_value.max(1);
+    let ctx = serde_json::json!({
+        "months": m,
+        "cash_milli": cash.raw(),
+        "total_missing_value_milli": tot,
+        "line_value_milli": line_value.raw(),
+        "line_qty_milli": line_qty.raw(),
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "shipbuilding/workshops_and_quotes.lua",
+        "compute_public_yard_lot_demand",
+        &ctx,
+    ) {
+        if let (Some(dq), Some(dv), Some(rq)) = (
+            val.get("demand_qty_milli").and_then(|v| v.as_i64()),
+            val.get("demand_value_milli").and_then(|v| v.as_i64()),
+            val.get("stage_request_qty_milli").and_then(|v| v.as_i64()),
+        ) {
+            return (Milli(dq), Milli(dv), Milli(rq));
+        }
+    }
+    let share = Milli(
+        (line_value.raw() as i128 * cash.raw().min(tot) as i128 / tot as i128) as i64,
+    );
+    (
+        Milli(line_qty.raw() / m),
+        share,
+        Milli((line_qty.raw() + m - 1) / m),
+    )
 }
 
 struct Plan {
@@ -42,6 +90,13 @@ struct Plan {
 }
 
 fn plans(w: &WorldV2, id: &str) -> Vec<Plan> {
+    let min_months = w
+        .data()
+        .i64_at(
+            "/shipbuilding/workshops_and_yards/public_yard_wip/min_smoothing_months",
+            1,
+        )
+        .max(1);
     let mut result = Vec::new();
     for p in w
         .contracts
@@ -57,10 +112,10 @@ fn plans(w: &WorldV2, id: &str) -> Vec<Plan> {
             let due = p.deadline_day.saturating_sub(
                 (p.lots.len() - 1 - i) as u64 * anchor.delivery_days_per_ship as u64,
             );
-            let months = due
+            let months = (due
                 .saturating_sub(w.clock.day)
-                .div_ceil(DAYS_PER_MONTH_V2)
-                .max(1) as i64;
+                .div_ceil(DAYS_PER_MONTH_V2) as i64)
+                .max(min_months);
             let work = w
                 .ledger
                 .industry
@@ -117,11 +172,9 @@ pub(super) fn contract_demand(w: &WorldV2, id: &str) -> BTreeMap<String, (Milli,
             .max(1);
         for (r, q) in p.missing {
             let value = mul_milli(q, domestic_price(w, id, &r));
-            let share = Milli(
-                (value.raw() as i128 * p.cash.raw().min(total) as i128 / total as i128) as i64,
-            );
+            let (d_qty, share, _) = eval_public_yard_lot_line(w, p.months, p.cash, total, value, q);
             let pair = demand.entry(r).or_insert((Milli::ZERO, Milli::ZERO));
-            pair.0 += Milli(q.raw() / p.months);
+            pair.0 += d_qty;
             pair.1 += share;
         }
     }
@@ -144,7 +197,8 @@ pub(super) fn stage(
             if cash <= Milli::ZERO {
                 break;
             }
-            let request = Milli((q.raw() + p.months - 1) / p.months);
+            let (_, _, request) =
+                eval_public_yard_lot_line(w, p.months, cash, 1, Milli::ZERO, q);
             let fill = execute_domestic_fill(
                 w, id, &dest, &p.account, &r, request, cash, false, None, true,
             )?;

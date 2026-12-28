@@ -509,13 +509,25 @@ impl FirmSector {
         }
     }
 
+    pub fn default_tax_bp_with_data(self, data: &sc_v2_data::types::CompiledV2Data) -> u16 {
+        let json_key = match self {
+            Self::Mining => "extraction",
+            Self::EnergyGrid => "energy_grid",
+            Self::AgriFood => "agri_bio",
+            Self::RareGas => "extraction",
+            Self::HeavyAlloy => "heavy_alloy",
+            Self::HiTech => "precision_electronics",
+            Self::LightConsumer => "civilian_mfg",
+            Self::LuxuryAtelier => "luxury_guild",
+        };
+        data.u16_at(
+            &format!("/rules/genesis_and_engine/firm_sector_default_tax_bp/{json_key}"),
+            1_500,
+        )
+    }
+
     pub fn default_tax_bp(self) -> u16 {
-        match self {
-            Self::Mining | Self::EnergyGrid | Self::AgriFood | Self::RareGas => 1_500,
-            Self::HeavyAlloy | Self::HiTech => 1_500,
-            Self::LightConsumer => 1_800,
-            Self::LuxuryAtelier => 2_200,
-        }
+        self.default_tax_bp_with_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 
     pub fn key(self) -> &'static str {
@@ -1412,14 +1424,31 @@ pub enum HullClass {
 }
 
 impl HullClass {
-    pub fn command_size(self) -> u32 {
+    pub fn key(self) -> &'static str {
         match self {
-            HullClass::Corvette => 1,
-            HullClass::Destroyer => 2,
-            HullClass::Cruiser => 4,
-            HullClass::Battleship => 8,
-            HullClass::Mining | HullClass::Freighter | HullClass::Colony | HullClass::Survey => 1,
+            HullClass::Corvette => "corvette",
+            HullClass::Destroyer => "destroyer",
+            HullClass::Cruiser => "cruiser",
+            HullClass::Battleship => "battleship",
+            HullClass::Mining => "mining",
+            HullClass::Freighter => "freighter",
+            HullClass::Colony => "colony",
+            HullClass::Survey => "survey",
         }
+    }
+
+    pub fn command_size_with_data(self, data: &sc_v2_data::types::CompiledV2Data) -> u32 {
+        data.u32_at(
+            &format!(
+                "/rules/genesis_and_engine/hull_class_specs/{}/command_size",
+                self.key()
+            ),
+            1,
+        )
+    }
+
+    pub fn command_size(self) -> u32 {
+        self.command_size_with_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 
     pub fn is_small_screen(self) -> bool {
@@ -1430,18 +1459,19 @@ impl HullClass {
         matches!(self, HullClass::Cruiser | HullClass::Battleship)
     }
 
-    /// Standard watch-crew fallback derived from equivalent LEGO grid-cell staffing (`1k` units).
-    /// LEGO macro-block layouts compute exact crew cell-by-cell from placed modules instead.
+    pub fn base_crew_nominal_with_data(self, data: &sc_v2_data::types::CompiledV2Data) -> u32 {
+        data.u32_at(
+            &format!(
+                "/rules/genesis_and_engine/hull_class_specs/{}/base_crew_nominal",
+                self.key()
+            ),
+            1_000,
+        )
+    }
+
+    /// Standard watch-crew fallback derived from Layer-1 JSON `hull_class_specs`.
     pub fn base_crew_nominal(self) -> u32 {
-        match self {
-            HullClass::Corvette => 2_000,
-            HullClass::Destroyer => 8_000,
-            HullClass::Cruiser => 14_000,
-            HullClass::Battleship => 40_000,
-            HullClass::Mining | HullClass::Freighter => 1_000,
-            HullClass::Colony => 10_000,
-            HullClass::Survey => 1_000,
-        }
+        self.base_crew_nominal_with_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 
     pub fn yard_scale(self) -> YardScale {
@@ -1460,6 +1490,14 @@ pub enum YardScale {
 
 impl YardScale {
     pub const ALL: [YardScale; 3] = [YardScale::Small, YardScale::Medium, YardScale::Capital];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            YardScale::Small => "small",
+            YardScale::Medium => "medium",
+            YardScale::Capital => "capital",
+        }
+    }
 
     pub fn for_hull(hull: HullClass) -> Self {
         match hull {
@@ -1487,44 +1525,76 @@ impl YardScale {
         }
     }
 
+    pub fn expand_capex_trade_with_data(self, data: &sc_v2_data::types::CompiledV2Data) -> i64 {
+        data.workshops_and_yards
+            .yard_scale_specs
+            .get(self.key())
+            .map(|s| s.expand_capex_cr)
+            .unwrap_or(900)
+    }
+
     pub fn expand_capex_trade(self) -> i64 {
-        match self {
-            YardScale::Small => 900,
-            YardScale::Medium => 1_600,
-            YardScale::Capital => 1_800,
-        }
+        self.expand_capex_trade_with_data(sc_v2_data::types::CompiledV2Data::official_base_static())
+    }
+
+    pub fn base_daily_labor_per_berth_with_data(
+        self,
+        data: &sc_v2_data::types::CompiledV2Data,
+    ) -> u32 {
+        data.workshops_and_yards
+            .yard_scale_specs
+            .get(self.key())
+            .map(|s| s.base_daily_labor_per_berth)
+            .unwrap_or(26)
     }
 
     pub fn base_daily_labor_per_berth(self) -> u32 {
-        match self {
-            YardScale::Small => 30,
-            YardScale::Medium => 26,
-            YardScale::Capital => 22,
-        }
+        self.base_daily_labor_per_berth_with_data(
+            sc_v2_data::types::CompiledV2Data::official_base_static(),
+        )
+    }
+
+    pub fn workforce_per_berth_with_data(self, data: &sc_v2_data::types::CompiledV2Data) -> i64 {
+        data.workshops_and_yards
+            .yard_scale_specs
+            .get(self.key())
+            .map(|s| s.workforce_per_berth)
+            .unwrap_or(100)
     }
 
     pub fn workforce_per_berth(self) -> i64 {
-        match self {
-            YardScale::Small => 85,
-            YardScale::Medium => 140,
-            YardScale::Capital => 220,
-        }
+        self.workforce_per_berth_with_data(
+            sc_v2_data::types::CompiledV2Data::official_base_static(),
+        )
+    }
+
+    pub fn monthly_opex_per_berth_with_data(
+        self,
+        data: &sc_v2_data::types::CompiledV2Data,
+    ) -> i64 {
+        data.workshops_and_yards
+            .yard_scale_specs
+            .get(self.key())
+            .map(|s| s.monthly_opex_per_berth_cr)
+            .unwrap_or(60)
     }
 
     pub fn monthly_opex_per_berth(self) -> i64 {
-        match self {
-            YardScale::Small => 40,
-            YardScale::Medium => 75,
-            YardScale::Capital => 240,
-        }
+        self.monthly_opex_per_berth_with_data(
+            sc_v2_data::types::CompiledV2Data::official_base_static(),
+        )
+    }
+
+    pub fn max_berths_with_data(self, data: &sc_v2_data::types::CompiledV2Data) -> u32 {
+        data.workshops_and_yards
+            .yard_scale_specs
+            .get(self.key())
+            .map(|s| u32::from(s.max_berths))
+            .unwrap_or(6)
     }
 
     pub fn max_berths(self) -> u32 {
-        match self {
-            YardScale::Small => 8,
-            YardScale::Medium => 6,
-            YardScale::Capital => 4,
-        }
+        self.max_berths_with_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 }
 
@@ -2647,13 +2717,7 @@ pub fn reliability_upkeep_mult_bp_with_bundle(
     let eff_rel = (reliability_bp as i64 - (wear_bp as i64) / cfg.wear_penalty_div.max(1))
         .clamp(cfg.eff_rel_min_bp, cfg.eff_rel_max_bp);
     luts.eval_1d("reliability_upkeep_mult_1d", eff_rel)
-        .unwrap_or_else(|| {
-            let u = 10_000 - eff_rel;
-            (cfg.base_mult_bp
-                + (u * cfg.linear_num) / cfg.linear_den.max(1)
-                + (u * u) / cfg.quad_div.max(1))
-            .clamp(cfg.min_mult_bp, cfg.max_mult_bp)
-        })
+        .expect("validated reliability_upkeep_mult_1d curve")
 }
 
 #[inline]
@@ -2911,6 +2975,9 @@ pub struct CorpMaintenanceSummary {
     pub last_month_sla_revenue: Milli,
     #[serde(default)]
     pub last_month_passive_other_revenue: Milli,
+    /// Coupons are expensed but never activate idle shipyard capacity.
+    #[serde(default)]
+    pub bond_interest_this_month: Milli,
     pub last_month_vendor_part_upkeep: Milli,
     pub last_month_inhouse_service_cost: Milli,
     pub cumulative_sla_revenue: Milli,
@@ -4476,6 +4543,13 @@ pub enum SeatCommand {
     },
     RespondCharterProposal { accept: bool },
 
+    // --- [option2-zero-recompile-ux] Dynamic Data+Lua Driven Player/AI Commands ---
+    CustomAction {
+        action_id: String,
+        #[serde(default)]
+        params: BTreeMap<String, serde_json::Value>,
+    },
+
     // --- System-Only (Logged Wall-Clock / Controller Transitions) ---
     SystemSwitchController {
         seat: Seat,
@@ -4647,7 +4721,9 @@ impl SeatCommand {
             | SeatCommand::ResolveBlindBoxAnomaly { .. }
             | SeatCommand::RedeemBlindBoxSampleForRd { .. }
             // --- [wild-deep-space-factions] ---
-            | SeatCommand::InteractWildFaction { .. } => {
+            | SeatCommand::InteractWildFaction { .. }
+            // --- [option2-zero-recompile-ux] Fine-grained seat check enforced inside custom_actions.lua ---
+            | SeatCommand::CustomAction { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -4817,6 +4893,7 @@ impl SeatCommand {
             SeatCommand::WhipParliamentVote { .. } => "whip_parliament_vote",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
+            SeatCommand::CustomAction { .. } => "custom_action",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
         }
     }
@@ -5720,7 +5797,55 @@ impl SeatCommand {
                   f("stance", "enum(blockade_only|selective_bombard|heavy_siege)", true, "轨道行动姿态"),
               ],
               r#"{"type":"set_orbital_operation","system_id":"sys_1","stance":"selective_bombard"}"#),
+            c("custom_action", "shared", "ux_custom", "零重编译动态脚本指令通用信封（配合 data/v2/commands/custom_commands.json 与 scripts/v2/commands/custom_actions.lua 热生效）",
+              vec![
+                  f("action_id", "string", true, "动态命令标识符"),
+                  f("params", "object", false, "动态命令键值参数表"),
+              ],
+              r#"{"type":"custom_action","action_id":"set_seat_custom_note","params":{"tag":"focus","value":"anti_swarm"}}"#),
         ]
+    }
+
+    /// Dynamic command schema catalog combining built-in commands with zero-recompile
+    /// custom commands declared in `data/v2/commands/custom_commands.json`!
+    pub fn schema_catalog_with_data(
+        data: &sc_v2_data::types::CompiledV2Data,
+    ) -> Vec<CommandSchemaSpec> {
+        let mut out = Self::schema_catalog();
+        for (cmd_id, def) in &data.custom_commands.commands {
+            if out.iter().any(|c| &c.command == cmd_id) {
+                continue;
+            }
+            let fields = def
+                .fields
+                .iter()
+                .map(|fd| CommandFieldSpec {
+                    name: fd.name.clone(),
+                    ty: fd.ty.clone(),
+                    required: fd.required,
+                    desc: fd.desc.clone(),
+                })
+                .collect();
+            let example_json = if def.example_json.trim().is_empty() {
+                serde_json::json!({
+                    "type": "custom_action",
+                    "action_id": cmd_id,
+                    "params": {},
+                })
+                .to_string()
+            } else {
+                def.example_json.clone()
+            };
+            out.push(CommandSchemaSpec {
+                command: cmd_id.clone(),
+                seat: def.seat.clone(),
+                category: def.category.clone(),
+                summary: def.summary.clone(),
+                fields,
+                example_json,
+            });
+        }
+        out
     }
 }
 
@@ -5771,7 +5896,7 @@ fn default_process_std() -> String {
 
 // ============================= Lord Guided Tutorial =============================
 
-/// Authoritative Rust-persisted Space Lord guided tutorial progress (ZERO JS state math).
+/// Authoritative Rust-persisted Space Lord guided tutorial progress & seat custom state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LordTutorialState {
     #[serde(default)]
@@ -5788,6 +5913,9 @@ pub struct LordTutorialState {
     pub draft_or_sortie_done: bool,
     #[serde(default)]
     pub court_action_done: bool,
+    /// Persistent dynamic key-value store written by zero-recompile `CustomAction` scripts (`scope -> key -> value`).
+    #[serde(default)]
+    pub custom_state: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
 }
 
 // ============================= WorldV2 Root =============================
@@ -5979,6 +6107,18 @@ impl WorldV2 {
             .values()
             .find(|c| c.host_polity_id == polity_id)
             .map(|c| c.id.clone())
+    }
+
+    #[inline]
+    pub fn custom_state(&self) -> &BTreeMap<String, BTreeMap<String, serde_json::Value>> {
+        &self.lord_tutorial.custom_state
+    }
+
+    #[inline]
+    pub fn custom_state_mut(
+        &mut self,
+    ) -> &mut BTreeMap<String, BTreeMap<String, serde_json::Value>> {
+        &mut self.lord_tutorial.custom_state
     }
 }
 
@@ -6602,6 +6742,10 @@ mod schema_tests {
                 bill_id: "bill_1".into(),
                 tactic: "infra_grant".into(),
                 grant_amount: Milli::from_int(800),
+            },
+            SeatCommand::CustomAction {
+                action_id: "set_seat_custom_note".into(),
+                params: BTreeMap::new(),
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()

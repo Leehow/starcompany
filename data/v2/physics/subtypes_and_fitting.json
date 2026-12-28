@@ -1,0 +1,847 @@
+{
+  "schema_version": 1,
+  "fees_and_gates": {
+    "patent_filing_fee_cr": 120,
+    "bench_test_cash_cost_cr": 55,
+    "science_probe_cash_cost_cr": 35,
+    "certification_neighborhood_radius_bp": 250,
+    "certification_min_reliability_bp": 8100,
+    "certification_min_empirical_fit_bp": 7600,
+    "patent_min_component_innovation_bp": 10600,
+    "process_patent_innovation_bp": 12800,
+    "ship_platform_base_innovation_bp": 11600,
+    "ship_platform_maturity_div": 5,
+    "ship_platform_max_maturity_bonus_bp": 2400,
+    "wreckage_domain_weight_cap_bp": 15000,
+    "wreckage_single_obs_weight_bp": 2500,
+    "sea_trial_obs_weight_bp": 12000,
+    "bench_obs_weight_bp": 10000,
+    "landmark_min_yield_bp": 13200,
+    "landmark_min_scale_bp": 18000,
+    "bench_sample_bom_bp": 5000,
+    "bench_sample_min_milli": 500,
+    "bench_days_skunkworks": 6,
+    "bench_days_standard": 8,
+    "iterate_lineage_keep_bp": 7000,
+    "max_science_budget_cr": 5000,
+    "default_basic_monthly_budget_cr": 60,
+    "default_materials_monthly_budget_cr": 60,
+    "init_law_fit_precision_bp": 3000,
+    "init_material_char_bp": 3800,
+    "gen0_init_operating_part_months": 400,
+    "gen0_min_reliability_bp": 9100,
+    "probe_idempotency_ring_cap": 512,
+    "legacy_sample_history_cap": 24,
+    "duane_target_hi_bp": 9880,
+    "duane_target_lo_bp": 8000,
+    "duane_init_hi_bp": 8650,
+    "duane_init_lo_bp": 6800,
+    "duane_teething_base_sub_bp": 950,
+    "duane_teething_inten_floor_bp": 4500,
+    "duane_teething_inten_div": 5
+  },
+  "hull_scales_bp": {
+    "corvette": 5000,
+    "survey": 5000,
+    "mining": 5000,
+    "destroyer": 8000,
+    "freighter": 8000,
+    "colony": 8000,
+    "cruiser": 14000,
+    "battleship": 24000
+  },
+  "processes": {
+    "proc_standard": {
+      "always_unlocked": true,
+      "unlock_materials": [],
+      "unlock_char_bp": 0,
+      "safe_intensity_bonus_bp": 0,
+      "mass_bp": 10000,
+      "perf_bp": 10000,
+      "heat_bp": 10000,
+      "bom_bp": 10000,
+      "labor_bp": 10000,
+      "rel_delta_bp": 0,
+      "patent_eligible": false,
+      "patent_label_zh": "通用标准工艺"
+    },
+    "proc_budget_cast": {
+      "always_unlocked": true,
+      "unlock_materials": [],
+      "unlock_char_bp": 0,
+      "safe_intensity_bonus_bp": -550,
+      "mass_bp": 11200,
+      "perf_bp": 9400,
+      "heat_bp": 10800,
+      "bom_bp": 8400,
+      "labor_bp": 8400,
+      "rel_delta_bp": -450,
+      "patent_eligible": false,
+      "patent_label_zh": "战时粗铸减配工艺"
+    },
+    "proc_precision_light": {
+      "always_unlocked": false,
+      "unlock_materials": ["nanocomposite"],
+      "unlock_char_bp": 5000,
+      "safe_intensity_bonus_bp": 200,
+      "mass_bp": 8300,
+      "perf_bp": 11000,
+      "heat_bp": 9300,
+      "bom_bp": 11600,
+      "labor_bp": 11500,
+      "rel_delta_bp": 450,
+      "patent_eligible": true,
+      "patent_label_zh": "微晶纳米复合轻量化精锻工艺"
+    },
+    "proc_mil_spec": {
+      "always_unlocked": false,
+      "unlock_materials": ["superalloy", "metamaterial_armor"],
+      "unlock_char_bp": 5000,
+      "safe_intensity_bonus_bp": 550,
+      "mass_bp": 10500,
+      "perf_bp": 11600,
+      "heat_bp": 10300,
+      "bom_bp": 12500,
+      "labor_bp": 12200,
+      "rel_delta_bp": 750,
+      "patent_eligible": true,
+      "patent_label_zh": "单晶超合金军规硬化冗余工艺"
+    },
+    "proc_cryo_thermal": {
+      "always_unlocked": false,
+      "unlock_materials": ["superconductor"],
+      "unlock_char_bp": 5600,
+      "safe_intensity_bonus_bp": 450,
+      "mass_bp": 9200,
+      "perf_bp": 11200,
+      "heat_bp": 7800,
+      "bom_bp": 12000,
+      "labor_bp": 11800,
+      "rel_delta_bp": 550,
+      "patent_eligible": true,
+      "patent_label_zh": "强场超导微通道相变热蚀工艺"
+    }
+  },
+  "material_grades": {
+    "grade4_bp": 8800,
+    "grade3_bp": 7000,
+    "grade2_bp": 5000,
+    "thruster_t3_law_bp": 5800,
+    "armor_t3_mat_bp": 5800,
+    "automation_t3_law_bp": 5800
+  },
+  "law_and_spec_curves": {
+    "sweet_spot_min_bp": 1500,
+    "sweet_spot_max_bp": 9200,
+    "sweet_spot_prior_base_bp": 5200,
+    "sweet_spot_prior_step_bp": 250,
+    "sweet_spot_prior_min_bp": 3500,
+    "uncertainty_band_pct": 42,
+    "uncertainty_band_min_bp": 50,
+    "safe_intensity_base_bp": 3600,
+    "safe_intensity_char_pct": 58,
+    "safe_intensity_min_bp": 3200,
+    "safe_intensity_max_bp": 9800,
+    "law_yield_min_inten_bp": 1800,
+    "law_yield_eff_floor_bp": 2500,
+    "law_yield_base_gain_bp": 7900,
+    "law_yield_linear_pct": 68,
+    "law_yield_sqrt_mult": 20,
+    "law_yield_slope_bp": 10000,
+    "law_yield_knee_bp": 7800,
+    "law_yield_res_peak_bp": 11700,
+    "law_yield_res_quad_div": 9000,
+    "law_yield_res_lin_div": 5,
+    "law_yield_res_min_bp": 6400,
+    "law_yield_turb_offset_bp": 300,
+    "law_yield_turb_div": 9500,
+    "law_yield_turb_max_bp": 2800,
+    "law_yield_min_bp": 5500,
+    "law_yield_max_bp": 23500,
+    "curve_view_x_start_bp": 2000,
+    "curve_view_x_end_bp": 10000,
+    "curve_view_x_step_bp": 1000,
+    "curve_view_regime_base_bp": 7500,
+    "curve_view_regime_x_pct": 55,
+    "curve_view_min_lower_bp": 3000,
+    "nanocomposite_mass_bonus_pct": 16,
+    "other_material_mass_bonus_pct": 7,
+    "min_eff_mass_bp": 6800,
+    "min_eff_perf_bp": 5500,
+    "max_eff_perf_bp": 26000,
+    "stress_heat_num": 35,
+    "stress_heat_den": 10,
+    "prior_heat_base_bp": 7500,
+    "prior_heat_inten_pct": 62,
+    "obs_heat_min_bp": 5000,
+    "obs_heat_max_bp": 28000,
+    "base_rel_const_bp": 8350,
+    "base_rel_mat_pct": 7,
+    "base_rel_law_pct": 5,
+    "stress_rel_pen_num": 28,
+    "stress_rel_pen_den": 10,
+    "obs_instab_rel_floor_bp": 1800,
+    "obs_instab_rel_num": 3,
+    "obs_instab_rel_den": 10,
+    "obs_failure_rel_pen_bp": 1800,
+    "min_component_rel_bp": 5000,
+    "max_component_rel_bp": 9950,
+    "min_unit_bom_milli": 500,
+    "min_unit_labor_hours": 6,
+    "inno_mass_bonus_min_bp": -1500,
+    "inno_mass_bonus_max_bp": 2500,
+    "inno_rel_ref_bp": 9000,
+    "inno_rel_bonus_min_bp": -2000,
+    "inno_rel_bonus_max_bp": 1000,
+    "min_innovation_score_bp": 6000,
+    "max_innovation_score_bp": 25000
+  },
+  "fom_formulas": {
+    "min_mass_milli": 2000,
+    "thruster_isp_ref": 22500,
+    "thruster_thrust_per_ton_ref": 78000,
+    "thruster_primary_weight_pct": 72,
+    "thruster_secondary_weight_pct": 28,
+    "hull_stiff_hp_mult": 2,
+    "hull_stiff_per_ton_ref": 23000,
+    "hull_tough_armor_mult": 3,
+    "hull_tough_resist_mult": 18,
+    "hull_tough_ref": 258000,
+    "reactor_pwr_mult": 13,
+    "reactor_heat_mult": 3,
+    "reactor_burst_mult": 25,
+    "reactor_min_net_pwr": 10000,
+    "reactor_per_ton_ref": 28500,
+    "radiator_burst_mult": 6,
+    "radiator_per_ton_ref": 6250,
+    "weapon_kin_ref": 131000,
+    "weapon_pd_mult": 2,
+    "weapon_acc_mult": 22,
+    "weapon_beam_pd_ref": 132000,
+    "control_auto_crew_mult": 2,
+    "control_auto_acc_mult": 3,
+    "control_auto_floor": 8200,
+    "control_ew_mult": 2,
+    "control_ew_floor": 4200,
+    "control_gain_num": 11,
+    "control_gain_den": 10,
+    "cabin_colony_pct": 72,
+    "cabin_bio_floor": 3100,
+    "cabin_bio_gain_num": 28,
+    "cabin_bio_gain_den": 10,
+    "cabin_dc_mult": 2,
+    "cabin_cmd_mult": 3,
+    "cabin_dc_floor": 3000,
+    "cabin_dc_gain_num": 19,
+    "cabin_dc_gain_den": 10,
+    "cabin_cargo_ref": 140000,
+    "rel_ref_bp": 8800,
+    "rel_delta_min_bp": -1200,
+    "rel_delta_max_bp": 450,
+    "rel_adj_div": 3,
+    "min_fom_bp": 8500,
+    "asymptote_headroom_bp": 3550,
+    "asymptote_half_excess_bp": 3900,
+    "max_fom_bp": 13450
+  },
+  "lab_and_royalties": {
+    "wage_reserve_opex_mult": 4,
+    "min_wage_reserve_cr": 250,
+    "energy_catalyst_min_stock_cr": 20,
+    "energy_catalyst_consume_cr": 2,
+    "energy_catalyst_mult_bp": 12000,
+    "material_catalyst_min_stock_cr": 15,
+    "material_catalyst_consume_cr": 1,
+    "material_catalyst_mult_bp": 12500,
+    "skunkworks_sci_mult_bp": 12000,
+    "basic_armchair_base_bp": 7300,
+    "basic_armchair_per_test_bp": 600,
+    "basic_crawl_div": 6,
+    "basic_crawl_min_bp": 8,
+    "material_armchair_base_bp": 7500,
+    "material_armchair_per_test_bp": 550,
+    "material_crawl_div": 5,
+    "material_crawl_min_bp": 10,
+    "bench_skunkworks_gain_pct": 125,
+    "bench_law_base_gain_bp": 280,
+    "bench_law_rem_div": 16,
+    "bench_mat_base_gain_bp": 250,
+    "bench_mat_rem_div": 18,
+    "bench_emp_boost_base_bp": 4700,
+    "bench_emp_boost_law_div": 3,
+    "bench_emp_boost_mat_div": 4,
+    "probe_law_base_gain_bp": 180,
+    "probe_law_rem_div": 24,
+    "probe_mat_base_gain_bp": 150,
+    "probe_mat_rem_div": 26,
+    "sea_trial_law_base_gain_bp": 160,
+    "sea_trial_law_rem_div": 25,
+    "royalty_base_milli": 22000,
+    "royalty_per_excess_bp_milli": 16,
+    "patent_syndicate_mult_bp": 13000,
+    "royalty_per_trade_pact_bp": 1500,
+    "royalty_max_pact_bonus_bp": 4500,
+    "royalty_npc_payer_cap_bp": 1500,
+    "royalty_mature_months": 6,
+    "diffusion_per_mature_bp": 250,
+    "max_npc_tech_diffusion_bp": 1500,
+    "npc_royalty_payers": [
+      "npc_shipyard_iron",
+      "npc_mining_guild",
+      "npc_energy_grid"
+    ]
+  },
+  "subtypes": {
+    "thruster": {
+      "default_subtype": "plasma_pinch",
+      "entries": {
+        "chemical_vector": {
+          "mass_milli": 22000,
+          "thrust_milli": 2650000,
+          "isp_milli": 10800,
+          "evasion_bp": 750,
+          "power_draw_milli": 7500,
+          "power_draw_inten_base_bp": 8500,
+          "power_draw_inten_div": 4,
+          "heat_gen_milli": 15000,
+          "base_labor": 14,
+          "bom_milli": {
+            "alloys": 4500,
+            "composites": 2000
+          }
+        },
+        "ion_cruiser": {
+          "mass_milli": 21000,
+          "thrust_milli": 1320000,
+          "isp_milli": 23500,
+          "evasion_bp": -350,
+          "power_draw_milli": 15000,
+          "power_draw_inten_base_bp": 8500,
+          "power_draw_inten_div": 3,
+          "heat_gen_milli": 11500,
+          "base_labor": 18,
+          "bom_milli": {
+            "alloys": 3800,
+            "composites": 3000,
+            "superconductors": 2000
+          }
+        },
+        "fusion_torch": {
+          "mass_milli": 36000,
+          "thrust_milli": 2850000,
+          "isp_milli": 20500,
+          "evasion_bp": 200,
+          "power_draw_milli": 22000,
+          "power_draw_inten_base_bp": 8500,
+          "power_draw_inten_div": 3,
+          "heat_gen_milli": 27000,
+          "base_labor": 26,
+          "bom_milli": {
+            "alloys": 5500,
+            "composites": 2800,
+            "superconductors": 4200
+          }
+        },
+        "plasma_pinch": {
+          "mass_milli": 25000,
+          "thrust_milli": 1950000,
+          "isp_milli": 15200,
+          "power_draw_milli": 12000,
+          "power_draw_inten_base_bp": 8500,
+          "power_draw_inten_div": 3,
+          "heat_gen_milli": 16000,
+          "base_labor": 16,
+          "superconductor_extra_bom_milli": 2500,
+          "bom_milli": {
+            "alloys": 5000,
+            "composites": 2500
+          }
+        }
+      }
+    },
+    "reactor": {
+      "default_subtype": "fission_pile",
+      "entries": {
+        "compact_fusion": {
+          "mass_milli": 44000,
+          "power_gen_milli": 108000,
+          "heat_gen_milli": 31000,
+          "base_labor": 26,
+          "bom_milli": {
+            "alloys": 5500,
+            "superconductors": 4800,
+            "energy": 3500
+          }
+        },
+        "capacitor_pulse": {
+          "mass_milli": 24000,
+          "power_gen_milli": 62000,
+          "heat_gen_milli": 17500,
+          "burst_capacity_bp": 10000,
+          "reliability_sub_bp": 250,
+          "base_labor": 20,
+          "bom_milli": {
+            "alloys": 3500,
+            "composites": 2500,
+            "superconductors": 4000
+          }
+        },
+        "fission_pile": {
+          "mass_milli": 34000,
+          "power_gen_milli": 74000,
+          "heat_gen_milli": 20000,
+          "base_labor": 18,
+          "bom_milli": {
+            "alloys": 5500,
+            "superconductors": 2000,
+            "energy": 2800
+          }
+        }
+      }
+    },
+    "hull_shell": {
+      "default_subtype": "composite_ceramic",
+      "entries": {
+        "ablative_mirror": {
+          "mass_milli": 28000,
+          "armor_milli": 16000,
+          "hp_bonus_milli": 75000,
+          "kinetic_resist_bp": 600,
+          "thermal_resist_scaled": {
+            "base": 3500,
+            "min": 2400,
+            "max": 5000
+          },
+          "base_labor": 16,
+          "bom_milli": {
+            "composites": 5500,
+            "armor_plate": 2500
+          }
+        },
+        "nanoweave_frame": {
+          "mass_milli": 16000,
+          "armor_milli": 11000,
+          "hp_bonus_milli": 55000,
+          "struct_cap_bonus_milli": 260000,
+          "evasion_bp": 950,
+          "base_labor": 15,
+          "bom_milli": {
+            "composites": 5000,
+            "alloys": 3000
+          }
+        },
+        "stealth_ram": {
+          "mass_milli": 22000,
+          "armor_milli": 12000,
+          "hp_bonus_milli": 45000,
+          "evasion_scaled": {
+            "base": 1800,
+            "min": 1100,
+            "max": 2800
+          },
+          "ew_resist_bp": 600,
+          "base_labor": 20,
+          "bom_milli": {
+            "composites": 5500,
+            "superconductors": 2500,
+            "armor_plate": 2000
+          }
+        },
+        "reactive_armor": {
+          "mass_milli": 34000,
+          "armor_milli": 28000,
+          "hp_bonus_milli": 95000,
+          "kinetic_resist_scaled": {
+            "base": 1800,
+            "min": 1000,
+            "max": 3000
+          },
+          "evasion_bp": -350,
+          "base_labor": 14,
+          "bom_milli": {
+            "armor_plate": 5500,
+            "alloys": 2500
+          }
+        },
+        "composite_ceramic": {
+          "mass_milli": 38000,
+          "armor_milli": 32000,
+          "hp_bonus_milli": 120000,
+          "kinetic_resist_scaled": {
+            "base": 2800,
+            "min": 1800,
+            "max": 4200
+          },
+          "thermal_resist_bp": 600,
+          "evasion_bp": -550,
+          "base_labor": 16,
+          "bom_milli": {
+            "armor_plate": 6000,
+            "alloys": 3500
+          }
+        }
+      }
+    },
+    "radiator": {
+      "default_subtype": "droplet_fin",
+      "entries": {
+        "cryo_microchannel": {
+          "mass_milli": 17000,
+          "heat_diss_milli": 116000,
+          "power_draw_milli": 4500,
+          "evasion_bp": -250,
+          "base_labor": 16,
+          "bom_milli": {
+            "composites": 3500,
+            "alloys": 2000,
+            "superconductors": 3000
+          }
+        },
+        "heatsink_bank": {
+          "mass_milli": 22000,
+          "heat_diss_milli": 44000,
+          "burst_capacity_bp": 10000,
+          "evasion_bp": 1000,
+          "power_draw_milli": 1500,
+          "base_labor": 14,
+          "bom_milli": {
+            "alloys": 4000,
+            "composites": 3000
+          }
+        },
+        "droplet_fin": {
+          "mass_milli": 14000,
+          "heat_diss_milli": 88000,
+          "power_draw_milli": 2000,
+          "evasion_bp": -200,
+          "base_labor": 11,
+          "bom_milli": {
+            "composites": 3500,
+            "alloys": 2000
+          }
+        }
+      }
+    },
+    "weapon": {
+      "default_subtype": "railgun",
+      "entries": {
+        "missile": {
+          "mass_milli": 24000,
+          "firepower_milli": 62000,
+          "penetration_milli": 44000,
+          "screen_bonus_bp": 600,
+          "power_draw_milli": 7000,
+          "heat_gen_milli": 9500,
+          "base_labor": 18,
+          "bom_milli": {
+            "alloys": 4500,
+            "composites": 3500
+          }
+        },
+        "laser": {
+          "mass_milli": 25000,
+          "firepower_milli": 54000,
+          "penetration_milli": 50000,
+          "accuracy_bonus_bp": 1400,
+          "power_draw_milli": 19500,
+          "power_draw_inten_base_bp": 8500,
+          "power_draw_inten_div": 4,
+          "heat_gen_milli": 22000,
+          "base_labor": 20,
+          "bom_milli": {
+            "alloys": 4000,
+            "superconductors": 4200
+          }
+        },
+        "point_defense": {
+          "mass_milli": 16000,
+          "firepower_milli": 24000,
+          "penetration_milli": 22000,
+          "screen_bonus_bp": 2400,
+          "pd_intercept_milli": 42000,
+          "accuracy_bonus_bp": 1500,
+          "power_draw_milli": 8000,
+          "heat_gen_milli": 9500,
+          "base_labor": 14,
+          "bom_milli": {
+            "alloys": 3500,
+            "superconductors": 2000
+          }
+        },
+        "railgun": {
+          "mass_milli": 28000,
+          "firepower_milli": 58000,
+          "penetration_milli": 76000,
+          "accuracy_bonus_bp": -400,
+          "power_draw_milli": 15000,
+          "power_draw_inten_base_bp": 8500,
+          "power_draw_inten_div": 4,
+          "heat_gen_milli": 15500,
+          "base_labor": 18,
+          "bom_milli": {
+            "alloys": 5500,
+            "superconductors": 3000
+          }
+        }
+      }
+    },
+    "control": {
+      "default_subtype": "manual_cic",
+      "entries": {
+        "neural_auto_bridge": {
+          "mass_milli": 13000,
+          "power_draw_milli": 12000,
+          "power_draw_inten_base_bp": 8500,
+          "power_draw_inten_div": 3,
+          "heat_gen_milli": 9500,
+          "accuracy_scaled": {
+            "base": 700,
+            "min": 300,
+            "max": 2000
+          },
+          "crew_reduction_scaled": {
+            "base": 3800,
+            "min": 2400,
+            "max": 5200
+          },
+          "ew_resist_bp": -1200,
+          "base_labor": 20,
+          "bom_milli": {
+            "superconductors": 5200,
+            "composites": 2000
+          }
+        },
+        "ew_firecontrol": {
+          "mass_milli": 16000,
+          "power_draw_milli": 16500,
+          "power_draw_inten_base_bp": 8500,
+          "power_draw_inten_div": 3,
+          "heat_gen_milli": 13000,
+          "accuracy_scaled": {
+            "base": 1100,
+            "min": 600,
+            "max": 2400
+          },
+          "ew_power_scaled": {
+            "base": 1800,
+            "min": 1000,
+            "max": 2800
+          },
+          "ew_resist_bp": 1400,
+          "base_labor": 22,
+          "bom_milli": {
+            "superconductors": 5000,
+            "composites": 2500
+          }
+        },
+        "manual_cic": {
+          "mass_milli": 10000,
+          "power_draw_milli": 5000,
+          "heat_gen_milli": 4500,
+          "accuracy_scaled": {
+            "base": 550,
+            "min": 200,
+            "max": 1800
+          },
+          "ew_resist_bp": 2000,
+          "base_labor": 12,
+          "bom_milli": {
+            "alloys": 2500,
+            "composites": 2000
+          }
+        }
+      }
+    },
+    "cabin": {
+      "default_subtype": "cargo_bay",
+      "aliases": {
+        "fuel_tank": "fuel_bunker"
+      },
+      "entries": {
+        "crew_habitat": {
+          "mass_milli": 16000,
+          "supply_save_scaled": {
+            "base": 3200,
+            "min": 1800,
+            "max": 4500
+          },
+          "power_draw_milli": 2500,
+          "heat_gen_milli": 2500,
+          "base_labor": 12,
+          "bom_milli": {
+            "composites": 3500,
+            "consumer_goods": 2500
+          }
+        },
+        "damage_control": {
+          "mass_milli": 20000,
+          "damage_control_scaled": {
+            "base": 1600,
+            "min": 1000,
+            "max": 2500
+          },
+          "hp_bonus_milli": 60000,
+          "power_draw_milli": 4000,
+          "heat_gen_milli": 3500,
+          "base_labor": 15,
+          "bom_milli": {
+            "alloys": 4000,
+            "composites": 3000
+          }
+        },
+        "flag_command": {
+          "mass_milli": 22000,
+          "fleet_cmd_scaled": {
+            "base": 700,
+            "min": 400,
+            "max": 1200
+          },
+          "ew_resist_bp": 600,
+          "power_draw_milli": 8000,
+          "heat_gen_milli": 6500,
+          "base_labor": 18,
+          "bom_milli": {
+            "composites": 3500,
+            "superconductors": 3000
+          }
+        },
+        "keel_brace": {
+          "mass_milli": 18000,
+          "struct_cap_bonus_milli": 240000,
+          "armor_milli": 8000,
+          "hp_bonus_milli": 55000,
+          "base_labor": 12,
+          "bom_milli": {
+            "alloys": 4500,
+            "composites": 2500
+          }
+        },
+        "fuel_bunker": {
+          "mass_milli": 12000,
+          "fuel_cap_milli": 90000,
+          "power_draw_milli": 1000,
+          "base_labor": 10,
+          "bom_milli": {
+            "composites": 3500,
+            "alloys": 2000
+          }
+        },
+        "mining_rig": {
+          "mass_milli": 26000,
+          "mining_yield_scaled": {
+            "base": 1800,
+            "min": 1000,
+            "max": 4500
+          },
+          "cargo_cap_fixed_milli": 45000,
+          "power_draw_milli": 11000,
+          "heat_gen_milli": 12000,
+          "base_labor": 16,
+          "bom_milli": {
+            "alloys": 4500,
+            "superconductors": 2500
+          }
+        },
+        "colony_pod": {
+          "mass_milli": 48000,
+          "colony_speed_scaled": {
+            "base": 4500,
+            "min": 2500,
+            "max": 6500
+          },
+          "power_draw_milli": 9500,
+          "heat_gen_milli": 8500,
+          "base_labor": 22,
+          "bom_milli": {
+            "composites": 5500,
+            "consumer_goods": 4500,
+            "alloys": 3500
+          }
+        },
+        "cargo_bay": {
+          "mass_milli": 16000,
+          "cargo_cap_milli": 140000,
+          "power_draw_milli": 1500,
+          "base_labor": 11,
+          "bom_milli": {
+            "composites": 4500,
+            "alloys": 2000
+          }
+        }
+      }
+    }
+  },
+  "fitting": {
+    "bp_one": 10000,
+    "feature_center_bp": 5000,
+    "w_norm_bp": 10000,
+    "min_ridge_lambda_bp": 500,
+    "min_pivot_bp": 100,
+    "stratified_cap": 64,
+    "calibration_ring_cap": 32,
+    "landmarks_cap": 16,
+    "pool_total_cap": 112,
+    "mad_floor_bp": 150,
+    "anomaly_radius_bp": 600,
+    "anomaly_sigma_num": 28,
+    "anomaly_sigma_den": 10,
+    "anomaly_min_members": 2,
+    "max_anomaly_clusters": 3,
+    "m3_widths_bp": [500, 1100],
+    "m2_min_span_bp": 400,
+    "m2_edge_margin_bp": 100,
+    "m2_max_knots": 9,
+    "m2_min_active_span_bp": 1500,
+    "cold_start_min_ok": 4,
+    "m4_min_coupling_span_bp": 200,
+    "confirmation_near_radius_bp": 900,
+    "failure_scale_div": 4,
+    "failure_mat_mismatch_pen_bp": 800,
+    "failure_lorentz_width_bp": 1200,
+    "failure_cliff_dx2_bp": 1500,
+    "failure_obs_weight_min_bp": 2500,
+    "failure_obs_weight_max_bp": 15000,
+    "failure_instab_precursor_floor_bp": 7500,
+    "failure_instab_precursor_cap_bp": 2500,
+    "failure_prior_n_bp": 10000,
+    "failure_prior_f_bp": 500,
+    "failure_sd_mult_pct": 165,
+    "failure_min_half_width_bp": 250,
+    "neighborhood_cov_radius_bp": 1500,
+    "cliff_break_high_fail_bp": 5000,
+    "cliff_break_near_fail_bp": 3500,
+    "cliff_break_near_radius_bp": 600,
+    "unobserved_uncertainty_bp": 2500,
+    "mad_sigma_scale_bp": 14826,
+    "max_var_mult_bp": 500000,
+    "pred_band_mult_pct": 165,
+    "extrap_max_dist_bp": 10000,
+    "extrap_slope_pct": 35,
+    "extrap_base_add_bp": 350,
+    "max_uncertainty_bp": 12000,
+    "slice_x1_start_bp": 2000,
+    "slice_x1_end_bp": 10000,
+    "slice_x1_step_bp": 500,
+    "probe_grid_x1_start_bp": 2000,
+    "probe_grid_x1_end_bp": 9500,
+    "probe_grid_x1_step_bp": 500,
+    "probe_grid_x2_start_bp": 2000,
+    "probe_grid_x2_end_bp": 8000,
+    "probe_grid_x2_step_bp": 1000,
+    "conservative_default_x1_bp": 2500,
+    "conservative_max_fail_bp": 2500,
+    "conservative_unc_div": 2,
+    "balanced_default_x1_bp": 5000,
+    "balanced_confirm_max_fail_lower_bp": 7500,
+    "balanced_unc_div": 2,
+    "gate_fail_num": 4,
+    "gate_fail_den": 3,
+    "frontier_default_x1_bp": 7500,
+    "frontier_novel_radius_bp": 800,
+    "frontier_novel_bonus_bp": 450,
+    "frontier_unc_mult": 2,
+    "best_op_default_x1_bp": 2500,
+    "best_op_unc_div": 4,
+    "best_op_extrap_pen_bp": 800
+  }
+}

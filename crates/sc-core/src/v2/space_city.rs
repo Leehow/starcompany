@@ -37,35 +37,1055 @@ use crate::v2::types::{
 };
 use crate::v2::vic3_economy;
 
-// ============================= Pure-Integer Calibration Constants =============================
+// ============================= Data-Driven Pure-Integer Space-City Config =============================
 
-/// Daily food consumption per `1,000` embarked natural persons (`8 Milli` = `0.008` food/day,
-/// i.e. `0.24` food/mo per `1k` persons -> a `200k` Capital consumes `~48` food/mo and a `2M` Titan consumes `~480` food/mo!).
-pub const DAILY_SHIP_FOOD_PER_1K_PERSONS_MILLI: i64 = 8;
-/// Daily consumer goods consumption per `1,000` effective non-prisoner embarked persons (`4 Milli`).
-pub const DAILY_SHIP_CG_PER_1K_PERSONS_MILLI: i64 = 4;
-/// Daily planetary civilian food subsistence per `1,000` macro labor-equivalent units (`68 Milli` -> 30d = `2.04` food/1k units).
-pub const DAILY_PLANET_FOOD_SUBSISTENCE_PER_1K_PERSONS_MILLI: i64 = 68;
-/// Daily planetary civilian consumer-goods subsistence per `1,000` macro labor-equivalent units (`50 Milli`).
-pub const DAILY_PLANET_CG_SUBSISTENCE_PER_1K_PERSONS_MILLI: i64 = 50;
-/// Subsistence protection horizon in days (`30` days local civilian food & consumer-goods floor).
-pub const PLANET_SUBSISTENCE_PROTECTION_DAYS: i64 = 30;
+fn sc_rule_val<'a>(
+    data: &'a sc_v2_data::types::CompiledV2Data,
+    luts: Option<&'a sc_v2_data::ops::lut::BakedLutBank>,
+    rel_ptr: &str,
+) -> Option<&'a serde_json::Value> {
+    let lut_ptr = format!("/space_city_daily{rel_ptr}");
+    if let Some(v) = luts.and_then(|l| l.rule_at(&lut_ptr)) {
+        return Some(v);
+    }
+    let data_ptr = format!("/economy/space_city{rel_ptr}");
+    data.section(&data_ptr)
+}
 
-/// Base daily starport berth loading throughput on an undeveloped frontier landing pad (`10.0` tons/day).
-pub const STARPORT_BASE_DAILY_CAP_MILLI: i64 = 10_000;
-/// Additional daily starport berth throughput per urban/industrial district or factory (`+8.0` tons/day).
-pub const STARPORT_PER_CITY_IND_DISTRICT_MILLI: i64 = 8_000;
-/// Major orbital elevator & heavy cargo berth bonus per `OrbitalTradeHub` level (`+240.0` tons/day/Lv).
-pub const STARPORT_ORBITAL_HUB_BONUS_PER_LV_MILLI: i64 = 240_000;
+fn sc_i64(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    rel_ptr: &str,
+    fallback: i64,
+) -> i64 {
+    sc_rule_val(data, luts, rel_ptr)
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(fallback)
+}
 
-/// Default shipboard commercial promenade deck rent & sales tax rate (`1_800 bp` = `18.0%`).
-pub const DEFAULT_PROMENADE_RENT_BP: u16 = 1_800;
-/// Maximum allowed shipboard promenade deck rent & sales tax rate (`5_000 bp` = `50.0%`).
-pub const MAX_PROMENADE_RENT_BP: u16 = 5_000;
-/// Monthly military stipend per `1,000` embarked `NavalCrew` / `Marine` personnel (`0.500 Cr`).
-pub const MONTHLY_MILITARY_STIPEND_PER_1K_PERSONS_MILLI: i64 = 500;
-/// Target monthly wage per `1,000` embarked `Civilian` commercial/workshop workers (`0.400 Cr`).
-pub const MONTHLY_CIVILIAN_WAGE_PER_1K_PERSONS_MILLI: i64 = 400;
+#[derive(Debug, Clone, Copy)]
+struct SpaceCityDailyParams {
+    daily_ship_food_per_1k_persons_milli: i64,
+    daily_ship_cg_per_1k_persons_milli: i64,
+    food_subsistence_window_per_1k_units_milli: i64,
+    cg_subsistence_window_per_1k_units_milli: i64,
+    starport_base_daily_cap_milli: i64,
+    starport_per_city_ind_district_milli: i64,
+    starport_orbital_hub_bonus_per_lv_milli: i64,
+    default_promenade_rent_bp: u16,
+    max_promenade_rent_bp: u16,
+    commissioning_supply_days: i64,
+    default_morale_bp: u32,
+    target_days_standard: i64,
+    target_days_emergency_cargo_draw: i64,
+    target_days_expedition_max: i64,
+    target_days_minimal: i64,
+    target_days_hold_purchase: i64,
+    tier_titan_ark_persons: i64,
+    tier_capital_city_persons: i64,
+    tier_medium_town_persons: i64,
+    fallback_habitat_min_civilians: i64,
+    prisoner_cg_weight_num: i64,
+    prisoner_cg_weight_den: i64,
+    min_food_milli: i64,
+    min_cg_milli: i64,
+    underway_prop_mass_div: i64,
+    docked_prop_mass_div: i64,
+    prop_per_1k_persons_milli: i64,
+    min_prop_milli: i64,
+    spares_min_wear_bp: u32,
+    spares_mass_wear_div: i64,
+    spares_per_1k_persons_milli: i64,
+    min_spares_milli: i64,
+    ordnance_firepower_div: i64,
+    ordnance_per_1k_marines_milli: i64,
+    ordnance_min_milli: i64,
+    ordnance_max_milli: i64,
+    feedstock_per_ind_cell_scale_milli: i64,
+    feedstock_cargo_fallback_div: i64,
+    feedstock_cargo_fallback_cap_milli: i64,
+    fast_docked_min_fuel_bp: u32,
+    fast_docked_well_stocked_days: i64,
+    fast_docked_food_pad_milli: i64,
+    fast_docked_min_prop_milli: i64,
+    port_dues_base_bp: u16,
+    port_dues_per_hub_lv_bp: u16,
+    port_dues_trade_pact_surcharge_bp: u16,
+    port_dues_non_pact_surcharge_bp: u16,
+    port_dues_neutral_surcharge_bp: u16,
+    max_port_dues_bp: u16,
+    damaged_hp_spares_divisor: i64,
+    damaged_hp_spares_cap_milli: i64,
+    expedition_feedstock_mult: i64,
+    workshop_ind_hold_per_cell_milli: i64,
+    noble_ind_hold_cash_floor_cr: i64,
+    default_ind_hold_cash_floor_cr: i64,
+    fallback_firm_unit_cost_bp: i64,
+    foreign_demand_signal_bp: i64,
+    fief_skip_ample_days: i64,
+    fief_garrison_cash_floor_cr: i64,
+    voyager_cash_floor_cr: i64,
+    nomad_cash_floor_cr: i64,
+    ai_polity_cash_floor_cr: i64,
+    readiness_food_days: i64,
+    readiness_prop_days: i64,
+    readiness_spares_days: i64,
+    readiness_food_weight_pct: i64,
+    readiness_spares_weight_pct: i64,
+    readiness_prop_weight_pct: i64,
+    readiness_cg_weight_pct: i64,
+    readiness_floor_bp: i64,
+    fuel_sync_min_prop_cov_bp: i64,
+    emergency_draw_trigger_days: i64,
+    emergency_draw_target_days: i64,
+    morale_good_food_bp: i64,
+    morale_good_cg_bp: i64,
+    morale_daily_gain_bp: u32,
+    morale_starve_food_bp: i64,
+    morale_starve_loss_bp: u32,
+    morale_starve_floor_bp: u32,
+    morale_low_cg_bp: i64,
+    morale_low_cg_loss_bp: u32,
+    morale_low_cg_floor_bp: u32,
+    shortage_food_bp: i64,
+    shortage_spares_bp: i64,
+    shortage_supply_decay_bp: u32,
+    abundance_supply_recover_bp: u32,
+    underway_low_prop_bp: i64,
+    underway_fuel_drain_scale_bp: i64,
+    underway_fuel_min_drain_bp: i64,
+    alert_min_persons: i64,
+    alert_interval_days: u64,
+    low_supply_warning_days: u32,
+    prom_base_daily_gross_per_cell_scale_milli: i64,
+    prom_planet_base_factor_bp: i64,
+    prom_planet_per_city_bp: i64,
+    prom_planet_per_hub_lv_bp: i64,
+    prom_planet_pop_units_divisor: i64,
+    prom_planet_factor_min_bp: i64,
+    prom_planet_factor_max_bp: i64,
+    prom_staff_base_factor_bp: i64,
+    prom_staff_persons_divisor: i64,
+    prom_staff_max_bonus_bp: i64,
+    prom_staff_factor_max_bp: i64,
+    prom_rent_elasticity_base_bp: i64,
+    prom_rent_elasticity_div: i64,
+    prom_rent_elasticity_min_bp: i64,
+    prom_rent_elasticity_max_bp: i64,
+    prom_daily_household_safe_drain_bp: i64,
+    factory_mode_overdrive_bp: i64,
+    factory_mode_auto_bp: i64,
+    factory_mode_conservation_bp: i64,
+    factory_mode_standby_bp: i64,
+    refinery_prop_cap_days: i64,
+    refinery_max_refine_per_cell_scale_milli: i64,
+    refinery_feedstock_draw_bp: i64,
+    refinery_corona_base_per_cell_scale_milli: i64,
+    refinery_feedstock_yield_bp: i64,
+    arms_spares_cap_days: i64,
+    arms_spares_min_cap_milli: i64,
+    arms_auto_run_threshold_bp: i64,
+    arms_conservation_hp_bp: i64,
+    arms_conservation_stock_bp: i64,
+    arms_batch_per_cell_scale_milli: i64,
+    arms_refinery_synergy_yield_bp: i64,
+    arms_base_yield_bp: i64,
+    arms_spares_split_bp: i64,
+    repair_reserve_spares_days: i64,
+    repair_rate_per_cell_bp: i64,
+    repair_min_daily_hp_milli: i64,
+    hp_milli_per_spare_milli: i64,
+    fab_supply_ratio_gain_bp: u32,
+    fab_fuel_ratio_gain_bp: u32,
+    workshop_work_per_component_milli: i64,
+    workshop_max_stock_per_kind: u32,
+    workshop_max_units_minted_per_day: u32,
+    workshop_compromised_cell_damage_bp: u16,
+    workshop_min_power_cov_bp: i64,
+    workshop_min_daily_fab_milli: i64,
+}
+
+impl SpaceCityDailyParams {
+    fn from_bundle(
+        data: &sc_v2_data::types::CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let sc = &data.space_city;
+        let prot_days = sc_i64(
+            data,
+            luts,
+            "/planet_subsistence_protection_days",
+            sc.planet_subsistence_protection_days,
+        );
+        let daily_planet_food = data.i64_at(
+            "/economy/space_city/daily_planet_food_subsistence_per_1k_persons_milli",
+            sc.daily_planet_food_subsistence_per_1k_persons_milli,
+        );
+        let daily_planet_cg = data.i64_at(
+            "/economy/space_city/daily_planet_cg_subsistence_per_1k_persons_milli",
+            sc.daily_planet_cg_subsistence_per_1k_persons_milli,
+        );
+        let food_win = luts
+            .and_then(|l| l.rule_at("/space_city_daily/food_subsistence_window_per_1k_units_milli"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| daily_planet_food.saturating_mul(prot_days));
+        let cg_win = luts
+            .and_then(|l| l.rule_at("/space_city_daily/cg_subsistence_window_per_1k_units_milli"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| daily_planet_cg.saturating_mul(prot_days));
+
+        let td_std = sc
+            .resupply_target_days
+            .get("standard")
+            .copied()
+            .unwrap_or(30);
+        let td_emg = sc
+            .resupply_target_days
+            .get("emergency_cargo_draw")
+            .copied()
+            .unwrap_or(td_std);
+        let td_exp = sc
+            .resupply_target_days
+            .get("expedition_max")
+            .copied()
+            .unwrap_or(60);
+        let td_min = sc
+            .resupply_target_days
+            .get("minimal")
+            .copied()
+            .unwrap_or(15);
+        let td_hold = sc
+            .resupply_target_days
+            .get("hold_purchase")
+            .copied()
+            .unwrap_or(0);
+
+        Self {
+            daily_ship_food_per_1k_persons_milli: sc_i64(
+                data,
+                luts,
+                "/daily_ship_food_per_1k_persons_milli",
+                sc.daily_ship_food_per_1k_persons_milli,
+            ),
+            daily_ship_cg_per_1k_persons_milli: sc_i64(
+                data,
+                luts,
+                "/daily_ship_cg_per_1k_persons_milli",
+                sc.daily_ship_cg_per_1k_persons_milli,
+            ),
+            food_subsistence_window_per_1k_units_milli: food_win,
+            cg_subsistence_window_per_1k_units_milli: cg_win,
+            starport_base_daily_cap_milli: sc_i64(
+                data,
+                luts,
+                "/starport_base_daily_cap_milli",
+                sc.starport_base_daily_cap_milli,
+            ),
+            starport_per_city_ind_district_milli: sc_i64(
+                data,
+                luts,
+                "/starport_per_city_ind_district_milli",
+                sc.starport_per_city_ind_district_milli,
+            ),
+            starport_orbital_hub_bonus_per_lv_milli: sc_i64(
+                data,
+                luts,
+                "/starport_orbital_hub_bonus_per_lv_milli",
+                sc.starport_orbital_hub_bonus_per_lv_milli,
+            ),
+            default_promenade_rent_bp: sc_i64(
+                data,
+                luts,
+                "/default_promenade_rent_bp",
+                sc.default_promenade_rent_bp as i64,
+            )
+            .clamp(0, u16::MAX as i64) as u16,
+            max_promenade_rent_bp: sc_i64(
+                data,
+                luts,
+                "/max_promenade_rent_bp",
+                sc.max_promenade_rent_bp as i64,
+            )
+            .clamp(0, u16::MAX as i64) as u16,
+            commissioning_supply_days: sc_i64(data, luts, "/commissioning_supply_days", 20),
+            default_morale_bp: sc_i64(data, luts, "/default_morale_bp", 9_000).clamp(0, 10_000)
+                as u32,
+            target_days_standard: sc_i64(data, luts, "/resupply_target_days/standard", td_std),
+            target_days_emergency_cargo_draw: sc_i64(
+                data,
+                luts,
+                "/resupply_target_days/emergency_cargo_draw",
+                td_emg,
+            ),
+            target_days_expedition_max: sc_i64(
+                data,
+                luts,
+                "/resupply_target_days/expedition_max",
+                td_exp,
+            ),
+            target_days_minimal: sc_i64(data, luts, "/resupply_target_days/minimal", td_min),
+            target_days_hold_purchase: sc_i64(
+                data,
+                luts,
+                "/resupply_target_days/hold_purchase",
+                td_hold,
+            ),
+            tier_titan_ark_persons: sc_i64(
+                data,
+                luts,
+                "/city_tier_person_thresholds/titan_ark",
+                1_000_000,
+            ),
+            tier_capital_city_persons: sc_i64(
+                data,
+                luts,
+                "/city_tier_person_thresholds/capital_city",
+                100_000,
+            ),
+            tier_medium_town_persons: sc_i64(
+                data,
+                luts,
+                "/city_tier_person_thresholds/medium_town",
+                5_000,
+            ),
+            fallback_habitat_min_civilians: sc_i64(
+                data,
+                luts,
+                "/city_tier_person_thresholds/fallback_habitat_min_civilians",
+                1_000,
+            ),
+            prisoner_cg_weight_num: sc_i64(
+                data,
+                luts,
+                "/daily_supply/prisoner_cg_weight_num",
+                1,
+            ),
+            prisoner_cg_weight_den: sc_i64(
+                data,
+                luts,
+                "/daily_supply/prisoner_cg_weight_den",
+                4,
+            )
+            .max(1),
+            min_food_milli: sc_i64(data, luts, "/daily_supply/min_food_milli", 2),
+            min_cg_milli: sc_i64(data, luts, "/daily_supply/min_cg_milli", 1),
+            underway_prop_mass_div: sc_i64(
+                data,
+                luts,
+                "/daily_supply/underway_prop_mass_div",
+                2_200,
+            )
+            .max(1),
+            docked_prop_mass_div: sc_i64(data, luts, "/daily_supply/docked_prop_mass_div", 5_500)
+                .max(1),
+            prop_per_1k_persons_milli: sc_i64(
+                data,
+                luts,
+                "/daily_supply/prop_per_1k_persons_milli",
+                12,
+            ),
+            min_prop_milli: sc_i64(data, luts, "/daily_supply/min_prop_milli", 5),
+            spares_min_wear_bp: sc_i64(data, luts, "/daily_supply/spares_min_wear_bp", 250)
+                .clamp(0, 10_000) as u32,
+            spares_mass_wear_div: sc_i64(
+                data,
+                luts,
+                "/daily_supply/spares_mass_wear_div",
+                18_000_000,
+            )
+            .max(1),
+            spares_per_1k_persons_milli: sc_i64(
+                data,
+                luts,
+                "/daily_supply/spares_per_1k_persons_milli",
+                6,
+            ),
+            min_spares_milli: sc_i64(data, luts, "/daily_supply/min_spares_milli", 1),
+            ordnance_firepower_div: sc_i64(
+                data,
+                luts,
+                "/daily_supply/ordnance_firepower_div",
+                4,
+            )
+            .max(1),
+            ordnance_per_1k_marines_milli: sc_i64(
+                data,
+                luts,
+                "/daily_supply/ordnance_per_1k_marines_milli",
+                250,
+            ),
+            ordnance_min_milli: sc_i64(data, luts, "/daily_supply/ordnance_min_milli", 2_000),
+            ordnance_max_milli: sc_i64(
+                data,
+                luts,
+                "/daily_supply/ordnance_max_milli",
+                2_500_000,
+            ),
+            feedstock_per_ind_cell_scale_milli: sc_i64(
+                data,
+                luts,
+                "/daily_supply/feedstock_per_ind_cell_scale_milli",
+                2_400,
+            ),
+            feedstock_cargo_fallback_div: sc_i64(
+                data,
+                luts,
+                "/daily_supply/feedstock_cargo_fallback_div",
+                20,
+            )
+            .max(1),
+            feedstock_cargo_fallback_cap_milli: sc_i64(
+                data,
+                luts,
+                "/daily_supply/feedstock_cargo_fallback_cap_milli",
+                10_000,
+            ),
+            fast_docked_min_fuel_bp: sc_i64(
+                data,
+                luts,
+                "/daily_supply/fast_docked_min_fuel_bp",
+                8_500,
+            )
+            .clamp(0, 10_000) as u32,
+            fast_docked_well_stocked_days: sc_i64(
+                data,
+                luts,
+                "/daily_supply/fast_docked_well_stocked_days",
+                7,
+            ),
+            fast_docked_food_pad_milli: sc_i64(
+                data,
+                luts,
+                "/daily_supply/fast_docked_food_pad_milli",
+                4,
+            ),
+            fast_docked_min_prop_milli: sc_i64(
+                data,
+                luts,
+                "/daily_supply/fast_docked_min_prop_milli",
+                40,
+            ),
+            port_dues_base_bp: sc_i64(data, luts, "/port_dues/base_bp", 500).clamp(0, 10_000)
+                as u16,
+            port_dues_per_hub_lv_bp: sc_i64(
+                data,
+                luts,
+                "/port_dues/per_orbital_hub_lv_bp",
+                120,
+            )
+            .clamp(0, 10_000) as u16,
+            port_dues_trade_pact_surcharge_bp: sc_i64(
+                data,
+                luts,
+                "/port_dues/trade_pact_foreign_surcharge_bp",
+                120,
+            )
+            .clamp(0, 10_000) as u16,
+            port_dues_non_pact_surcharge_bp: sc_i64(
+                data,
+                luts,
+                "/port_dues/non_pact_foreign_surcharge_bp",
+                260,
+            )
+            .clamp(0, 10_000) as u16,
+            port_dues_neutral_surcharge_bp: sc_i64(
+                data,
+                luts,
+                "/port_dues/neutral_surcharge_bp",
+                180,
+            )
+            .clamp(0, 10_000) as u16,
+            max_port_dues_bp: sc_i64(data, luts, "/port_dues/max_port_dues_bp", 1_500)
+                .clamp(0, 10_000) as u16,
+            damaged_hp_spares_divisor: sc_i64(
+                data,
+                luts,
+                "/resupply/damaged_hp_spares_divisor",
+                120,
+            )
+            .max(1),
+            damaged_hp_spares_cap_milli: sc_i64(
+                data,
+                luts,
+                "/resupply/damaged_hp_spares_cap_milli",
+                250_000,
+            ),
+            expedition_feedstock_mult: sc_i64(
+                data,
+                luts,
+                "/resupply/expedition_feedstock_mult",
+                2,
+            )
+            .max(1),
+            workshop_ind_hold_per_cell_milli: sc_i64(
+                data,
+                luts,
+                "/resupply/workshop_ind_hold_per_cell_milli",
+                14_000,
+            ),
+            noble_ind_hold_cash_floor_cr: sc_i64(
+                data,
+                luts,
+                "/resupply/noble_ind_hold_cash_floor_cr",
+                3_400,
+            ),
+            default_ind_hold_cash_floor_cr: sc_i64(
+                data,
+                luts,
+                "/resupply/default_ind_hold_cash_floor_cr",
+                400,
+            ),
+            fallback_firm_unit_cost_bp: sc_i64(
+                data,
+                luts,
+                "/resupply/fallback_firm_unit_cost_bp",
+                7_600,
+            ),
+            foreign_demand_signal_bp: sc_i64(
+                data,
+                luts,
+                "/resupply/foreign_demand_signal_bp",
+                1_500,
+            ),
+            fief_skip_ample_days: sc_i64(data, luts, "/resupply/fief_skip_ample_days", 5),
+            fief_garrison_cash_floor_cr: sc_i64(
+                data,
+                luts,
+                "/resupply/fief_garrison_cash_floor_cr",
+                520,
+            ),
+            voyager_cash_floor_cr: sc_i64(data, luts, "/resupply/voyager_cash_floor_cr", 3_800),
+            nomad_cash_floor_cr: sc_i64(data, luts, "/resupply/nomad_cash_floor_cr", 8_800),
+            ai_polity_cash_floor_cr: sc_i64(data, luts, "/resupply/ai_polity_cash_floor_cr", 800),
+            readiness_food_days: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/readiness_food_days",
+                7,
+            )
+            .max(1),
+            readiness_prop_days: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/readiness_prop_days",
+                7,
+            )
+            .max(1),
+            readiness_spares_days: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/readiness_spares_days",
+                5,
+            )
+            .max(1),
+            readiness_food_weight_pct: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/readiness_food_weight_pct",
+                55,
+            ),
+            readiness_spares_weight_pct: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/readiness_spares_weight_pct",
+                25,
+            ),
+            readiness_prop_weight_pct: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/readiness_prop_weight_pct",
+                20,
+            ),
+            readiness_cg_weight_pct: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/readiness_cg_weight_pct",
+                20,
+            ),
+            readiness_floor_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/readiness_floor_bp",
+                1_500,
+            ),
+            fuel_sync_min_prop_cov_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/fuel_sync_min_prop_cov_bp",
+                8_000,
+            ),
+            emergency_draw_trigger_days: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/emergency_draw_trigger_days",
+                2,
+            ),
+            emergency_draw_target_days: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/emergency_draw_target_days",
+                5,
+            ),
+            morale_good_food_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_good_food_bp",
+                9_500,
+            ),
+            morale_good_cg_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_good_cg_bp",
+                7_000,
+            ),
+            morale_daily_gain_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_daily_gain_bp",
+                60,
+            )
+            .max(0) as u32,
+            morale_starve_food_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_starve_food_bp",
+                5_000,
+            ),
+            morale_starve_loss_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_starve_loss_bp",
+                320,
+            )
+            .max(0) as u32,
+            morale_starve_floor_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_starve_floor_bp",
+                1_500,
+            )
+            .clamp(0, 10_000) as u32,
+            morale_low_cg_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_low_cg_bp",
+                4_000,
+            ),
+            morale_low_cg_loss_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_low_cg_loss_bp",
+                90,
+            )
+            .max(0) as u32,
+            morale_low_cg_floor_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/morale_low_cg_floor_bp",
+                2_500,
+            )
+            .clamp(0, 10_000) as u32,
+            shortage_food_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/shortage_food_bp",
+                8_000,
+            ),
+            shortage_spares_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/shortage_spares_bp",
+                6_000,
+            ),
+            shortage_supply_decay_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/shortage_supply_decay_bp",
+                650,
+            )
+            .max(0) as u32,
+            abundance_supply_recover_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/abundance_supply_recover_bp",
+                900,
+            )
+            .max(0) as u32,
+            underway_low_prop_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/underway_low_prop_bp",
+                8_000,
+            ),
+            underway_fuel_drain_scale_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/underway_fuel_drain_scale_bp",
+                150,
+            ),
+            underway_fuel_min_drain_bp: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/underway_fuel_min_drain_bp",
+                25,
+            ),
+            alert_min_persons: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/alert_min_persons",
+                50_000,
+            ),
+            alert_interval_days: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/alert_interval_days",
+                10,
+            )
+            .max(1) as u64,
+            low_supply_warning_days: sc_i64(
+                data,
+                luts,
+                "/readiness_and_consumption/low_supply_warning_days",
+                5,
+            )
+            .max(0) as u32,
+            prom_base_daily_gross_per_cell_scale_milli: sc_i64(
+                data,
+                luts,
+                "/promenade/base_daily_gross_per_cell_scale_milli",
+                500,
+            ),
+            prom_planet_base_factor_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/planet_base_factor_bp",
+                6_000,
+            ),
+            prom_planet_per_city_bp: sc_i64(data, luts, "/promenade/planet_per_city_bp", 1_100),
+            prom_planet_per_hub_lv_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/planet_per_hub_lv_bp",
+                2_500,
+            ),
+            prom_planet_pop_units_divisor: sc_i64(
+                data,
+                luts,
+                "/promenade/planet_pop_units_divisor",
+                40,
+            )
+            .max(1),
+            prom_planet_factor_min_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/planet_factor_min_bp",
+                6_000,
+            ),
+            prom_planet_factor_max_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/planet_factor_max_bp",
+                32_000,
+            ),
+            prom_staff_base_factor_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/staff_base_factor_bp",
+                7_500,
+            ),
+            prom_staff_persons_divisor: sc_i64(
+                data,
+                luts,
+                "/promenade/staff_persons_divisor",
+                500,
+            )
+            .max(1),
+            prom_staff_max_bonus_bp: sc_i64(data, luts, "/promenade/staff_max_bonus_bp", 6_000),
+            prom_staff_factor_max_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/staff_factor_max_bp",
+                13_500,
+            ),
+            prom_rent_elasticity_base_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/rent_elasticity_base_bp",
+                11_200,
+            ),
+            prom_rent_elasticity_div: sc_i64(data, luts, "/promenade/rent_elasticity_div", 3)
+                .max(1),
+            prom_rent_elasticity_min_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/rent_elasticity_min_bp",
+                5_500,
+            ),
+            prom_rent_elasticity_max_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/rent_elasticity_max_bp",
+                11_200,
+            ),
+            prom_daily_household_safe_drain_bp: sc_i64(
+                data,
+                luts,
+                "/promenade/daily_household_safe_drain_bp",
+                12,
+            ),
+            factory_mode_overdrive_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/mode_mult_bp/overdrive",
+                16_000,
+            ),
+            factory_mode_auto_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/mode_mult_bp/auto",
+                10_000,
+            ),
+            factory_mode_conservation_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/mode_mult_bp/conservation",
+                5_000,
+            ),
+            factory_mode_standby_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/mode_mult_bp/standby",
+                0,
+            ),
+            refinery_prop_cap_days: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/refinery_prop_cap_days",
+                45,
+            ),
+            refinery_max_refine_per_cell_scale_milli: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/refinery_max_refine_per_cell_scale_milli",
+                220,
+            ),
+            refinery_feedstock_draw_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/refinery_feedstock_draw_bp",
+                6_000,
+            ),
+            refinery_corona_base_per_cell_scale_milli: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/refinery_corona_base_per_cell_scale_milli",
+                80,
+            ),
+            refinery_feedstock_yield_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/refinery_feedstock_yield_bp",
+                15_000,
+            ),
+            arms_spares_cap_days: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_spares_cap_days",
+                45,
+            ),
+            arms_spares_min_cap_milli: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_spares_min_cap_milli",
+                8_000,
+            ),
+            arms_auto_run_threshold_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_auto_run_threshold_bp",
+                9_000,
+            ),
+            arms_conservation_hp_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_conservation_hp_bp",
+                8_000,
+            ),
+            arms_conservation_stock_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_conservation_stock_bp",
+                4_500,
+            ),
+            arms_batch_per_cell_scale_milli: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_batch_per_cell_scale_milli",
+                260,
+            ),
+            arms_refinery_synergy_yield_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_refinery_synergy_yield_bp",
+                12_000,
+            ),
+            arms_base_yield_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_base_yield_bp",
+                10_000,
+            ),
+            arms_spares_split_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/arms_spares_split_bp",
+                6_500,
+            ),
+            repair_reserve_spares_days: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/repair_reserve_spares_days",
+                2,
+            ),
+            repair_rate_per_cell_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/repair_rate_per_cell_bp",
+                220,
+            ),
+            repair_min_daily_hp_milli: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/repair_min_daily_hp_milli",
+                1_000,
+            ),
+            hp_milli_per_spare_milli: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/hp_milli_per_spare_milli",
+                90,
+            )
+            .max(1),
+            fab_supply_ratio_gain_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/fab_supply_ratio_gain_bp",
+                750,
+            )
+            .max(0) as u32,
+            fab_fuel_ratio_gain_bp: sc_i64(
+                data,
+                luts,
+                "/onboard_factories/fab_fuel_ratio_gain_bp",
+                650,
+            )
+            .max(0) as u32,
+            workshop_work_per_component_milli: sc_i64(
+                data,
+                luts,
+                "/component_workshop/work_per_component_milli",
+                1_000,
+            )
+            .max(1),
+            workshop_max_stock_per_kind: sc_i64(
+                data,
+                luts,
+                "/component_workshop/max_stock_per_kind",
+                64,
+            )
+            .max(1) as u32,
+            workshop_max_units_minted_per_day: sc_i64(
+                data,
+                luts,
+                "/component_workshop/max_units_minted_per_day",
+                4,
+            )
+            .max(1) as u32,
+            workshop_compromised_cell_damage_bp: sc_i64(
+                data,
+                luts,
+                "/component_workshop/compromised_cell_damage_bp",
+                7_000,
+            )
+            .clamp(0, 10_000) as u16,
+            workshop_min_power_cov_bp: sc_i64(
+                data,
+                luts,
+                "/component_workshop/min_power_cov_bp",
+                2_000,
+            ),
+            workshop_min_daily_fab_milli: sc_i64(
+                data,
+                luts,
+                "/component_workshop/min_daily_fab_milli",
+                25,
+            ),
+        }
+    }
+
+    #[inline]
+    fn from_world(world: &WorldV2) -> std::sync::Arc<Self> {
+        use super::policy_host::DerivedRules;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<DerivedRules<SpaceCityDailyParams>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        LAST.with(|cached| DerivedRules::load(cached, world, Self::from_bundle))
+    }
+
+    #[inline]
+    fn official_base() -> Self {
+        Self::from_bundle(
+            sc_v2_data::types::CompiledV2Data::official_base_static(),
+            Some(crate::v2::policy_host::official_base_luts().as_ref()),
+        )
+    }
+
+    #[inline]
+    fn factory_mode_mult_bp(&self, mode: OnboardFactoryMode) -> i64 {
+        match mode {
+            OnboardFactoryMode::Overdrive => self.factory_mode_overdrive_bp,
+            OnboardFactoryMode::Auto => self.factory_mode_auto_bp,
+            OnboardFactoryMode::Conservation => self.factory_mode_conservation_bp,
+            OnboardFactoryMode::Standby => self.factory_mode_standby_bp,
+        }
+    }
+}
+
+fn canonical_workshop_components_from_world(world: &WorldV2) -> Vec<String> {
+    if let Some(arr) = sc_rule_val(
+        world.data(),
+        world.try_luts(),
+        "/component_workshop/canonical_components",
+    )
+    .and_then(serde_json::Value::as_array)
+    {
+        let v: Vec<String> = arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    vec![
+        "propulsion_kit".to_string(),
+        "fire_control_module".to_string(),
+        "turret_assembly".to_string(),
+        "specialty_hold_rig".to_string(),
+    ]
+}
+
+fn intern_canonical_workshop_family(raw: &str) -> Option<&'static str> {
+    match raw {
+        "propulsion_kit" => Some("propulsion_kit"),
+        "fire_control_module" => Some("fire_control_module"),
+        "turret_assembly" => Some("turret_assembly"),
+        "specialty_hold_rig" => Some("specialty_hold_rig"),
+        _ => None,
+    }
+}
 
 #[inline]
 fn milli_mul_floor(a: Milli, b: Milli) -> Milli {
@@ -154,11 +1174,16 @@ impl ResupplyPolicy {
     }
 
     pub fn target_days(self) -> i64 {
+        self.target_days_with_params(&SpaceCityDailyParams::official_base())
+    }
+
+    fn target_days_with_params(self, cfg: &SpaceCityDailyParams) -> i64 {
         match self {
-            Self::Standard | Self::EmergencyCargoDraw => 30,
-            Self::ExpeditionMax => 60,
-            Self::Minimal => 15,
-            Self::HoldPurchase => 0,
+            Self::Standard => cfg.target_days_standard,
+            Self::EmergencyCargoDraw => cfg.target_days_emergency_cargo_draw,
+            Self::ExpeditionMax => cfg.target_days_expedition_max,
+            Self::Minimal => cfg.target_days_minimal,
+            Self::HoldPurchase => cfg.target_days_hold_purchase,
         }
     }
 }
@@ -306,11 +1331,11 @@ pub struct PortCallReceipt {
 }
 
 fn default_promenade_rent_bp() -> u16 {
-    DEFAULT_PROMENADE_RENT_BP
+    SpaceCityDailyParams::official_base().default_promenade_rent_bp
 }
 
 fn default_morale_bp() -> u32 {
-    9_000
+    SpaceCityDailyParams::official_base().default_morale_bp
 }
 
 fn default_workshop_target() -> String {
@@ -320,18 +1345,6 @@ fn default_workshop_target() -> String {
 fn default_workshop_enabled() -> bool {
     true
 }
-
-/// Work required in `workshop_progress_milli` to complete `1` certified Layer-2 ship component.
-pub const WORKSHOP_COMPONENT_WORK_MILLI: i64 = 1_000;
-/// Maximum stored onboard components per kind so deep-space fabrication never hoards unboundedly.
-pub const MAX_SHIPBOARD_COMPONENT_STOCK_PER_KIND: u32 = 64;
-
-pub const CANONICAL_WORKSHOP_COMPONENTS: &[&str] = &[
-    "propulsion_kit",
-    "fire_control_module",
-    "turret_assembly",
-    "specialty_hold_rig",
-];
 
 pub fn workshop_component_label_zh(kind: &str) -> String {
     match kind {
@@ -423,6 +1436,10 @@ pub struct ShipSpaceCityState {
 
 impl ShipSpaceCityState {
     pub fn new(ship_id: ShipId) -> Self {
+        Self::new_with_params(ship_id, &SpaceCityDailyParams::official_base())
+    }
+
+    fn new_with_params(ship_id: ShipId, cfg: &SpaceCityDailyParams) -> Self {
         Self {
             ship_id,
             supply_hold: ShipSupplyHold::default(),
@@ -438,9 +1455,9 @@ impl ShipSpaceCityState {
             cumulative_components_fabricated: 0,
             cumulative_refit_bom_saved: Milli::ZERO,
             resupply_policy: ResupplyPolicy::Standard,
-            promenade_rent_bp: DEFAULT_PROMENADE_RENT_BP,
+            promenade_rent_bp: cfg.default_promenade_rent_bp,
             onboard_factory_mode: OnboardFactoryMode::Auto,
-            morale_bp: 9_000,
+            morale_bp: cfg.default_morale_bp,
             last_seen_system_id: None,
             last_owner_account: None,
             cur_month_promenade_gross: Milli::ZERO,
@@ -656,7 +1673,7 @@ fn count_fitted_city_blocks_for_ship(
         let mut refi = 0u8;
         let mut hab = 0u8;
         for blk in &layout.blocks {
-            let cov_cells = blk.covered_cells(layout.chassis).ok();
+            let cov_cells = blk.covered_cells_with_data(world.data(), layout.chassis).ok();
             let cells = cov_cells
                 .as_ref()
                 .map(|v| v.len() as u8)
@@ -664,7 +1681,7 @@ fn count_fitted_city_blocks_for_ship(
                 .max(1);
             let mut fo = blk
                 .fitout
-                .unwrap_or_else(|| FitOutKind::default_for_shell(blk.shell));
+                .unwrap_or_else(|| FitOutKind::default_for_shell_with_data(world.data(), blk.shell));
             if let (Some(ov), Some(cov)) = (overrides, cov_cells.as_ref()) {
                 for (&cell_id, &new_fo) in ov {
                     if cov.contains(&cell_id) {
@@ -676,7 +1693,7 @@ fn count_fitted_city_blocks_for_ship(
                 FitOutKind::StarCommercialPromenade => prom = prom.saturating_add(cells),
                 FitOutKind::ShipboardArmsFactory => arms = arms.saturating_add(cells),
                 FitOutKind::ShipboardComponentWorkshop
-                    if fo.is_chassis_compatible(layout.chassis)
+                    if fo.is_chassis_compatible_with_data(world.data(), layout.chassis)
                         && blk.shell == ship_blocks::HullShellKind::OpenMegaBay =>
                 {
                     comp_ws = comp_ws.saturating_add(cells);
@@ -686,10 +1703,11 @@ fn count_fitted_city_blocks_for_ship(
                 _ => {}
             }
         }
-        let scale = layout.chassis.mass_scale().clamp(1, 200) as i64;
+        let scale = layout.chassis.mass_scale_with_data(world.data()).clamp(1, 200) as i64;
         return (prom, arms, comp_ws, refi, hab, scale);
     }
-    let fallback_hab = if civ_persons >= 1_000 { 1 } else { 0 };
+    let min_civ = SpaceCityDailyParams::from_world(world).fallback_habitat_min_civilians;
+    let fallback_hab = if civ_persons >= min_civ { 1 } else { 0 };
     (0, 0, 0, 0, fallback_hab, 1)
 }
 
@@ -700,9 +1718,20 @@ pub fn compute_ship_daily_supply_needs(
     ship_id: &str,
     underway_deep_space: bool,
 ) -> DailySupplyNeeds {
+    let cfg = SpaceCityDailyParams::from_world(world);
+    compute_ship_daily_supply_needs_with_params(world, ship_id, underway_deep_space, &cfg)
+}
+
+fn compute_ship_daily_supply_needs_with_params(
+    world: &WorldV2,
+    ship_id: &str,
+    underway_deep_space: bool,
+    cfg: &SpaceCityDailyParams,
+) -> DailySupplyNeeds {
     let counts = ship_role_person_counts(world, ship_id);
     let total_persons = counts.0 + counts.1 + counts.2 + counts.3 + counts.4;
-    let cg_effective_persons = counts.0 + counts.1 + counts.2 + counts.3 + (counts.4 / 4);
+    let pri_cg_equiv = (counts.4 * cfg.prisoner_cg_weight_num) / cfg.prisoner_cg_weight_den;
+    let cg_effective_persons = counts.0 + counts.1 + counts.2 + counts.3 + pri_cg_equiv;
 
     let (dry_mass, rel_bp, firepower, cargo_cap) = world
         .assets
@@ -732,32 +1761,45 @@ pub fn compute_ship_daily_supply_needs(
     let food_raw = if total_persons <= 0 {
         0
     } else {
-        ((total_persons as i128 * DAILY_SHIP_FOOD_PER_1K_PERSONS_MILLI as i128 + 999) / 1_000)
-            .max(2) as i64
+        ((total_persons as i128 * cfg.daily_ship_food_per_1k_persons_milli as i128 + 999) / 1_000)
+            .max(cfg.min_food_milli as i128) as i64
     };
     let cg_raw = if cg_effective_persons <= 0 {
         0
     } else {
-        ((cg_effective_persons as i128 * DAILY_SHIP_CG_PER_1K_PERSONS_MILLI as i128 + 999) / 1_000)
-            .max(1) as i64
+        ((cg_effective_persons as i128 * cfg.daily_ship_cg_per_1k_persons_milli as i128 + 999)
+            / 1_000)
+            .max(cfg.min_cg_milli as i128) as i64
     };
 
-    let base_prop = (dry_mass as i128 / if underway_deep_space { 2_200 } else { 5_500 })
-        + ((total_persons as i128 * 12) / 1_000);
-    let prop_raw = base_prop.max(5) as i64;
+    let mass_div = if underway_deep_space {
+        cfg.underway_prop_mass_div
+    } else {
+        cfg.docked_prop_mass_div
+    } as i128;
+    let base_prop = (dry_mass as i128 / mass_div)
+        + ((total_persons as i128 * cfg.prop_per_1k_persons_milli as i128) / 1_000);
+    let prop_raw = base_prop.max(cfg.min_prop_milli as i128) as i64;
 
-    let wear_bp = 10_000u32.saturating_sub(rel_bp).max(250) as i128;
-    let spares_raw = ((dry_mass as i128 * wear_bp) / 18_000_000
-        + (total_persons as i128 * 6) / 1_000)
-        .max(1) as i64;
+    let wear_bp = 10_000u32
+        .saturating_sub(rel_bp)
+        .max(cfg.spares_min_wear_bp) as i128;
+    let spares_raw = ((dry_mass as i128 * wear_bp) / (cfg.spares_mass_wear_div as i128)
+        + (total_persons as i128 * cfg.spares_per_1k_persons_milli as i128) / 1_000)
+        .max(cfg.min_spares_milli as i128) as i64;
 
-    let ord_cap_raw = ((firepower as i128 / 4) + (counts.1 as i128 * 250) / 1_000)
-        .clamp(2_000, 2_500_000) as i64;
+    let ord_cap_raw = ((firepower as i128 / (cfg.ordnance_firepower_div as i128))
+        + (counts.1 as i128 * cfg.ordnance_per_1k_marines_milli as i128) / 1_000)
+        .clamp(
+            cfg.ordnance_min_milli as i128,
+            cfg.ordnance_max_milli as i128,
+        ) as i64;
     let ind_cells = (arms_cells as i64) + (comp_ws_cells as i64) + (refi_cells as i64);
     let feed_cap_raw = if ind_cells > 0 {
-        ind_cells * mass_scale * 2_400
+        ind_cells * mass_scale * cfg.feedstock_per_ind_cell_scale_milli
     } else {
-        (cargo_cap / 20).min(10_000)
+        (cargo_cap / cfg.feedstock_cargo_fallback_div)
+            .min(cfg.feedstock_cargo_fallback_cap_milli)
     };
 
     DailySupplyNeeds {
@@ -771,19 +1813,30 @@ pub fn compute_ship_daily_supply_needs(
     }
 }
 
-/// Guard 1 — 30-day Local Civilian Subsistence Floor (`planet_pop * daily_subsistence * 30`).
+/// Guard 1 — 30-day Local Civilian Subsistence Floor (`planet_pop * daily_subsistence * protection_days`).
 /// `PortCall` purchases from local `AgriFood` (`food`) and `LightConsumer` (`consumer_goods`) firms
-/// can NEVER dip into this protected 30-day floor!
+/// can NEVER dip into this protected subsistence floor!
 pub fn compute_planet_30d_subsistence_floor(planet_persons: i64, resource_id: &str) -> Milli {
-    // Normalize billion-scale residents into macro labor-equivalent units (`10k` residents = `1` unit)
-    // so 30-day subsistence aligns linearly with planetary `AgriFood`/`LightConsumer` output.
-    let p = (planet_persons.max(0) / LABOR_PERSONS_PER_UNIT).max(if planet_persons > 0 { 1 } else { 0 }) as i128;
-    let daily_per_1k: i128 = match resource_id {
-        "food" => DAILY_PLANET_FOOD_SUBSISTENCE_PER_1K_PERSONS_MILLI as i128,
-        "consumer_goods" => DAILY_PLANET_CG_SUBSISTENCE_PER_1K_PERSONS_MILLI as i128,
+    compute_planet_30d_subsistence_floor_with_params(
+        &SpaceCityDailyParams::official_base(),
+        planet_persons,
+        resource_id,
+    )
+}
+
+fn compute_planet_30d_subsistence_floor_with_params(
+    cfg: &SpaceCityDailyParams,
+    planet_persons: i64,
+    resource_id: &str,
+) -> Milli {
+    let p = (planet_persons.max(0) / LABOR_PERSONS_PER_UNIT)
+        .max(if planet_persons > 0 { 1 } else { 0 }) as i128;
+    let window_per_1k: i128 = match resource_id {
+        "food" => cfg.food_subsistence_window_per_1k_units_milli as i128,
+        "consumer_goods" => cfg.cg_subsistence_window_per_1k_units_milli as i128,
         _ => return Milli::ZERO,
     };
-    let raw = (p * daily_per_1k * (PLANET_SUBSISTENCE_PROTECTION_DAYS as i128) + 999) / 1_000;
+    let raw = (p * window_per_1k + 999) / 1_000;
     Milli(raw.clamp(0, i64::MAX as i128) as i64)
 }
 
@@ -809,6 +1862,16 @@ pub fn planet_resident_persons(world: &WorldV2, planet_id: &str) -> i64 {
 
 /// Guard 2 — Starport Daily Berth Throughput Cap (`base_capacity + city_and_industrial_districts * per_district + orbital_trade_hub_level * major_hub_bonus`).
 pub fn compute_planet_starport_daily_throughput_cap(planet: &PlanetNode) -> Milli {
+    compute_planet_starport_daily_throughput_cap_with_params(
+        &SpaceCityDailyParams::official_base(),
+        planet,
+    )
+}
+
+fn compute_planet_starport_daily_throughput_cap_with_params(
+    cfg: &SpaceCityDailyParams,
+    planet: &PlanetNode,
+) -> Milli {
     let city_cnt = planet
         .dev
         .districts
@@ -838,21 +1901,33 @@ pub fn compute_planet_starport_daily_throughput_cap(planet: &PlanetNode) -> Mill
     let city_and_industrial = city_cnt + mining_cnt + ind_bldg_cnt;
     let hub_lv = civic_project_level(&planet.dev, ImperialProjectKind::OrbitalTradeHub) as i64;
 
-    let cap_raw = STARPORT_BASE_DAILY_CAP_MILLI
-        + city_and_industrial * STARPORT_PER_CITY_IND_DISTRICT_MILLI
-        + hub_lv * STARPORT_ORBITAL_HUB_BONUS_PER_LV_MILLI;
-    Milli(cap_raw.max(STARPORT_BASE_DAILY_CAP_MILLI))
+    let cap_raw = cfg.starport_base_daily_cap_milli
+        + city_and_industrial * cfg.starport_per_city_ind_district_milli
+        + hub_lv * cfg.starport_orbital_hub_bonus_per_lv_milli;
+    Milli(cap_raw.max(cfg.starport_base_daily_cap_milli))
 }
 
-/// Planet Port Harbour Dues rate in basis points (`500..=1_200 bp`), scaling with `OrbitalTradeHub`
+/// Planet Port Harbour Dues rate in basis points, scaling with `OrbitalTradeHub`
 /// level and whether the visiting ship is domestic vs foreign/neutral.
 pub fn compute_planet_port_dues_bp(
     world: &WorldV2,
     planet: &PlanetNode,
     ship_polity: Option<&str>,
 ) -> u16 {
+    let cfg = SpaceCityDailyParams::from_world(world);
+    compute_planet_port_dues_bp_with_params(world, &cfg, planet, ship_polity)
+}
+
+fn compute_planet_port_dues_bp_with_params(
+    world: &WorldV2,
+    cfg: &SpaceCityDailyParams,
+    planet: &PlanetNode,
+    ship_polity: Option<&str>,
+) -> u16 {
     let hub_lv = civic_project_level(&planet.dev, ImperialProjectKind::OrbitalTradeHub) as u16;
-    let base_bp: u16 = 500 + hub_lv * 120;
+    let base_bp: u16 = cfg
+        .port_dues_base_bp
+        .saturating_add(hub_lv.saturating_mul(cfg.port_dues_per_hub_lv_bp));
     let planet_pol = planet.owner_polity.as_deref();
     let foreign_surcharge: u16 = match (ship_polity, planet_pol) {
         (Some(sp), Some(pp)) if sp == pp => 0,
@@ -863,14 +1938,16 @@ pub fn compute_planet_port_dues_bp(
                 .and_then(|p| p.diplomacy.get(pp))
                 .is_some_and(|d| matches!(d, DiplomaticState::TradePact));
             if has_pact {
-                120
+                cfg.port_dues_trade_pact_surcharge_bp
             } else {
-                260
+                cfg.port_dues_non_pact_surcharge_bp
             }
         }
-        _ => 180,
+        _ => cfg.port_dues_neutral_surcharge_bp,
     };
-    (base_bp + foreign_surcharge).min(1_500)
+    base_bp
+        .saturating_add(foreign_surcharge)
+        .min(cfg.max_port_dues_bp)
 }
 
 // ============================= Initialization & Reconciliation =============================
@@ -951,11 +2028,12 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
     if crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner) {
         return;
     }
+    let cfg = SpaceCityDailyParams::from_world(world);
     let owner_acc = ship_owner_account(world, &ship_snap);
     let counts = ship_role_person_counts(world, ship_id);
     let (prom_cells, arms_cells, comp_ws_cells, refi_cells, hab_cells, _) =
         count_fitted_city_blocks_for_ship(world, ship_id, counts.2);
-    let needs = compute_ship_daily_supply_needs(world, ship_id, false);
+    let needs = compute_ship_daily_supply_needs_with_params(world, ship_id, false, &cfg);
     let cargo_cap = Milli(ship_snap.specs.cargo_cap_milli.max(0));
 
     let is_new = !world.assets.space_cities.contains_key(ship_id);
@@ -963,15 +2041,15 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
         .assets
         .space_cities
         .entry(ship_id.to_string())
-        .or_insert_with(|| ShipSpaceCityState::new(ship_id.to_string()));
+        .or_insert_with(|| ShipSpaceCityState::new_with_params(ship_id.to_string(), &cfg));
 
     city.last_owner_account = owner_acc;
     city.trade_cargo_hold.capacity_milli = cargo_cap;
 
     if is_new {
-        // Initial shipyard commissioning stores (20 days for initial crew on delivery; later embarkations
-        // of 150k–5M cohorts must procure real supplies via planetary PortCall!).
-        let init_days = 20i64;
+        // Initial shipyard commissioning stores (`commissioning_supply_days` for initial crew on delivery;
+        // later embarkations of 150k–5M cohorts must procure real supplies via planetary PortCall!).
+        let init_days = cfg.commissioning_supply_days;
         city.supply_hold = ShipSupplyHold {
             food_days_milli: Milli(needs.food_milli.raw().saturating_mul(init_days)),
             consumer_goods_milli: Milli(needs.consumer_goods_milli.raw().saturating_mul(init_days)),
@@ -1099,6 +2177,7 @@ fn execute_ship_port_call_resupply_inner(
     if !world.assets.space_cities.contains_key(ship_id) {
         ensure_ship_space_city_initialized(world, ship_id);
     }
+    let cfg = SpaceCityDailyParams::from_world(world);
 
     let (owner_acc, ship_pol, missing_hp, is_non_civ) = {
         let ship = world
@@ -1138,8 +2217,8 @@ fn execute_ship_port_call_resupply_inner(
             pl.name.clone(),
             pl.system_id.clone(),
             pl.owner_polity.clone(),
-            compute_planet_starport_daily_throughput_cap(pl),
-            compute_planet_port_dues_bp(world, pl, ship_pol.as_deref()),
+            compute_planet_starport_daily_throughput_cap_with_params(&cfg, pl),
+            compute_planet_port_dues_bp_with_params(world, &cfg, pl, ship_pol.as_deref()),
         )
     };
 
@@ -1164,8 +2243,9 @@ fn execute_ship_port_call_resupply_inner(
         .unwrap_or(OnboardFactoryMode::Auto);
 
     let planet_persons = planet_resident_persons(world, planet_id);
-    let food_floor = compute_planet_30d_subsistence_floor(planet_persons, "food");
-    let cg_floor = compute_planet_30d_subsistence_floor(planet_persons, "consumer_goods");
+    let food_floor = compute_planet_30d_subsistence_floor_with_params(&cfg, planet_persons, "food");
+    let cg_floor =
+        compute_planet_30d_subsistence_floor_with_params(&cfg, planet_persons, "consumer_goods");
     let already_used = planet_daily_berth_used
         .get(planet_id)
         .copied()
@@ -1185,7 +2265,7 @@ fn execute_ship_port_call_resupply_inner(
         ..Default::default()
     };
 
-    let target_days = policy.target_days();
+    let target_days = policy.target_days_with_params(&cfg);
     if target_days <= 0 {
         if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
             city.last_port_call = Some(receipt.clone());
@@ -1193,8 +2273,9 @@ fn execute_ship_port_call_resupply_inner(
         return Ok(receipt);
     }
 
-    let needs =
-        precomputed_needs.unwrap_or_else(|| compute_ship_daily_supply_needs(world, ship_id, false));
+    let needs = precomputed_needs.unwrap_or_else(|| {
+        compute_ship_daily_supply_needs_with_params(world, ship_id, false, &cfg)
+    });
     let Some(cur_hold) = world
         .assets
         .space_cities
@@ -1205,7 +2286,9 @@ fn execute_ship_port_call_resupply_inner(
     };
 
     // Extra repair spares deficit if ship hull is currently damaged!
-    let dmg_spares_need = Milli((missing_hp / 120).clamp(0, 250_000));
+    let dmg_spares_need = Milli(
+        (missing_hp / cfg.damaged_hp_spares_divisor).clamp(0, cfg.damaged_hp_spares_cap_milli),
+    );
 
     let want_food = (Milli(needs.food_milli.raw().saturating_mul(target_days))
         - cur_hold.food_days_milli)
@@ -1224,7 +2307,7 @@ fn execute_ship_port_call_resupply_inner(
         && needs.feedstock_cap_milli > Milli::ZERO
     {
         let mult = if policy == ResupplyPolicy::ExpeditionMax {
-            2
+            cfg.expedition_feedstock_mult
         } else {
             1
         };
@@ -1245,12 +2328,12 @@ fn execute_ship_port_call_resupply_inner(
             .map(|f| f.fitted_cells)
             .unwrap_or(0);
         let mult = if policy == ResupplyPolicy::ExpeditionMax {
-            2
+            cfg.expedition_feedstock_mult
         } else {
             1
         };
         let cap_raw = if ws_cells > 0 {
-            (ws_cells as i64) * 14_000 * mult
+            (ws_cells as i64) * cfg.workshop_ind_hold_per_cell_milli * mult
         } else {
             0
         };
@@ -1375,8 +2458,8 @@ fn execute_ship_port_call_resupply_inner(
             break;
         }
         let ind_cash_floor = match &owner_acc {
-            AccountId::NobleHouse(_) => Milli::from_int(3_400),
-            _ => Milli::from_int(400),
+            AccountId::NobleHouse(_) => Milli::from_int(cfg.noble_ind_hold_cash_floor_cr),
+            _ => Milli::from_int(cfg.default_ind_hold_cash_floor_cr),
         };
         let line_spendable_cash = if into_industrial_hold {
             (rem_cash - ind_cash_floor).max(Milli::ZERO)
@@ -1414,7 +2497,7 @@ fn execute_ship_port_call_resupply_inner(
                     .inventory_unit_cost
                     .get(res_id)
                     .copied()
-                    .unwrap_or_else(|| ask.mul_bp_floor(7_600));
+                    .unwrap_or_else(|| ask.mul_bp_floor(cfg.fallback_firm_unit_cost_bp));
                 (firm.id.clone(), avail, ask, uc)
             };
 
@@ -1508,7 +2591,7 @@ fn execute_ship_port_call_resupply_inner(
                         let demand_signal = if ship_pol.as_deref() == Some(planet_polity.as_str()) {
                             fill_qty
                         } else {
-                            fill_qty.mul_bp_floor(1_500)
+                            fill_qty.mul_bp_floor(cfg.foreign_demand_signal_bp)
                         };
                         if demand_signal > Milli::ZERO {
                             *dm.monthly_demand
@@ -1653,7 +2736,7 @@ fn execute_ship_port_call_resupply_inner(
     }
 
     // Update ship fuel/supply readiness ratios from newly stocked supply_hold
-    sync_ship_readiness_from_supply_hold(world, ship_id, &needs);
+    sync_ship_readiness_from_supply_hold(world, ship_id, &needs, &cfg);
 
     if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
         city.last_port_call = Some(receipt.clone());
@@ -1665,6 +2748,7 @@ fn sync_ship_readiness_from_supply_hold(
     world: &mut WorldV2,
     ship_id: &str,
     needs: &DailySupplyNeeds,
+    cfg: &SpaceCityDailyParams,
 ) {
     let Some(hold) = world
         .assets
@@ -1677,11 +2761,14 @@ fn sync_ship_readiness_from_supply_hold(
     let food_cov_bp = if needs.food_milli.raw() <= 0 {
         10_000
     } else {
-        // >= 7 days in hold = 100% readiness; linearly degrades below 7 days
         mul_div_floor(
             hold.food_days_milli.raw(),
             10_000,
-            needs.food_milli.raw().saturating_mul(7).max(1),
+            needs
+                .food_milli
+                .raw()
+                .saturating_mul(cfg.readiness_food_days)
+                .max(1),
         )
         .clamp(0, 10_000)
     };
@@ -1691,7 +2778,11 @@ fn sync_ship_readiness_from_supply_hold(
         mul_div_floor(
             hold.propellant_milli.raw(),
             10_000,
-            needs.propellant_milli.raw().saturating_mul(7).max(1),
+            needs
+                .propellant_milli
+                .raw()
+                .saturating_mul(cfg.readiness_prop_days)
+                .max(1),
         )
         .clamp(0, 10_000)
     };
@@ -1701,17 +2792,28 @@ fn sync_ship_readiness_from_supply_hold(
         mul_div_floor(
             hold.repair_spares_milli.raw(),
             10_000,
-            needs.repair_spares_milli.raw().saturating_mul(5).max(1),
+            needs
+                .repair_spares_milli
+                .raw()
+                .saturating_mul(cfg.readiness_spares_days)
+                .max(1),
         )
         .clamp(0, 10_000)
     };
 
-    let combined_sup_bp = ((food_cov_bp * 55 + spares_cov_bp * 25 + prop_cov_bp * 20) / 100)
-        .clamp(1_500, 10_000) as u32;
+    let weight_sum = (cfg.readiness_food_weight_pct
+        + cfg.readiness_spares_weight_pct
+        + cfg.readiness_prop_weight_pct)
+        .max(1);
+    let combined_sup_bp = ((food_cov_bp * cfg.readiness_food_weight_pct
+        + spares_cov_bp * cfg.readiness_spares_weight_pct
+        + prop_cov_bp * cfg.readiness_prop_weight_pct)
+        / weight_sum)
+        .clamp(cfg.readiness_floor_bp, 10_000) as u32;
 
     if let Some(ship) = world.assets.ships.get_mut(ship_id) {
         ship.supply_ratio_bp = combined_sup_bp;
-        if prop_cov_bp >= 8_000 {
+        if prop_cov_bp >= cfg.fuel_sync_min_prop_cov_bp {
             ship.fuel_ratio_bp = ship.fuel_ratio_bp.max(prop_cov_bp as u32).min(10_000);
             ship.remaining_dv_milli =
                 mul_div_floor(ship.specs.delta_v_milli, ship.fuel_ratio_bp as i64, 10_000);
@@ -1774,6 +2876,7 @@ fn apply_ship_daily_supply_consumption(
     sid: &str,
     underway_deep_space: bool,
     needs: DailySupplyNeeds,
+    cfg: &SpaceCityDailyParams,
     notes: &mut Vec<String>,
 ) {
     if needs.total_persons <= 0 {
@@ -1781,12 +2884,21 @@ fn apply_ship_daily_supply_consumption(
     }
 
     // Optional explicit EmergencyCargoDraw ONLY if user set `ResupplyPolicy::EmergencyCargoDraw`
-    // and food/propellant remaining in `supply_hold` < 2 days!
+    // and food remaining in `supply_hold` < `emergency_draw_trigger_days`!
     if let Some(city) = world.assets.space_cities.get_mut(sid) {
         if city.resupply_policy == ResupplyPolicy::EmergencyCargoDraw
-            && city.supply_hold.food_days_milli.raw() < needs.food_milli.raw().saturating_mul(2)
+            && city.supply_hold.food_days_milli.raw()
+                < needs
+                    .food_milli
+                    .raw()
+                    .saturating_mul(cfg.emergency_draw_trigger_days)
         {
-            let want = Milli(needs.food_milli.raw().saturating_mul(5));
+            let want = Milli(
+                needs
+                    .food_milli
+                    .raw()
+                    .saturating_mul(cfg.emergency_draw_target_days),
+            );
             if let Some(cargo_food) = city.trade_cargo_hold.commodities.get_mut("food") {
                 let take = (*cargo_food).min(want);
                 if take > Milli::ZERO {
@@ -1822,40 +2934,62 @@ fn apply_ship_daily_supply_consumption(
         );
 
         // Morale evolution from life-support rations & consumer goods
-        if f_bp >= 9_500 && c_bp >= 7_000 {
-            city.morale_bp = (city.morale_bp + 60).min(10_000);
-        } else if f_bp < 5_000 {
-            city.morale_bp = city.morale_bp.saturating_sub(320).max(1_500);
-        } else if c_bp < 4_000 {
-            city.morale_bp = city.morale_bp.saturating_sub(90).max(2_500);
+        if f_bp >= cfg.morale_good_food_bp && c_bp >= cfg.morale_good_cg_bp {
+            city.morale_bp = city
+                .morale_bp
+                .saturating_add(cfg.morale_daily_gain_bp)
+                .min(10_000);
+        } else if f_bp < cfg.morale_starve_food_bp {
+            city.morale_bp = city
+                .morale_bp
+                .saturating_sub(cfg.morale_starve_loss_bp)
+                .max(cfg.morale_starve_floor_bp);
+        } else if c_bp < cfg.morale_low_cg_bp {
+            city.morale_bp = city
+                .morale_bp
+                .saturating_sub(cfg.morale_low_cg_loss_bp)
+                .max(cfg.morale_low_cg_floor_bp);
         }
         (f_bp, c_bp, p_bp, s_bp)
     };
 
     // Propagate real supply shortage or abundance onto `ShipInstance.supply_ratio_bp` & `fuel_ratio_bp`
-    let day_sup_bp =
-        ((food_got_bp * 55 + spares_got_bp * 25 + cg_got_bp * 20) / 100).clamp(1_500, 10_000)
-            as u32;
+    let day_w_sum = (cfg.readiness_food_weight_pct
+        + cfg.readiness_spares_weight_pct
+        + cfg.readiness_cg_weight_pct)
+        .max(1);
+    let day_sup_bp = ((food_got_bp * cfg.readiness_food_weight_pct
+        + spares_got_bp * cfg.readiness_spares_weight_pct
+        + cg_got_bp * cfg.readiness_cg_weight_pct)
+        / day_w_sum)
+        .clamp(cfg.readiness_floor_bp, 10_000) as u32;
+    let floor_u32 = cfg.readiness_floor_bp.clamp(0, 10_000) as u32;
     if let Some(ship) = world.assets.ships.get_mut(sid) {
-        if food_got_bp < 8_000 || spares_got_bp < 6_000 {
-            // Supply shortage degrades combat & transit readiness!
+        if food_got_bp < cfg.shortage_food_bp || spares_got_bp < cfg.shortage_spares_bp {
             ship.supply_ratio_bp = ship
                 .supply_ratio_bp
-                .saturating_sub(650)
+                .saturating_sub(cfg.shortage_supply_decay_bp)
                 .max(day_sup_bp)
-                .max(1_500);
+                .max(floor_u32);
         } else if day_sup_bp > ship.supply_ratio_bp {
-            ship.supply_ratio_bp = (ship.supply_ratio_bp + 900).min(day_sup_bp);
+            ship.supply_ratio_bp = ship
+                .supply_ratio_bp
+                .saturating_add(cfg.abundance_supply_recover_bp)
+                .min(day_sup_bp);
         }
-        if prop_got_bp < 8_000 && underway_deep_space {
-            let drain = (((10_000 - prop_got_bp) * 150) / 10_000).max(25) as u32;
+        if prop_got_bp < cfg.underway_low_prop_bp && underway_deep_space {
+            let drain = (((10_000 - prop_got_bp) * cfg.underway_fuel_drain_scale_bp) / 10_000)
+                .max(cfg.underway_fuel_min_drain_bp) as u32;
             ship.fuel_ratio_bp = ship.fuel_ratio_bp.saturating_sub(drain);
             ship.remaining_dv_milli =
                 mul_div_floor(ship.specs.delta_v_milli, ship.fuel_ratio_bp as i64, 10_000);
         }
     }
 
-    if needs.total_persons >= 50_000 && food_got_bp < 5_000 && world.clock.day % 10 == 0 {
+    if needs.total_persons >= cfg.alert_min_persons
+        && food_got_bp < cfg.morale_starve_food_bp
+        && world.clock.day % cfg.alert_interval_days == 0
+    {
         let ship_name = world
             .assets
             .ships
@@ -1894,6 +3028,8 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         return Ok(notes);
     }
 
+    let cfg = SpaceCityDailyParams::from_world(world);
+
     enum ShipDayClass {
         SkipUnmanned,
         FastDockedWellStocked {
@@ -1919,7 +3055,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     }
 
     // -------------------------------------------------------------------------
-    // Phase 1 — Parallel Ship Classification & Fast-Path Compute (`>= 16` ships)
+    // Phase 1 — Parallel Ship Classification & Fast-Path Compute (`>= 256` ships)
     // -------------------------------------------------------------------------
     let classified: Vec<ShipDayClass> = {
         const PAR_SHIP_THRESHOLD: usize = 256;
@@ -1954,7 +3090,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 && matches!(&sh.owner, OwnerId::Market(_) | OwnerId::Polity(_))
                 && matches!(sh.location, LocationId::System(_) | LocationId::Depot(_))
                 && sh.hp_milli >= sh.specs.max_hp_milli
-                && sh.fuel_ratio_bp >= 8_500
+                && sh.fuel_ratio_bp >= cfg.fast_docked_min_fuel_bp
                 && port_sys.is_some()
             {
                 let persons = if has_cohorts {
@@ -1963,14 +3099,17 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                     sh.crew_assigned as i64
                 };
                 let approx_daily_food =
-                    ((persons * DAILY_SHIP_FOOD_PER_1K_PERSONS_MILLI) / 1_000).max(1) + 4;
-                let approx_daily_prop = (sh.specs.supply_per_day_milli / 2).max(40);
+                    ((persons * cfg.daily_ship_food_per_1k_persons_milli) / 1_000).max(1)
+                        + cfg.fast_docked_food_pad_milli;
+                let approx_daily_prop =
+                    (sh.specs.supply_per_day_milli / 2).max(cfg.fast_docked_min_prop_milli);
+                let stock_days = cfg.fast_docked_well_stocked_days;
                 let well_stocked = ct.supply_hold.food_days_milli.raw()
-                    >= approx_daily_food.saturating_mul(7)
+                    >= approx_daily_food.saturating_mul(stock_days)
                     && ct.supply_hold.propellant_milli.raw()
-                        >= approx_daily_prop.saturating_mul(7);
+                        >= approx_daily_prop.saturating_mul(stock_days);
                 if well_stocked {
-                    let needs = compute_ship_daily_supply_needs(world, sid, false);
+                    let needs = compute_ship_daily_supply_needs_with_params(world, sid, false, &cfg);
                     return ShipDayClass::FastDockedWellStocked {
                         ship_id: sid.clone(),
                         needs,
@@ -1993,12 +3132,17 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 && ct.onboard_factory_mode != OnboardFactoryMode::Standby
                 && {
                     let (_, intact_cells, daily_fab) =
-                        inspect_ship_component_workshop_capacity(world, sid);
+                        inspect_ship_component_workshop_capacity_with_params(world, sid, &cfg);
                     intact_cells > 0 && daily_fab > 0
                 };
 
             let underway_deep_space = port_sys.is_none();
-            let needs = compute_ship_daily_supply_needs(world, sid, underway_deep_space);
+            let needs = compute_ship_daily_supply_needs_with_params(
+                world,
+                sid,
+                underway_deep_space,
+                &cfg,
+            );
 
             match port_sys {
                 None => ShipDayClass::UnderwayDeepSpace {
@@ -2036,7 +3180,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     };
 
     // -------------------------------------------------------------------------
-    // Phase 2 — Parallel Per-System Starport Supply Pre-Check (`>= 4` port systems)
+    // Phase 2 — Parallel Per-System Starport Supply Pre-Check (`>= 64` port systems)
     // -------------------------------------------------------------------------
     struct PortPlanetCandidate {
         planet_id: PlanetId,
@@ -2093,12 +3237,19 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                     if pl.stage != ColonizationStage::Operational {
                         continue;
                     }
-                    let cap_raw = compute_planet_starport_daily_throughput_cap(pl).raw();
+                    let cap_raw =
+                        compute_planet_starport_daily_throughput_cap_with_params(&cfg, pl).raw();
                     berth_caps.push((pid.clone(), cap_raw));
                     let persons = planet_resident_persons(world, pid);
-                    let food_fl = compute_planet_30d_subsistence_floor(persons, "food").raw();
-                    let cg_fl =
-                        compute_planet_30d_subsistence_floor(persons, "consumer_goods").raw();
+                    let food_fl =
+                        compute_planet_30d_subsistence_floor_with_params(&cfg, persons, "food")
+                            .raw();
+                    let cg_fl = compute_planet_30d_subsistence_floor_with_params(
+                        &cfg,
+                        persons,
+                        "consumer_goods",
+                    )
+                    .raw();
                     let mut any_surplus = false;
                     for (sec, res, fl) in [
                         (FirmSector::AgriFood, "food", food_fl),
@@ -2215,7 +3366,10 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                         city.supply_hold.repair_spares_milli = (city.supply_hold.repair_spares_milli
                             - needs.repair_spares_milli)
                             .max(Milli::ZERO);
-                        city.morale_bp = (city.morale_bp + 60).min(10_000);
+                        city.morale_bp = city
+                            .morale_bp
+                            .saturating_add(cfg.morale_daily_gain_bp)
+                            .min(10_000);
                     }
                 }
             }
@@ -2226,12 +3380,14 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 needs,
             } => {
                 if has_arms_or_refi {
-                    step_onboard_factories_and_repairs_day(world, &ship_id, true)?;
+                    step_onboard_factories_and_repairs_day(world, &ship_id, true, &cfg)?;
                 }
                 if has_workshop {
                     step_onboard_component_workshop_day(world, &ship_id)?;
                 }
-                apply_ship_daily_supply_consumption(world, &ship_id, true, needs, &mut notes);
+                apply_ship_daily_supply_consumption(
+                    world, &ship_id, true, needs, &cfg, &mut notes,
+                );
             }
             ShipDayClass::DockedPortCheck {
                 ship_id,
@@ -2273,7 +3429,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                         let cap = planet_berth_caps
                             .get(&cand.planet_id)
                             .copied()
-                            .unwrap_or(STARPORT_BASE_DAILY_CAP_MILLI);
+                            .unwrap_or(cfg.starport_base_daily_cap_milli);
                         (cand.planet_id.clone(), cap)
                     });
 
@@ -2289,8 +3445,11 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                             .get(&ship_id)
                             .map(|c| c.supply_hold.food_days_milli)
                             .unwrap_or(Milli::ZERO);
-                        let ample_5d =
-                            cur_food.raw() >= needs.food_milli.raw().saturating_mul(5);
+                        let ample_days = cur_food.raw()
+                            >= needs
+                                .food_milli
+                                .raw()
+                                .saturating_mul(cfg.fief_skip_ample_days);
                         match owner_acc {
                             Some(AccountId::NobleHouse(ref hid)) => {
                                 let bal =
@@ -2298,13 +3457,17 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                                 let is_fief_garrison = world.governance.houses.contains_key(hid);
                                 let is_voyager =
                                     world.governance.voyager_book.charters.contains_key(hid);
-                                (is_fief_garrison && ample_5d && bal <= Milli::from_int(520))
-                                    || (is_voyager && ample_5d && bal <= Milli::from_int(3_800))
+                                (is_fief_garrison
+                                    && ample_days
+                                    && bal <= Milli::from_int(cfg.fief_garrison_cash_floor_cr))
+                                    || (is_voyager
+                                        && ample_days
+                                        && bal <= Milli::from_int(cfg.voyager_cash_floor_cr))
                             }
                             Some(AccountId::NpcEco(ref nid)) if nid.starts_with("nomad:") => {
-                                ample_5d
+                                ample_days
                                     && world.ledger.balance(&AccountId::NpcEco(nid.clone()))
-                                        <= Milli::from_int(8_800)
+                                        <= Milli::from_int(cfg.nomad_cash_floor_cr)
                             }
                             Some(AccountId::Polity(ref pid)) => {
                                 let is_ai = world.polities.get(pid).is_some_and(|p| {
@@ -2314,9 +3477,9 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                                     )
                                 });
                                 is_ai
-                                    && ample_5d
+                                    && ample_days
                                     && world.ledger.balance(&AccountId::Polity(pid.clone()))
-                                        <= Milli::from_int(800)
+                                        <= Milli::from_int(cfg.ai_polity_cash_floor_cr)
                             }
                             // --- [p3-blindbox-century] Unsold market hulls hold no payer account and skip port-call billing ---
                             None => true,
@@ -2342,21 +3505,23 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
 
                     // Docked `StarCommercialPromenade` visitor revenue (`Households -> shipfirm -> ShipOwner` rent!)
                     if has_promenade {
-                        settle_docked_promenade_day(world, &ship_id, &best_planet_id)?;
+                        settle_docked_promenade_day(world, &ship_id, &best_planet_id, &cfg)?;
                     }
                 }
 
                 // B. Onboard `ShipboardArmsFactory`, `HeavyOreSolarRefinery`, and
                 //    Capital/Titan `ShipboardComponentWorkshop` Fabrication & Repairs
                 if has_arms_or_refi {
-                    step_onboard_factories_and_repairs_day(world, &ship_id, false)?;
+                    step_onboard_factories_and_repairs_day(world, &ship_id, false, &cfg)?;
                 }
                 if has_workshop {
                     step_onboard_component_workshop_day(world, &ship_id)?;
                 }
 
                 // C. Daily `supply_hold` Consumption (Strictly Isolated from `trade_cargo_hold`!)
-                apply_ship_daily_supply_consumption(world, &ship_id, false, needs, &mut notes);
+                apply_ship_daily_supply_consumption(
+                    world, &ship_id, false, needs, &cfg, &mut notes,
+                );
             }
         }
     }
@@ -2372,6 +3537,7 @@ fn settle_docked_promenade_day(
     world: &mut WorldV2,
     ship_id: &str,
     planet_id: &str,
+    cfg: &SpaceCityDailyParams,
 ) -> Result<(), CoreError> {
     let (prom_cells, rent_bp) = {
         let Some(city) = world.assets.space_cities.get(ship_id) else {
@@ -2406,7 +3572,7 @@ fn settle_docked_promenade_day(
     let counts = ship_role_person_counts(world, ship_id);
 
     // Planet visitor spending power scales with local population, City districts & OrbitalTradeHub,
-    // dampened if `promenade_rent_bp` is set excessively high (> 2800 bp).
+    // dampened via pre-baked `econ_promenade_rent_elasticity_1d` LUT when `promenade_rent_bp` is elevated.
     let planet_persons = planet_resident_persons(world, planet_id);
     let city_cnt = pl
         .dev
@@ -2415,26 +3581,41 @@ fn settle_docked_promenade_day(
         .copied()
         .unwrap_or(0) as i64;
     let hub_lv = civic_project_level(&pl.dev, ImperialProjectKind::OrbitalTradeHub) as i64;
-    let planet_factor_bp = (6_000
-        + city_cnt * 1_100
-        + hub_lv * 2_500
-        + (planet_persons / (40 * LABOR_PERSONS_PER_UNIT)))
-        .clamp(6_000, 32_000);
-    // Staffing factor: civilian retail workers boost promenade capacity (`7_500..=13_500 bp`).
-    let staff_factor_bp = (7_500 + (counts.2 / 500).min(6_000)).clamp(7_500, 13_500);
-    // Rent elasticity: excessive deck rent (>25%) makes shops raise prices and reduces visitor volume.
-    let rent_elasticity_bp = (11_200 - (rent_bp as i64) / 3).clamp(5_500, 11_200);
+    let pop_div = cfg
+        .prom_planet_pop_units_divisor
+        .saturating_mul(LABOR_PERSONS_PER_UNIT)
+        .max(1);
+    let planet_factor_bp = (cfg.prom_planet_base_factor_bp
+        + city_cnt * cfg.prom_planet_per_city_bp
+        + hub_lv * cfg.prom_planet_per_hub_lv_bp
+        + (planet_persons / pop_div))
+        .clamp(cfg.prom_planet_factor_min_bp, cfg.prom_planet_factor_max_bp);
+    let staff_factor_bp = (cfg.prom_staff_base_factor_bp
+        + (counts.2 / cfg.prom_staff_persons_divisor).min(cfg.prom_staff_max_bonus_bp))
+    .clamp(cfg.prom_staff_base_factor_bp, cfg.prom_staff_factor_max_bp);
+    let rent_elasticity_bp = world
+        .try_luts()
+        .and_then(|l| l.eval_1d("econ_promenade_rent_elasticity_1d", rent_bp as i64))
+        .unwrap_or_else(|| {
+            (cfg.prom_rent_elasticity_base_bp - (rent_bp as i64) / cfg.prom_rent_elasticity_div)
+                .clamp(
+                    cfg.prom_rent_elasticity_min_bp,
+                    cfg.prom_rent_elasticity_max_bp,
+                )
+        });
 
-    // Base daily gross per promenade cell (`Milli`): Medium ~2.5 Cr/d, Capital ~10 Cr/d, Titan ~60 Cr/d
-    let base_daily_raw = (prom_cells as i64) * mass_scale * 500;
+    let base_daily_raw =
+        (prom_cells as i64) * mass_scale * cfg.prom_base_daily_gross_per_cell_scale_milli;
     let mut gross = Milli(base_daily_raw)
         .mul_bp_floor(planet_factor_bp)
         .mul_bp_floor(staff_factor_bp)
         .mul_bp_floor(rent_elasticity_bp);
 
     let hh_acc = AccountId::Households(planet_polity);
-    // Never drain more than 0.12% (12 bp) of local Households balance in a single day, preserving household liquidity!
-    let hh_safe_cap = world.ledger.balance(&hh_acc).mul_bp_floor(12);
+    let hh_safe_cap = world
+        .ledger
+        .balance(&hh_acc)
+        .mul_bp_floor(cfg.prom_daily_household_safe_drain_bp);
     gross = gross.min(hh_safe_cap);
     if gross <= Milli::ZERO {
         return Ok(());
@@ -2490,6 +3671,7 @@ fn step_onboard_factories_and_repairs_day(
     world: &mut WorldV2,
     ship_id: &str,
     underway_deep_space: bool,
+    cfg: &SpaceCityDailyParams,
 ) -> Result<(), CoreError> {
     let (arms_cells, refi_cells, mode) = {
         let Some(city) = world.assets.space_cities.get(ship_id) else {
@@ -2516,14 +3698,13 @@ fn step_onboard_factories_and_repairs_day(
     };
     let (_, _, _, _, _, mass_scale) = count_fitted_city_blocks_for_ship(world, ship_id, 0);
     let mass_scale = mass_scale.max(1);
-    let needs = compute_ship_daily_supply_needs(world, ship_id, underway_deep_space);
+    let needs =
+        compute_ship_daily_supply_needs_with_params(world, ship_id, underway_deep_space, cfg);
 
-    let mode_mult_bp: i64 = match mode {
-        OnboardFactoryMode::Overdrive => 16_000,
-        OnboardFactoryMode::Auto => 10_000,
-        OnboardFactoryMode::Conservation => 5_000,
-        OnboardFactoryMode::Standby => 0,
-    };
+    let mode_mult_bp: i64 = cfg.factory_mode_mult_bp(mode);
+    if mode_mult_bp <= 0 {
+        return Ok(());
+    }
 
     // Helper: draw raw mineral/alloy feedstock from `supply_hold.industrial_feedstock_milli` first,
     // or from the ship owner's unencumbered physical `minerals` / `alloys` stock at `ship.location`
@@ -2568,7 +3749,12 @@ fn step_onboard_factories_and_repairs_day(
     // 1. `HeavyOreSolarRefinery`: refines mineral feedstock into alloy repair feedstock + solar/corona propellant!
     let mut prop_out = Milli::ZERO;
     if refi_cells > 0 {
-        let prop_cap = Milli(needs.propellant_milli.raw().saturating_mul(45));
+        let prop_cap = Milli(
+            needs
+                .propellant_milli
+                .raw()
+                .saturating_mul(cfg.refinery_prop_cap_days),
+        );
         let cur_prop = world
             .assets
             .space_cities
@@ -2576,13 +3762,18 @@ fn step_onboard_factories_and_repairs_day(
             .map(|c| c.supply_hold.propellant_milli)
             .unwrap_or(Milli::ZERO);
         if cur_prop < prop_cap {
-            let max_refine =
-                Milli((refi_cells as i64) * mass_scale * 220).mul_bp_floor(mode_mult_bp);
-            let feed_used = pull_owner_feedstock(world, max_refine.mul_bp_floor(6_000));
-            // Corona/fusion collector yields baseline propellant + 1.5x refined feedstock boost
-            let corona_base =
-                Milli((refi_cells as i64) * mass_scale * 80).mul_bp_floor(mode_mult_bp);
-            prop_out = (corona_base + feed_used.mul_bp_floor(15_000)).min(prop_cap - cur_prop);
+            let max_refine = Milli(
+                (refi_cells as i64) * mass_scale * cfg.refinery_max_refine_per_cell_scale_milli,
+            )
+            .mul_bp_floor(mode_mult_bp);
+            let feed_used =
+                pull_owner_feedstock(world, max_refine.mul_bp_floor(cfg.refinery_feedstock_draw_bp));
+            let corona_base = Milli(
+                (refi_cells as i64) * mass_scale * cfg.refinery_corona_base_per_cell_scale_milli,
+            )
+            .mul_bp_floor(mode_mult_bp);
+            prop_out = (corona_base + feed_used.mul_bp_floor(cfg.refinery_feedstock_yield_bp))
+                .min(prop_cap - cur_prop);
             if prop_out > Milli::ZERO {
                 if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
                     city.supply_hold.propellant_milli += prop_out;
@@ -2599,7 +3790,13 @@ fn step_onboard_factories_and_repairs_day(
     let mut spares_out = Milli::ZERO;
     let mut ord_out = Milli::ZERO;
     if arms_cells > 0 {
-        let spares_cap = Milli(needs.repair_spares_milli.raw().saturating_mul(45).max(8_000));
+        let spares_cap = Milli(
+            needs
+                .repair_spares_milli
+                .raw()
+                .saturating_mul(cfg.arms_spares_cap_days)
+                .max(cfg.arms_spares_min_cap_milli),
+        );
         let ord_cap = needs.ordnance_cap_milli;
         let (cur_spares, cur_ord) = world
             .assets
@@ -2611,28 +3808,39 @@ fn step_onboard_factories_and_repairs_day(
         let should_run = match mode {
             OnboardFactoryMode::Overdrive | OnboardFactoryMode::Auto => {
                 hp_damaged
-                    || cur_spares < spares_cap.mul_bp_floor(9_000)
-                    || cur_ord < ord_cap.mul_bp_floor(9_000)
+                    || cur_spares < spares_cap.mul_bp_floor(cfg.arms_auto_run_threshold_bp)
+                    || cur_ord < ord_cap.mul_bp_floor(cfg.arms_auto_run_threshold_bp)
             }
             OnboardFactoryMode::Conservation => {
-                ship_snap.hp_milli < mul_div_floor(ship_snap.specs.max_hp_milli, 8_000, 10_000)
-                    || cur_spares < spares_cap.mul_bp_floor(4_500)
-                    || cur_ord < ord_cap.mul_bp_floor(4_500)
+                ship_snap.hp_milli
+                    < mul_div_floor(
+                        ship_snap.specs.max_hp_milli,
+                        cfg.arms_conservation_hp_bp,
+                        10_000,
+                    )
+                    || cur_spares < spares_cap.mul_bp_floor(cfg.arms_conservation_stock_bp)
+                    || cur_ord < ord_cap.mul_bp_floor(cfg.arms_conservation_stock_bp)
             }
             OnboardFactoryMode::Standby => false,
         };
 
         if should_run {
             let batch_cap =
-                Milli((arms_cells as i64) * mass_scale * 260).mul_bp_floor(mode_mult_bp);
+                Milli((arms_cells as i64) * mass_scale * cfg.arms_batch_per_cell_scale_milli)
+                    .mul_bp_floor(mode_mult_bp);
             let feed_got = pull_owner_feedstock(world, batch_cap);
             if feed_got > Milli::ZERO {
-                // IndustrialFeedLoop adjacency bonus (+20% conversion yield when refinery is also aboard)
-                let yield_bp = if refi_cells > 0 { 12_000 } else { 10_000 };
+                let yield_bp = if refi_cells > 0 {
+                    cfg.arms_refinery_synergy_yield_bp
+                } else {
+                    cfg.arms_base_yield_bp
+                };
                 let total_yield = feed_got.mul_bp_floor(yield_bp);
                 let spares_gap = (spares_cap - cur_spares).max(Milli::ZERO);
                 let ord_gap = (ord_cap - cur_ord).max(Milli::ZERO);
-                spares_out = total_yield.mul_bp_floor(6_500).min(spares_gap);
+                spares_out = total_yield
+                    .mul_bp_floor(cfg.arms_spares_split_bp)
+                    .min(spares_gap);
                 ord_out = (total_yield - spares_out).min(ord_gap);
                 if spares_out + ord_out < total_yield && spares_out < spares_gap {
                     let extra = (total_yield - spares_out - ord_out).min(spares_gap - spares_out);
@@ -2668,22 +3876,28 @@ fn step_onboard_factories_and_repairs_day(
             .get(ship_id)
             .map(|c| c.supply_hold.repair_spares_milli)
             .unwrap_or(Milli::ZERO);
-        // Keep at least 2 days of baseline maintenance spares before spending excess on structural hull repair
-        let reserve_spares = Milli(needs.repair_spares_milli.raw().saturating_mul(2));
+        let reserve_spares = Milli(
+            needs
+                .repair_spares_milli
+                .raw()
+                .saturating_mul(cfg.repair_reserve_spares_days),
+        );
         let usable_spares = (avail_spares - reserve_spares).max(Milli::ZERO);
         if usable_spares > Milli::ZERO && arms_cells > 0 {
             let max_daily_hp_repair = mul_div_floor(
                 ship_snap.specs.max_hp_milli,
-                (arms_cells as i64 * 220 * mode_mult_bp) / 10_000,
+                (arms_cells as i64 * cfg.repair_rate_per_cell_bp * mode_mult_bp) / 10_000,
                 10_000,
             )
-            .max(1_000);
+            .max(cfg.repair_min_daily_hp_milli);
             let missing_hp = ship_snap.specs.max_hp_milli - ship_snap.hp_milli;
-            // 1.000 Milli spare repairs 90 hp_milli of structural hull
-            let hp_by_spares = usable_spares.raw().saturating_mul(90);
+            let hp_per_spare = cfg.hp_milli_per_spare_milli;
+            let hp_by_spares = usable_spares.raw().saturating_mul(hp_per_spare);
             let actual_hp_gain = missing_hp.min(max_daily_hp_repair).min(hp_by_spares);
             if actual_hp_gain > 0 {
-                let spares_spent = Milli(((actual_hp_gain + 89) / 90).max(1)).min(usable_spares);
+                let spares_spent =
+                    Milli(((actual_hp_gain + hp_per_spare - 1) / hp_per_spare).max(1))
+                        .min(usable_spares);
                 if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
                     city.supply_hold.repair_spares_milli -= spares_spent;
                     city.cur_month_hp_repaired_milli += actual_hp_gain;
@@ -2698,10 +3912,16 @@ fn step_onboard_factories_and_repairs_day(
     if spares_out > Milli::ZERO || ord_out > Milli::ZERO || prop_out > Milli::ZERO {
         if let Some(ship) = world.assets.ships.get_mut(ship_id) {
             if spares_out > Milli::ZERO || ord_out > Milli::ZERO {
-                ship.supply_ratio_bp = (ship.supply_ratio_bp + 750).min(10_000);
+                ship.supply_ratio_bp = ship
+                    .supply_ratio_bp
+                    .saturating_add(cfg.fab_supply_ratio_gain_bp)
+                    .min(10_000);
             }
             if prop_out > Milli::ZERO {
-                ship.fuel_ratio_bp = (ship.fuel_ratio_bp + 650).min(10_000);
+                ship.fuel_ratio_bp = ship
+                    .fuel_ratio_bp
+                    .saturating_add(cfg.fab_fuel_ratio_gain_bp)
+                    .min(10_000);
                 ship.remaining_dv_milli =
                     mul_div_floor(ship.specs.delta_v_milli, ship.fuel_ratio_bp as i64, 10_000);
             }
@@ -2711,13 +3931,9 @@ fn step_onboard_factories_and_repairs_day(
     Ok(())
 }
 
-/// Monthly Space-City economic settlement (called on `day % DAYS_PER_MONTH_V2 == 0`):
-/// 1. Ship owner pays military stipend for embarked `NavalCrew` & `Marine` cohorts directly to
-///    each cohort's origin polity `AccountId::Households` (`100%` conserved).
-/// 2. Onboard enterprise pool (`AccountId::NpcEco("shipfirm:<ship_id>")`, topped up by ship owner's
-///    industrial workshop service contract for onboard `ShipboardArmsFactory` / `HeavyOreSolarRefinery`
-///    technicians if needed) pays wages to embarked `Civilian` cohorts (`shipfirm -> origin Households`)!
-/// 3. Rolls current-month telemetry cleanly into `last_month_*`.
+/// Monthly Space-City economic settlement (called on `day % DAYS_PER_MONTH_V2 == 0`),
+/// delegating stipend, workshop technician retainer, civilian payroll, and excess retail
+/// working-cash dividend sweep rules to `scripts/v2/economy/space_city_rules.lua::settle_space_city_ships_batch`!
 pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     reconcile_space_cities(world);
     let mut notes = Vec::new();
@@ -2725,10 +3941,32 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         .assets
         .ships
         .iter()
-        .filter(|(_, sh)| !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner))
+        .filter(|(sid, sh)| {
+            !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner)
+                && world.assets.space_cities.contains_key(*sid)
+        })
         .map(|(sid, _)| sid.clone())
         .collect();
 
+    if ship_ids.is_empty() {
+        let _ = DAYS_PER_MONTH_V2;
+        return Ok(notes);
+    }
+
+    struct ShipMonthEntry {
+        ship_id: ShipId,
+        ship_name: String,
+        owner_acc: AccountId,
+        owner_key: String,
+        firm_acc: AccountId,
+        default_polity: PolityId,
+        ind_cells: i64,
+        morale_bp: u32,
+        mil_by_polity: BTreeMap<PolityId, i64>,
+        civ_by_polity: BTreeMap<PolityId, i64>,
+    }
+
+    let mut prepared: Vec<ShipMonthEntry> = Vec::with_capacity(ship_ids.len());
     for sid in ship_ids {
         let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
             continue;
@@ -2741,10 +3979,9 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let Some(owner_acc) = ship_owner_account(world, &ship_snap) else {
             continue;
         };
-        let default_polity =
-            ship_affiliated_polity(world, &ship_snap).unwrap_or_else(|| world.player_polity_id.clone());
+        let default_polity = ship_affiliated_polity(world, &ship_snap)
+            .unwrap_or_else(|| world.player_polity_id.clone());
 
-        // Group embarked military (`NavalCrew + Marine`) and `Civilian` persons by their origin polity!
         let mut mil_by_polity: BTreeMap<PolityId, i64> = BTreeMap::new();
         let mut civ_by_polity: BTreeMap<PolityId, i64> = BTreeMap::new();
 
@@ -2769,223 +4006,297 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             mil_by_polity.insert(default_polity.clone(), ship_snap.crew_assigned as i64);
         }
 
-        // 1. Pay Military Stipend (`ShipOwner -> AccountId::Households(origin_polity)`)
-        let mut total_mil_paid = Milli::ZERO;
-        let mut mil_shortfall = false;
-        for (orig_pol, persons) in &mil_by_polity {
-            let due = Milli(
-                (((*persons as i128) * (MONTHLY_MILITARY_STIPEND_PER_1K_PERSONS_MILLI as i128))
-                    / 1_000) as i64,
-            );
-            if due <= Milli::ZERO {
+        let (ind_cells, morale_bp) = world
+            .assets
+            .space_cities
+            .get(&sid)
+            .map(|ct| {
+                let a = ct
+                    .firms
+                    .get(&ShipboardFirmKind::ShipboardArmsFactory)
+                    .map(|f| f.fitted_cells as i64)
+                    .unwrap_or(0);
+                let cw = ct
+                    .firms
+                    .get(&ShipboardFirmKind::ShipboardComponentWorkshop)
+                    .map(|f| f.fitted_cells as i64)
+                    .unwrap_or(0);
+                let r = ct
+                    .firms
+                    .get(&ShipboardFirmKind::HeavyOreSolarRefinery)
+                    .map(|f| f.fitted_cells as i64)
+                    .unwrap_or(0);
+                (a + cw + r, ct.morale_bp)
+            })
+            .unwrap_or((0, SpaceCityDailyParams::from_world(world).default_morale_bp));
+
+        let owner_key = serde_json::to_string(&owner_acc).unwrap_or_default();
+        let firm_acc = shipfirm_account(&sid);
+        prepared.push(ShipMonthEntry {
+            ship_id: sid,
+            ship_name: ship_snap.name,
+            owner_acc,
+            owner_key,
+            firm_acc,
+            default_polity,
+            ind_cells,
+            morale_bp,
+            mil_by_polity,
+            civ_by_polity,
+        });
+    }
+
+    // Chunk into batches of 32 ships so every Lua policy evaluation stays far below the 250k VM gas cap.
+    const BATCH_SIZE: usize = 32;
+    for chunk in prepared.chunks(BATCH_SIZE) {
+        let mut owner_balances = serde_json::Map::new();
+        let mut batch_ships = Vec::with_capacity(chunk.len());
+        for ent in chunk {
+            let owner_bal = world.ledger.balance(&ent.owner_acc).raw();
+            owner_balances
+                .entry(ent.owner_key.clone())
+                .or_insert_with(|| serde_json::json!(owner_bal));
+            let firm_bal = world.ledger.balance(&ent.firm_acc).raw();
+
+            let mil_rows: Vec<serde_json::Value> = ent
+                .mil_by_polity
+                .iter()
+                .map(|(pol_id, &persons)| {
+                    let hh_acc = AccountId::Households(pol_id.clone());
+                    serde_json::json!({
+                        "polity_id": pol_id,
+                        "persons": persons,
+                        "owner_equals_hh": ent.owner_acc == hh_acc,
+                    })
+                })
+                .collect();
+            let civ_rows: Vec<serde_json::Value> = ent
+                .civ_by_polity
+                .iter()
+                .map(|(pol_id, &persons)| {
+                    let hh_acc = AccountId::Households(pol_id.clone());
+                    serde_json::json!({
+                        "polity_id": pol_id,
+                        "persons": persons,
+                        "firm_equals_hh": ent.firm_acc == hh_acc,
+                    })
+                })
+                .collect();
+            let default_hh = AccountId::Households(ent.default_polity.clone());
+
+            batch_ships.push(serde_json::json!({
+                "ship_id": ent.ship_id,
+                "owner_key": ent.owner_key,
+                "owner_balance_milli": owner_bal,
+                "shipfirm_balance_milli": firm_bal,
+                "owner_equals_shipfirm": ent.owner_acc == ent.firm_acc,
+                "ind_cells": ent.ind_cells,
+                "mil_by_polity": mil_rows,
+                "civ_by_polity": civ_rows,
+                "firm_equals_default_hh": ent.firm_acc == default_hh,
+                "morale_bp": ent.morale_bp,
+            }));
+        }
+
+        let batch_ctx = serde_json::json!({
+            "owner_balances": owner_balances,
+            "ships": batch_ships,
+        });
+        let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "economy/space_city_rules.lua",
+            "settle_space_city_ships_batch",
+            &batch_ctx,
+        )?;
+        let results = lua_out
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        for (idx, ent) in chunk.iter().enumerate() {
+            let Some(res) = results.get(idx) else {
                 continue;
+            };
+            let sid = &ent.ship_id;
+
+            // 1. Commit Military Stipend transfers
+            let mut total_mil_paid = Milli::ZERO;
+            if let Some(mil_arr) = res.get("mil_payments").and_then(serde_json::Value::as_array) {
+                for row in mil_arr {
+                    let Some(orig_pol) = row.get("polity_id").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let amt = Milli(
+                        row.get("amount_milli")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0),
+                    )
+                    .min(world.ledger.balance(&ent.owner_acc));
+                    let hh_acc = AccountId::Households(orig_pol.to_string());
+                    if amt > Milli::ZERO && ent.owner_acc != hh_acc {
+                        world.ledger.transfer(
+                            ent.owner_acc.clone(),
+                            hh_acc,
+                            amt,
+                            format!("ship_military_stipend:{sid}:{orig_pol}"),
+                            None,
+                        )?;
+                        total_mil_paid += amt;
+                    }
+                }
             }
-            let avail = world.ledger.balance(&owner_acc);
-            let pay = due.min(avail);
-            if pay < due {
-                mil_shortfall = true;
+            if total_mil_paid > Milli::ZERO {
+                if let AccountId::Polity(ref pid) = ent.owner_acc {
+                    if let Some(pol) = world.polities.get_mut(pid) {
+                        pol.last_monthly_expense += total_mil_paid;
+                    }
+                } else if let AccountId::Corp(ref cid) = ent.owner_acc {
+                    if let Some(c) = world.corps.get_mut(cid) {
+                        c.monthly_cogs_acc += total_mil_paid;
+                    }
+                }
             }
-            let hh_acc = AccountId::Households(orig_pol.clone());
-            if pay > Milli::ZERO && owner_acc != hh_acc {
+
+            // 2. Commit Workshop Technician Retainer Top-up & Civilian Wages
+            let topup = Milli(
+                res.get("retainer_topup_milli")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+            )
+            .min(world.ledger.balance(&ent.owner_acc));
+            if topup > Milli::ZERO && ent.owner_acc != ent.firm_acc {
                 world.ledger.transfer(
-                    owner_acc.clone(),
-                    hh_acc,
-                    pay,
-                    format!("ship_military_stipend:{sid}:{orig_pol}"),
+                    ent.owner_acc.clone(),
+                    ent.firm_acc.clone(),
+                    topup,
+                    format!("shipboard_factory_retainer:{sid}"),
                     None,
                 )?;
-                total_mil_paid += pay;
-            }
-        }
-        if total_mil_paid > Milli::ZERO {
-            if let AccountId::Polity(ref pid) = owner_acc {
-                if let Some(pol) = world.polities.get_mut(pid) {
-                    pol.last_monthly_expense += total_mil_paid;
-                }
-            } else if let AccountId::Corp(ref cid) = owner_acc {
-                if let Some(c) = world.corps.get_mut(cid) {
-                    c.monthly_cogs_acc += total_mil_paid;
-                }
-            }
-        }
-
-        // 2. Pay Onboard Enterprise Civilian Wages (`shipfirm:<ship_id> -> AccountId::Households(origin_polity)`)
-        let total_civ_persons: i64 = civ_by_polity.values().sum();
-        let mut total_civ_wages_paid = Milli::ZERO;
-        if total_civ_persons > 0 {
-            let firm_acc = shipfirm_account(&sid);
-            let ind_cells: i64 = world
-                .assets
-                .space_cities
-                .get(&sid)
-                .map(|ct| {
-                    let a = ct
-                        .firms
-                        .get(&ShipboardFirmKind::ShipboardArmsFactory)
-                        .map(|f| f.fitted_cells as i64)
-                        .unwrap_or(0);
-                    let cw = ct
-                        .firms
-                        .get(&ShipboardFirmKind::ShipboardComponentWorkshop)
-                        .map(|f| f.fitted_cells as i64)
-                        .unwrap_or(0);
-                    let r = ct
-                        .firms
-                        .get(&ShipboardFirmKind::HeavyOreSolarRefinery)
-                        .map(|f| f.fitted_cells as i64)
-                        .unwrap_or(0);
-                    a + cw + r
-                })
-                .unwrap_or(0);
-            let total_wage_due = Milli(
-                (((total_civ_persons as i128)
-                    * (MONTHLY_CIVILIAN_WAGE_PER_1K_PERSONS_MILLI as i128))
-                    / 1_000) as i64,
-            );
-
-            // If the ship runs onboard industrial workshops (`ShipboardArmsFactory` / `HeavyOreSolarRefinery`)
-            // and `shipfirm` needs payroll top-up for industrial technicians, owner funds the workshop service retainer!
-            let cur_firm_cash = world.ledger.balance(&firm_acc);
-            if ind_cells > 0 && cur_firm_cash < total_wage_due {
-                let gap = total_wage_due - cur_firm_cash;
-                let owner_topup = gap.min(world.ledger.balance(&owner_acc));
-                if owner_topup > Milli::ZERO && owner_acc != firm_acc {
-                    world.ledger.transfer(
-                        owner_acc.clone(),
-                        firm_acc.clone(),
-                        owner_topup,
-                        format!("shipboard_factory_retainer:{sid}"),
-                        None,
-                    )?;
-                }
             }
 
-            // Pay up to 85% of `shipfirm` cash balance across civilian origin cohorts (keeping 15% shop working capital)
-            let firm_payroll_budget = world
-                .ledger
-                .balance(&firm_acc)
-                .mul_bp_floor(8_500)
-                .min(total_wage_due);
-
-            if firm_payroll_budget > Milli::ZERO {
-                let mut rem_budget = firm_payroll_budget;
-                for (orig_pol, persons) in &civ_by_polity {
-                    if rem_budget <= Milli::ZERO {
-                        break;
-                    }
-                    let share = Milli(mul_div_floor(
-                        firm_payroll_budget.raw(),
-                        *persons,
-                        total_civ_persons,
-                    ))
-                    .min(rem_budget);
-                    let hh_acc = AccountId::Households(orig_pol.clone());
-                    if share > Milli::ZERO && firm_acc != hh_acc {
+            let mut total_civ_wages_paid = Milli::ZERO;
+            if let Some(civ_arr) = res.get("civ_payments").and_then(serde_json::Value::as_array) {
+                for row in civ_arr {
+                    let Some(orig_pol) = row.get("polity_id").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let share = Milli(
+                        row.get("amount_milli")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0),
+                    )
+                    .min(world.ledger.balance(&ent.firm_acc));
+                    let hh_acc = AccountId::Households(orig_pol.to_string());
+                    if share > Milli::ZERO && ent.firm_acc != hh_acc {
                         world.ledger.transfer(
-                            firm_acc.clone(),
+                            ent.firm_acc.clone(),
                             hh_acc,
                             share,
                             format!("shipfirm_civilian_wages:{sid}:{orig_pol}"),
                             None,
                         )?;
-                        rem_budget -= share;
                         total_civ_wages_paid += share;
                     }
                 }
             }
-        }
 
-        // --- [p3-blindbox-century] Distribute excess `shipfirm:<ship_id>` retail surplus back to Households ---
-        // Prevents onboard promenade accounts from permanently hoarding galaxy household money supply over decades!
-        {
-            let firm_acc = shipfirm_account(&sid);
-            let cur_bal = world.ledger.balance(&firm_acc);
-            let working_cushion = Milli::from_int(140)
-                + Milli(
-                    (((total_civ_persons as i128)
-                        * (MONTHLY_CIVILIAN_WAGE_PER_1K_PERSONS_MILLI as i128)
-                        * 2)
-                        / 1_000) as i64,
-                );
-            if cur_bal > working_cushion {
-                let surplus = cur_bal - working_cushion;
-                let hh_acc = AccountId::Households(default_polity.clone());
-                if surplus > Milli::ZERO && firm_acc != hh_acc {
+            // 3. Commit Excess Retail Surplus Dividend Sweep back to Households
+            let dividend = Milli(
+                res.get("retail_dividend_milli")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+            )
+            .min(world.ledger.balance(&ent.firm_acc));
+            if dividend > Milli::ZERO {
+                let hh_acc = AccountId::Households(ent.default_polity.clone());
+                if ent.firm_acc != hh_acc {
                     world.ledger.transfer(
-                        firm_acc,
+                        ent.firm_acc.clone(),
                         hh_acc,
-                        surplus,
-                        format!("shipfirm_retail_dividend:{sid}:{default_polity}"),
+                        dividend,
+                        format!("shipfirm_retail_dividend:{sid}:{}", ent.default_polity),
                         None,
                     )?;
                 }
             }
-        }
 
-        // 3. Roll monthly accumulators & update firm entries
-        if let Some(city) = world.assets.space_cities.get_mut(&sid) {
-            if mil_shortfall {
-                city.morale_bp = city.morale_bp.saturating_sub(600).max(1_500);
-            }
-            city.cur_month_military_stipend += total_mil_paid;
-            city.cur_month_civilian_wages += total_civ_wages_paid;
+            let next_morale = res
+                .get("next_morale_bp")
+                .and_then(serde_json::Value::as_i64)
+                .map(|v| v.clamp(0, 10_000) as u32)
+                .unwrap_or(ent.morale_bp);
+            let emit_note = res
+                .get("emit_summary_note")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
 
-            city.last_month_promenade_gross = city.cur_month_promenade_gross;
-            city.last_month_promenade_owner_income = city.cur_month_promenade_owner_income;
-            city.last_month_civilian_wages = city.cur_month_civilian_wages;
-            city.last_month_military_stipend = city.cur_month_military_stipend;
-            city.last_month_spares_output = city.cur_month_spares_output;
-            city.last_month_ordnance_output = city.cur_month_ordnance_output;
-            city.last_month_propellant_output = city.cur_month_propellant_output;
-            city.last_month_hp_repaired_milli = city.cur_month_hp_repaired_milli;
-            city.last_month_components_fabricated = city.cur_month_components_fabricated;
+            // 4. Roll monthly accumulators & update firm entries
+            if let Some(city) = world.assets.space_cities.get_mut(sid) {
+                city.morale_bp = next_morale;
+                city.cur_month_military_stipend += total_mil_paid;
+                city.cur_month_civilian_wages += total_civ_wages_paid;
 
-            let firm_count = city.firms.len().max(1) as i64;
-            for f in city.firms.values_mut() {
-                f.last_monthly_wages_paid =
-                    Milli(city.last_month_civilian_wages.raw() / firm_count);
-                match f.kind {
-                    ShipboardFirmKind::StarCommercialPromenade => {
-                        f.last_monthly_revenue = city.last_month_promenade_gross;
-                        f.last_monthly_rent_and_tax_paid = city.last_month_promenade_owner_income;
+                city.last_month_promenade_gross = city.cur_month_promenade_gross;
+                city.last_month_promenade_owner_income = city.cur_month_promenade_owner_income;
+                city.last_month_civilian_wages = city.cur_month_civilian_wages;
+                city.last_month_military_stipend = city.cur_month_military_stipend;
+                city.last_month_spares_output = city.cur_month_spares_output;
+                city.last_month_ordnance_output = city.cur_month_ordnance_output;
+                city.last_month_propellant_output = city.cur_month_propellant_output;
+                city.last_month_hp_repaired_milli = city.cur_month_hp_repaired_milli;
+                city.last_month_components_fabricated = city.cur_month_components_fabricated;
+
+                let firm_count = city.firms.len().max(1) as i64;
+                for f in city.firms.values_mut() {
+                    f.last_monthly_wages_paid =
+                        Milli(city.last_month_civilian_wages.raw() / firm_count);
+                    match f.kind {
+                        ShipboardFirmKind::StarCommercialPromenade => {
+                            f.last_monthly_revenue = city.last_month_promenade_gross;
+                            f.last_monthly_rent_and_tax_paid =
+                                city.last_month_promenade_owner_income;
+                        }
+                        ShipboardFirmKind::ShipboardArmsFactory => {
+                            f.last_monthly_spares_output = city.last_month_spares_output;
+                            f.last_monthly_ordnance_output = city.last_month_ordnance_output;
+                        }
+                        ShipboardFirmKind::ShipboardComponentWorkshop => {
+                            f.last_monthly_spares_output =
+                                Milli::from_int(city.last_month_components_fabricated as i64);
+                        }
+                        ShipboardFirmKind::HeavyOreSolarRefinery => {
+                            f.last_monthly_propellant_output = city.last_month_propellant_output;
+                        }
+                        ShipboardFirmKind::CivilianHabitatCity => {}
                     }
-                    ShipboardFirmKind::ShipboardArmsFactory => {
-                        f.last_monthly_spares_output = city.last_month_spares_output;
-                        f.last_monthly_ordnance_output = city.last_month_ordnance_output;
-                    }
-                    ShipboardFirmKind::ShipboardComponentWorkshop => {
-                        f.last_monthly_spares_output =
-                            Milli::from_int(city.last_month_components_fabricated as i64);
-                    }
-                    ShipboardFirmKind::HeavyOreSolarRefinery => {
-                        f.last_monthly_propellant_output = city.last_month_propellant_output;
-                    }
-                    ShipboardFirmKind::CivilianHabitatCity => {}
                 }
-            }
 
-            if (city.last_month_promenade_owner_income.raw() > 0
-                || city.last_month_spares_output.raw() > 0)
-                && (mil_by_polity.values().sum::<i64>() + total_civ_persons) >= 50_000
-            {
-                notes.push(format!(
-                    "【太空舰城月结】「{}」商业天街上缴租税 {} Cr · 随舰平民薪资 {} Cr · 深空自产备件 {} 吨",
-                    ship_snap.name,
-                    fmt_milli(city.last_month_promenade_owner_income),
-                    fmt_milli(city.last_month_civilian_wages),
-                    fmt_milli(city.last_month_spares_output),
-                ));
-            }
+                if (city.last_month_promenade_owner_income.raw() > 0
+                    || city.last_month_spares_output.raw() > 0)
+                    && emit_note
+                {
+                    notes.push(format!(
+                        "【太空舰城月结】「{}」商业天街上缴租税 {} Cr · 随舰平民薪资 {} Cr · 深空自产备件 {} 吨",
+                        ent.ship_name,
+                        fmt_milli(city.last_month_promenade_owner_income),
+                        fmt_milli(city.last_month_civilian_wages),
+                        fmt_milli(city.last_month_spares_output),
+                    ));
+                }
 
-            city.cur_month_promenade_gross = Milli::ZERO;
-            city.cur_month_promenade_owner_income = Milli::ZERO;
-            city.cur_month_civilian_wages = Milli::ZERO;
-            city.cur_month_military_stipend = Milli::ZERO;
-            city.cur_month_spares_output = Milli::ZERO;
-            city.cur_month_ordnance_output = Milli::ZERO;
-            city.cur_month_propellant_output = Milli::ZERO;
-            city.cur_month_hp_repaired_milli = 0;
-            city.cur_month_components_fabricated = 0;
+                city.cur_month_promenade_gross = Milli::ZERO;
+                city.cur_month_promenade_owner_income = Milli::ZERO;
+                city.cur_month_civilian_wages = Milli::ZERO;
+                city.cur_month_military_stipend = Milli::ZERO;
+                city.cur_month_spares_output = Milli::ZERO;
+                city.cur_month_ordnance_output = Milli::ZERO;
+                city.cur_month_propellant_output = Milli::ZERO;
+                city.cur_month_hp_repaired_milli = 0;
+                city.cur_month_components_fabricated = 0;
+            }
         }
     }
 
@@ -2997,10 +4308,19 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
 
 /// Return `(total_workshop_cells, intact_workshop_cells, daily_fab_milli)` for `ship_id`.
 /// Only valid `OpenMegaBay` `ShipboardComponentWorkshop` cells on `Capital` (12) / `Titan` (16)
-/// hulls that are not breached/depressurized/severely damaged (`< 7000 bp` cell damage) count as intact!
+/// hulls that are not breached/depressurized/severely damaged count as intact!
 pub fn inspect_ship_component_workshop_capacity(
     world: &WorldV2,
     ship_id: &str,
+) -> (u8, u8, i64) {
+    let cfg = SpaceCityDailyParams::from_world(world);
+    inspect_ship_component_workshop_capacity_with_params(world, ship_id, &cfg)
+}
+
+fn inspect_ship_component_workshop_capacity_with_params(
+    world: &WorldV2,
+    ship_id: &str,
+    cfg: &SpaceCityDailyParams,
 ) -> (u8, u8, i64) {
     let Some(ship) = world.assets.ships.get(ship_id) else {
         return (0, 0, 0);
@@ -3011,7 +4331,7 @@ pub fn inspect_ship_component_workshop_capacity(
     let Some((layout, eval)) = ship_blocks::resolve_ship_macro_state(world, ship_id) else {
         return (0, 0, 0);
     };
-    if !FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible(layout.chassis) {
+    if !FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible_with_data(world.data(), layout.chassis) {
         return (0, 0, 0);
     }
 
@@ -3023,13 +4343,14 @@ pub fn inspect_ship_component_workshop_capacity(
         if blk.fitout == Some(FitOutKind::ShipboardComponentWorkshop)
             && blk.shell == ship_blocks::HullShellKind::OpenMegaBay
         {
-            if let Ok(covered) = blk.covered_cells(layout.chassis) {
+            if let Ok(covered) = blk.covered_cells_with_data(world.data(), layout.chassis) {
                 for cid in covered {
                     total_cells = total_cells.saturating_add(1);
                     let cell_compromised = dmg_opt.is_some_and(|d| {
                         d.breached_cells.contains(&cid)
                             || d.depressurized_cells.contains(&cid)
-                            || d.cell_damage_bp.get(&cid).copied().unwrap_or(0) >= 7_000
+                            || d.cell_damage_bp.get(&cid).copied().unwrap_or(0)
+                                >= cfg.workshop_compromised_cell_damage_bp
                     });
                     if !cell_compromised {
                         intact_cells = intact_cells.saturating_add(1);
@@ -3048,16 +4369,10 @@ pub fn inspect_ship_component_workshop_capacity(
     let mode = city_opt
         .map(|c| c.onboard_factory_mode)
         .unwrap_or(OnboardFactoryMode::Auto);
-    if !enabled || mode == OnboardFactoryMode::Standby {
+    let mode_mult_bp: i64 = cfg.factory_mode_mult_bp(mode);
+    if !enabled || mode == OnboardFactoryMode::Standby || mode_mult_bp <= 0 {
         return (total_cells, intact_cells, 0);
     }
-
-    let mode_mult_bp: i64 = match mode {
-        OnboardFactoryMode::Overdrive => 16_000,
-        OnboardFactoryMode::Auto => 10_000,
-        OnboardFactoryMode::Conservation => 5_000,
-        OnboardFactoryMode::Standby => 0,
-    };
 
     // Scale base layout fabrication rating by intact cell fraction, factory mode, and reactor power coverage!
     let base_eval_fab = eval.daily_component_fab_rating_milli.max(0);
@@ -3070,14 +4385,14 @@ pub fn inspect_ship_component_workshop_capacity(
             10_000,
             eval.base_power_draw_milli.max(1),
         )
-        .clamp(2_000, 10_000)
+        .clamp(cfg.workshop_min_power_cov_bp, 10_000)
     };
     let daily_fab = mul_div_floor(
         mul_div_floor(intact_scaled, mode_mult_bp, 10_000),
         power_cov_bp,
         10_000,
     )
-    .max(25);
+    .max(cfg.workshop_min_daily_fab_milli);
 
     (total_cells, intact_cells, daily_fab)
 }
@@ -3109,11 +4424,11 @@ pub fn canonical_workshop_component_for_fitout(fo: FitOutKind) -> &'static str {
 
 /// Infer canonical functional family for a certified `component_id` (e.g. `comp_gen0_thruster` or custom `comp_*`).
 pub fn canonical_family_for_component_id(world: &WorldV2, comp_id: &str) -> Option<&'static str> {
-    if CANONICAL_WORKSHOP_COMPONENTS.contains(&comp_id) {
-        return CANONICAL_WORKSHOP_COMPONENTS
-            .iter()
-            .copied()
-            .find(|&k| k == comp_id);
+    let canonical_list = canonical_workshop_components_from_world(world);
+    if canonical_list.iter().any(|k| k == comp_id) {
+        if let Some(interned) = intern_canonical_workshop_family(comp_id) {
+            return Some(interned);
+        }
     }
     for corp in world.corps.values() {
         if let Some(design) = corp.science.components.get(comp_id) {
@@ -3155,39 +4470,31 @@ pub fn canonical_family_for_component_id(world: &WorldV2, comp_id: &str) -> Opti
 }
 
 /// Pure-integer `industrial_hold` material recipe (`alloys`, `superconductors`, `composites`, `rare_gas`)
-/// consumed per `1` fabricated certified Layer-2 ship functional component.
+/// consumed per `1` fabricated certified Layer-2 ship functional component, loaded from `space_city.json` / `baked_economy.lua`.
 pub fn workshop_recipe_for_component(
     world: &WorldV2,
     component_kind: &str,
 ) -> [(&'static str, Milli); 4] {
     let family = canonical_family_for_component_id(world, component_kind)
         .unwrap_or("propulsion_kit");
-    match family {
-        "propulsion_kit" => [
-            ("alloys", Milli(2_000)),
-            ("superconductors", Milli(1_500)),
-            ("composites", Milli::ZERO),
-            ("rare_gas", Milli(1_000)),
-        ],
-        "fire_control_module" => [
-            ("alloys", Milli::ZERO),
-            ("superconductors", Milli(2_000)),
-            ("composites", Milli(1_500)),
-            ("rare_gas", Milli(800)),
-        ],
-        "turret_assembly" => [
-            ("alloys", Milli(2_500)),
-            ("superconductors", Milli(1_000)),
-            ("composites", Milli(1_500)),
-            ("rare_gas", Milli::ZERO),
-        ],
-        _ => [
-            ("alloys", Milli(1_800)),
-            ("superconductors", Milli::ZERO),
-            ("composites", Milli(2_200)),
-            ("rare_gas", Milli(500)),
-        ],
-    }
+    let data = world.data();
+    let luts = world.try_luts();
+    let read_res = |res: &str, fallback: i64| -> Milli {
+        let ptr = format!("/component_workshop/recipes_milli/{family}/{res}");
+        Milli(sc_i64(data, luts, &ptr, fallback).max(0))
+    };
+    let (fb_alloys, fb_sc, fb_comp, fb_gas) = match family {
+        "propulsion_kit" => (2_000, 1_500, 0, 1_000),
+        "fire_control_module" => (0, 2_000, 1_500, 800),
+        "turret_assembly" => (2_500, 1_000, 1_500, 0),
+        _ => (1_800, 0, 2_200, 500),
+    };
+    [
+        ("alloys", read_res("alloys", fb_alloys)),
+        ("superconductors", read_res("superconductors", fb_sc)),
+        ("composites", read_res("composites", fb_comp)),
+        ("rare_gas", read_res("rare_gas", fb_gas)),
+    ]
 }
 
 fn workshop_inputs_available_for_one_unit(
@@ -3269,14 +4576,19 @@ pub fn step_onboard_component_workshop_day(
     {
         return Ok(());
     }
+    let cfg = SpaceCityDailyParams::from_world(world);
     let (_, intact_cells, daily_fab_milli) =
-        inspect_ship_component_workshop_capacity(world, ship_id);
+        inspect_ship_component_workshop_capacity_with_params(world, ship_id, &cfg);
     if intact_cells == 0 || daily_fab_milli <= 0 {
         return Ok(());
     }
     let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
         return Ok(());
     };
+
+    let canonical_components = canonical_workshop_components_from_world(world);
+    let max_stock = cfg.workshop_max_stock_per_kind;
+    let work_per_unit = cfg.workshop_work_per_component_milli;
 
     // Resolve target component kind (`"auto"` picks the lowest-stocked canonical component whose inputs are available)
     let configured_target = world
@@ -3290,20 +4602,22 @@ pub fn step_onboard_component_workshop_day(
         let Some(city) = world.assets.space_cities.get(ship_id) else {
             return Ok(());
         };
-        let mut candidates: Vec<(&str, u32)> = CANONICAL_WORKSHOP_COMPONENTS
-            .iter()
-            .copied()
-            .map(|k| (k, city.shipboard_component_stock.get(k).copied().unwrap_or(0)))
-            .filter(|(_, cnt)| *cnt < MAX_SHIPBOARD_COMPONENT_STOCK_PER_KIND)
+        let mut candidates: Vec<(String, u32)> = canonical_components
+            .into_iter()
+            .map(|k| {
+                let cnt = city.shipboard_component_stock.get(&k).copied().unwrap_or(0);
+                (k, cnt)
+            })
+            .filter(|(_, cnt)| *cnt < max_stock)
             .collect();
-        candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         candidates
             .into_iter()
             .find(|(k, _)| {
                 let rec = workshop_recipe_for_component(world, k);
                 workshop_inputs_available_for_one_unit(world, &ship_snap, city, &rec)
             })
-            .map(|(k, _)| k.to_string())
+            .map(|(k, _)| k)
     } else {
         let Some(city) = world.assets.space_cities.get(ship_id) else {
             return Ok(());
@@ -3314,7 +4628,7 @@ pub fn step_onboard_component_workshop_day(
             .copied()
             .unwrap_or(0);
         let rec = workshop_recipe_for_component(world, &configured_target);
-        if cur_cnt < MAX_SHIPBOARD_COMPONENT_STOCK_PER_KIND
+        if cur_cnt < max_stock
             && workshop_inputs_available_for_one_unit(world, &ship_snap, city, &rec)
         {
             Some(configured_target)
@@ -3333,7 +4647,7 @@ pub fn step_onboard_component_workshop_day(
     }
 
     let mut units_minted_today = 0u32;
-    while units_minted_today < 4 {
+    while units_minted_today < cfg.workshop_max_units_minted_per_day {
         let (prog, cur_cnt, can_pay_inputs) = {
             let Some(city) = world.assets.space_cities.get(ship_id) else {
                 break;
@@ -3349,18 +4663,18 @@ pub fn step_onboard_component_workshop_day(
                 workshop_inputs_available_for_one_unit(world, &ship_snap, city, &recipe),
             )
         };
-        if prog < WORKSHOP_COMPONENT_WORK_MILLI {
+        if prog < work_per_unit {
             break;
         }
-        if !can_pay_inputs || cur_cnt >= MAX_SHIPBOARD_COMPONENT_STOCK_PER_KIND {
+        if !can_pay_inputs || cur_cnt >= max_stock {
             if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
-                city.workshop_progress_milli = WORKSHOP_COMPONENT_WORK_MILLI - 1;
+                city.workshop_progress_milli = work_per_unit - 1;
             }
             break;
         }
         consume_workshop_inputs_for_one_unit(world, ship_id, &ship_snap, &recipe)?;
         if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
-            city.workshop_progress_milli -= WORKSHOP_COMPONENT_WORK_MILLI;
+            city.workshop_progress_milli -= work_per_unit;
             *city
                 .shipboard_component_stock
                 .entry(target_kind.clone())
@@ -3459,57 +4773,89 @@ pub fn consume_shipboard_components_for_fitout_refit(
 }
 
 /// Consume onboard `shipboard_component_stock` during `ServiceNavalOverhaul` to offset hull/weapon/propulsion
-/// overhaul `alloys` and `armor_plate` BOM demands (leaving only drydock berth labor fees when fully covered!).
+/// overhaul `alloys` and `armor_plate` BOM demands via `scripts/v2/economy/space_city_rules.lua::plan_overhaul_component_consumption`!
 pub fn consume_shipboard_components_for_naval_overhaul(
     world: &mut WorldV2,
     ship_id: &str,
     alloys_need: &mut Milli,
     armor_need: &mut Milli,
 ) -> u32 {
-    let Some(city) = world.assets.space_cities.get_mut(ship_id) else {
+    let Some(stock_snap) = world
+        .assets
+        .space_cities
+        .get(ship_id)
+        .map(|c| c.shipboard_component_stock.clone())
+    else {
         return 0;
     };
-    if city.shipboard_component_stock.is_empty() {
+    if stock_snap.is_empty()
+        || stock_snap.values().all(|&v| v == 0)
+        || (alloys_need.raw() <= 0 && armor_need.raw() <= 0)
+    {
         return 0;
     }
 
-    // Priority order for battle-damage overhaul: turret/structural -> propulsion -> hold/hull -> fire_control -> any certified `comp_*`
-    let mut ordered_keys: Vec<String> = Vec::new();
-    for pref in [
-        "turret_assembly",
-        "propulsion_kit",
-        "specialty_hold_rig",
-        "fire_control_module",
-    ] {
-        if city.shipboard_component_stock.get(pref).copied().unwrap_or(0) > 0 {
-            ordered_keys.push(pref.to_string());
+    let mut stock_json = serde_json::Map::new();
+    for (k, cnt) in &stock_snap {
+        if *cnt > 0 {
+            stock_json.insert(k.clone(), serde_json::json!(*cnt as i64));
         }
     }
-    for (k, &cnt) in &city.shipboard_component_stock {
-        if cnt > 0 && !ordered_keys.contains(k) {
-            ordered_keys.push(k.clone());
-        }
-    }
+    let ctx = serde_json::json!({
+        "stock": stock_json,
+        "alloys_need_milli": alloys_need.raw(),
+        "armor_need_milli": armor_need.raw(),
+    });
+    let Ok(plan) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "economy/space_city_rules.lua",
+        "plan_overhaul_component_consumption",
+        &ctx,
+    ) else {
+        return 0;
+    };
 
-    let mut used = 0u32;
-    for k in ordered_keys {
-        while alloys_need.raw() > 0 || armor_need.raw() > 0 {
-            let cnt = city.shipboard_component_stock.get(&k).copied().unwrap_or(0);
-            if cnt == 0 {
-                break;
-            }
-            if let Some(slot) = city.shipboard_component_stock.get_mut(&k) {
-                *slot = slot.saturating_sub(1);
-            }
-            *alloys_need = (*alloys_need - Milli::from_int(8)).max(Milli::ZERO);
-            *armor_need = (*armor_need - Milli::from_int(5)).max(Milli::ZERO);
-            used += 1;
-        }
-        if alloys_need.raw() == 0 && armor_need.raw() == 0 {
-            break;
-        }
+    let used = plan
+        .get("total_used")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        .max(0) as u32;
+    if used == 0 {
+        return 0;
     }
-    city.shipboard_component_stock.retain(|_, &mut cnt| cnt > 0);
+    *alloys_need = Milli(
+        plan.get("alloys_need_after_milli")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| alloys_need.raw())
+            .max(0),
+    );
+    *armor_need = Milli(
+        plan.get("armor_need_after_milli")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| armor_need.raw())
+            .max(0),
+    );
+
+    if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+        if let Some(consumed_arr) = plan.get("consumed").and_then(serde_json::Value::as_array) {
+            for item in consumed_arr {
+                let Some(key) = item.get("key").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let cnt_used = item
+                    .get("used")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0) as u32;
+                if cnt_used > 0 {
+                    if let Some(slot) = city.shipboard_component_stock.get_mut(key) {
+                        *slot = slot.saturating_sub(cnt_used);
+                    }
+                }
+            }
+        }
+        city.shipboard_component_stock.retain(|_, &mut cnt| cnt > 0);
+    }
     used
 }
 
@@ -3521,9 +4867,11 @@ pub fn configure_shipboard_workshop(
     target_component_kind: &str,
     enabled: bool,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     let clean_target = target_component_kind.trim();
+    let canonical_components = canonical_workshop_components_from_world(world);
     let is_valid_target = clean_target == "auto"
-        || CANONICAL_WORKSHOP_COMPONENTS.contains(&clean_target)
+        || canonical_components.iter().any(|k| k == clean_target)
         || canonical_family_for_component_id(world, clean_target).is_some();
     if !is_valid_target {
         return Err(CoreError::InvalidAction(format!(
@@ -3572,7 +4920,7 @@ pub fn configure_shipboard_workshop(
     let (has_cap_titan, ws_cells) = match macro_st.as_ref() {
         Some((lay, _)) => {
             let ok_chassis =
-                FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible(lay.chassis);
+                FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible_with_data(&rules_data, lay.chassis);
             let cnt = lay
                 .blocks
                 .iter()
@@ -3619,10 +4967,13 @@ pub fn configure_ship_space_city(
     promenade_rent_bp: u16,
     onboard_factory_mode: &str,
 ) -> Result<String, CoreError> {
-    if promenade_rent_bp > MAX_PROMENADE_RENT_BP {
+    let cfg = SpaceCityDailyParams::from_world(world);
+    if promenade_rent_bp > cfg.max_promenade_rent_bp {
         return Err(CoreError::InvalidAction(format!(
-            "商业街舱位租金与消费税率不可超过 {} bp (50.0%)",
-            MAX_PROMENADE_RENT_BP
+            "商业街舱位租金与消费税率不可超过 {} bp ({}.{}%)",
+            cfg.max_promenade_rent_bp,
+            cfg.max_promenade_rent_bp / 100,
+            (cfg.max_promenade_rent_bp % 100) / 10
         )));
     }
     let parsed_policy = ResupplyPolicy::parse_str(resupply_policy)?;
@@ -3711,6 +5062,7 @@ pub fn project_ship_space_city_for_seat(
 }
 
 pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceCity {
+    let cfg = SpaceCityDailyParams::from_world(world);
     let counts = ship_role_person_counts(world, ship_id);
     let total_persons = counts.0 + counts.1 + counts.2 + counts.3 + counts.4;
     let role_breakdown = role_breakdown_map(counts);
@@ -3723,11 +5075,11 @@ pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceC
         Some(BlockChassisTier::Medium) => "远洋舰载城镇 · 中型舰".to_string(),
         Some(BlockChassisTier::Small) => "战术勤务舰组 · 小型艇".to_string(),
         None => {
-            if total_persons >= 1_000_000 {
+            if total_persons >= cfg.tier_titan_ark_persons {
                 "星海移动都会 · 百万级方舟".to_string()
-            } else if total_persons >= 100_000 {
+            } else if total_persons >= cfg.tier_capital_city_persons {
                 "太空移动城市 · 主力舰城".to_string()
-            } else if total_persons >= 5_000 {
+            } else if total_persons >= cfg.tier_medium_town_persons {
                 "远洋舰载城镇 · 巡航舰".to_string()
             } else {
                 "标准执勤舰组".to_string()
@@ -3735,13 +5087,15 @@ pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceC
         }
     };
 
-    let needs = compute_ship_daily_supply_needs(world, ship_id, false);
+    let needs = compute_ship_daily_supply_needs_with_params(world, ship_id, false, &cfg);
     let city_opt = world.assets.space_cities.get(ship_id);
 
     let policy = city_opt
         .map(|c| c.resupply_policy)
         .unwrap_or(ResupplyPolicy::Standard);
-    let cap_days = policy.target_days().max(30);
+    let cap_days = policy
+        .target_days_with_params(&cfg)
+        .max(cfg.target_days_standard);
     let food_cap = Milli(needs.food_milli.raw().saturating_mul(cap_days).max(1_000));
     let cg_cap = Milli(
         needs
@@ -3765,13 +5119,14 @@ pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceC
             .max(1_000),
     );
 
+    let init_days = cfg.commissioning_supply_days;
     let hold = city_opt
         .map(|c| c.supply_hold.clone())
         .unwrap_or_else(|| ShipSupplyHold {
-            food_days_milli: Milli(needs.food_milli.raw().saturating_mul(20)),
-            consumer_goods_milli: Milli(needs.consumer_goods_milli.raw().saturating_mul(20)),
-            propellant_milli: Milli(needs.propellant_milli.raw().saturating_mul(20)),
-            repair_spares_milli: Milli(needs.repair_spares_milli.raw().saturating_mul(20)),
+            food_days_milli: Milli(needs.food_milli.raw().saturating_mul(init_days)),
+            consumer_goods_milli: Milli(needs.consumer_goods_milli.raw().saturating_mul(init_days)),
+            propellant_milli: Milli(needs.propellant_milli.raw().saturating_mul(init_days)),
+            repair_spares_milli: Milli(needs.repair_spares_milli.raw().saturating_mul(init_days)),
             ordnance_milli: needs.ordnance_cap_milli,
             industrial_feedstock_milli: Milli::ZERO,
         });
@@ -3791,16 +5146,18 @@ pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceC
     let trade_loaded = trade_hold.total_loaded();
 
     let supply_days_left_milli = if needs.food_milli.raw() <= 0 {
-        30_000
+        cfg.target_days_standard.saturating_mul(1_000)
     } else {
         mul_div_floor(hold.food_days_milli.raw(), 1_000, needs.food_milli.raw())
     };
     let supply_days_left = (supply_days_left_milli / 1_000).clamp(0, 999) as u32;
 
-    let morale_bp = city_opt.map(|c| c.morale_bp).unwrap_or(9_000);
+    let morale_bp = city_opt
+        .map(|c| c.morale_bp)
+        .unwrap_or(cfg.default_morale_bp);
     let rent_bp = city_opt
         .map(|c| c.promenade_rent_bp)
-        .unwrap_or(DEFAULT_PROMENADE_RENT_BP);
+        .unwrap_or(cfg.default_promenade_rent_bp);
     let factory_mode = city_opt
         .map(|c| c.onboard_factory_mode)
         .unwrap_or(OnboardFactoryMode::Auto);
@@ -3861,14 +5218,17 @@ pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceC
         "停靠星已触发 30 日民生保底口粮保护，禁止继续买穿当地平民余粮".to_string()
     } else if starport_bottlenecked {
         "停靠星港泊位日装卸吞吐达到上限，巨舰正按泊位上限分日补给".to_string()
-    } else if supply_days_left < 5 {
-        "舰用补给专仓余量低于 5 日，请尽快靠泊开放星港补充".to_string()
+    } else if supply_days_left < cfg.low_supply_warning_days {
+        format!(
+            "舰用补给专仓余量低于 {} 日，请尽快靠泊开放星港补充",
+            cfg.low_supply_warning_days
+        )
     } else {
         "舰用补给专仓与贸易货仓严格隔离，舰城生态运转正常".to_string()
     };
 
     let (ws_total_cells, ws_intact_cells, ws_daily_fab_milli) =
-        inspect_ship_component_workshop_capacity(world, ship_id);
+        inspect_ship_component_workshop_capacity_with_params(world, ship_id, &cfg);
     let ws_enabled = city_opt.map(|c| c.workshop_enabled).unwrap_or(true);
     let ws_target = city_opt
         .map(|c| c.workshop_target_component.clone())
@@ -3879,11 +5239,13 @@ pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceC
         .map(|c| c.industrial_hold.clone())
         .unwrap_or_default();
     let ind_cap_mult = if policy == ResupplyPolicy::ExpeditionMax {
-        2
+        cfg.expedition_feedstock_mult
     } else {
         1
     };
-    let ind_cap_per_res = Milli((ws_total_cells as i64) * 14_000 * ind_cap_mult);
+    let ind_cap_per_res = Milli(
+        (ws_total_cells as i64) * cfg.workshop_ind_hold_per_cell_milli * ind_cap_mult,
+    );
     let comp_stock = city_opt
         .map(|c| c.shipboard_component_stock.clone())
         .unwrap_or_default();
@@ -5590,5 +6952,110 @@ mod tests {
         assert_eq!(w1.ledger.cumulative_external_flow, init_ext);
         w1.ledger.verify_invariants().unwrap();
         verify_all_ship_cohorts_conserved(&w1).unwrap();
+    }
+
+    #[test]
+    fn space_city_hot_reload_json_and_lua_overrides_subsistence_promenade_workshop_and_monthly_stipend() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let mut world = make_space_city_test_world();
+        let pid = world.player_polity_id.clone();
+        let cap_planet_id = world.polities[&pid].capital_planet_id.clone();
+        let cap_sys_id = world.galaxy.planets[&cap_planet_id].system_id.clone();
+        let ship_id = spawn_populated_space_city_ship(
+            &mut world,
+            &pid,
+            &cap_planet_id,
+            OwnerId::Polity(pid.clone()),
+            LocationId::System(cap_sys_id),
+            BlockChassisTier::Capital,
+            2_000,
+            1_000,
+            10_000,
+            0,
+        );
+
+        // Baseline workshop recipe & overhaul BOM discount
+        let base_rec = workshop_recipe_for_component(&world, "propulsion_kit");
+        assert_eq!(base_rec[0], ("alloys", Milli(2_000)));
+
+        // Hot-reload custom bundle overriding:
+        // 1) `space_city.json` + `baked_economy.lua`: workshop propulsion_kit alloys recipe (2000 -> 3750),
+        //    overhaul alloys discount (8000 -> 15000), and monthly military stipend (500 -> 1500 Milli/1k)!
+        // 2) `curves_economy.lua`: boost promenade rent elasticity curve!
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-space-city-hot-reload", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/economy/space_city/component_workshop/recipes_milli/propulsion_kit/alloys",
+            )
+            .unwrap() = serde_json::json!(3_750);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/economy/space_city/component_workshop/overhaul_alloys_discount_per_unit_milli",
+            )
+            .unwrap() = serde_json::json!(15_000);
+        *custom
+            .merged_json_root
+            .pointer_mut("/economy/space_city/monthly_military_stipend_per_1k_persons_milli")
+            .unwrap() = serde_json::json!(1_500);
+        *custom
+            .merged_json_root
+            .pointer_mut("/economy/space_city/promenade/rent_elasticity_base_bp")
+            .unwrap() = serde_json::json!(11_200);
+        *custom
+            .merged_json_root
+            .pointer_mut("/economy/space_city/promenade/rent_elasticity_div")
+            .unwrap() = serde_json::json!(10);
+
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        world.bundle_hash = custom_arc.bundle_hash.clone();
+        world.bind_runtime(custom_arc, host.luts());
+
+        // 1) Workshop recipe immediately reflects hot-reloaded JSON + `baked_economy.lua`!
+        let mod_rec = workshop_recipe_for_component(&world, "propulsion_kit");
+        assert_eq!(mod_rec[0], ("alloys", Milli(3_750)));
+
+        // 2) `econ_promenade_rent_elasticity_1d` LUT reflects hot-reloaded `curves_economy.lua`!
+        assert!(
+            world
+                .luts()
+                .eval_1d("econ_promenade_rent_elasticity_1d", 3_000)
+                .unwrap()
+                >= 10_850,
+            "Overridden promenade rent elasticity LUT (div=10) must yield ~10900 bp at 3000 bp rent"
+        );
+
+        // 3) Overhaul component consumption via `space_city_rules.lua` applies 15.000 alloys discount!
+        world
+            .assets
+            .space_cities
+            .get_mut(&ship_id)
+            .unwrap()
+            .shipboard_component_stock
+            .insert("turret_assembly".into(), 2);
+        let mut alloys_need = Milli(14_000);
+        let mut armor_need = Milli(4_000);
+        let used = consume_shipboard_components_for_naval_overhaul(
+            &mut world,
+            &ship_id,
+            &mut alloys_need,
+            &mut armor_need,
+        );
+        assert_eq!(used, 1, "Single component must cover 14.0 alloys under 15.0 hot-reloaded discount");
+        assert_eq!(alloys_need, Milli::ZERO);
+        assert_eq!(armor_need, Milli::ZERO);
+
+        // 4) Monthly military stipend settlement via `space_city_rules.lua` pays 3x (`1500 Milli/1k`) for 3,000 military persons (`4.5 Cr` = `4500 Milli`)!
+        let hh_before = world.ledger.balance(&AccountId::Households(pid.clone()));
+        settle_space_city_month(&mut world).unwrap();
+        let city = &world.assets.space_cities[&ship_id];
+        assert_eq!(city.last_month_military_stipend, Milli(4_500));
+        assert!(world.ledger.balance(&AccountId::Households(pid)) > hh_before);
+        world.ledger.verify_invariants().unwrap();
     }
 }

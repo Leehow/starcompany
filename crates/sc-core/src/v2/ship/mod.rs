@@ -3,7 +3,8 @@
 //! - 1 / 2 / 3 / 4 Decks (`6 / 18 / 36 / 60` Cells) with strict vacuum-exposure & enclosed-core enforcement.
 //! - Dual-Channel Honest Gravity (Newtonian self-gravity `nm/s²` + 3-regime orthogonal apparent gravity `milli-g`).
 //! - Connected-Component Bootstrap-First Power/Thermal Networks & Two-Stage 7-Step Penetration Combat Damage.
-//! - Idempotent `LegacyTopologyV1` Migration preserving all 278 existing tests & old saves with 0 drift.
+//! - 100% Data + Lua driven catalogs, topology edges (`blocked_edges` / `extra_edges` / `forced_enclosed_core_cells`),
+//!   28 3D presets (`multideck_eval.lua`), placement rules (`hull_topology_rules.lua`), and baked combat rules!
 
 pub mod alien_hulls;
 pub mod boarding_graph;
@@ -15,30 +16,48 @@ pub mod networks;
 pub mod physics;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 pub use alien_hulls::{
-    compile_alien_deck_layout, init_alien_ship_deck_runtime, verify_alien_layout_invariants,
+    compile_alien_deck_layout, compile_alien_deck_layout_with_data, init_alien_ship_deck_runtime,
+    init_alien_ship_deck_runtime_with_data, verify_alien_layout_invariants,
+    verify_alien_layout_invariants_with_data,
 };
 pub use boarding_graph::{
-    build_boarding_graph_from_deck_layout, canonical_edge, count_intact_external_mounts,
-    deck_outer_pd_stats, effective_defense, BoardingGraph, CellEffectiveDefense,
-    DefenseOperationalState, EffectiveDefenseBadge, InternalDefenseKind,
+    build_boarding_graph_from_deck_layout, build_boarding_graph_from_deck_layout_with_data,
+    canonical_edge, count_intact_external_mounts, count_intact_external_mounts_with_luts,
+    deck_outer_pd_stats, deck_outer_pd_stats_with_luts, effective_defense,
+    effective_defense_with_snap, effective_defense_with_snap_and_luts, BoardingGraph,
+    CellEffectiveDefense, DefenseOperationalState, EffectiveDefenseBadge, InternalDefenseKind,
     ShipInternalDefenseState,
 };
 pub use damage::{
-    apply_dockyard_deck_repair_step, distribute_cohorts_to_cells, distribute_ordnance_to_cells,
-    init_ship_deck_runtime_state, project_to_five_region_damage, recompute_end_of_round_systems,
-    resolve_hit_packet, DamageDelta, HitPacket, WeaponChannel, MAX_COOKOFF_SECONDARY_BP_PER_ROUND,
+    apply_dockyard_deck_repair_step, apply_dockyard_deck_repair_step_with_data,
+    distribute_cohorts_to_cells, distribute_ordnance_to_cells, init_ship_deck_runtime_state,
+    init_ship_deck_runtime_state_with_data, project_to_five_region_damage,
+    project_to_five_region_damage_with_data, recompute_end_of_round_systems,
+    recompute_end_of_round_systems_with_data, resolve_hit_packet, resolve_hit_packet_with_data,
+    DamageDelta, HitPacket, WeaponChannel, MAX_COOKOFF_SECONDARY_BP_PER_ROUND,
 };
-pub use diagnose::{suggest_deck_repairs, validate_deck_interior_refit_delta, DeckRepairPlan};
+pub use diagnose::{
+    suggest_deck_repairs, suggest_deck_repairs_with_data, validate_deck_interior_refit_delta,
+    validate_deck_interior_refit_delta_with_data, DeckRepairPlan,
+};
 pub use geometry::{
-    build_3d_structural_edges, build_coord_id_maps, build_deck_geometry, chassis_backdrop_asset,
-    chassis_deck_count, chassis_deck_zs, chassis_total_cells, exposed_faces_set,
-    is_face_vacuum_exposed, map_cells_to_blocks, mirror_face,
-    recalibrated_habitat_persons_per_cell, recalibrated_marine_persons_per_cell,
-    recalibrated_watch_crew_per_cell, validate_deck_topology, DeckCellDef, DeckGeometryCanvas,
+    build_3d_structural_edges, build_3d_structural_edges_with_data, build_coord_id_maps,
+    build_coord_id_maps_with_data, build_deck_geometry, build_deck_geometry_with_data,
+    chassis_backdrop_asset, chassis_backdrop_asset_with_data, chassis_deck_count,
+    chassis_deck_count_with_data, chassis_deck_zs, chassis_deck_zs_with_data, chassis_total_cells,
+    chassis_total_cells_with_data, exposed_faces_set, is_extra_express_edge,
+    is_face_vacuum_exposed, map_cells_to_blocks, map_cells_to_blocks_with_data, mirror_face,
+    recalibrated_habitat_persons_per_cell, recalibrated_habitat_persons_per_cell_with_data,
+    recalibrated_marine_persons_per_cell, recalibrated_marine_persons_per_cell_with_data,
+    recalibrated_watch_crew_per_cell, recalibrated_watch_crew_per_cell_with_data,
+    validate_deck_topology, validate_deck_topology_with_data, DeckCellDef, DeckGeometryCanvas,
     DeckLevelDef,
 };
 pub use layout::{
@@ -47,10 +66,12 @@ pub use layout::{
     HullArchitectureStyle, MobilityState, PhaseEdge, PowerHeatGear, ShipDeckRuntimeState,
     SpaceBayShell, SurfaceMountKind, SystemGroupMountHealth,
 };
-pub use networks::{evaluate_ship_networks, NetworkEvaluation};
+pub use networks::{
+    evaluate_ship_networks, evaluate_ship_networks_with_data, NetworkEvaluation,
+};
 pub use physics::{
-    evaluate_deck_layout, CrossSectionCutTelemetry, DeckCellPhysicsTelemetry, DeckEvaluation,
-    GravityZoneTag, SurfaceAndExternalSummary,
+    evaluate_deck_layout, evaluate_deck_layout_with_data, CrossSectionCutTelemetry,
+    DeckCellPhysicsTelemetry, DeckEvaluation, GravityZoneTag, SurfaceAndExternalSummary,
 };
 
 use crate::v2::ship_blocks::{
@@ -74,525 +95,351 @@ pub struct DeckModuleCatalogItem {
     pub is_fixed_engineering: bool,
 }
 
-/// Complete catalog of all Surface, External, Fixed Core, and SpaceBay FitOut modules.
-pub fn build_deck_module_catalog() -> Vec<DeckModuleCatalogItem> {
+fn parse_material_family(key: &str) -> MaterialFamily {
+    serde_json::from_value(Value::String(key.to_string())).unwrap_or(MaterialFamily::Superalloy)
+}
+
+fn parse_fixed_compartment_from_lua_json(val: &Value) -> FixedCompartment {
+    let kind = val.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "engine_room" => FixedCompartment::EngineRoom {
+            is_auxiliary_backup: val
+                .get("is_auxiliary_backup")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
+        "aux_engine_room" => FixedCompartment::EngineRoom {
+            is_auxiliary_backup: true,
+        },
+        "energy_pool" => FixedCompartment::EnergyPool,
+        "thermal_chamber" => FixedCompartment::ThermalChamber,
+        "ordnance_magazine" => FixedCompartment::OrdnanceMagazine,
+        "citadel_bridge" => FixedCompartment::CitadelBridge,
+        "service_trunk" => FixedCompartment::ServiceTrunk,
+        "space_bay" => {
+            let shell = SpaceBayShell::from_key(
+                val.get("shell")
+                    .and_then(Value::as_str)
+                    .unwrap_or("open_mega_bay"),
+            )
+            .unwrap_or(SpaceBayShell::OpenMegaBay);
+            let fitout = val
+                .get("fitout")
+                .and_then(Value::as_str)
+                .and_then(FitOutKind::from_key);
+            let spin_grav_ring = val
+                .get("spin_grav_ring")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            FixedCompartment::SpaceBay {
+                shell,
+                fitout,
+                spin_grav_ring,
+            }
+        }
+        _ => FixedCompartment::SealedLegacyVoid,
+    }
+}
+
+/// Complete catalog of all Surface, External, Fixed Core, and SpaceBay FitOut modules read from `data`.
+pub fn build_deck_module_catalog_with_data(data: &CompiledV2Data) -> Vec<DeckModuleCatalogItem> {
     let mut out = Vec::new();
-    for s in SurfaceMountKind::ALL {
-        out.push(DeckModuleCatalogItem {
-            id: s.as_str().to_string(),
-            domain: "surface".to_string(),
-            label_zh: s.label_zh().to_string(),
-            short_zh: s.short_zh().to_string(),
-            summary_zh: s.summary_zh().to_string(),
-            color_hex: s.color_hex().to_string(),
-            icon_asset: String::new(),
-            shell_req: None,
-            aperture_bp: 0,
-            is_fixed_engineering: false,
-        });
+
+    if let Some(arr) = data
+        .section("/shipbuilding/modules_3d_catalog/surface_mount_order")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str().and_then(SurfaceMountKind::from_key) {
+                out.push(DeckModuleCatalogItem {
+                    id: s.as_str().to_string(),
+                    domain: "surface".to_string(),
+                    label_zh: s.label_zh_with_data(data).to_string(),
+                    short_zh: s.short_zh_with_data(data).to_string(),
+                    summary_zh: s.summary_zh_with_data(data).to_string(),
+                    color_hex: s.color_hex_with_data(data).to_string(),
+                    icon_asset: data
+                        .str_at(
+                            &format!(
+                                "/shipbuilding/modules_3d_catalog/surface_mounts/{}/icon_asset",
+                                s.as_str()
+                            ),
+                            "",
+                        )
+                        .to_string(),
+                    shell_req: None,
+                    aperture_bp: 0,
+                    is_fixed_engineering: false,
+                });
+            }
+        }
     }
-    for e in ExternalMountKind::ALL {
-        out.push(DeckModuleCatalogItem {
-            id: e.as_str().to_string(),
-            domain: "external".to_string(),
-            label_zh: e.label_zh().to_string(),
-            short_zh: e.short_zh().to_string(),
-            summary_zh: format!(
-                "占外露面开孔 {}% · {}",
-                e.aperture_bp() / 100,
-                if e.consumes_ordnance() {
-                    "消耗弹药库实弹"
-                } else if e == ExternalMountKind::DeployableRadiatorFin {
-                    "直接向真空排热"
-                } else if e == ExternalMountKind::ExternalCraftDockRack {
-                    "外挂护航/突击小艇"
-                } else {
-                    "全电/防空/侦察外挂"
-                }
-            ),
-            color_hex: "#38bdf8".to_string(),
-            icon_asset: e.icon_asset().to_string(),
-            shell_req: None,
-            aperture_bp: e.aperture_bp(),
-            is_fixed_engineering: false,
-        });
+
+    if let Some(arr) = data
+        .section("/shipbuilding/modules_3d_catalog/external_mount_order")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(e) = item.as_str().and_then(ExternalMountKind::from_key) {
+                let ap = e.aperture_bp_with_data(data);
+                out.push(DeckModuleCatalogItem {
+                    id: e.as_str().to_string(),
+                    domain: "external".to_string(),
+                    label_zh: e.label_zh_with_data(data).to_string(),
+                    short_zh: e.short_zh_with_data(data).to_string(),
+                    summary_zh: format!(
+                        "占外露面开孔 {}% · {}",
+                        ap / 100,
+                        e.summary_clause_zh_with_data(data)
+                    ),
+                    color_hex: e.color_hex_with_data(data).to_string(),
+                    icon_asset: e.icon_asset_with_data(data).to_string(),
+                    shell_req: None,
+                    aperture_bp: ap,
+                    is_fixed_engineering: false,
+                });
+            }
+        }
     }
-    let fixed_defs = [
-        (
-            "engine_room",
-            FixedCompartment::EngineRoom {
-                is_auxiliary_backup: false,
-            },
-            "舰尾主推力推进室（须贴舰尾真空；受损会减速偏航）",
-            "#38bdf8",
-        ),
-        (
-            "aux_engine_room",
-            FixedCompartment::EngineRoom {
-                is_auxiliary_backup: true,
-            },
-            "独立应急备用动力室（主机毁损时保底 15% 撤退动力）",
-            "#0ea5e9",
-        ),
-        (
-            "energy_pool",
-            FixedCompartment::EnergyPool,
-            "高密聚变能量池（主供电核心；建议深埋中夹核心层）",
-            "#f59e0b",
-        ),
-        (
-            "thermal_chamber",
-            FixedCompartment::ThermalChamber,
-            "液态金属主散热室（泵送废热至外置散热鳍）",
-            "#fb923c",
-        ),
-        (
-            "ordnance_magazine",
-            FixedCompartment::OrdnanceMagazine,
-            "装甲弹药库（存实弹/导弹；紧邻主炮+8%射速，避开高热）",
-            "#ef4444",
-        ),
-        (
-            "citadel_bridge",
-            FixedCompartment::CitadelBridge,
-            "中央装甲指挥舰桥（全舰神经中枢）",
-            "#a855f7",
-        ),
-        (
-            "service_trunk",
-            FixedCompartment::ServiceTrunk,
-            "跨层主竖井（0% 跨层电热损 + 40% 垂向抗剪增强）",
-            "#22d3ee",
-        ),
-    ];
-    for (id, comp, sum, col) in fixed_defs {
-        out.push(DeckModuleCatalogItem {
-            id: id.to_string(),
-            domain: "fixed_core".to_string(),
-            label_zh: comp.label_zh().to_string(),
-            short_zh: comp.short_zh().to_string(),
-            summary_zh: sum.to_string(),
-            color_hex: col.to_string(),
-            icon_asset: comp.icon_asset().to_string(),
-            shell_req: None,
-            aperture_bp: 0,
-            is_fixed_engineering: true,
-        });
+
+    if let Some(arr) = data
+        .section("/shipbuilding/modules_3d_catalog/fixed_compartment_order")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let Some(id_str) = item.as_str() else {
+                continue;
+            };
+            let comp = match id_str {
+                "engine_room" => FixedCompartment::EngineRoom {
+                    is_auxiliary_backup: false,
+                },
+                "aux_engine_room" => FixedCompartment::EngineRoom {
+                    is_auxiliary_backup: true,
+                },
+                "energy_pool" => FixedCompartment::EnergyPool,
+                "thermal_chamber" => FixedCompartment::ThermalChamber,
+                "ordnance_magazine" => FixedCompartment::OrdnanceMagazine,
+                "citadel_bridge" => FixedCompartment::CitadelBridge,
+                "service_trunk" => FixedCompartment::ServiceTrunk,
+                _ => continue,
+            };
+            let sum_ptr =
+                format!("/shipbuilding/modules_3d_catalog/fixed_compartments/{id_str}/summary_zh");
+            let col_ptr =
+                format!("/shipbuilding/modules_3d_catalog/fixed_compartments/{id_str}/color_hex");
+            out.push(DeckModuleCatalogItem {
+                id: id_str.to_string(),
+                domain: "fixed_core".to_string(),
+                label_zh: comp.label_zh_with_data(data).to_string(),
+                short_zh: comp.short_zh_with_data(data).to_string(),
+                summary_zh: data.str_at(&sum_ptr, "").to_string(),
+                color_hex: data.str_at(&col_ptr, "").to_string(),
+                icon_asset: comp.icon_asset_with_data(data).to_string(),
+                shell_req: None,
+                aperture_bp: 0,
+                is_fixed_engineering: true,
+            });
+        }
     }
-    let fitout_defs = [
-        (SpaceBayShell::OpenMegaBay, FitOutKind::BulkCargoRacks, "微重力黄金带 +15% 装卸效率"),
-        (SpaceBayShell::OpenMegaBay, FitOutKind::StarCommercialPromenade, "停港创收商业街（人居舒适带 +12%）"),
-        (SpaceBayShell::OpenMegaBay, FitOutKind::ShipboardArmsFactory, "随舰军火与备件自产工厂"),
-        (SpaceBayShell::OpenMegaBay, FitOutKind::ShipboardComponentWorkshop, "微重力低潮汐带 +15% 精密部件良率（大/泰坦）"),
-        (SpaceBayShell::OpenMegaBay, FitOutKind::AssaultShuttleHangar, "跳帮登陆艇机库（微重力 +15% 出击）"),
-        (SpaceBayShell::OpenMegaBay, FitOutKind::HeavyOreSolarRefinery, "无重力低潮汐带 +15% 矿石精炼厂"),
-        (SpaceBayShell::HoneycombCellDeck, FitOutKind::CivilianHabitatCity, "蜂窝居住城（开启离心环稳居 0.9g 黄金区 +12%）"),
-        (SpaceBayShell::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks, "高抗剪防爆蜂窝陆战兵营（巷战强掩体）"),
-        (SpaceBayShell::HoneycombCellDeck, FitOutKind::FireControlSupercomputer, "量子超算火控与电子战中枢"),
-        (SpaceBayShell::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab, "战地医院与异星生物实验室（大幅降伤亡）"),
-    ];
-    for (shell, fo, sum) in fitout_defs {
-        let comp = FixedCompartment::SpaceBay {
-            shell,
-            fitout: Some(fo),
-            spin_grav_ring: false,
-        };
-        out.push(DeckModuleCatalogItem {
-            id: serde_json::to_value(fo)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_else(|| "bulk_cargo_racks".to_string()),
-            domain: "space_bay_fitout".to_string(),
-            label_zh: fo.label_zh().to_string(),
-            short_zh: comp.short_zh().to_string(),
-            summary_zh: sum.to_string(),
-            color_hex: if shell == SpaceBayShell::OpenMegaBay {
-                "#f59e0b".to_string()
-            } else {
-                "#34d399".to_string()
-            },
-            icon_asset: comp.icon_asset().to_string(),
-            shell_req: Some(
-                if shell == SpaceBayShell::OpenMegaBay {
-                    "open_mega_bay"
-                } else {
-                    "honeycomb_cell_deck"
-                }
-                .to_string(),
-            ),
-            aperture_bp: 0,
-            is_fixed_engineering: false,
-        });
+
+    if let Some(arr) = data
+        .section("/shipbuilding/modules_3d_catalog/space_bay_fitout_order_3d")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let Some(fo_key) = item.as_str() else {
+                continue;
+            };
+            let Some(fo) = FitOutKind::from_key(fo_key) else {
+                continue;
+            };
+            let shell_req_str = data.str_at(
+                &format!(
+                    "/shipbuilding/modules_3d_catalog/space_bay_fitouts_3d/{fo_key}/shell_req"
+                ),
+                "open_mega_bay",
+            );
+            let shell =
+                SpaceBayShell::from_key(shell_req_str).unwrap_or(SpaceBayShell::OpenMegaBay);
+            let comp = FixedCompartment::SpaceBay {
+                shell,
+                fitout: Some(fo),
+                spin_grav_ring: false,
+            };
+            let sum_ptr = format!(
+                "/shipbuilding/modules_3d_catalog/space_bay_fitouts_3d/{fo_key}/summary_zh"
+            );
+            let col_ptr = format!(
+                "/shipbuilding/modules_3d_catalog/space_bay_shells/{}/color_hex",
+                shell.as_str()
+            );
+            out.push(DeckModuleCatalogItem {
+                id: fo.as_str().to_string(),
+                domain: "space_bay_fitout".to_string(),
+                label_zh: fo.label_zh_with_data(data).to_string(),
+                short_zh: comp.short_zh_with_data(data).to_string(),
+                summary_zh: data.str_at(&sum_ptr, "").to_string(),
+                color_hex: data.str_at(&col_ptr, "").to_string(),
+                icon_asset: comp.icon_asset_with_data(data).to_string(),
+                shell_req: Some(shell.as_str().to_string()),
+                aperture_bp: 0,
+                is_fixed_engineering: false,
+            });
+        }
     }
+
     out
 }
 
-/// Deterministic, 100%-valid multi-deck preset generator across all 4 chassis tiers & 7 tactical/commercial roles!
-/// Guarantees ZERO enclosed-core mount violations, balanced center-of-mass, deep core protection on Capital/Titan,
-/// and valid power/thermal/ordnance networks.
-pub fn synthesize_multideck_preset(chassis: BlockChassisTier, preset: &str) -> DeckLayout {
-    let geo = build_deck_geometry(chassis);
-    let (coord_to_id, _) = build_coord_id_maps(chassis);
-    let rows = geo.rows;
-    let zs = chassis_deck_zs(chassis);
+/// Complete catalog of all Surface, External, Fixed Core, and SpaceBay FitOut modules.
+pub fn build_deck_module_catalog() -> Vec<DeckModuleCatalogItem> {
+    build_deck_module_catalog_with_data(CompiledV2Data::official_base_static())
+}
+
+/// Deterministic, 100%-valid multi-deck preset generator driven by `modules_3d_catalog.json` +
+/// `scripts/v2/shipbuilding/multideck_eval.lua::synthesize_multideck_preset`!
+pub fn synthesize_multideck_preset_with_data(
+    data: &Arc<CompiledV2Data>,
+    chassis: BlockChassisTier,
+    preset: &str,
+) -> DeckLayout {
+    let geo = build_deck_geometry_with_data(data, chassis);
+    let zs = chassis_deck_zs_with_data(data, chassis);
     let top_z = *zs.first().unwrap_or(&0);
     let bot_z = *zs.last().unwrap_or(&0);
 
-    let mut comp_by_cell: BTreeMap<CellId, FixedCompartment> = BTreeMap::new();
-    let mut surface_mounts: BTreeMap<FaceId, SurfaceMountKind> = BTreeMap::new();
-    let mut external_mounts: BTreeMap<FaceId, ExternalMountKind> = BTreeMap::new();
-
-    // Default interior bay assignment by role
-    let default_open_fitout = match preset {
-        "armed_merchantman" => FitOutKind::BulkCargoRacks,
-        "industrial_ark" => FitOutKind::HeavyOreSolarRefinery,
-        "assault_carrier" => FitOutKind::AssaultShuttleHangar,
-        "space_city_titan" => FitOutKind::StarCommercialPromenade,
-        "anti_swarm_thermal" | "dreadnought" => FitOutKind::ShipboardArmsFactory,
-        _ => FitOutKind::BulkCargoRacks,
-    };
-    let default_honey_fitout = match preset {
-        "armed_star_liner" | "space_city_titan" => FitOutKind::CivilianHabitatCity,
-        "assault_carrier" => FitOutKind::HeavyMarineBarracks,
-        "anti_swarm_thermal" | "dreadnought" => FitOutKind::FireControlSupercomputer,
-        _ => FitOutKind::CivilianHabitatCity,
-    };
-
-    // 1. Place internal compartments deck-by-deck (deep cores get EnergyPool / OrdnanceMagazine / CitadelBridge!)
-    for cdef in &geo.cells {
-        let cid = cdef.cell_id;
-        let comp = if cdef.is_stern_row {
-            // Stern row: symmetric port/starboard main engines + spine auxiliary backup or energy pool!
-            if cdef.col == 0 || cdef.col == 2 {
-                if cdef.z == bot_z || cdef.z == 0 {
-                    FixedCompartment::EngineRoom {
-                        is_auxiliary_backup: false,
-                    }
-                } else {
-                    FixedCompartment::ThermalChamber
-                }
-            } else if cdef.z == 0 && chassis != BlockChassisTier::Small {
-                FixedCompartment::EngineRoom {
-                    is_auxiliary_backup: true,
-                }
-            } else if cdef.z == top_z && chassis == BlockChassisTier::Small {
-                FixedCompartment::EngineRoom {
-                    is_auxiliary_backup: false,
-                }
-            } else {
-                FixedCompartment::ThermalChamber
-            }
-        } else if cdef.is_enclosed_core {
-            // Protected 6-sided enclosed core cells (Capital: 2 cells, Titan: 6 cells):
-            // bury volatile EnergyPool, OrdnanceMagazine, and CitadelBridge safely inside!
-            if cdef.row == 1 && cdef.z == 0 {
-                FixedCompartment::EnergyPool
-            } else if cdef.row == 2 && cdef.z == 0 {
-                FixedCompartment::OrdnanceMagazine
-            } else if cdef.row == 1 && cdef.z == -1 {
-                FixedCompartment::EnergyPool
-            } else if cdef.row == 2 && cdef.z == -1 {
-                FixedCompartment::CitadelBridge
-            } else {
-                FixedCompartment::ServiceTrunk
-            }
-        } else if cdef.is_spine && cdef.row == 0 && cdef.z == top_z {
-            if chassis == BlockChassisTier::Small || chassis == BlockChassisTier::Medium {
-                FixedCompartment::CitadelBridge
-            } else {
-                FixedCompartment::ServiceTrunk
-            }
-        } else if cdef.is_spine && cdef.row == 1 && cdef.z == 0 {
-            FixedCompartment::EnergyPool
-        } else if cdef.is_spine && cdef.row == 0 && cdef.z == 0 && chassis == BlockChassisTier::Medium {
-            FixedCompartment::OrdnanceMagazine
-        } else if cdef.is_spine && cdef.row == 1 && cdef.z == top_z {
-            if chassis == BlockChassisTier::Small {
-                FixedCompartment::EnergyPool
-            } else if matches!(chassis, BlockChassisTier::Capital | BlockChassisTier::Titan) {
-                FixedCompartment::ServiceTrunk
-            } else {
-                FixedCompartment::ThermalChamber
-            }
-        } else if cdef.is_spine && cdef.row == 1 && cdef.z == bot_z && chassis != BlockChassisTier::Small {
-            FixedCompartment::EnergyPool
-        } else if cdef.is_spine && cdef.row == 2 && cdef.z == top_z {
-            FixedCompartment::CitadelBridge
-        } else if cdef.is_spine && cdef.row == 2 && cdef.z == bot_z {
-            FixedCompartment::OrdnanceMagazine
-        } else if cdef.row == 0 && (cdef.col == 0 || cdef.col == 2) {
-            // Bow flanks: micro-g bays / hangars / cargo / workshops
-            let fo = match preset {
-                "industrial_ark" if matches!(chassis, BlockChassisTier::Capital | BlockChassisTier::Titan) && cdef.col == 0 => {
-                    FitOutKind::ShipboardComponentWorkshop
-                }
-                "armed_star_liner" => FitOutKind::CivilianHabitatCity,
-                _ => default_open_fitout,
-            };
-            if fo == FitOutKind::CivilianHabitatCity {
-                FixedCompartment::SpaceBay {
-                    shell: SpaceBayShell::HoneycombCellDeck,
-                    fitout: Some(fo),
-                    spin_grav_ring: true,
-                }
-            } else {
-                FixedCompartment::SpaceBay {
-                    shell: SpaceBayShell::OpenMegaBay,
-                    fitout: Some(fo),
-                    spin_grav_ring: false,
-                }
-            }
-        } else if cdef.row + 2 == rows && (cdef.col == 0 || cdef.col == 2) && cdef.z == bot_z {
-            FixedCompartment::ThermalChamber
-        } else if cdef.col == 0 || cdef.col == 2 {
-            // Midship flanks: alternate Honeycomb (with spin ring for habitats) & OpenMegaBay by role
-            let use_honey = matches!(
-                preset,
-                "armed_star_liner" | "space_city_titan" | "dreadnought" | "anti_swarm_thermal" | "assault_carrier"
-            ) || cdef.z == 0;
-            if use_honey {
-                let fo = if matches!(preset, "assault_carrier") && cdef.row == 1 {
-                    FitOutKind::FieldHospitalBioLab
-                } else {
-                    default_honey_fitout
-                };
-                let spin = matches!(fo, FitOutKind::CivilianHabitatCity | FitOutKind::FieldHospitalBioLab);
-                FixedCompartment::SpaceBay {
-                    shell: SpaceBayShell::HoneycombCellDeck,
-                    fitout: Some(fo),
-                    spin_grav_ring: spin,
-                }
-            } else {
-                let fo = if preset == "armed_merchantman" && cdef.col == 2 && cdef.row == 1 {
-                    FitOutKind::StarCommercialPromenade
-                } else {
-                    default_open_fitout
-                };
-                FixedCompartment::SpaceBay {
-                    shell: SpaceBayShell::OpenMegaBay,
-                    fitout: Some(fo),
-                    spin_grav_ring: false,
-                }
-            }
-        } else {
-            FixedCompartment::ServiceTrunk
-        };
-        comp_by_cell.insert(cid, comp);
-    }
-
-    // Small ship special tuning (1 deck, 6 cells: clean balanced escort/merchant/thermal/ark)
-    if chassis == BlockChassisTier::Small {
-        comp_by_cell.insert(0, FixedCompartment::SpaceBay {
-            shell: SpaceBayShell::OpenMegaBay,
-            fitout: Some(default_open_fitout),
-            spin_grav_ring: false,
-        });
-        comp_by_cell.insert(1, FixedCompartment::CitadelBridge);
-        comp_by_cell.insert(2, FixedCompartment::OrdnanceMagazine);
-        comp_by_cell.insert(3, FixedCompartment::ThermalChamber);
-        comp_by_cell.insert(4, FixedCompartment::EngineRoom { is_auxiliary_backup: false });
-        comp_by_cell.insert(5, FixedCompartment::EnergyPool);
-    }
-
-    // Guarantee at least 1 CitadelBridge, 1 EnergyPool, 1 ThermalChamber, 1 OrdnanceMagazine on Medium+
-    if !comp_by_cell.values().any(|c| matches!(c, FixedCompartment::CitadelBridge)) {
-        if let Some(&cid) = coord_to_id.get(&(0, 1, top_z)) {
-            comp_by_cell.insert(cid, FixedCompartment::CitadelBridge);
-        }
-    }
-
-    // 2. Coat vacuum-exposed hull surfaces (Domain 1: Armor & Shields — strictly zero enclosed-core faces!)
-    let primary_armor = match preset {
-        "anti_swarm_thermal" => SurfaceMountKind::AblativeThermalArmor,
-        "armed_star_liner" | "space_city_titan" => SurfaceMountKind::CompositeKineticArmor,
-        "assault_carrier" => SurfaceMountKind::ReactiveSpallLiner,
-        _ => SurfaceMountKind::CompositeKineticArmor,
-    };
-    let secondary_skin = match preset {
-        "anti_swarm_thermal" => SurfaceMountKind::AblativeThermalArmor,
-        "dreadnought" => SurfaceMountKind::CompositeKineticArmor,
-        "armed_star_liner" | "space_city_titan" => SurfaceMountKind::BareReinforcedHull,
-        "armed_merchantman" | "industrial_ark" => SurfaceMountKind::BareReinforcedHull,
-        _ => SurfaceMountKind::CompositeKineticArmor,
-    };
-
-    for cdef in &geo.cells {
-        if cdef.is_enclosed_core {
-            continue;
-        }
-        for &dir in &cdef.exposed_dirs {
-            let face = FaceId {
-                cell: cdef.cell_id,
-                dir,
-            };
-            let skin = match dir {
-                Dir6::Fore | Dir6::Port | Dir6::Starboard => primary_armor,
-                Dir6::Dorsal => {
-                    if cdef.is_spine {
-                        SurfaceMountKind::DeflectorShieldEmitter
-                    } else {
-                        secondary_skin
-                    }
-                }
-                Dir6::Ventral => secondary_skin,
-                Dir6::Aft => SurfaceMountKind::CompositeKineticArmor,
-            };
-            if skin != SurfaceMountKind::BareReinforcedHull {
-                surface_mounts.insert(face, skin);
-            }
-        }
-    }
-
-    // 3. Mount external hardpoints (Domain 2: Weapons, Small-Craft Docks, Radiator Fins — strictly on exposed faces!)
-    let main_weapon = match preset {
-        "anti_swarm_thermal" => ExternalMountKind::ThermalLanceBattery,
-        "assault_carrier" => ExternalMountKind::ExternalCraftDockRack,
-        "armed_merchantman" | "armed_star_liner" | "industrial_ark" | "space_city_titan" => {
-            ExternalMountKind::PointDefenseCluster
-        }
-        _ => ExternalMountKind::HeavyRailTurret,
-    };
-
-    for cdef in &geo.cells {
-        if cdef.is_enclosed_core {
-            continue;
-        }
-        let is_eng = matches!(
-            comp_by_cell.get(&cdef.cell_id),
-            Some(FixedCompartment::EngineRoom { .. })
-        );
-        // Bow spinal mount on Capital/Titan warships
-        if cdef.is_bow_row
-            && cdef.is_spine
-            && cdef.z == 0
-            && matches!(preset, "dreadnought" | "anti_swarm_thermal")
-            && matches!(chassis, BlockChassisTier::Capital | BlockChassisTier::Titan)
-        {
-            if let Some(&behind) = coord_to_id.get(&(1, 1, 0)) {
-                if matches!(
-                    comp_by_cell.get(&behind),
-                    Some(
-                        FixedCompartment::EnergyPool
-                            | FixedCompartment::OrdnanceMagazine
-                            | FixedCompartment::ServiceTrunk
-                    )
-                ) {
-                    external_mounts.insert(
-                        FaceId {
-                            cell: cdef.cell_id,
-                            dir: Dir6::Fore,
-                        },
-                        if preset == "anti_swarm_thermal" {
-                            ExternalMountKind::ThermalLanceBattery
-                        } else {
-                            ExternalMountKind::SpinalEmitter
-                        },
-                    );
-                }
-            }
-        }
-
-        // Port & Starboard broadsides (symmetric!)
-        if cdef.col == 0 || cdef.col == 2 {
-            let side_dir = if cdef.col == 0 {
-                Dir6::Port
-            } else {
-                Dir6::Starboard
-            };
-            if cdef.exposed_dirs.contains(&side_dir) {
-                if cdef.row == 0 && (cdef.z == top_z || cdef.z == 0) {
-                    external_mounts.insert(
-                        FaceId {
-                            cell: cdef.cell_id,
-                            dir: side_dir,
-                        },
-                        main_weapon,
-                    );
-                } else if cdef.row + 1 == rows && !is_eng {
-                    external_mounts.insert(
-                        FaceId {
-                            cell: cdef.cell_id,
-                            dir: side_dir,
-                        },
-                        ExternalMountKind::DeployableRadiatorFin,
-                    );
-                } else if cdef.row == 1 && cdef.z == top_z {
-                    let m = match preset {
-                        "anti_swarm_thermal" => ExternalMountKind::DeployableRadiatorFin,
-                        "assault_carrier" => ExternalMountKind::ExternalCraftDockRack,
-                        "dreadnought" => ExternalMountKind::MissileSalvoPod,
-                        _ => ExternalMountKind::PointDefenseCluster,
-                    };
-                    external_mounts.insert(
-                        FaceId {
-                            cell: cdef.cell_id,
-                            dir: side_dir,
-                        },
-                        m,
-                    );
-                } else if cdef.row == 2 && cdef.z == bot_z {
-                    external_mounts.insert(
-                        FaceId {
-                            cell: cdef.cell_id,
-                            dir: side_dir,
-                        },
-                        ExternalMountKind::DeployableRadiatorFin,
-                    );
-                }
-            }
-        }
-
-        // Dorsal recon/PD pod on top spine bow
-        if cdef.is_bow_row && cdef.is_spine && cdef.z == top_z && cdef.exposed_dirs.contains(&Dir6::Dorsal) {
-            external_mounts.insert(
-                FaceId {
-                    cell: cdef.cell_id,
-                    dir: Dir6::Dorsal,
-                },
-                ExternalMountKind::LightReconPdPod,
-            );
-        }
-    }
-
-    // Medium ship tuning: ensure 2 EnergyPools + 2 ThermalChambers + radiator fins so Medium Cruiser runs Full100 gear!
-    if chassis == BlockChassisTier::Medium {
-        if let Some(&cid) = coord_to_id.get(&(1, 1, 1)) {
-            comp_by_cell.insert(cid, FixedCompartment::EnergyPool);
-        }
-        if let Some(&cid) = coord_to_id.get(&(2, 1, 1)) {
-            comp_by_cell.insert(cid, FixedCompartment::ThermalChamber);
-        }
-    }
-
-    // Small ship explicit radiators + main weapon so Small presets have full positive heat/power margins
-    if chassis == BlockChassisTier::Small {
-        external_mounts.insert(
-            FaceId {
-                cell: 3,
-                dir: Dir6::Port,
-            },
-            ExternalMountKind::DeployableRadiatorFin,
-        );
-        external_mounts.insert(
-            FaceId {
-                cell: 5,
-                dir: Dir6::Starboard,
-            },
-            ExternalMountKind::PointDefenseCluster,
-        );
-    }
-
-    let blocks: Vec<DeckBlockPlacement> = comp_by_cell
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (cid, compartment))| DeckBlockPlacement {
-            block_id: idx as u8,
-            anchor_cell: cid,
-            span_rows: 1,
-            span_cols: 1,
-            compartment,
+    let cells_json: Vec<Value> = geo
+        .cells
+        .iter()
+        .map(|c| {
+            let dirs: Vec<&str> = c.exposed_dirs.iter().map(|d| d.as_str()).collect();
+            json!({
+                "cell_id": c.cell_id,
+                "row": c.row,
+                "col": c.col,
+                "z": c.z,
+                "is_spine": c.is_spine,
+                "is_bow_row": c.is_bow_row,
+                "is_stern_row": c.is_stern_row,
+                "is_enclosed_core": c.is_enclosed_core,
+                "exposed_dirs": dirs,
+            })
         })
         .collect();
+
+    let ctx_json = json!({
+        "chassis": chassis.as_str(),
+        "preset": preset,
+        "rows": geo.rows,
+        "cols": geo.cols,
+        "top_z": top_z,
+        "bot_z": bot_z,
+        "cells": cells_json,
+    });
+
+    let res = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        "shipbuilding/multideck_eval.lua",
+        "synthesize_multideck_preset",
+        &ctx_json,
+    )
+    .expect("multideck_eval.lua::synthesize_multideck_preset must succeed");
+
+    let mut blocks = Vec::new();
+    if let Some(arr) = res.get("blocks").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let anchor_cell = item
+                .get("anchor_cell")
+                .and_then(Value::as_i64)
+                .unwrap_or(idx as i64) as u8;
+            let span_rows = item
+                .get("span_rows")
+                .and_then(Value::as_i64)
+                .unwrap_or(1) as u8;
+            let span_cols = item
+                .get("span_cols")
+                .and_then(Value::as_i64)
+                .unwrap_or(1) as u8;
+            let compartment = item
+                .get("compartment")
+                .map(parse_fixed_compartment_from_lua_json)
+                .unwrap_or(FixedCompartment::ServiceTrunk);
+            blocks.push(DeckBlockPlacement {
+                block_id: idx as u8,
+                anchor_cell,
+                span_rows,
+                span_cols,
+                compartment,
+            });
+        }
+    }
+
+    let mut surface_mounts = BTreeMap::new();
+    if let Some(arr) = res.get("surface_mounts").and_then(Value::as_array) {
+        for item in arr {
+            let cell = item.get("cell").and_then(Value::as_i64).unwrap_or(0) as u8;
+            let Some(dir) = item
+                .get("dir")
+                .and_then(Value::as_str)
+                .and_then(Dir6::from_key)
+            else {
+                continue;
+            };
+            let Some(kind) = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(SurfaceMountKind::from_key)
+            else {
+                continue;
+            };
+            if kind != SurfaceMountKind::BareReinforcedHull {
+                surface_mounts.insert(FaceId { cell, dir }, kind);
+            }
+        }
+    }
+
+    let mut external_mounts = BTreeMap::new();
+    if let Some(arr) = res.get("external_mounts").and_then(Value::as_array) {
+        for item in arr {
+            let cell = item.get("cell").and_then(Value::as_i64).unwrap_or(0) as u8;
+            let Some(dir) = item
+                .get("dir")
+                .and_then(Value::as_str)
+                .and_then(Dir6::from_key)
+            else {
+                continue;
+            };
+            let Some(kind) = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(ExternalMountKind::from_key)
+            else {
+                continue;
+            };
+            external_mounts.insert(FaceId { cell, dir }, kind);
+        }
+    }
+
+    let reinforce_steel_girders = res
+        .get("reinforce_steel_girders")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let keel_material = res
+        .get("keel_material")
+        .and_then(Value::as_str)
+        .and_then(KeelMaterialTier::from_key)
+        .unwrap_or(KeelMaterialTier::StandardSteel);
+    let material_family = res
+        .get("material_family")
+        .and_then(Value::as_str)
+        .map(parse_material_family)
+        .unwrap_or(MaterialFamily::Superalloy);
+    let process_id = res
+        .get("process_id")
+        .and_then(Value::as_str)
+        .unwrap_or("proc_standard")
+        .to_string();
 
     DeckLayout {
         schema_version: 2,
@@ -601,32 +448,34 @@ pub fn synthesize_multideck_preset(chassis: BlockChassisTier, preset: &str) -> D
         blocks,
         surface_mounts,
         external_mounts,
-        reinforce_steel_girders: matches!(chassis, BlockChassisTier::Capital | BlockChassisTier::Titan),
-        keel_material: if chassis == BlockChassisTier::Titan {
-            KeelMaterialTier::CarbonNanoKeel
-        } else {
-            KeelMaterialTier::StandardSteel
-        },
-        material_family: MaterialFamily::Superalloy,
-        process_id: "proc_standard".to_string(),
+        reinforce_steel_girders,
+        keel_material,
+        material_family,
+        process_id,
         alien: None,
     }
 }
 
-/// Idempotent `LegacyTopologyV1` adapter converting any legacy flat `MacroBlockLayout` into a lossless `DeckLayout`.
-/// Newly added decks (`z != 0`) are strictly filled with `SealedLegacyVoid` (zero free capacity/mass/occlusion, closes B2!).
-pub fn deck_layout_from_legacy(legacy: &MacroBlockLayout) -> DeckLayout {
-    let geo = build_deck_geometry(legacy.chassis);
+/// Deterministic, 100%-valid multi-deck preset generator across all 4 chassis tiers & 7 tactical/commercial roles!
+pub fn synthesize_multideck_preset(chassis: BlockChassisTier, preset: &str) -> DeckLayout {
+    synthesize_multideck_preset_with_data(&CompiledV2Data::official_base(), chassis, preset)
+}
+
+/// Idempotent `LegacyTopologyV1` adapter bound to `data`.
+pub fn deck_layout_from_legacy_with_data(
+    data: &CompiledV2Data,
+    legacy: &MacroBlockLayout,
+) -> DeckLayout {
+    let geo = build_deck_geometry_with_data(data, legacy.chassis);
     let mut comp_by_cell: BTreeMap<CellId, FixedCompartment> = BTreeMap::new();
     let mut surface_mounts: BTreeMap<FaceId, SurfaceMountKind> = BTreeMap::new();
     let mut external_mounts: BTreeMap<FaceId, ExternalMountKind> = BTreeMap::new();
 
-    // Pre-fill all cells with SealedLegacyVoid so non-z=0 decks grant zero free capacity or armor
     for cdef in &geo.cells {
         comp_by_cell.insert(cdef.cell_id, FixedCompartment::SealedLegacyVoid);
     }
 
-    let (coord_to_id, id_to_coord) = build_coord_id_maps(legacy.chassis);
+    let (coord_to_id, id_to_coord) = build_coord_id_maps_with_data(data, legacy.chassis);
     for blk in &legacy.blocks {
         let mut covered = vec![blk.anchor_cell];
         if let Some(&(r0, c0, z0)) = id_to_coord.get(&blk.anchor_cell) {
@@ -688,12 +537,16 @@ pub fn deck_layout_from_legacy(legacy: &MacroBlockLayout) -> DeckLayout {
             }
             (HullShellKind::OpenMegaBay, fo) => FixedCompartment::SpaceBay {
                 shell: SpaceBayShell::OpenMegaBay,
-                fitout: fo.filter(|f| SpaceBayShell::OpenMegaBay.compatible_with_fitout(*f)),
+                fitout: fo.filter(|f| {
+                    SpaceBayShell::OpenMegaBay.compatible_with_fitout_with_data(data, *f)
+                }),
                 spin_grav_ring: false,
             },
             (HullShellKind::HoneycombCellDeck, fo) => FixedCompartment::SpaceBay {
                 shell: SpaceBayShell::HoneycombCellDeck,
-                fitout: fo.filter(|f| SpaceBayShell::HoneycombCellDeck.compatible_with_fitout(*f)),
+                fitout: fo.filter(|f| {
+                    SpaceBayShell::HoneycombCellDeck.compatible_with_fitout_with_data(data, *f)
+                }),
                 spin_grav_ring: false,
             },
             (HullShellKind::ArmoredCitadelVault, _) => FixedCompartment::EnergyPool,
@@ -741,10 +594,17 @@ pub fn deck_layout_from_legacy(legacy: &MacroBlockLayout) -> DeckLayout {
     }
 }
 
-/// Project a v2 `DeckLayout` down to a compatible v1 `MacroBlockLayout` (`z=0` deck + `#15`) so legacy
-/// consumers (`boarding_combat`, `ship_pitch`, `DesignMacroBlockBlueprint`) stay 100% seamless!
-pub fn project_deck_to_legacy_macro_layout(deck: &DeckLayout) -> MacroBlockLayout {
-    let legacy_count = deck.chassis.cell_count();
+/// Idempotent `LegacyTopologyV1` adapter converting any legacy flat `MacroBlockLayout` into a lossless `DeckLayout`.
+pub fn deck_layout_from_legacy(legacy: &MacroBlockLayout) -> DeckLayout {
+    deck_layout_from_legacy_with_data(CompiledV2Data::official_base_static(), legacy)
+}
+
+/// Project a v2 `DeckLayout` down to a compatible v1 `MacroBlockLayout` (`z=0` deck + `#15`) bound to `data`.
+pub fn project_deck_to_legacy_macro_layout_with_data(
+    data: &CompiledV2Data,
+    deck: &DeckLayout,
+) -> MacroBlockLayout {
+    let legacy_count = deck.chassis.cell_count_with_data(data);
     let mut blocks = Vec::new();
     for blk in &deck.blocks {
         if blk.anchor_cell >= legacy_count || blk.compartment.is_sealed_legacy() {
@@ -803,6 +663,11 @@ pub fn project_deck_to_legacy_macro_layout(deck: &DeckLayout) -> MacroBlockLayou
     }
 }
 
+/// Project a v2 `DeckLayout` down to a compatible v1 `MacroBlockLayout` (`z=0` deck + `#15`).
+pub fn project_deck_to_legacy_macro_layout(deck: &DeckLayout) -> MacroBlockLayout {
+    project_deck_to_legacy_macro_layout_with_data(CompiledV2Data::official_base_static(), deck)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,39 +678,89 @@ mod tests {
     #[test]
     fn multideck_geometry_counts_exposed_faces_and_enclosed_cores_accurately() {
         let small = build_deck_geometry(BlockChassisTier::Small);
-        assert_eq!((small.deck_count, small.cell_count, small.exposed_face_count, small.enclosed_core_count), (1, 6, 22, 0));
+        assert_eq!(
+            (
+                small.deck_count,
+                small.cell_count,
+                small.exposed_face_count,
+                small.enclosed_core_count
+            ),
+            (1, 6, 22, 0)
+        );
 
         let med = build_deck_geometry(BlockChassisTier::Medium);
-        assert_eq!((med.deck_count, med.cell_count, med.exposed_face_count, med.enclosed_core_count), (2, 18, 42, 0));
+        assert_eq!(
+            (
+                med.deck_count,
+                med.cell_count,
+                med.exposed_face_count,
+                med.enclosed_core_count
+            ),
+            (2, 18, 42, 0)
+        );
 
         let cap = build_deck_geometry(BlockChassisTier::Capital);
-        assert_eq!((cap.deck_count, cap.cell_count, cap.exposed_face_count, cap.enclosed_core_count), (3, 36, 66, 2));
+        assert_eq!(
+            (
+                cap.deck_count,
+                cap.cell_count,
+                cap.exposed_face_count,
+                cap.enclosed_core_count
+            ),
+            (3, 36, 66, 2)
+        );
 
         let titan = build_deck_geometry(BlockChassisTier::Titan);
-        assert_eq!((titan.deck_count, titan.cell_count, titan.exposed_face_count, titan.enclosed_core_count), (4, 60, 94, 6));
-        // Legacy Titan #15 is preserved at (row=2, col=1, z=-1) and is strictly enclosed!
-        let c15 = titan.cells.iter().find(|c| c.cell_id == 15).expect("cell #15");
-        assert_eq!((c15.row, c15.col, c15.z, c15.is_enclosed_core), (2, 1, -1, true));
+        assert_eq!(
+            (
+                titan.deck_count,
+                titan.cell_count,
+                titan.exposed_face_count,
+                titan.enclosed_core_count
+            ),
+            (4, 60, 94, 6)
+        );
+        let c15 = titan
+            .cells
+            .iter()
+            .find(|c| c.cell_id == 15)
+            .expect("cell #15");
+        assert_eq!(
+            (c15.row, c15.col, c15.z, c15.is_enclosed_core),
+            (2, 1, -1, true)
+        );
     }
 
     #[test]
     fn enclosed_middle_deck_core_strictly_rejects_surface_and_external_mounts() {
         let mut cap = synthesize_multideck_preset(BlockChassisTier::Capital, "dreadnought");
         let geo = build_deck_geometry(BlockChassisTier::Capital);
-        let core = geo.cells.iter().find(|c| c.is_enclosed_core).expect("capital enclosed core");
+        let core = geo
+            .cells
+            .iter()
+            .find(|c| c.is_enclosed_core)
+            .expect("capital enclosed core");
         cap.surface_mounts.insert(
-            FaceId { cell: core.cell_id, dir: Dir6::Dorsal },
+            FaceId {
+                cell: core.cell_id,
+                dir: Dir6::Dorsal,
+            },
             SurfaceMountKind::CompositeKineticArmor,
         );
         cap.external_mounts.insert(
-            FaceId { cell: core.cell_id, dir: Dir6::Port },
+            FaceId {
+                cell: core.cell_id,
+                dir: Dir6::Port,
+            },
             ExternalMountKind::HeavyRailTurret,
         );
         let ev = evaluate_deck_layout(&cap);
         assert!(!ev.valid, "enclosed core mounts must be rejected");
-        assert!(ev.violations.iter().any(|v| v.contains("中夹全封闭核心格")));
+        assert!(ev
+            .violations
+            .iter()
+            .any(|v| v.contains("中夹全封闭核心格")));
 
-        // Auto-repair advisor must strip illegal enclosed-core mounts and produce a valid plan!
         let plans = suggest_deck_repairs(&cap);
         assert!(!plans.is_empty(), "diagnose must offer feasible repair plans");
         for p in &plans {
@@ -873,18 +788,29 @@ mod tests {
                     "Preset ({chassis:?}, {role}) must be valid, got violations: {:?}",
                     ev.violations
                 );
-                // JSON roundtrip (verifying map_as_vec works with serde_json!)
                 let raw = serde_json::to_string(&layout).expect("serialize DeckLayout to JSON");
-                let de: DeckLayout = serde_json::from_str(&raw).expect("deserialize DeckLayout from JSON");
+                let de: DeckLayout =
+                    serde_json::from_str(&raw).expect("deserialize DeckLayout from JSON");
                 assert_eq!(layout, de);
             }
         }
 
-        // Verify scale-rewarding invariants: Small < Medium < Capital < Titan
-        let s = evaluate_deck_layout(&synthesize_multideck_preset(BlockChassisTier::Small, "dreadnought"));
-        let m = evaluate_deck_layout(&synthesize_multideck_preset(BlockChassisTier::Medium, "dreadnought"));
-        let c = evaluate_deck_layout(&synthesize_multideck_preset(BlockChassisTier::Capital, "dreadnought"));
-        let t = evaluate_deck_layout(&synthesize_multideck_preset(BlockChassisTier::Titan, "dreadnought"));
+        let s = evaluate_deck_layout(&synthesize_multideck_preset(
+            BlockChassisTier::Small,
+            "dreadnought",
+        ));
+        let m = evaluate_deck_layout(&synthesize_multideck_preset(
+            BlockChassisTier::Medium,
+            "dreadnought",
+        ));
+        let c = evaluate_deck_layout(&synthesize_multideck_preset(
+            BlockChassisTier::Capital,
+            "dreadnought",
+        ));
+        let t = evaluate_deck_layout(&synthesize_multideck_preset(
+            BlockChassisTier::Titan,
+            "dreadnought",
+        ));
         assert!(s.surface_summary.armored_faces_count < m.surface_summary.armored_faces_count);
         assert!(m.surface_summary.armored_faces_count < c.surface_summary.armored_faces_count);
         assert!(c.surface_summary.armored_faces_count < t.surface_summary.armored_faces_count);
@@ -915,11 +841,14 @@ mod tests {
         let mut rt = init_ship_deck_runtime_state(layout, init_ordnance, &init_cohorts);
         assert_eq!(rt.cell_ordnance_milli.iter().sum::<i64>(), init_ordnance);
         let cohort_sum = |s: &ShipDeckRuntimeState| -> i64 {
-            s.cell_cohorts.values().flat_map(|v| v.iter()).map(|c| c.persons).sum()
+            s.cell_cohorts
+                .values()
+                .flat_map(|v| v.iter())
+                .map(|c| c.persons)
+                .sum()
         };
         assert_eq!(cohort_sum(&rt), 16_000);
 
-        // Fire heavy thermal hits aimed at thrusters & weapons across 1 round
         let mut sec_accum = BTreeMap::new();
         let mut total_killed = 0i64;
         let mut total_ord_lost = 0i64;
@@ -945,7 +874,6 @@ mod tests {
         }
         recompute_end_of_round_systems(&mut rt);
 
-        // Exact conservation invariants:
         assert_eq!(
             cohort_sum(&rt) + total_killed,
             16_000,
@@ -956,14 +884,12 @@ mod tests {
             init_ordnance,
             "Ordnance sub-ledger must conserve 100% ammo"
         );
-        // Aggregated secondary cook-off cap <= 3500 bp on every cell!
         for (&cid, &sec_bp) in &sec_accum {
             assert!(
                 sec_bp <= MAX_COOKOFF_SECONDARY_BP_PER_ROUND,
                 "cell #{cid} exceeded cookoff cap: {sec_bp}"
             );
         }
-        // Engine damage actually reduced mobility!
         assert!(rt.mobility.effective_thrust_bp < 10_000);
     }
 
@@ -979,7 +905,10 @@ mod tests {
             .iter()
             .filter(|b| b.compartment.is_sealed_legacy())
             .count();
-        assert_eq!(sealed_cnt, 24, "Capital 36-12=24 extra deck cells must be SealedLegacyVoid");
+        assert_eq!(
+            sealed_cnt, 24,
+            "Capital 36-12=24 extra deck cells must be SealedLegacyVoid"
+        );
     }
 
     #[test]
@@ -994,6 +923,166 @@ mod tests {
         let mut bad = BTreeMap::new();
         bad.insert(eng_cell, FitOutKind::BulkCargoRacks);
         let res = validate_deck_interior_refit_delta(&layout, &bad);
-        assert!(res.is_err(), "cannot swap fixed EngineRoom via fast port interior refit");
+        assert!(
+            res.is_err(),
+            "cannot swap fixed EngineRoom via fast port interior refit"
+        );
+    }
+
+    #[test]
+    fn custom_hull_topology_edges_and_lua_multideck_formula_overrides_take_effect_immediately() {
+        use std::fs;
+        use std::path::Path;
+
+        fn copy_dir_all(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let ty = entry.file_type().unwrap();
+                let dst_path = dst.join(entry.file_name());
+                if ty.is_dir() {
+                    copy_dir_all(&entry.path(), &dst_path);
+                } else {
+                    fs::copy(entry.path(), &dst_path).unwrap();
+                }
+            }
+        }
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sc_s1_multideck_override_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let data_dir = tmp_dir.join("data_v2");
+        let scripts_dir = tmp_dir.join("scripts_v2");
+        copy_dir_all(&repo_root.join("data/v2"), &data_dir);
+        copy_dir_all(&repo_root.join("scripts/v2"), &scripts_dir);
+
+        // Baseline official evaluation
+        let base_data = CompiledV2Data::official_base();
+        let base_cap = synthesize_multideck_preset_with_data(
+            &base_data,
+            BlockChassisTier::Capital,
+            "dreadnought",
+        );
+        let base_ev = evaluate_deck_layout_with_data(&base_data, &base_cap);
+        assert!(base_ev.valid);
+
+        // 1. Mutate `hull_topologies.json`: block edge [0, 1], add cross-deck express shaft [0, 24],
+        //    and force cell #2 into an enclosed core cell on Capital!
+        let topo_path = data_dir.join("shipbuilding/hull_topologies.json");
+        let mut topo_val: Value =
+            serde_json::from_str(&fs::read_to_string(&topo_path).unwrap()).unwrap();
+        topo_val["chassis"]["capital"]["blocked_edges"] = json!([[0, 1]]);
+        topo_val["chassis"]["capital"]["extra_edges"] = json!([[0, 24]]);
+        topo_val["chassis"]["capital"]["forced_enclosed_core_cells"] = json!([2]);
+        topo_val["placement_rules"]["min_bridges"] = json!(2);
+        fs::write(&topo_path, serde_json::to_string_pretty(&topo_val).unwrap()).unwrap();
+
+        // 2. Mutate `modules_3d_catalog.json`: double Capital base cost & firepower scale!
+        let cat_path = data_dir.join("shipbuilding/modules_3d_catalog.json");
+        let mut cat_val: Value =
+            serde_json::from_str(&fs::read_to_string(&cat_path).unwrap()).unwrap();
+        let old_cost_factor = cat_val["scale_breakthroughs_3d"]["capital"]["base_cost_factor"]
+            .as_i64()
+            .unwrap();
+        let old_fp_scale = cat_val["scale_breakthroughs_3d"]["capital"]["weapon_scale_bp"]
+            .as_i64()
+            .unwrap();
+        cat_val["scale_breakthroughs_3d"]["capital"]["base_cost_factor"] =
+            json!(old_cost_factor * 2);
+        cat_val["scale_breakthroughs_3d"]["capital"]["weapon_scale_bp"] = json!(old_fp_scale * 2);
+        fs::write(&cat_path, serde_json::to_string_pretty(&cat_val).unwrap()).unwrap();
+
+        let modded = Arc::new(
+            CompiledV2Data::load_from_dirs(&data_dir, &scripts_dir, &[])
+                .expect("modded data+lua bundle must load cleanly"),
+        );
+
+        // Verify blocked_edges + extra_edges + forced_enclosed_core_cells took effect in geometry & boarding graph!
+        let modded_geo = build_deck_geometry_with_data(&modded, BlockChassisTier::Capital);
+        let c2 = modded_geo
+            .cells
+            .iter()
+            .find(|c| c.cell_id == 2)
+            .expect("cell #2");
+        assert!(
+            c2.is_enclosed_core && c2.exposed_dirs.is_empty(),
+            "forced_enclosed_core_cells must seal cell #2 from vacuum exposure"
+        );
+        let modded_edges =
+            build_3d_structural_edges_with_data(&modded, BlockChassisTier::Capital, false);
+        assert!(
+            !modded_edges.iter().any(|&(u, v, _)| (u, v) == (0, 1)),
+            "blocked_edges must remove sealed bulkhead edge (0, 1)"
+        );
+        assert!(
+            modded_edges.iter().any(|&(u, v, _)| (u, v) == (0, 24)),
+            "extra_edges must insert express shaft edge (0, 24)"
+        );
+
+        let modded_preset = synthesize_multideck_preset_with_data(
+            &modded,
+            BlockChassisTier::Capital,
+            "dreadnought",
+        );
+        let bg = build_boarding_graph_from_deck_layout_with_data(&modded, &modded_preset);
+        assert_eq!(
+            bg.adj_same_deck[0] & BoardingGraph::cell_bit(1),
+            0,
+            "BoardingGraph must block severed bulkhead (0, 1)"
+        );
+        assert_ne!(
+            bg.adj_service_shaft[0] & BoardingGraph::cell_bit(24),
+            0,
+            "BoardingGraph must wire extra_edges (0, 24) as an express service shaft!"
+        );
+
+        // Verify hull_topology_rules.lua rejected 1-bridge preset under modded `min_bridges = 2`,
+        // AND once a 2nd CitadelBridge is added, cost & firepower reflect the modded formula coefficients!
+        let ev_1bridge = evaluate_deck_layout_with_data(&modded, &modded_preset);
+        assert!(
+            !ev_1bridge.valid
+                && ev_1bridge
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("中央装甲舰桥")),
+            "Lua placement rule min_bridges=2 must reject 1-bridge layout: {:?}",
+            ev_1bridge.violations
+        );
+
+        let mut two_bridge = modded_preset.clone();
+        if let Some(blk) = two_bridge
+            .blocks
+            .iter_mut()
+            .find(|b| b.compartment.is_space_bay())
+        {
+            blk.compartment = FixedCompartment::CitadelBridge;
+        }
+        let ev_2bridge = evaluate_deck_layout_with_data(&modded, &two_bridge);
+        assert!(
+            ev_2bridge.valid,
+            "2-bridge layout must pass modded Lua placement rules: {:?}",
+            ev_2bridge.violations
+        );
+        assert!(
+            ev_2bridge.estimated_cost_milli > base_ev.estimated_cost_milli * 3 / 2,
+            "Modded cost formula must increase estimated_cost_milli ({} vs {})",
+            ev_2bridge.estimated_cost_milli,
+            base_ev.estimated_cost_milli
+        );
+        assert!(
+            ev_2bridge.surface_summary.total_firepower_milli
+                > base_ev.surface_summary.total_firepower_milli * 3 / 2,
+            "Modded firepower formula must increase total_firepower_milli ({} vs {})",
+            ev_2bridge.surface_summary.total_firepower_milli,
+            base_ev.surface_summary.total_firepower_milli
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

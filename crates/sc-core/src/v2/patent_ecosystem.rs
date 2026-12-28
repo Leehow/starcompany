@@ -21,32 +21,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
-use crate::v2::corp_science::evaluate_component_specs;
 use crate::v2::ship_blocks::KeelMaterialTier;
 use crate::v2::types::{
-    compute_duane_matured_reliability_bp, AccountId, CertifiedComponentSnapshotV2,
+    compute_duane_matured_reliability_bp_with_bundle, AccountId, CertifiedComponentSnapshotV2,
     ColonizationStage, ComponentCategory, ComponentDesignV2, ComponentDevStage,
     ComponentReliabilityTelemetry, DiplomaticState, ExternalTxKind, MaterialFamily, PhysicsDomain,
     Seat, WorldV2,
 };
+use crate::v2::{corp_science, policy_host};
+use sc_v2_data::types::CompiledV2Data;
+use serde_json::{json, Value};
+use std::sync::Arc;
 
-const VENDOR_GENESIS_CAPITAL_CR: i64 = 1_800;
-const FRONTIER_MAINT_PER_GEN_CR: i64 = 18;
-const ANTI_MONOPOLY_LEVY_PER_VENDOR_CR: i64 = 95;
-const FULL_BUYOUT_VOLUME_LEARNING_MULT_BP: i64 = 5_500; // -45% civilian volume learning speed
-const FULL_BUYOUT_CONGLOMERATE_DAMPING_BP: i64 = 7_500; // -25% conglomerate bureaucratic damping
-const MINORITY_LICENSE_DISCOUNT_BP: i64 = 7_500; // -25% license fee discount for 10%..=49% stake
-const VENDOR_PROFIT_TAX_BP: i64 = 1_500; // 15% corporate income tax to home Polity
-const VENDOR_DIVIDEND_PAYOUT_BP: i64 = 5_000; // 50% of post-tax, post-R&D net profit distributed
-const MAX_TECH_GEN: u8 = 6;
+// The public, world-free compatibility APIs use the official bundle. Simulation,
+// AI and projections pass their own immutable bundle through the same rules.
+const MAX_TECH_GEN: u8 = DEFAULT_RD_GEN_METRIC_THRESHOLDS_BP.len() as u8 + 1;
+pub(super) fn catalog(data: &CompiledV2Data) -> &Value {
+    &data.merged_json_root["shipbuilding"]["vendors_and_regional_yards"]
+}
+fn param(data: &CompiledV2Data, key: &str) -> i64 {
+    catalog(data)["patent_ecosystem"][key]
+        .as_i64()
+        .unwrap_or_else(|| panic!("missing patent_ecosystem.{key}"))
+}
 
-#[inline]
-fn isqrt_i128(x: i128) -> i128 {
-    if x <= 0 {
-        0
-    } else {
-        (x as u128).isqrt() as i128
-    }
+pub(super) fn rule(data: &Arc<CompiledV2Data>, name: &str, ctx: Value) -> Value {
+    policy_host::eval_data_lua_policy(data, "science/vendors_and_regional.lua", name, &ctx)
+        .unwrap_or_else(|err| panic!("vendor/yard rule {name}: {err}"))
+}
+pub(super) fn num(value: &Value, key: &str) -> i64 {
+    value[key]
+        .as_i64()
+        .unwrap_or_else(|| panic!("missing vendor/yard integer: {key}"))
+}
+pub(super) fn flag(value: &Value, key: &str) -> bool {
+    value[key]
+        .as_bool()
+        .unwrap_or_else(|| panic!("missing vendor/yard flag: {key}"))
+}
+fn official() -> &'static CompiledV2Data {
+    CompiledV2Data::official_base_static()
+}
+fn frontier_slug(v: &Value) -> TechFrontier {
+    TechFrontier::parse(v.as_str().expect("frontier slug")).expect("known frontier")
 }
 
 fn fmt_milli(m: Milli) -> String {
@@ -139,71 +156,45 @@ impl TechFrontier {
         }
     }
 
+    fn spec(self, data: &CompiledV2Data) -> &Value {
+        &catalog(data)["frontiers"][self.slug()]
+    }
+
     pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::KeelGravityMaterials => "超巨型引力承力材料",
-            Self::MagneticTorchPropulsion => "长喷管磁约束聚变火炬",
-            Self::ThermalSuperconductors => "极低温超导配电与相变排热",
-            Self::FireControlSupercomputing => "分布式抗扰火控超算",
-            Self::HeavyNavalOrdnance => "脊柱电磁重炮与近防阵列",
-            Self::ClosedLoopBiosphere => "百万人口闭环生态穹顶",
-        }
+        self.label_with_data(official())
     }
-
+    pub(super) fn label_with_data(self, data: &CompiledV2Data) -> &str {
+        self.spec(data)["label_zh"].as_str().unwrap()
+    }
     pub fn domestic_fallback_name_zh(self) -> &'static str {
-        match self {
-            Self::KeelGravityMaterials => "本国高强舰用钢铆焊保底工艺",
-            Self::MagneticTorchPropulsion => "本国高压电弧工质推进保底工艺",
-            Self::ThermalSuperconductors => "本国相变铜铝热管排热保底工艺",
-            Self::FireControlSupercomputing => "本国冗余模拟解算火控保底工艺",
-            Self::HeavyNavalOrdnance => "本国常规装药重炮保底工艺",
-            Self::ClosedLoopBiosphere => "本国开环机械再生维生保底工艺",
-        }
+        self.spec(official())["domestic_fallback_name_zh"]
+            .as_str()
+            .unwrap()
     }
-
     pub fn domestic_fallback_efficiency_bp(self) -> u16 {
-        7_800
+        param(official(), "domestic_fallback_efficiency_bp") as u16
     }
-
-    pub fn component_mapping(self) -> (ComponentCategory, &'static str, MaterialFamily, &'static str) {
-        match self {
-            Self::KeelGravityMaterials => (
-                ComponentCategory::HullShell,
-                "nanoweave_frame",
-                MaterialFamily::Nanocomposite,
-                "proc_precision_light",
-            ),
-            Self::MagneticTorchPropulsion => (
-                ComponentCategory::Thruster,
-                "plasma_pinch",
-                MaterialFamily::Superalloy,
-                "proc_standard",
-            ),
-            Self::ThermalSuperconductors => (
-                ComponentCategory::Radiator,
-                "droplet_radiator",
-                MaterialFamily::Superconductor,
-                "proc_cryo_thermal",
-            ),
-            Self::FireControlSupercomputing => (
-                ComponentCategory::Control,
-                "quantum_ai_cic",
-                MaterialFamily::Superconductor,
-                "proc_standard",
-            ),
-            Self::HeavyNavalOrdnance => (
-                ComponentCategory::Weapon,
-                "railgun_turret",
-                MaterialFamily::MetamaterialArmor,
-                "proc_mil_spec",
-            ),
-            Self::ClosedLoopBiosphere => (
-                ComponentCategory::Cabin,
-                "crew_habitat",
-                MaterialFamily::Nanocomposite,
-                "proc_standard",
-            ),
-        }
+    pub fn component_mapping(
+        self,
+    ) -> (
+        ComponentCategory,
+        &'static str,
+        MaterialFamily,
+        &'static str,
+    ) {
+        self.component_mapping_with_data(official())
+    }
+    pub(super) fn component_mapping_with_data(
+        self,
+        data: &CompiledV2Data,
+    ) -> (ComponentCategory, &str, MaterialFamily, &str) {
+        let spec = self.spec(data);
+        (
+            corp_science::category_from_slug(spec["category"].as_str().unwrap()).unwrap(),
+            spec["default_subtype"].as_str().unwrap(),
+            corp_science::material_from_slug(spec["default_material"].as_str().unwrap()).unwrap(),
+            spec["default_process"].as_str().unwrap(),
+        )
     }
 
     pub fn from_component_category(cat: ComponentCategory) -> Self {
@@ -232,193 +223,139 @@ impl TechFrontier {
         MaterialFamily,
         &'static str,
     ) {
-        let key = normalize_token(lineage_or_subtype);
-        match self {
-            Self::KeelGravityMaterials => {
-                if key.contains("prestress")
-                    || key.contains("ceramic")
-                    || key.contains("reactive")
-                    || key.contains("mirror")
-                {
-                    (
-                        "gravimetric_prestress",
-                        "引力预应力重装堡垒路线",
-                        ComponentCategory::HullShell,
-                        "composite_ceramic",
-                        MaterialFamily::MetamaterialArmor,
-                        "proc_mil_spec",
-                    )
-                } else {
-                    (
-                        "carbon_lattice",
-                        "碳晶超轻比刚度路线",
-                        ComponentCategory::HullShell,
-                        "nanoweave_frame",
-                        MaterialFamily::Nanocomposite,
-                        "proc_precision_light",
-                    )
+        self.route_with_data(official(), lineage_or_subtype)
+    }
+    fn route_with_data<'a>(
+        self,
+        data: &'a CompiledV2Data,
+        lineage_or_subtype: &str,
+    ) -> (
+        &'a str,
+        &'a str,
+        ComponentCategory,
+        &'a str,
+        MaterialFamily,
+        &'a str,
+    ) {
+        let routes = self.spec(data)["routes"].as_array().unwrap();
+        let defs = &catalog(data)["technical_routes"];
+        let idx = routes
+            .iter()
+            .position(|r| {
+                r == lineage_or_subtype
+                    || defs[r.as_str().unwrap()]["subtype"] == lineage_or_subtype
+            })
+            .unwrap_or_else(|| {
+                let key = normalize_token(lineage_or_subtype);
+                match self {
+                    Self::KeelGravityMaterials => {
+                        if key.contains("prestress")
+                            || key.contains("ceramic")
+                            || key.contains("reactive")
+                            || key.contains("mirror")
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    Self::MagneticTorchPropulsion => {
+                        let is_ion_lineage = key == "ion"
+                            || key.starts_with("ion")
+                            || key.contains("hallion")
+                            || (key.contains("ion")
+                                && !key.contains("fusion")
+                                && !key.contains("tion")
+                                && !key.contains("sion"));
+                        if key.contains("helicon") || key.contains("mirror") || is_ion_lineage {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    Self::ThermalSuperconductors => {
+                        if key.contains("droplet")
+                            || key.contains("microchannel")
+                            || key.contains("heatsink")
+                            || key.ends_with("fin")
+                            || key.contains("radiator")
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    Self::FireControlSupercomputing => {
+                        let is_ew_lineage = key.contains("ew")
+                            && !key.contains("crew")
+                            && !key.contains("new")
+                            && !key.contains("view")
+                            && !key.contains("skew");
+                        if key.contains("neuromorphic")
+                            || key.contains("radar")
+                            || is_ew_lineage
+                            || key.contains("manual")
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    Self::HeavyNavalOrdnance => {
+                        if key.contains("fel")
+                            || key.contains("lance")
+                            || key.contains("laser")
+                            || key.contains("pointdefense")
+                            || key.contains("pd")
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    Self::ClosedLoopBiosphere => {
+                        if key.contains("synthetic")
+                            || key.contains("damage")
+                            || key.contains("flag")
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    }
                 }
-            }
-            Self::MagneticTorchPropulsion => {
-                let is_ion_lineage = key == "ion"
-                    || key.starts_with("ion")
-                    || key.contains("hallion")
-                    || (key.contains("ion")
-                        && !key.contains("fusion")
-                        && !key.contains("tion")
-                        && !key.contains("sion"));
-                if key.contains("helicon") || key.contains("mirror") || is_ion_lineage {
-                    (
-                        "helicon_mirror_drive",
-                        "磁镜高比冲远航路线",
-                        ComponentCategory::Thruster,
-                        "ion_cruiser",
-                        MaterialFamily::Nanocomposite,
-                        "proc_precision_light",
-                    )
-                } else {
-                    (
-                        "z_pinch_torch",
-                        "轴向磁箍缩大推重比路线",
-                        ComponentCategory::Thruster,
-                        "fusion_torch",
-                        MaterialFamily::Superalloy,
-                        "proc_mil_spec",
-                    )
-                }
-            }
-            Self::ThermalSuperconductors => {
-                if key.contains("droplet")
-                    || key.contains("microchannel")
-                    || key.contains("heatsink")
-                    || key.ends_with("fin")
-                    || key.contains("radiator")
-                {
-                    (
-                        "liquid_metal_droplet",
-                        "液态金属微滴强排热路线",
-                        ComponentCategory::Radiator,
-                        "cryo_microchannel",
-                        MaterialFamily::Superconductor,
-                        "proc_cryo_thermal",
-                    )
-                } else {
-                    (
-                        "cryo_flux_bus",
-                        "超导磁通高功重比路线",
-                        ComponentCategory::Reactor,
-                        "compact_fusion",
-                        MaterialFamily::Superconductor,
-                        "proc_cryo_thermal",
-                    )
-                }
-            }
-            Self::FireControlSupercomputing => {
-                let is_ew_lineage = key.contains("ew")
-                    && !key.contains("crew")
-                    && !key.contains("new")
-                    && !key.contains("view")
-                    && !key.contains("skew");
-                if key.contains("neuromorphic")
-                    || key.contains("radar")
-                    || is_ew_lineage
-                    || key.contains("manual")
-                {
-                    (
-                        "neuromorphic_radar",
-                        "相控阵强抗扰电战路线",
-                        ComponentCategory::Control,
-                        "ew_firecontrol",
-                        MaterialFamily::Superconductor,
-                        "proc_mil_spec",
-                    )
-                } else {
-                    (
-                        "photonic_matrix",
-                        "光子超算全自动减员路线",
-                        ComponentCategory::Control,
-                        "neural_auto_bridge",
-                        MaterialFamily::Superconductor,
-                        "proc_standard",
-                    )
-                }
-            }
-            Self::HeavyNavalOrdnance => {
-                if key.contains("fel")
-                    || key.contains("lance")
-                    || key.contains("laser")
-                    || key.contains("pointdefense")
-                    || key.contains("pd")
-                {
-                    (
-                        "thermal_fel_lance",
-                        "自由电子束与高密近防路线",
-                        ComponentCategory::Weapon,
-                        "laser",
-                        MaterialFamily::Superconductor,
-                        "proc_cryo_thermal",
-                    )
-                } else {
-                    (
-                        "coilgun_spinal",
-                        "多级磁阻高穿甲重炮路线",
-                        ComponentCategory::Weapon,
-                        "railgun",
-                        MaterialFamily::MetamaterialArmor,
-                        "proc_mil_spec",
-                    )
-                }
-            }
-            Self::ClosedLoopBiosphere => {
-                if key.contains("synthetic")
-                    || key.contains("damage")
-                    || key.contains("flag")
-                {
-                    (
-                        "synthetic_cycle_dome",
-                        "合成循环重型战地损管路线",
-                        ComponentCategory::Cabin,
-                        "damage_control",
-                        MaterialFamily::Superalloy,
-                        "proc_mil_spec",
-                    )
-                } else {
-                    (
-                        "algae_bioreactor",
-                        "微藻光生物零补给生态路线",
-                        ComponentCategory::Cabin,
-                        "crew_habitat",
-                        MaterialFamily::Nanocomposite,
-                        "proc_standard",
-                    )
-                }
-            }
-        }
+            });
+        let rid = routes[idx].as_str().unwrap();
+        let route = &defs[rid];
+        (
+            rid,
+            route["label_zh"].as_str().unwrap(),
+            corp_science::category_from_slug(route["category"].as_str().unwrap()).unwrap(),
+            route["subtype"].as_str().unwrap(),
+            corp_science::material_from_slug(route["material"].as_str().unwrap()).unwrap(),
+            route["process_id"].as_str().unwrap(),
+        )
     }
 
     /// Deterministically assign a Corp's indigenous engineering school/route (`0` vs `1`)
     /// so different MegaCorps across the galaxy pursue distinct US-vs-Soviet style design philosophies.
     pub fn default_route_for_corp(self, corp_id: &str) -> (&'static str, &'static str) {
+        self.default_route_with_data(official(), corp_id)
+    }
+    fn default_route_with_data<'a>(
+        self,
+        data: &'a CompiledV2Data,
+        corp_id: &str,
+    ) -> (&'a str, &'a str) {
         let mut seed_buf = String::with_capacity(corp_id.len() + 32);
         seed_buf.push_str(corp_id);
         seed_buf.push(':');
         seed_buf.push_str(self.slug());
-        let branch = crate::v2::types::fnv1a64(seed_buf.as_bytes()) % 2;
-        let probe = match (self, branch) {
-            (Self::KeelGravityMaterials, 0) => "carbon_lattice",
-            (Self::KeelGravityMaterials, _) => "gravimetric_prestress",
-            (Self::MagneticTorchPropulsion, 0) => "helicon_mirror_drive",
-            (Self::MagneticTorchPropulsion, _) => "z_pinch_torch",
-            (Self::ThermalSuperconductors, 0) => "cryo_flux_bus",
-            (Self::ThermalSuperconductors, _) => "liquid_metal_droplet",
-            (Self::FireControlSupercomputing, 0) => "photonic_matrix",
-            (Self::FireControlSupercomputing, _) => "neuromorphic_radar",
-            (Self::HeavyNavalOrdnance, 0) => "coilgun_spinal",
-            (Self::HeavyNavalOrdnance, _) => "thermal_fel_lance",
-            (Self::ClosedLoopBiosphere, 0) => "algae_bioreactor",
-            (Self::ClosedLoopBiosphere, _) => "synthetic_cycle_dome",
-        };
-        let (rid, rzh, _, _, _, _) = self.route_mapping_for_lineage(probe);
+        let routes = self.spec(data)["routes"].as_array().unwrap();
+        let probe = routes[crate::v2::types::fnv1a64(seed_buf.as_bytes()) as usize % routes.len()]
+            .as_str()
+            .unwrap();
+        let (rid, rzh, ..) = self.route_with_data(data, probe);
         (rid, rzh)
     }
 }
@@ -432,9 +369,7 @@ fn default_fom_10000() -> i64 {
 /// Extract the 5 objective `[Gen.2 ..= Gen.6]` Figure-of-Merit thresholds (`bp`) from
 /// Layer-1 `RdSpecializationData.fom_gen_thresholds_bp` (`[Gen.1, Gen.2, Gen.3, Gen.4, Gen.5, Gen.6]`).
 #[inline]
-pub fn rd_gen_thresholds_from_spec(
-    spec: &sc_v2_data::types::RdSpecializationData,
-) -> [i64; 5] {
+pub fn rd_gen_thresholds_from_spec(spec: &sc_v2_data::types::RdSpecializationData) -> [i64; 5] {
     let thrs = &spec.fom_gen_thresholds_bp;
     if thrs.len() >= 6 {
         [thrs[1], thrs[2], thrs[3], thrs[4], thrs[5]]
@@ -497,11 +432,14 @@ pub fn classify_gen_from_fom_bp_with_data(
 
 #[inline]
 pub fn baseline_fom_for_gen(gen: u8, thresholds: &[i64; 5]) -> i64 {
+    baseline_with_data(official(), gen, thresholds)
+}
+fn baseline_with_data(data: &CompiledV2Data, gen: u8, thresholds: &[i64; 5]) -> i64 {
     match gen {
         0 | 1 => 10_000,
         g => {
             let idx = (g.min(MAX_TECH_GEN) - 2) as usize;
-            thresholds[idx] + 60
+            thresholds[idx] + param(data, "baseline_gen_fom_offset_bp")
         }
     }
 }
@@ -513,7 +451,11 @@ pub fn frontier_work_required_with_data(
     data: &sc_v2_data::types::CompiledV2Data,
 ) -> Milli {
     let spec = &data.shipbuilding_formulas.rd_specialization;
-    let gen1_floor = spec.fom_gen_thresholds_bp.first().copied().unwrap_or(10_000);
+    let gen1_floor = spec
+        .fom_gen_thresholds_bp
+        .first()
+        .copied()
+        .unwrap_or(10_000);
     let th = rd_gen_thresholds_from_spec(spec);
     let span_bp = match current_gen {
         0 | 1 => th[0] - gen1_floor,
@@ -522,7 +464,7 @@ pub fn frontier_work_required_with_data(
         4 => th[3] - th[2],
         _ => th[4] - th[3],
     };
-    Milli(span_bp.max(200) * 1_000)
+    Milli(span_bp.max(param(data, "min_work_span_bp")) * 1_000)
 }
 
 /// Metric distance (`bp`) between `current_gen` threshold floor and `current_gen + 1` threshold target
@@ -541,58 +483,32 @@ pub fn compute_rd_org_multiplier(_active_frontiers_count: usize) -> i64 {
     1
 }
 
-/// Evaluate `shipbuilding/ship_pricing_and_revision.lua::evaluate_rd_generation_and_climate`
-/// on the monthly boundary (`0` daily calls!), falling back cleanly to Layer-1 `RdSpecializationData`
-/// when `lua-runtime` is disabled.
-/// Returns `(certified_gen, corp_forced_broad_rd, vendor_rd_agility_mult_bp)`.
-fn eval_monthly_rd_generation_and_climate(
-    world: &WorldV2,
-    figure_of_merit_bp: i64,
-    private_capital_index_bp: i64,
-    fallback_thresholds: &[i64; 5],
-) -> (u8, bool, i64) {
-    let rcfg = &world.data().shipbuilding_formulas.rd_specialization;
-    let fallback_gen = classify_gen_from_fom_bp(figure_of_merit_bp, fallback_thresholds);
-    let fallback_forced = private_capital_index_bp < rcfg.private_capital_broad_rd_threshold_bp;
-    let fallback_vendor_mult = (8_500 + (private_capital_index_bp * 4_500) / 10_000)
-        .clamp(7_000, rcfg.vendor_agility_max_mult_bp.max(7_000));
-
-    let ctx = serde_json::json!({
-        "figure_of_merit_bp": figure_of_merit_bp,
-        "private_capital_index_bp": private_capital_index_bp,
-    });
-    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "shipbuilding/ship_pricing_and_revision.lua",
-        "evaluate_rd_generation_and_climate",
-        &ctx,
-    ) {
-        let certified_gen = val
-            .get("certified_gen")
-            .and_then(|v| v.as_u64())
-            .map(|g| (g.clamp(1, u64::from(MAX_TECH_GEN))) as u8)
-            .unwrap_or(fallback_gen);
-        let corp_forced_broad_rd = val
-            .get("corp_forced_broad_rd")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(fallback_forced);
-        let vendor_rd_agility_mult_bp = val
-            .get("vendor_rd_agility_mult_bp")
-            .and_then(|v| v.as_i64())
-            .map(|m| m.clamp(5_500, 30_000))
-            .unwrap_or(fallback_vendor_mult);
-        return (
-            certified_gen,
-            corp_forced_broad_rd,
-            vendor_rd_agility_mult_bp,
-        );
-    }
-
-    (fallback_gen, fallback_forced, fallback_vendor_mult)
+fn focus_lut(luts: Option<&sc_v2_data::ops::lut::BakedLutBank>, share: u16) -> Option<i64> {
+    luts.and_then(|l| l.eval_1d("rd_focus_ceiling_bonus_1d", i64::from(share.min(10_000))))
 }
-
-/// Outcome-constrained physical mastery ceiling (`10_000 ..= specialist_cap_bp`), evaluating
-/// the Lua-baked `rd_focus_ceiling_bonus_1d` LUT (`0..=4_000 bp`) with `0` runtime Lua VM calls!
+fn ceiling(
+    data: &Arc<CompiledV2Data>,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    share: u16,
+    budget: Milli,
+    samples: u32,
+    generalist: i64,
+    specialist: i64,
+) -> i64 {
+    let out = rule(
+        data,
+        "compute_achievable_ceiling_and_advance",
+        json!({
+            "focus_share_bp": share,
+            "monthly_budget_milli": budget.raw(),
+            "empirical_samples": samples,
+            "generalist_cap_bp": generalist,
+            "specialist_cap_bp": specialist,
+            "focus_lut_bp": focus_lut(luts,share),
+        }),
+    );
+    num(&out, "raw_ceiling_bp")
+}
 pub fn compute_domain_achievable_ceiling_bp_with_bundle(
     data: &sc_v2_data::types::CompiledV2Data,
     luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
@@ -602,41 +518,15 @@ pub fn compute_domain_achievable_ceiling_bp_with_bundle(
     generalist_cap_bp: i64,
     specialist_cap_bp: i64,
 ) -> i64 {
-    if monthly_budget <= Milli::ZERO || focus_share_bp == 0 {
-        return 10_000;
-    }
-    let gen_cap = generalist_cap_bp.clamp(10_800, 12_800);
-    let spec_cap = specialist_cap_bp.max(gen_cap + 500).min(14_800);
-
-    let budget_cr = (monthly_budget.raw() / 1_000).clamp(1, 3_000) as i128;
-    let invest_bp = ((isqrt_i128(budget_cr * 100) * 72) / 10).min(1_050) as i64;
-
-    let s_clamped = i64::from(focus_share_bp.min(10_000));
-    let s = s_clamped as i128;
-    let focus_bp = luts
-        .and_then(|l| l.eval_1d("rd_focus_ceiling_bonus_1d", s_clamped))
-        .unwrap_or_else(|| {
-            let rcfg = &data.shipbuilding_formulas.rd_specialization;
-            let lin = (s * (rcfg.focus_linear_gain_bp as i128) + 5_000) / 10_000;
-            let s2 = (s * s + 5_000) / 10_000;
-            let quad = (s2 * (rcfg.focus_quad_gain_bp as i128) + 5_000) / 10_000;
-            ((lin + quad) as i64).clamp(0, 4_000)
-        });
-
-    let sample_bp = ((isqrt_i128((empirical_samples as i128) * 100) * 65) / 10).min(680) as i64;
-
-    // Organizational focus envelope:
-    // - 6-way generalist (`s <= 1_750 bp` ~ 16.7%) strictly asymptotes at `gen_cap` (`11_450 bp`, Gen.3);
-    // - Smoothly opens to `spec_cap` (`13_400 bp`, Gen.6) as focus concentration approaches 85%-100%!
-    let focus_envelope_bp = if s <= 1_750 {
-        gen_cap
-    } else {
-        let span_s = (s - 1_750).min(8_250);
-        gen_cap + (((spec_cap - gen_cap) as i128 * span_s) / 8_250) as i64
-    };
-
-    let raw_ceil = 10_000 + invest_bp + focus_bp + sample_bp;
-    raw_ceil.min(focus_envelope_bp).clamp(10_000, spec_cap)
+    ceiling(
+        &corp_science::data_arc_from_ref(data),
+        luts,
+        focus_share_bp,
+        monthly_budget,
+        empirical_samples,
+        generalist_cap_bp,
+        specialist_cap_bp,
+    )
 }
 
 #[inline]
@@ -648,8 +538,8 @@ pub fn compute_domain_achievable_ceiling_bp_for_world(
     generalist_cap_bp: i64,
     specialist_cap_bp: i64,
 ) -> i64 {
-    compute_domain_achievable_ceiling_bp_with_bundle(
-        world.data(),
+    ceiling(
+        &world.data_arc(),
         world.try_luts(),
         focus_share_bp,
         monthly_budget,
@@ -690,23 +580,18 @@ pub fn advance_fom_toward_ceiling_bp(
     focus_share_bp: u16,
     damping_bp: i64,
 ) -> i64 {
-    let cur = cur_fom_bp.max(10_000);
-    if monthly_budget <= Milli::ZERO || cur >= ceiling_bp {
-        return cur;
-    }
-    let gap = (ceiling_bp - cur) as i128;
-    let b_scaled = (monthly_budget.raw().max(0) as i128) / 10;
-    let s = (focus_share_bp.min(10_000)) as i128;
-    let vel_base = (isqrt_i128(b_scaled) * 31 * (7_200 + (s * 4_800) / 10_000)) / 100_000;
-    let gap_pull = (vel_base * (gap + 380)) / (gap + 860);
-
-    // High-altitude precision resistance: 1.0x at 10,000 bp, ~6x at Gen.3, ~12x at Gen.4, ~20x at Gen.5+
-    let h = (cur - 10_000).max(0) as i128;
-    let alt_drag_milli = 1_000 + (h * h) / 380;
-    let damped = (((gap_pull * 1_000) / alt_drag_milli) * (damping_bp.clamp(2_000, 17_500) as i128))
-        / 10_000;
-    let step = (damped as i64).max(4).min(ceiling_bp - cur);
-    cur + step
+    let out = rule(
+        &CompiledV2Data::official_base(),
+        "compute_achievable_ceiling_and_advance",
+        json!({
+            "cur_fom_bp": cur_fom_bp,
+            "ceiling_override_bp": ceiling_bp,
+            "advance_budget_milli": monthly_budget.raw(),
+            "focus_share_bp": focus_share_bp,
+            "damping_bp": damping_bp,
+        }),
+    );
+    num(&out, "next_fom_bp")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -732,7 +617,10 @@ pub struct CorpFrontierProgress {
 
 impl CorpFrontierProgress {
     pub fn new(frontier: TechFrontier) -> Self {
-        let (rid, rzh) = frontier.default_route_for_corp("corp_0");
+        Self::for_corp(frontier, official(), "corp_0")
+    }
+    fn for_corp(frontier: TechFrontier, data: &CompiledV2Data, id: &str) -> Self {
+        let (rid, rzh) = frontier.default_route_with_data(data, id);
         Self {
             frontier,
             own_gen: 1,
@@ -778,13 +666,19 @@ pub struct CorpFrontierRdPlan {
 
 impl Default for CorpFrontierRdPlan {
     fn default() -> Self {
+        Self::for_corp(official(), "corp_0")
+    }
+}
+
+impl CorpFrontierRdPlan {
+    fn for_corp(data: &CompiledV2Data, id: &str) -> Self {
         let mut frontiers = BTreeMap::new();
         for f in TechFrontier::ALL {
-            frontiers.insert(f, CorpFrontierProgress::new(f));
+            frontiers.insert(f, CorpFrontierProgress::for_corp(f, data, id));
         }
         Self {
             active_frontiers: Vec::new(),
-            monthly_budget_per_frontier: Milli::from_int(100),
+            monthly_budget_per_frontier: Milli::from_int(param(data, "default_rd_budget_cr")),
             domain_budgets: BTreeMap::new(),
             frontiers,
             last_month_org_multiplier: 1,
@@ -795,9 +689,7 @@ impl Default for CorpFrontierRdPlan {
             last_month_stalled_frontiers: Vec::new(),
         }
     }
-}
 
-impl CorpFrontierRdPlan {
     pub fn budget_for_frontier(&self, frontier: TechFrontier) -> Milli {
         if let Some(&b) = self.domain_budgets.get(&frontier) {
             if b > Milli::ZERO {
@@ -833,6 +725,9 @@ impl CorpFrontierRdPlan {
     }
 
     pub fn quote(&self) -> RdCostQuote {
+        self.quote_with_data(official())
+    }
+    pub(super) fn quote_with_data(&self, data: &CompiledV2Data) -> RdCostQuote {
         let active_count = TechFrontier::ALL
             .into_iter()
             .filter(|&f| self.budget_for_frontier(f) > Milli::ZERO)
@@ -840,16 +735,13 @@ impl CorpFrontierRdPlan {
         let org_multiplier = 1i64;
         let b = self.monthly_budget_per_frontier.max(Milli::ZERO);
         let base_cost_sum = self.total_active_budget();
-        let mut maint_cr: i64 = 0;
-        for p in self.frontiers.values() {
-            // High-precision cleanroom maintenance applies only above industrial Gen.3 (`>= Gen.4`),
-            // reflecting the real cost of holding sub-micron pinnacle tolerances!
-            if p.own_gen > 3 {
-                maint_cr = maint_cr.saturating_add(
-                    ((p.own_gen - 3) as i64).saturating_mul(FRONTIER_MAINT_PER_GEN_CR),
-                );
-            }
-        }
+        let free = param(data, "frontier_maint_free_gen") as u8;
+        let maint_cr = self
+            .frontiers
+            .values()
+            .map(|p| i64::from(p.own_gen.saturating_sub(free)))
+            .sum::<i64>()
+            .saturating_mul(param(data, "frontier_maint_per_gen_cr"));
         let frontier_maintenance_cost = Milli::from_int(maint_cr);
         RdCostQuote {
             active_count,
@@ -945,67 +837,96 @@ impl ComponentVendorRecord {
 
     #[inline]
     pub fn is_minority_symbiosis(&self) -> bool {
-        (1_000..=4_900).contains(&self.corp_equity_bp)
+        self.minority_with_data(official())
     }
-
-    #[inline]
+    fn minority_with_data(&self, data: &CompiledV2Data) -> bool {
+        (param(data, "minority_min_bp")..=param(data, "minority_max_bp"))
+            .contains(&i64::from(self.corp_equity_bp))
+    }
     pub fn volume_learning_mult_bp(&self) -> i64 {
+        self.learning_with_data(official())
+    }
+    fn learning_with_data(&self, data: &CompiledV2Data) -> i64 {
         if self.is_full_buyout() {
-            FULL_BUYOUT_VOLUME_LEARNING_MULT_BP
+            param(data, "full_buyout_volume_learning_mult_bp")
         } else {
             10_000
         }
     }
-
-    #[inline]
     pub fn conglomerate_damping_bp(&self) -> i64 {
+        self.damping_with_data(official())
+    }
+    fn damping_with_data(&self, data: &CompiledV2Data) -> i64 {
         if self.is_full_buyout() {
-            FULL_BUYOUT_CONGLOMERATE_DAMPING_BP
+            param(data, "full_buyout_conglomerate_damping_bp")
         } else {
             10_000
         }
     }
 
+    fn quotes(&self, data: &Arc<CompiledV2Data>, corp_id: &str, target: u16, cash: Milli) -> Value {
+        let holder = self.equity_holder_corp.as_deref() == Some(corp_id);
+        rule(
+            data,
+            "evaluate_vendor_quotes_pnl_and_antimonopoly",
+            json!({
+                "mode": "quotes",
+                "tech_gen": self.tech_gen,
+                "last_month_orders": self.last_month_civilian_orders,
+                "base_valuation_milli": self.base_enterprise_valuation.raw(),
+                "cash_balance_milli": cash.raw(),
+                "corp_equity_bp": self.corp_equity_bp,
+                "target_share_bp": target,
+                "corp_is_full_owner": holder && self.is_full_buyout(),
+                "corp_is_minority_owner": holder && self.minority_with_data(data),
+            }),
+        )
+    }
     pub fn enterprise_valuation(&self, cash_balance: Milli) -> Milli {
-        let gen_bonus = Milli::from_int((self.tech_gen.saturating_sub(1) as i64) * 650);
-        let order_bonus = Milli::from_int((self.last_month_civilian_orders.min(20) as i64) * 35);
-        self.base_enterprise_valuation + gen_bonus + order_bonus + cash_balance.mul_bp(5_000)
+        Milli(num(
+            &self.quotes(&CompiledV2Data::official_base(), "", 0, cash_balance),
+            "enterprise_valuation_milli",
+        ))
     }
-
-    /// Cost to increase stake from `self.corp_equity_bp` to `target_share_bp`.
-    /// Full buyout (`10_000 bp`) includes a `25%` control acquisition premium.
     pub fn equity_acquisition_cost(&self, target_share_bp: u16, cash_balance: Milli) -> Milli {
-        if target_share_bp <= self.corp_equity_bp {
-            return Milli::ZERO;
-        }
-        let delta_bp = (target_share_bp - self.corp_equity_bp) as i64;
-        let ev = self.enterprise_valuation(cash_balance);
-        let raw_slice = ev.mul_bp(delta_bp);
-        if target_share_bp >= 10_000 {
-            raw_slice.mul_bp(12_500)
-        } else {
-            raw_slice
-        }
+        self.equity_cost_with_data(
+            &CompiledV2Data::official_base(),
+            target_share_bp,
+            cash_balance,
+        )
     }
-
-    /// Precomputed vendor patent license fee quotes `(upfront_fee, per_hull_royalty)` for a Corp.
+    pub(super) fn equity_cost_with_data(
+        &self,
+        data: &Arc<CompiledV2Data>,
+        target_share_bp: u16,
+        cash_balance: Milli,
+    ) -> Milli {
+        Milli(num(
+            &self.quotes(data, "", target_share_bp, cash_balance),
+            "equity_acquisition_cost_milli",
+        ))
+    }
     pub fn license_fee_quote(&self, corp_id: &str, mode: VendorLicenseMode) -> (Milli, Milli) {
-        if self.is_full_buyout() && self.equity_holder_corp.as_deref() == Some(corp_id) {
-            return (Milli::ZERO, Milli::ZERO);
-        }
-        let g = (self.tech_gen.max(1)) as i64;
-        let (base_upfront, base_royalty) = match mode {
-            VendorLicenseMode::SingleHull => (Milli::from_int(130 * g), Milli::ZERO),
-            VendorLicenseMode::PerHull => (Milli::from_int(220 * g), Milli::from_int(55 * g)),
-            VendorLicenseMode::Exclusive => (Milli::from_int(620 * g), Milli::ZERO),
-        };
-        if self.is_minority_symbiosis() && self.equity_holder_corp.as_deref() == Some(corp_id) {
-            (
-                base_upfront.mul_bp(MINORITY_LICENSE_DISCOUNT_BP),
-                base_royalty.mul_bp(MINORITY_LICENSE_DISCOUNT_BP),
-            )
-        } else {
-            (base_upfront, base_royalty)
+        self.license_quote_with_data(&CompiledV2Data::official_base(), corp_id, mode)
+    }
+    pub(super) fn license_quote_with_data(
+        &self,
+        data: &Arc<CompiledV2Data>,
+        corp_id: &str,
+        mode: VendorLicenseMode,
+    ) -> (Milli, Milli) {
+        let q = self.quotes(data, corp_id, 0, Milli::ZERO);
+        match mode {
+            VendorLicenseMode::SingleHull => {
+                (Milli(num(&q, "single_hull_upfront_milli")), Milli::ZERO)
+            }
+            VendorLicenseMode::PerHull => (
+                Milli(num(&q, "per_hull_upfront_milli")),
+                Milli(num(&q, "per_hull_royalty_milli")),
+            ),
+            VendorLicenseMode::Exclusive => {
+                (Milli(num(&q, "exclusive_upfront_milli")), Milli::ZERO)
+            }
         }
     }
 }
@@ -1147,34 +1068,23 @@ impl CivilianShipSector {
         Self::DeepSurvey,
     ];
 
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::Hauling => "城际货运驳船",
-            Self::Mining => "小行星采矿船",
-            Self::SolarHarvest => "日冕采能传输艇",
-            Self::DeepSurvey => "商业深空勘探艇",
-        }
+    fn spec(self, data: &CompiledV2Data) -> &Value {
+        &catalog(data)["civilian_sectors"][match self {
+            Self::Hauling => "hauling",
+            Self::Mining => "mining",
+            Self::SolarHarvest => "solar_harvest",
+            Self::DeepSurvey => "deep_survey",
+        }]
     }
-
+    pub fn label_zh(self) -> &'static str {
+        self.spec(official())["label_zh"].as_str().unwrap()
+    }
     pub fn required_frontiers(self) -> [TechFrontier; 2] {
-        match self {
-            Self::Hauling => [
-                TechFrontier::MagneticTorchPropulsion,
-                TechFrontier::KeelGravityMaterials,
-            ],
-            Self::Mining => [
-                TechFrontier::HeavyNavalOrdnance,
-                TechFrontier::KeelGravityMaterials,
-            ],
-            Self::SolarHarvest => [
-                TechFrontier::ThermalSuperconductors,
-                TechFrontier::ClosedLoopBiosphere,
-            ],
-            Self::DeepSurvey => [
-                TechFrontier::FireControlSupercomputing,
-                TechFrontier::MagneticTorchPropulsion,
-            ],
-        }
+        self.required_with_data(official())
+    }
+    pub(super) fn required_with_data(self, data: &CompiledV2Data) -> [TechFrontier; 2] {
+        let req = &self.spec(data)["required_frontiers"];
+        [frontier_slug(&req[0]), frontier_slug(&req[1])]
     }
 }
 
@@ -1294,7 +1204,16 @@ impl PatentEcosystemBook {
         frontier: TechFrontier,
         thresholds: &[i64; 5],
     ) -> (u8, i64, String, String) {
-        let (def_rid, def_rzh) = frontier.default_route_for_corp(corp_id);
+        self.profile_with_data(official(), corp_id, frontier, thresholds)
+    }
+    pub(super) fn profile_with_data(
+        &self,
+        data: &CompiledV2Data,
+        corp_id: &str,
+        frontier: TechFrontier,
+        thresholds: &[i64; 5],
+    ) -> (u8, i64, String, String) {
+        let (def_rid, def_rzh) = frontier.default_route_with_data(data, corp_id);
         let (mut best_fom, mut best_gen, mut best_rid, mut best_rzh) = self
             .corp_rd_plans
             .get(corp_id)
@@ -1302,7 +1221,7 @@ impl PatentEcosystemBook {
             .map(|fp| {
                 let fom = fp
                     .figure_of_merit_bp
-                    .max(baseline_fom_for_gen(fp.own_gen, thresholds));
+                    .max(baseline_with_data(data, fp.own_gen, thresholds));
                 let g = classify_gen_from_fom_bp(fom, thresholds).max(fp.own_gen);
                 let rid = if fp.route_id.is_empty() {
                     def_rid.to_string()
@@ -1319,7 +1238,7 @@ impl PatentEcosystemBook {
             .unwrap_or_else(|| (10_000, 1, def_rid.to_string(), def_rzh.to_string()));
 
         let pub_gen = self.public_pool_gen.get(&frontier).copied().unwrap_or(1);
-        let pub_fom = baseline_fom_for_gen(pub_gen, thresholds);
+        let pub_fom = baseline_with_data(data, pub_gen, thresholds);
         if pub_fom > best_fom || pub_gen > best_gen {
             best_fom = best_fom.max(pub_fom);
             best_gen = best_gen.max(pub_gen);
@@ -1332,16 +1251,18 @@ impl PatentEcosystemBook {
                 && lic.frontiers.contains(&frontier)
             {
                 let (lic_fom, l_rid, l_rzh) = if let Some(v) = self.vendors.get(&lic.vendor_id) {
-                    let vfom = v
-                        .figure_of_merit_bp
-                        .max(baseline_fom_for_gen(lic.licensed_gen.max(v.tech_gen), thresholds));
+                    let vfom = v.figure_of_merit_bp.max(baseline_with_data(
+                        data,
+                        lic.licensed_gen.max(v.tech_gen),
+                        thresholds,
+                    ));
                     let (rid, rzh) = v
                         .lineage_for_frontier(frontier)
                         .unwrap_or((def_rid, def_rzh));
                     (vfom, rid.to_string(), rzh.to_string())
                 } else {
                     (
-                        baseline_fom_for_gen(lic.licensed_gen, thresholds),
+                        baseline_with_data(data, lic.licensed_gen, thresholds),
                         def_rid.to_string(),
                         def_rzh.to_string(),
                     )
@@ -1363,7 +1284,7 @@ impl PatentEcosystemBook {
             {
                 let vfom = v
                     .figure_of_merit_bp
-                    .max(baseline_fom_for_gen(v.tech_gen, thresholds));
+                    .max(baseline_with_data(data, v.tech_gen, thresholds));
                 let vgen = classify_gen_from_fom_bp(vfom, thresholds).max(v.tech_gen);
                 if vfom > best_fom || vgen > best_gen {
                     best_fom = best_fom.max(vfom);
@@ -1386,8 +1307,7 @@ impl PatentEcosystemBook {
         data: &sc_v2_data::types::CompiledV2Data,
     ) -> u8 {
         let th = rd_gen_thresholds_from_data(data);
-        self.effective_corp_frontier_profile(corp_id, frontier, &th)
-            .0
+        self.profile_with_data(data, corp_id, frontier, &th).0
     }
 
     pub fn effective_corp_frontier_gen(&self, corp_id: &str, frontier: TechFrontier) -> u8 {
@@ -1412,8 +1332,21 @@ impl PatentEcosystemBook {
         corp_id: &str,
         thresholds: &[i64; 5],
     ) -> Vec<KeelMaterialTier> {
-        let (_, struct_fom_bp, _, _) =
-            self.effective_corp_frontier_profile(corp_id, TechFrontier::KeelGravityMaterials, thresholds);
+        self.keels(official(), corp_id, thresholds)
+    }
+
+    fn keels(
+        &self,
+        data: &CompiledV2Data,
+        corp_id: &str,
+        thresholds: &[i64; 5],
+    ) -> Vec<KeelMaterialTier> {
+        let (_, struct_fom_bp, _, _) = self.profile_with_data(
+            data,
+            corp_id,
+            TechFrontier::KeelGravityMaterials,
+            thresholds,
+        );
         let mut out = vec![KeelMaterialTier::StandardSteel];
         if struct_fom_bp >= thresholds[0] {
             out.push(KeelMaterialTier::CarbonNanoKeel);
@@ -1430,7 +1363,7 @@ impl PatentEcosystemBook {
         data: &sc_v2_data::types::CompiledV2Data,
     ) -> Vec<KeelMaterialTier> {
         let th = rd_gen_thresholds_from_data(data);
-        self.unlocked_keel_materials_with_thresholds(corp_id, &th)
+        self.keels(data, corp_id, &th)
     }
 
     pub fn unlocked_keel_materials(&self, corp_id: &str) -> Vec<KeelMaterialTier> {
@@ -1438,166 +1371,6 @@ impl PatentEcosystemBook {
         self.unlocked_keel_materials_with_data(corp_id, &base)
     }
 }
-
-// ============================= 6. Genesis & Lazy Seeding =============================
-
-struct VendorSeedSpec {
-    id: &'static str,
-    name: &'static str,
-    primary_frontier: TechFrontier,
-    primary_lineage_id: &'static str,
-    primary_lineage_zh: &'static str,
-    secondary_frontier: Option<TechFrontier>,
-    secondary_lineage_id: Option<&'static str>,
-    secondary_lineage_zh: Option<&'static str>,
-    start_gen: u8,
-    rd_reinvest_bp: u16,
-    base_part_price_cr: i64,
-    base_valuation_cr: i64,
-}
-
-const VENDOR_SEEDS: [VendorSeedSpec; 10] = [
-    VendorSeedSpec {
-        id: "tianshu_lattice",
-        name: "天枢碳晶架构局",
-        primary_frontier: TechFrontier::KeelGravityMaterials,
-        primary_lineage_id: "carbon_lattice",
-        primary_lineage_zh: "碳纳米晶格编织流派",
-        secondary_frontier: None,
-        secondary_lineage_id: None,
-        secondary_lineage_zh: None,
-        start_gen: 2,
-        rd_reinvest_bp: 3_800,
-        base_part_price_cr: 95,
-        base_valuation_cr: 2_600,
-    },
-    VendorSeedSpec {
-        id: "xuantie_mechanics",
-        name: "玄铁重工力学所",
-        primary_frontier: TechFrontier::KeelGravityMaterials,
-        primary_lineage_id: "gravimetric_prestress",
-        primary_lineage_zh: "引力预应力张拉流派",
-        secondary_frontier: None,
-        secondary_lineage_id: None,
-        secondary_lineage_zh: None,
-        start_gen: 2,
-        rd_reinvest_bp: 3_400,
-        base_part_price_cr: 88,
-        base_valuation_cr: 2_400,
-    },
-    VendorSeedSpec {
-        id: "chiyao_torch",
-        name: "赤曜磁火炬动力公司",
-        primary_frontier: TechFrontier::MagneticTorchPropulsion,
-        primary_lineage_id: "z_pinch_torch",
-        primary_lineage_zh: "轴向磁箍缩火炬流派",
-        secondary_frontier: None,
-        secondary_lineage_id: None,
-        secondary_lineage_zh: None,
-        start_gen: 2,
-        rd_reinvest_bp: 4_200,
-        base_part_price_cr: 105,
-        base_valuation_cr: 2_800,
-    },
-    VendorSeedSpec {
-        id: "cangqiong_drive",
-        name: "苍穹远航推进联合体",
-        primary_frontier: TechFrontier::MagneticTorchPropulsion,
-        primary_lineage_id: "helicon_mirror_drive",
-        primary_lineage_zh: "螺旋波磁镜等离子流派",
-        secondary_frontier: None,
-        secondary_lineage_id: None,
-        secondary_lineage_zh: None,
-        start_gen: 1,
-        rd_reinvest_bp: 3_600,
-        base_part_price_cr: 82,
-        base_valuation_cr: 2_100,
-    },
-    VendorSeedSpec {
-        id: "hanxing_cryo",
-        name: "寒星超导热控院",
-        primary_frontier: TechFrontier::ThermalSuperconductors,
-        primary_lineage_id: "cryo_flux_bus",
-        primary_lineage_zh: "液氦超导磁通母线流派",
-        secondary_frontier: None,
-        secondary_lineage_id: None,
-        secondary_lineage_zh: None,
-        start_gen: 2,
-        rd_reinvest_bp: 4_000,
-        base_part_price_cr: 92,
-        base_valuation_cr: 2_500,
-    },
-    VendorSeedSpec {
-        id: "liujin_thermal",
-        name: "流金热力学技术社",
-        primary_frontier: TechFrontier::ThermalSuperconductors,
-        primary_lineage_id: "liquid_metal_droplet",
-        primary_lineage_zh: "液态金属微滴排热流派",
-        secondary_frontier: Some(TechFrontier::HeavyNavalOrdnance),
-        secondary_lineage_id: Some("thermal_fel_lance"),
-        secondary_lineage_zh: Some("热泵自由电子高能束流派"),
-        start_gen: 2,
-        rd_reinvest_bp: 3_500,
-        base_part_price_cr: 90,
-        base_valuation_cr: 2_550,
-    },
-    VendorSeedSpec {
-        id: "lingmou_photonics",
-        name: "灵眸光子火控集团",
-        primary_frontier: TechFrontier::FireControlSupercomputing,
-        primary_lineage_id: "photonic_matrix",
-        primary_lineage_zh: "光子阵列弹道超算流派",
-        secondary_frontier: None,
-        secondary_lineage_id: None,
-        secondary_lineage_zh: None,
-        start_gen: 2,
-        rd_reinvest_bp: 4_400,
-        base_part_price_cr: 98,
-        base_valuation_cr: 2_700,
-    },
-    VendorSeedSpec {
-        id: "tianheng_avionics",
-        name: "天衡星舰电子研究院",
-        primary_frontier: TechFrontier::FireControlSupercomputing,
-        primary_lineage_id: "neuromorphic_radar",
-        primary_lineage_zh: "脉冲抗扰相控阵流派",
-        secondary_frontier: Some(TechFrontier::ClosedLoopBiosphere),
-        secondary_lineage_id: Some("synthetic_cycle_dome"),
-        secondary_lineage_zh: Some("合成碳氮闭环维生流派"),
-        start_gen: 1,
-        rd_reinvest_bp: 3_200,
-        base_part_price_cr: 84,
-        base_valuation_cr: 2_200,
-    },
-    VendorSeedSpec {
-        id: "leiting_ordnance",
-        name: "雷霆重装军械制造局",
-        primary_frontier: TechFrontier::HeavyNavalOrdnance,
-        primary_lineage_id: "coilgun_spinal",
-        primary_lineage_zh: "多级磁阻脊柱电磁炮流派",
-        secondary_frontier: None,
-        secondary_lineage_id: None,
-        secondary_lineage_zh: None,
-        start_gen: 2,
-        rd_reinvest_bp: 3_900,
-        base_part_price_cr: 102,
-        base_valuation_cr: 2_650,
-    },
-    VendorSeedSpec {
-        id: "qingnang_biosphere",
-        name: "青囊深空生态科技",
-        primary_frontier: TechFrontier::ClosedLoopBiosphere,
-        primary_lineage_id: "algae_bioreactor",
-        primary_lineage_zh: "微藻光生物反应穹顶流派",
-        secondary_frontier: None,
-        secondary_lineage_id: None,
-        secondary_lineage_zh: None,
-        start_gen: 2,
-        rd_reinvest_bp: 2_900,
-        base_part_price_cr: 86,
-        base_valuation_cr: 2_300,
-    },
-];
 
 fn populate_ecosystem_structures(world: &mut WorldV2) {
     let polity_ids: Vec<String> = world
@@ -1611,62 +1384,74 @@ fn populate_ecosystem_structures(world: &mut WorldV2) {
     let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
 
+    let data = world.data_arc();
     let book = &mut world.contracts.patent_ecosystem;
     for cid in corp_ids {
-        let plan = book.corp_rd_plans.entry(cid.clone()).or_default();
+        let plan = book
+            .corp_rd_plans
+            .entry(cid.clone())
+            .or_insert_with(|| CorpFrontierRdPlan::for_corp(&data, &cid));
         for f in TechFrontier::ALL {
-            let (rid, rzh) = f.default_route_for_corp(&cid);
+            let (rid, rzh) = f.default_route_with_data(&data, &cid);
             let fp = plan
                 .frontiers
                 .entry(f)
-                .or_insert_with(|| CorpFrontierProgress::new(f));
-            if fp.route_id.is_empty() || cid != "corp_0" && fp.own_gen <= 1 && fp.empirical_samples == 0 {
+                .or_insert_with(|| CorpFrontierProgress::for_corp(f, &data, &cid));
+            if fp.route_id.is_empty() || fp.own_gen <= 1 && fp.empirical_samples == 0 {
                 fp.route_id = rid.to_string();
                 fp.route_zh = rzh.to_string();
             }
             if fp.figure_of_merit_bp < 10_000 {
-                fp.figure_of_merit_bp = baseline_fom_for_gen(fp.own_gen, &thresholds);
+                fp.figure_of_merit_bp = baseline_with_data(&data, fp.own_gen, &thresholds);
             }
         }
     }
 
     if book.vendors.is_empty() {
-        for (idx, spec) in VENDOR_SEEDS.iter().enumerate() {
+        for (idx, spec) in catalog(&data)["vendor_seeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let start_gen = num(spec, "start_gen") as u8;
             let home_pid = if polity_ids.is_empty() {
                 fallback_polity.clone()
             } else {
                 polity_ids[idx % polity_ids.len()].clone()
             };
-            let init_fom = if spec.start_gen >= 2 {
-                thresholds[0] + 110
+            let init_fom = if start_gen >= 2 {
+                thresholds[0] + param(&data, "vendor_start_gen2_fom_offset_bp")
             } else {
-                10_180
+                param(&data, "vendor_start_gen1_fom_bp")
             };
-            let v_ceil = if spec.secondary_frontier.is_none() {
+            let v_ceil = if spec["secondary_frontier"].is_null() {
                 spec_cap
             } else {
-                spec_cap.saturating_sub(420)
+                spec_cap.saturating_sub(param(&data, "vendor_dual_ceiling_sub_bp"))
             };
             book.vendors.insert(
-                spec.id.to_string(),
+                spec["id"].as_str().unwrap().to_owned(),
                 ComponentVendorRecord {
-                    id: spec.id.to_string(),
-                    name: spec.name.to_string(),
+                    id: spec["id"].as_str().unwrap().to_owned(),
+                    name: spec["name_zh"].as_str().unwrap().to_owned(),
                     home_polity_id: home_pid,
-                    primary_frontier: spec.primary_frontier,
-                    primary_lineage_id: spec.primary_lineage_id.to_string(),
-                    primary_lineage_zh: spec.primary_lineage_zh.to_string(),
-                    secondary_frontier: spec.secondary_frontier,
-                    secondary_lineage_id: spec.secondary_lineage_id.map(str::to_string),
-                    secondary_lineage_zh: spec.secondary_lineage_zh.map(str::to_string),
-                    tech_gen: spec.start_gen,
-                    mil_spec_gen: spec.start_gen.saturating_sub(1).max(1),
+                    primary_frontier: frontier_slug(&spec["primary_frontier"]),
+                    primary_lineage_id: spec["primary_lineage_id"].as_str().unwrap().to_owned(),
+                    primary_lineage_zh: spec["primary_lineage_zh"].as_str().unwrap().to_owned(),
+                    secondary_frontier: spec["secondary_frontier"]
+                        .as_str()
+                        .map(|s| TechFrontier::parse(s).unwrap()),
+                    secondary_lineage_id: spec["secondary_lineage_id"].as_str().map(str::to_string),
+                    secondary_lineage_zh: spec["secondary_lineage_zh"].as_str().map(str::to_string),
+                    tech_gen: start_gen,
+                    mil_spec_gen: start_gen.saturating_sub(1).max(1),
                     rd_progress: Milli::ZERO,
                     figure_of_merit_bp: init_fom,
                     achievable_ceiling_bp: v_ceil,
-                    rd_reinvest_bp: spec.rd_reinvest_bp,
-                    base_part_price: Milli::from_int(spec.base_part_price_cr),
-                    base_enterprise_valuation: Milli::from_int(spec.base_valuation_cr),
+                    rd_reinvest_bp: num(spec, "rd_reinvest_bp") as u16,
+                    base_part_price: Milli::from_int(num(spec, "base_part_price_cr")),
+                    base_enterprise_valuation: Milli::from_int(num(spec, "base_valuation_cr")),
                     corp_equity_bp: 0,
                     equity_holder_corp: None,
                     embargo_foreign: false,
@@ -1688,20 +1473,26 @@ fn populate_ecosystem_structures(world: &mut WorldV2) {
         }
     }
 
+    let initial = param(&data, "initial_civilian_hulls") as u32;
+    let targets = rule(
+        &data,
+        "evaluate_civilian_demand_and_vendor_choice",
+        json!({"mode":"demand","operational_planets":1,"active_civilian_hulls":initial}),
+    );
     for pid in &polity_ids {
         book.civilian_demand
             .by_polity
             .entry(pid.clone())
             .or_insert_with(|| PolityCivilianDemandState {
                 polity_id: pid.clone(),
-                target_hauling_hulls: 4,
-                target_mining_hulls: 3,
-                target_solar_hulls: 2,
-                target_survey_hulls: 2,
-                active_civilian_hulls: 5,
+                target_hauling_hulls: num(&targets, "target_hauling_hulls") as u32,
+                target_mining_hulls: num(&targets, "target_mining_hulls") as u32,
+                target_solar_hulls: num(&targets, "target_solar_hulls") as u32,
+                target_survey_hulls: num(&targets, "target_survey_hulls") as u32,
+                active_civilian_hulls: initial,
                 in_build_batches: Vec::new(),
                 attrition_counter: 0,
-                last_month_net_demand: 6,
+                last_month_net_demand: num(&targets, "net_demand") as u32,
                 last_month_hulls_ordered: 0,
                 last_month_vendor_sourced_hulls: 0,
                 last_month_alt_lineage_diverted_hulls: 0,
@@ -1733,7 +1524,7 @@ pub fn init_patent_ecosystem_genesis(world: &mut WorldV2) -> Result<(), CoreErro
             world.ledger.transfer(
                 AccountId::External,
                 acc,
-                Milli::from_int(VENDOR_GENESIS_CAPITAL_CR),
+                Milli::from_int(param(world.data(), "vendor_genesis_capital_cr")),
                 "genesis_component_vendor_capital",
                 Some(ExternalTxKind::Genesis),
             )?;
@@ -1756,6 +1547,8 @@ pub fn ensure_patent_ecosystem_initialized(world: &mut WorldV2) {
 pub fn recompute_galactic_frontier_and_public_pool(world: &mut WorldV2) -> Vec<String> {
     let mut notes = Vec::new();
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    let data = world.data_arc();
+    let lag = param(&data, "public_pool_gen_lag") as u8;
     {
         let book = &mut world.contracts.patent_ecosystem;
         for frontier in TechFrontier::ALL {
@@ -1781,13 +1574,13 @@ pub fn recompute_galactic_frontier_and_public_pool(world: &mut WorldV2) -> Vec<S
                 .max()
                 .unwrap_or(1);
             let gal_gen = max_vendor.max(max_corp).max(max_listing).max(1);
-            let pub_gen = gal_gen.saturating_sub(2).max(1);
+            let pub_gen = gal_gen.saturating_sub(lag).max(1);
             book.galactic_frontier_gen.insert(frontier, gal_gen);
             let prev_pub = book.public_pool_gen.insert(frontier, pub_gen).unwrap_or(1);
             if pub_gen > prev_pub {
                 notes.push(format!(
                     "星际公共参照池扩散：「{}」前沿已达 Gen.{}，落后两代及以上的 Gen.{} 技术自动纳入低价公共参照池",
-                    frontier.label_zh(),
+                    frontier.label_with_data(&data),
                     gal_gen,
                     pub_gen
                 ));
@@ -1823,11 +1616,14 @@ pub fn recompute_galactic_frontier_and_public_pool(world: &mut WorldV2) -> Vec<S
 /// Macro-Block shipbuilding and the 7 Component Workshops directly install real researched parts!
 pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
     let thresholds = resolve_world_rd_gen_thresholds_bp(world);
+    let data = world.data_arc();
+    let luts = world.runtime_luts.clone().expect("bound frontier runtime");
+    let proven_orders = param(&data, "vendor_proven_min_orders") as u64;
     let eff_profiles: Vec<(TechFrontier, u8, i64, String, String, u32, bool)> = TechFrontier::ALL
         .into_iter()
         .map(|f| {
             let eco = &world.contracts.patent_ecosystem;
-            let (g, fom, rid, rzh) = eco.effective_corp_frontier_profile(corp_id, f, &thresholds);
+            let (g, fom, rid, rzh) = eco.profile_with_data(&data, corp_id, f, &thresholds);
             let own_empirical_samples = eco
                 .corp_rd_plans
                 .get(corp_id)
@@ -1843,13 +1639,14 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                         && lic.remaining_hulls.map_or(true, |r| r > 0)
                         && lic.frontiers.contains(&f)
                         && eco.vendors.get(&lic.vendor_id).is_some_and(|v| {
-                            let vfom = v.figure_of_merit_bp.max(baseline_fom_for_gen(
+                            let vfom = v.figure_of_merit_bp.max(baseline_with_data(
+                                &data,
                                 lic.licensed_gen.max(v.tech_gen),
                                 &thresholds,
                             ));
                             let l_gen =
                                 classify_gen_from_fom_bp(vfom, &thresholds).max(lic.licensed_gen);
-                            l_gen >= g && v.cumulative_civilian_orders >= 12
+                            l_gen >= g && v.cumulative_civilian_orders >= proven_orders
                         })
                 });
             let from_owned_vendor = g >= 2
@@ -1858,11 +1655,13 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                         && v.equity_holder_corp.as_deref() == Some(corp_id)
                         && v.serves_frontier(f)
                         && {
-                            let vfom = v
-                                .figure_of_merit_bp
-                                .max(baseline_fom_for_gen(v.tech_gen, &thresholds));
+                            let vfom = v.figure_of_merit_bp.max(baseline_with_data(
+                                &data,
+                                v.tech_gen,
+                                &thresholds,
+                            ));
                             let vgen = classify_gen_from_fom_bp(vfom, &thresholds).max(v.tech_gen);
-                            vgen >= g && v.cumulative_civilian_orders >= 12
+                            vgen >= g && v.cumulative_civilian_orders >= proven_orders
                         }
                 });
             let vendor_or_public_proven =
@@ -1895,89 +1694,61 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
         vendor_or_public_proven,
     ) in eff_profiles
     {
-        if fom_bp < thresholds[0] && gen < 2 {
+        let profile = rule(
+            &data,
+            "synthesize_frontier_unlock_profile",
+            json!({
+                "thresholds": thresholds,
+                "frontier_slug": frontier.slug(),
+                "gen": gen,
+                "fom_bp": fom_bp,
+                "own_empirical_samples": own_empirical_samples,
+                "vendor_or_public_proven": vendor_or_public_proven,
+            }),
+        );
+        if !flag(&profile, "active") {
             continue;
         }
-        corp.unlocked_tags
-            .insert(format!("frontier_{}_gen{}", frontier.slug(), gen));
-        match frontier {
-            TechFrontier::KeelGravityMaterials => {
-                if fom_bp >= thresholds[0] {
-                    corp.unlocked_tags.insert("keel_carbon_nano".into());
-                    corp.unlocked_tags.insert("macro_span_2".into());
-                    corp.unlocked_tags.insert("proc_precision_light".into());
-                    if let Some(mat) = corp.science.materials.get_mut(&MaterialFamily::Nanocomposite)
-                    {
-                        mat.characterization_bp =
-                            mat.characterization_bp.max(5_200 + ((fom_bp - 10_000).max(0) as u32));
-                        mat.grade_unlocked = mat.grade_unlocked.max(gen);
-                    }
-                }
-                if fom_bp >= thresholds[1] {
-                    corp.unlocked_tags
-                        .insert("keel_inertial_gravity_mesh".into());
-                    corp.unlocked_tags.insert("macro_span_4".into());
-                    if let Some(mat) = corp
-                        .science
-                        .materials
-                        .get_mut(&MaterialFamily::MetamaterialArmor)
-                    {
-                        mat.characterization_bp = mat
-                            .characterization_bp
-                            .max(6_400 + ((fom_bp - thresholds[0]).max(0) as u32));
-                        mat.grade_unlocked = mat.grade_unlocked.max(gen);
-                    }
-                }
-            }
-            TechFrontier::MagneticTorchPropulsion => {
-                corp.unlocked_tags.insert("thruster_t3".into());
-                if let Some(law) = corp
-                    .science
-                    .physics_laws
-                    .get_mut(&PhysicsDomain::Magnetoplasma)
-                {
-                    law.fit_precision_bp =
-                        law.fit_precision_bp.max(5_200 + ((fom_bp - 10_000).max(0) as u32));
-                }
-            }
-            TechFrontier::ThermalSuperconductors => {
-                corp.unlocked_tags.insert("proc_cryo_thermal".into());
-                if let Some(mat) = corp
-                    .science
-                    .materials
-                    .get_mut(&MaterialFamily::Superconductor)
-                {
-                    mat.characterization_bp =
-                        mat.characterization_bp.max(5_800 + ((fom_bp - 10_000).max(0) as u32));
+        corp.unlocked_tags.extend(
+            profile["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned()),
+        );
+        for (family, key) in [
+            (MaterialFamily::Nanocomposite, "nanocomposite_min_char_bp"),
+            (
+                MaterialFamily::MetamaterialArmor,
+                "metamaterial_min_char_bp",
+            ),
+            (MaterialFamily::Superconductor, "superconductor_min_char_bp"),
+            (MaterialFamily::Superalloy, "superalloy_min_char_bp"),
+        ] {
+            let floor = num(&profile, key) as u32;
+            if floor > 0 {
+                if let Some(mat) = corp.science.materials.get_mut(&family) {
+                    mat.characterization_bp = mat.characterization_bp.max(floor);
                     mat.grade_unlocked = mat.grade_unlocked.max(gen);
                 }
-            }
-            TechFrontier::FireControlSupercomputing => {
-                corp.unlocked_tags.insert("automation_t3".into());
-            }
-            TechFrontier::HeavyNavalOrdnance => {
-                corp.unlocked_tags.insert("armor_t3".into());
-                corp.unlocked_tags.insert("proc_mil_spec".into());
-                if let Some(mat) = corp.science.materials.get_mut(&MaterialFamily::Superalloy) {
-                    mat.characterization_bp =
-                        mat.characterization_bp.max(5_400 + ((fom_bp - 10_000).max(0) as u32));
-                    mat.grade_unlocked = mat.grade_unlocked.max(gen);
-                }
-            }
-            TechFrontier::ClosedLoopBiosphere => {
-                corp.unlocked_tags.insert("biosphere_closed_loop".into());
             }
         }
-
-        // Materialize or refresh the route-specific certified component SKU whose physical vectors
-        // reflect BOTH the exact engineering school (`route_id`, e.g. high-Isp vs high-thrust)
-        // AND the continuous physical `fom_bp` (`10_650..=13_400 bp`)!
-        let (canon_rid, _, cat, sub, mat_fam, proc_id) =
-            frontier.route_mapping_for_lineage(&route_id);
+        if let Some(law) = corp
+            .science
+            .physics_laws
+            .get_mut(&PhysicsDomain::Magnetoplasma)
+        {
+            law.fit_precision_bp = law
+                .fit_precision_bp
+                .max(num(&profile, "magnetoplasma_min_fit_bp") as u32);
+        }
+        let (canon_rid, _, cat, sub, mat_fam, proc_id) = frontier.route_with_data(&data, &route_id);
         let comp_id = format!("comp_frontier_{}_gen{}", frontier.slug(), gen);
-        let inten = (4_600 + ((fom_bp - 10_000).clamp(0, 3_600) as u16)).min(8_800);
-        let tune = 6_600u16;
-        let mut specs = evaluate_component_specs(
+        let inten = num(&profile, "sku_intensity_bp") as u16;
+        let tune = num(&profile, "sku_tuning_bp") as u16;
+        let mut specs = corp_science::evaluate_component_specs_with_outcome_and_bundle(
+            &data,
+            Some(&luts),
             &corp.science,
             cat,
             sub,
@@ -1985,15 +1756,12 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
             proc_id,
             inten,
             tune,
-            false,
+            None,
         );
-        // Align innovation_score_bp directly with achieved physical Figure-of-Merit (`10_650..=13_450 bp`)
-        let clamped_fom = fom_bp.clamp(10_000, 13_500) as u32;
+        let clamped_fom = num(&profile, "clamped_fom_bp") as u32;
         specs.innovation_score_bp = clamped_fom;
-
-        let target_mature = (9_350 + (gen as u32) * 80).min(9_880);
-        let init_teething =
-            (8_200u32.saturating_sub((gen.saturating_sub(2) as u32) * 120)).clamp(7_550, 8_250);
+        let target_mature = num(&profile, "target_mature_rel_bp") as u32;
+        let init_teething = num(&profile, "init_teething_rel_bp") as u32;
         let matured_rel = {
             let tel = corp
                 .science
@@ -2007,13 +1775,12 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                 });
             tel.initial_teething_rel_bp = init_teething;
             tel.target_mature_rel_bp = tel.target_mature_rel_bp.max(target_mature);
-            if vendor_or_public_proven {
-                tel.fleet_operating_part_months = tel.fleet_operating_part_months.max(140);
-            }
-            tel.fleet_operating_part_months = tel
-                .fleet_operating_part_months
-                .max((own_empirical_samples as u64) * 3);
-            let m = compute_duane_matured_reliability_bp(
+            tel.fleet_operating_part_months =
+                tel.fleet_operating_part_months
+                    .max(num(&profile, "min_operating_part_months") as u64);
+            let m = compute_duane_matured_reliability_bp_with_bundle(
+                &data,
+                &luts,
                 tel.initial_teething_rel_bp,
                 tel.target_mature_rel_bp,
                 tel.bench_test_cycles,
@@ -2026,29 +1793,44 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
         };
         specs.reliability_bp = matured_rel;
 
-        let cname = format!("{}·{} (Gen.{})", frontier.label_zh(), route_zh, gen);
-        let (next_rev, needs_upsert, prev_tests_run, prev_patent_id, prev_built_units, prev_created_day) =
-            if let Some(c) = corp.science.components.get(&comp_id) {
-                let prev_rel = c.predicted_specs.reliability_bp;
-                let changed = c.subtype != sub
-                    || c.predicted_specs.innovation_score_bp.saturating_add(40) < clamped_fom
-                    || specs.reliability_bp > prev_rel.saturating_add(40);
-                let rev = if changed {
-                    c.revision.saturating_add(1)
-                } else {
-                    c.revision
-                };
-                (
-                    rev,
-                    changed,
-                    c.tests_run,
-                    c.patent_id.clone(),
-                    c.built_units,
-                    c.created_day,
-                )
+        let cname = format!(
+            "{}·{} (Gen.{})",
+            frontier.label_with_data(&data),
+            route_zh,
+            gen
+        );
+        let (
+            next_rev,
+            needs_upsert,
+            prev_tests_run,
+            prev_patent_id,
+            prev_built_units,
+            prev_created_day,
+        ) = if let Some(c) = corp.science.components.get(&comp_id) {
+            let prev_rel = c.predicted_specs.reliability_bp;
+            let changed = c.subtype != sub
+                || c.predicted_specs
+                    .innovation_score_bp
+                    .saturating_add(param(&data, "revision_threshold_bp") as u32)
+                    < clamped_fom
+                || specs.reliability_bp
+                    > prev_rel.saturating_add(param(&data, "revision_threshold_bp") as u32);
+            let rev = if changed {
+                c.revision.saturating_add(1)
             } else {
-                (1, true, 1, None, 0, now_day)
+                c.revision
             };
+            (
+                rev,
+                changed,
+                c.tests_run,
+                c.patent_id.clone(),
+                c.built_units,
+                c.created_day,
+            )
+        } else {
+            (1, true, 1, None, 0, now_day)
+        };
         if needs_upsert {
             let rev_key = format!("{comp_id}@r{next_rev}");
             corp.science.certified_snapshots.insert(
@@ -2107,7 +1889,7 @@ pub fn on_component_bench_test_measured(
     corp_id: &str,
     category: ComponentCategory,
     subtype: &str,
-    measured_specs: & crate::v2::types::ComponentSpecsV2,
+    measured_specs: &crate::v2::types::ComponentSpecsV2,
     certified: bool,
 ) -> Vec<String> {
     ensure_patent_ecosystem_initialized(world);
@@ -2115,20 +1897,34 @@ pub fn on_component_bench_test_measured(
     let frontier = TechFrontier::from_component_category(category);
     let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
-    let measured_fom =
-        crate::v2::corp_science::compute_component_physical_fom_bp(measured_specs, category)
-            .min(spec_cap);
-    let (canon_rid, canon_rzh, _, _, _, _) = frontier.route_mapping_for_lineage(subtype);
+    let data = world.data_arc();
+    let measured_fom = crate::v2::corp_science::compute_component_physical_fom_bp_with_data(
+        &data,
+        measured_specs,
+        category,
+    )
+    .min(spec_cap);
+    let (canon_rid, canon_rzh, _, _, _, _) = frontier.route_with_data(&data, subtype);
 
     let mut promoted_to: Option<(u8, i64, String)> = None;
-    if let Some(plan) = world.contracts.patent_ecosystem.corp_rd_plans.get_mut(corp_id) {
+    if let Some(plan) = world
+        .contracts
+        .patent_ecosystem
+        .corp_rd_plans
+        .get_mut(corp_id)
+    {
         let fp = plan
             .frontiers
             .entry(frontier)
-            .or_insert_with(|| CorpFrontierProgress::new(frontier));
-        fp.empirical_samples = fp
-            .empirical_samples
-            .saturating_add(if certified { 4 } else { 2 });
+            .or_insert_with(|| CorpFrontierProgress::for_corp(frontier, &data, corp_id));
+        fp.empirical_samples = fp.empirical_samples.saturating_add(param(
+            &data,
+            if certified {
+                "bench_certified_samples"
+            } else {
+                "bench_uncertified_samples"
+            },
+        ) as u32);
         if certified {
             fp.route_id = canon_rid.to_string();
             fp.route_zh = canon_rzh.to_string();
@@ -2148,7 +1944,7 @@ pub fn on_component_bench_test_measured(
         let _ = recompute_galactic_frontier_and_public_pool(world);
         notes.push(format!(
             "工程指标达标定代：「{}」经台架实测（{} · 物理品质因数 {}.{:02}x）跨过客观代际标尺线，正式定代为 Gen.{}！",
-            frontier.label_zh(),
+            frontier.label_with_data(&data),
             rzh,
             fom / 10_000,
             (fom % 10_000) / 100,
@@ -2179,73 +1975,49 @@ pub fn on_science_probe_observed(
     let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
-
-    // Pure-integer empirical FoM matching `scripts/v2/cosmos/eval.lua::compute_fom_bp`.
-    let instab = measured_instability_bp.clamp(0, 10_000);
-    let instab_pen = if instab <= 1_800 {
-        instab / 12
-    } else {
-        150 + (instab - 1_800) / 2
-    };
-    let heat_pen = if measured_heat_bp > 12_500 {
-        (measured_heat_bp - 12_500) / 5
-    } else if measured_heat_bp < 9_500 {
-        -((9_500 - measured_heat_bp) / 10)
-    } else {
-        0
-    };
-    let eff = measured_y_bp - instab_pen - heat_pen;
-    let discovered_fom_bp = if eff <= 10_000 {
-        eff.clamp(7_000, 10_000)
-    } else {
-        let excess = eff - 10_000;
-        let raw_fom = 10_000 + ((excess * 92 + 50) / 100);
-        let knee = 12_800;
-        let headroom = 650;
-        if raw_fom <= knee {
-            raw_fom
-        } else {
-            let ov = raw_fom - knee;
-            (knee + (ov * headroom + (ov + headroom) / 2) / (ov + headroom)).clamp(10_000, 13_450)
-        }
-    };
-
+    let data = world.data_arc();
     let mut notes = Vec::new();
     let mut promoted_to: Option<(u8, i64)> = None;
     let mut fom_improved = false;
-    if let Some(plan) = world.contracts.patent_ecosystem.corp_rd_plans.get_mut(corp_id) {
+    if let Some(plan) = world
+        .contracts
+        .patent_ecosystem
+        .corp_rd_plans
+        .get_mut(corp_id)
+    {
         let active_cnt = plan.active_frontiers.len();
         let is_active = plan.active_frontiers.contains(&frontier);
         let fp = plan
             .frontiers
             .entry(frontier)
-            .or_insert_with(|| CorpFrontierProgress::new(frontier));
+            .or_insert_with(|| CorpFrontierProgress::for_corp(frontier, &data, corp_id));
+        let out = rule(
+            &data,
+            "compute_probe_observed_fom_bp",
+            json!({
+                "thresholds": thresholds,
+                "measured_y_bp": measured_y_bp,
+                "measured_instability_bp": measured_instability_bp,
+                "measured_heat_bp": measured_heat_bp,
+                "failure_code": failure_code,
+                "cur_fom_bp": fp.figure_of_merit_bp,
+                "cur_own_gen": fp.own_gen,
+                "gen_cap_bp": gen_cap,
+                "spec_cap_bp": spec_cap,
+                "is_active": is_active,
+                "active_count": active_cnt,
+                "achievable_ceiling_bp": fp.achievable_ceiling_bp,
+            }),
+        );
         fp.empirical_samples = fp
             .empirical_samples
-            .saturating_add(if failure_code == 0 { 2 } else { 1 });
-
-        if failure_code == 0 && discovered_fom_bp > fp.figure_of_merit_bp {
-            // Focused domains can ride empirical discoveries all the way to the specialist ceiling;
-            // unfocused or sprawling domains cap at generalist / active achievable ceiling.
-            let focus_ceiling = if is_active && active_cnt <= 2 {
-                spec_cap
-            } else if is_active {
-                fp.achievable_ceiling_bp.max(gen_cap)
-            } else {
-                gen_cap
-            };
-            let target_fom = discovered_fom_bp.min(focus_ceiling).min(spec_cap);
-            if target_fom > fp.figure_of_merit_bp {
-                let delta = ((target_fom - fp.figure_of_merit_bp) * 45 / 100).max(120);
-                fp.figure_of_merit_bp = (fp.figure_of_merit_bp + delta).min(target_fom);
-                fom_improved = true;
-                let new_gen = classify_gen_from_fom_bp(fp.figure_of_merit_bp, &thresholds);
-                if new_gen > fp.own_gen {
-                    fp.own_gen = new_gen;
-                    fp.mil_spec_gen = new_gen;
-                    promoted_to = Some((new_gen, fp.figure_of_merit_bp));
-                }
-            }
+            .saturating_add(num(&out, "samples_add") as u32);
+        fp.figure_of_merit_bp = num(&out, "next_fom_bp");
+        fom_improved = flag(&out, "fom_improved");
+        if flag(&out, "promoted") {
+            fp.own_gen = num(&out, "new_gen") as u8;
+            fp.mil_spec_gen = fp.own_gen;
+            promoted_to = Some((fp.own_gen, fp.figure_of_merit_bp));
         }
     }
 
@@ -2253,7 +2025,7 @@ pub fn on_science_probe_observed(
         let _ = recompute_galactic_frontier_and_public_pool(world);
         notes.push(format!(
             "宇宙物理实证突破：「{}」通过付费探针发现高产稳态区（实测 FoM {}.{:02}x），跨过标尺线晋升至 Gen.{}！",
-            frontier.label_zh(),
+            frontier.label_with_data(&data),
             fom / 10_000,
             (fom % 10_000) / 100,
             new_gen
@@ -2276,12 +2048,13 @@ pub fn set_active_rd_frontiers(
     if !world.corps.contains_key(corp_id) {
         return Err(CoreError::InvalidAction(format!("找不到企业: {corp_id}")));
     }
+    let max_budget_cr = param(world.data(), "max_active_rd_budget_cr");
     if monthly_budget_per_frontier.raw() < 0
-        || monthly_budget_per_frontier > Milli::from_int(5_000)
+        || monthly_budget_per_frontier > Milli::from_int(max_budget_cr)
     {
-        return Err(CoreError::InvalidAction(
-            "单领域月度科研预算须在 0 ..= 5000 信用币之间".into(),
-        ));
+        return Err(CoreError::InvalidAction(format!(
+            "单领域月度科研预算须在 0 ..= {max_budget_cr} 信用币之间"
+        )));
     }
 
     let mut parsed = Vec::new();
@@ -2295,7 +2068,10 @@ pub fn set_active_rd_frontiers(
             parsed.push(f);
         }
     }
-    if !parsed.is_empty() && monthly_budget_per_frontier < Milli::from_int(20) {
+    if !parsed.is_empty()
+        && monthly_budget_per_frontier
+            < Milli::from_int(param(world.data(), "min_active_rd_budget_cr"))
+    {
         return Err(CoreError::InvalidAction(
             "启用领域研发时，单领域月经费至少为 20 信用币".into(),
         ));
@@ -2312,7 +2088,7 @@ pub fn set_active_rd_frontiers(
         .patent_ecosystem
         .corp_rd_plans
         .entry(corp_id.to_string())
-        .or_default();
+        .or_insert_with(|| CorpFrontierRdPlan::for_corp(&data_arc, corp_id));
     plan.active_frontiers = parsed.clone();
     plan.monthly_budget_per_frontier = monthly_budget_per_frontier;
     plan.domain_budgets.clear();
@@ -2325,10 +2101,10 @@ pub fn set_active_rd_frontiers(
         let fp = plan
             .frontiers
             .entry(f)
-            .or_insert_with(|| CorpFrontierProgress::new(f));
+            .or_insert_with(|| CorpFrontierProgress::for_corp(f, &data_arc, corp_id));
         fp.focus_share_bp = share;
         fp.achievable_ceiling_bp = if b > Milli::ZERO {
-            compute_domain_achievable_ceiling_bp_with_bundle(
+            ceiling(
                 &data_arc,
                 luts_opt.as_deref(),
                 share,
@@ -2341,7 +2117,7 @@ pub fn set_active_rd_frontiers(
             fp.figure_of_merit_bp.max(10_000)
         };
     }
-    let quote = plan.quote();
+    let quote = plan.quote_with_data(&data_arc);
     plan.last_month_org_multiplier = quote.org_multiplier;
     plan.last_month_required_cost = quote.total_monthly_required;
 
@@ -2355,7 +2131,10 @@ pub fn set_active_rd_frontiers(
             fmt_milli(quote.frontier_maintenance_cost)
         ));
     }
-    let names: Vec<&str> = parsed.iter().map(|f| f.label_zh()).collect();
+    let names: Vec<&str> = parsed
+        .iter()
+        .map(|f| f.label_with_data(&data_arc))
+        .collect();
     let sample_f = parsed[0];
     let focus_pct = (10_000usize / parsed.len().max(1)) / 100;
     let ceil_bp = world.contracts.patent_ecosystem.corp_rd_plans[corp_id].frontiers[&sample_f]
@@ -2382,6 +2161,7 @@ pub fn publish_patent_listing(
     per_hull_royalty: Milli,
 ) -> Result<String, CoreError> {
     ensure_patent_ecosystem_initialized(world);
+    let data = world.data_arc();
     let mode = PatentListingMode::parse(&license_mode).ok_or_else(|| {
         CoreError::InvalidAction(format!(
             "无效专利挂牌模式 `{license_mode}`（可选：per_hull, regional_exclusive, buyout）"
@@ -2398,8 +2178,7 @@ pub fn publish_patent_listing(
         ));
     }
 
-    let (frontier, tech_gen, title) = if let Some(f) = TechFrontier::parse(&frontier_or_patent_id)
-    {
+    let (frontier, tech_gen, title) = if let Some(f) = TechFrontier::parse(&frontier_or_patent_id) {
         let own_gen = world
             .contracts
             .patent_ecosystem
@@ -2411,13 +2190,13 @@ pub fn publish_patent_listing(
         if own_gen < 2 {
             return Err(CoreError::InvalidAction(format!(
                 "本厂「{}」尚处 Gen.1 基础代，须自研突破至 Gen.2 及以上方可向星际专利交易所挂牌授权",
-                f.label_zh()
+                f.label_with_data(&data)
             )));
         }
         (
             f,
             own_gen,
-            format!("{} Gen.{} 核心专利包", f.label_zh(), own_gen),
+            format!("{} Gen.{} 核心专利包", f.label_with_data(&data), own_gen),
         )
     } else {
         let corp = world
@@ -2446,9 +2225,13 @@ pub fn publish_patent_listing(
         } else {
             TechFrontier::KeelGravityMaterials
         };
-        let derived_gen = if pat.innovation_score_bp >= 13_000 {
+        let derived_gen = if pat.innovation_score_bp
+            >= param(world.data(), "patent_derived_gen4_score_bp") as u32
+        {
             4
-        } else if pat.innovation_score_bp >= 11_800 {
+        } else if pat.innovation_score_bp
+            >= param(world.data(), "patent_derived_gen3_score_bp") as u32
+        {
             3
         } else {
             2
@@ -2474,13 +2257,15 @@ pub fn publish_patent_listing(
         return Err(CoreError::InvalidAction(format!(
             "反专利敲诈保护：Gen.{} 「{}」已落后银河前沿 (Gen.{}) 两代及以上，属公共参照池技术，不可挂牌收取垄断版税",
             tech_gen,
-            frontier.label_zh(),
+            frontier.label_with_data(&data),
             gal_gen
         )));
     }
 
-    let max_upfront = Milli::from_int((tech_gen as i64) * 900);
-    let max_royalty = Milli::from_int((tech_gen as i64) * 160);
+    let max_upfront =
+        Milli::from_int((tech_gen as i64) * param(world.data(), "listing_max_upfront_per_gen_cr"));
+    let max_royalty =
+        Milli::from_int((tech_gen as i64) * param(world.data(), "listing_max_royalty_per_gen_cr"));
     if upfront_fee > max_upfront || per_hull_royalty > max_royalty {
         return Err(CoreError::InvalidAction(format!(
             "挂牌要价超出全银河船厂/部件商承受上限（Gen.{} 合理首付上限 {}，单船版税上限 {}）",
@@ -2560,7 +2345,7 @@ pub fn publish_patent_listing(
 
     for (vid, vname, vacc, v_home_pid, v_gen) in candidate_vendors {
         let v_cash = world.ledger.balance(&vacc);
-        let reserve = Milli::from_int(300);
+        let reserve = Milli::from_int(param(world.data(), "vendor_adopter_cash_reserve_cr"));
         if upfront_fee.raw() > 0 && v_cash < upfront_fee + reserve {
             continue;
         }
@@ -2665,8 +2450,10 @@ pub fn publish_voyager_house_patent_listing(
     }
 
     let listing_id = world.contracts.patent_ecosystem.alloc_id("plst");
-    let upfront_fee = Milli::from_int((clamped_gen as i64) * 140);
-    let per_hull_royalty = Milli::from_int((clamped_gen as i64) * 38);
+    let upfront_fee =
+        Milli::from_int((clamped_gen as i64) * param(world.data(), "voyager_upfront_per_gen_cr"));
+    let per_hull_royalty =
+        Milli::from_int((clamped_gen as i64) * param(world.data(), "voyager_royalty_per_gen_cr"));
     let listing = PublishedPatentListing {
         id: listing_id.clone(),
         owner_corp_id: String::new(),
@@ -2750,7 +2537,9 @@ pub fn license_vendor_patent(
             .patent_ecosystem
             .listings
             .values()
-            .filter(|l| l.active && !l.in_public_pool && l.owner_house_id.as_deref() == Some(clean_hid))
+            .filter(|l| {
+                l.active && !l.in_public_pool && l.owner_house_id.as_deref() == Some(clean_hid)
+            })
             .max_by_key(|l| l.tech_gen)
             .cloned()
     } else {
@@ -2770,7 +2559,12 @@ pub fn license_vendor_patent(
             .voyager_book
             .charters
             .get(&house_id)
-            .is_some_and(|r| !matches!(r.state, crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }));
+            .is_some_and(|r| {
+                !matches!(
+                    r.state,
+                    crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
+                )
+            });
         if !house_alive {
             return Err(CoreError::InvalidAction(
                 "该特许远洋行商世家皇状已注销清算，对应专利不再接受新签约".into(),
@@ -2781,12 +2575,23 @@ pub fn license_vendor_patent(
         }
         let (upfront_fee, per_hull_royalty) = match mode {
             VendorLicenseMode::SingleHull => (
-                v_listing.upfront_fee.mul_bp(7_000).max(Milli::from_int(60)),
+                v_listing
+                    .upfront_fee
+                    .mul_bp(param(world.data(), "voyager_single_hull_upfront_bp"))
+                    .max(Milli::from_int(param(
+                        world.data(),
+                        "voyager_single_hull_min_cr",
+                    ))),
                 Milli::ZERO,
             ),
             VendorLicenseMode::PerHull => (v_listing.upfront_fee, v_listing.per_hull_royalty),
             VendorLicenseMode::Exclusive => (
-                Milli(v_listing.upfront_fee.raw().saturating_mul(3)),
+                Milli(
+                    v_listing
+                        .upfront_fee
+                        .raw()
+                        .saturating_mul(param(world.data(), "voyager_exclusive_upfront_mult")),
+                ),
                 Milli::ZERO,
             ),
         };
@@ -2918,7 +2723,7 @@ pub fn license_vendor_patent(
         if let Some(sf) = vendor.secondary_frontier {
             fs.push(sf);
         }
-        let (upfront, royalty) = vendor.license_fee_quote(corp_id, mode);
+        let (upfront, royalty) = vendor.license_quote_with_data(&world.data_arc(), corp_id, mode);
         (
             vendor.name.clone(),
             vendor.account_id(),
@@ -2967,12 +2772,14 @@ pub fn license_vendor_patent(
 
     let now_month = world.clock.month_index();
     let now_day = world.clock.day;
+
     let lic_id = world.contracts.patent_ecosystem.alloc_id("vlic");
+    let exclusive_months = param(world.data(), "license_exclusive_months") as u32;
     if let Some(vendor) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
         vendor.monthly_revenue_acc += upfront_fee;
         if mode == VendorLicenseMode::Exclusive {
             vendor.exclusive_licensee_corp = Some(corp_id.to_string());
-            vendor.exclusive_until_month = now_month + 24;
+            vendor.exclusive_until_month = now_month + exclusive_months;
         }
     }
 
@@ -2987,7 +2794,11 @@ pub fn license_vendor_patent(
         VendorLicenseMode::SingleHull => Some(1),
         VendorLicenseMode::PerHull | VendorLicenseMode::Exclusive => None,
     };
-    let frontier_labels: Vec<&str> = frontiers.iter().map(|f| f.label_zh()).collect();
+    let labels = world.data_arc();
+    let frontier_labels: Vec<&str> = frontiers
+        .iter()
+        .map(|f| f.label_with_data(&labels))
+        .collect();
 
     world
         .contracts
@@ -3014,7 +2825,7 @@ pub fn license_vendor_patent(
     let keel_list: Vec<&str> = world
         .contracts
         .patent_ecosystem
-        .unlocked_keel_materials_with_thresholds(corp_id, &thresholds)
+        .keels(world.data(), corp_id, &thresholds)
         .into_iter()
         .map(KeelMaterialTier::label_zh)
         .collect();
@@ -3040,14 +2851,17 @@ pub fn acquire_vendor_equity(
     if !world.corps.contains_key(corp_id) {
         return Err(CoreError::InvalidAction(format!("找不到企业: {corp_id}")));
     }
-    let valid_band = (1_000..=4_900).contains(&target_share_bp) || target_share_bp == 10_000;
+    let data = world.data_arc();
+    let valid_band = (param(&data, "minority_min_bp")..=param(&data, "minority_max_bp"))
+        .contains(&i64::from(target_share_bp))
+        || target_share_bp == 10_000;
     if !valid_band {
         return Err(CoreError::InvalidAction(format!(
-            "目标持股比例 `{target_share_bp} bp` 不符合星际部件商资本章程：仅允许「参股共生 (1000..=4900 bp = 10%–49%)」或「全资控股吞并 (10000 bp = 100%)」"
+            "目标持股比例 {target_share_bp} bp 不符合本局部件商资本章程"
         )));
     }
 
-    let (vname, vacc, v_home_pid, cur_bp, holder, cost) = {
+    let (vname, vacc, v_home_pid, cur_bp, quote) = {
         let vendor = world
             .contracts
             .patent_ecosystem
@@ -3069,17 +2883,16 @@ pub fn acquire_vendor_equity(
             )));
         }
         let v_cash = world.ledger.balance(&vendor.account_id());
-        let cost = vendor.equity_acquisition_cost(target_share_bp, v_cash);
+        let quote = vendor.quotes(&data, corp_id, target_share_bp, v_cash);
         (
             vendor.name.clone(),
             vendor.account_id(),
             vendor.home_polity_id.clone(),
             vendor.corp_equity_bp,
-            vendor.equity_holder_corp.clone(),
-            cost,
+            quote,
         )
     };
-    let _ = holder;
+    let cost = Milli(num(&quote, "equity_acquisition_cost_milli"));
 
     let corp_acc = AccountId::Corp(corp_id.to_string());
     let have = world.ledger.balance(&corp_acc);
@@ -3091,9 +2904,8 @@ pub fn acquire_vendor_equity(
         )));
     }
 
-    // 50% primary capital injection into Vendor NpcEco, 50% secondary buyout paid to private founder Households!
-    let to_vendor = cost.mul_bp(5_000);
-    let to_founders = cost - to_vendor;
+    let to_vendor = Milli(num(&quote, "equity_to_vendor_milli"));
+    let to_founders = Milli(num(&quote, "equity_to_founders_milli"));
     if to_vendor.raw() > 0 {
         world.ledger.transfer(
             corp_acc.clone(),
@@ -3130,7 +2942,7 @@ pub fn acquire_vendor_equity(
         Ok(format!(
             "全资吞并「{vname}」(100% 控股 · Gen.{v_gen})，实付收购金 {}！已直接解锁该流派全部技术与对外禁运权，但将触发独立民船厂/外国避险转单 (-45% 民用量产喂研发速度)、集团管理阻尼与每月 {} 皇室反垄断税",
             fmt_milli(cost),
-            fmt_milli(Milli::from_int(ANTI_MONOPOLY_LEVY_PER_VENDOR_CR)),
+            fmt_milli(Milli::from_int(param(&data,"anti_monopoly_levy_per_vendor_cr"))),
         ))
     } else {
         Ok(format!(
@@ -3225,6 +3037,7 @@ pub fn settle_patent_ecosystem_month(world: &mut WorldV2) -> Result<Vec<String>,
 }
 
 fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let data = world.data_arc();
     let mut notes = Vec::new();
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
     let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
@@ -3236,9 +3049,14 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
             let Some(c) = world.corps.get(&cid) else {
                 continue;
             };
-            let active_opex = crate::v2::vic3_economy::fixed_operating_costs(c, false).2;
-            let reserve = (Milli(active_opex.raw().saturating_mul(2)) + c.wages_payable)
-                .max(Milli::from_int(200));
+            let active_opex =
+                crate::v2::vic3_economy::fixed_operating_costs_with_data(&data, c, false).2;
+            let reserve = (Milli(
+                active_opex
+                    .raw()
+                    .saturating_mul(param(&data, "corp_rd_wage_reserve_opex_mult")),
+            ) + c.wages_payable)
+                .max(Milli::from_int(param(&data, "corp_rd_min_wage_reserve_cr")));
             (
                 c.host_polity_id.clone(),
                 reserve,
@@ -3252,8 +3070,8 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
             .patent_ecosystem
             .corp_rd_plans
             .entry(cid.clone())
-            .or_default()
-            .quote();
+            .or_insert_with(|| CorpFrontierRdPlan::for_corp(&data, &cid))
+            .quote_with_data(&data);
 
         if (quote.active_count == 0 && quote.frontier_maintenance_cost == Milli::ZERO)
             || receivership
@@ -3275,7 +3093,9 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
         let mut external_royalty_hulls: BTreeMap<TechFrontier, u32> = BTreeMap::new();
         for l in world.contracts.patent_ecosystem.listings.values() {
             if l.owner_corp_id == cid && l.hulls_royalty_collected > 0 {
-                let add = l.hulls_royalty_collected.min(50_000) as u32;
+                let add =
+                    l.hulls_royalty_collected
+                        .min(param(&data, "royalty_sample_cap") as u64) as u32;
                 let cur = external_royalty_hulls.entry(l.frontier).or_insert(0);
                 *cur = cur.saturating_add(add);
             }
@@ -3283,10 +3103,16 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
         let active_built_hulls: u32 = world
             .corps
             .get(&cid)
-            .map(|c| c.science.maintenance_summary.active_maintained_hulls.min(500))
+            .map(|c| {
+                c.science
+                    .maintenance_summary
+                    .active_maintained_hulls
+                    .min(param(&data, "maintained_hull_cap") as u32)
+            })
             .unwrap_or(0);
         if active_built_hulls > 0 {
-            let service_samples = active_built_hulls.saturating_mul(2);
+            let service_samples =
+                active_built_hulls.saturating_mul(param(&data, "service_samples_per_hull") as u32);
             for f in TechFrontier::ALL {
                 let cur = external_royalty_hulls.entry(f).or_insert(0);
                 *cur = cur.saturating_add(service_samples);
@@ -3294,29 +3120,29 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
         }
         for v in world.contracts.patent_ecosystem.vendors.values() {
             if v.equity_holder_corp.as_deref() == Some(cid.as_str())
-                && v.corp_equity_bp >= 1_000
+                && v.corp_equity_bp >= (param(&data, "minority_min_bp") as u16)
                 && !v.is_full_buyout()
                 && v.cumulative_civilian_orders > 0
             {
-                let civ_samples = ((v.cumulative_civilian_orders / 6).min(10_000)) as u32;
-                let cur = external_royalty_hulls.entry(v.primary_frontier).or_insert(0);
+                let civ_samples = ((v.cumulative_civilian_orders
+                    / (param(&data, "minority_order_sample_div") as u64))
+                    .min(param(&data, "minority_order_sample_cap") as u64))
+                    as u32;
+                let cur = external_royalty_hulls
+                    .entry(v.primary_frontier)
+                    .or_insert(0);
                 *cur = cur.saturating_add(civ_samples);
                 if let Some(sec) = v.secondary_frontier {
                     let cur_sec = external_royalty_hulls.entry(sec).or_insert(0);
-                    *cur_sec = cur_sec.saturating_add(civ_samples / 2);
+                    *cur_sec = cur_sec.saturating_add(
+                        civ_samples / (param(&data, "secondary_sample_div") as u32),
+                    );
                 }
             }
         }
 
         let corp_acc = AccountId::Corp(cid.clone());
         let hh_acc = AccountId::Households(host_pid.clone());
-        let host_priv_cap_bp = world
-            .contracts
-            .patent_ecosystem
-            .polity_innovation_climate
-            .get(&host_pid)
-            .map(|c| i64::from(c.private_capital_index_bp))
-            .unwrap_or(10_000);
         let mut avail = (world.ledger.balance(&corp_acc) - wage_reserve).max(Milli::ZERO);
         let mut total_paid = Milli::ZERO;
 
@@ -3379,7 +3205,7 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
         let funded_sum: i128 = funded_amounts.iter().map(|(_, m)| m.raw() as i128).sum();
         let funded_set: BTreeSet<TechFrontier> = funded_amounts.iter().map(|(f, _)| *f).collect();
         let doc_damping_bp: i64 = if doctrine == crate::v2::types::CorpDoctrine::SkunkWorks {
-            11_200
+            param(&data, "corp_rd_skunkworks_damping_bp")
         } else {
             10_000
         };
@@ -3406,45 +3232,36 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
                 .and_then(|p| p.frontiers.get(&frontier))
                 .map(|e| (e.empirical_samples, e.own_gen, e.figure_of_merit_bp))
                 .unwrap_or((0, 1, 10_000));
-            let next_emp_samples = if spent >= Milli::from_int(30) {
-                prev_emp_samples.saturating_add(1)
-            } else {
-                prev_emp_samples
-            };
+            let next_emp_samples =
+                if spent >= Milli::from_int(param(&data, "corp_rd_min_sample_spend_cr")) {
+                    prev_emp_samples.saturating_add(1)
+                } else {
+                    prev_emp_samples
+                };
             let total_samples = next_emp_samples.saturating_add(ext_samples);
-            let org_ceil_bp = compute_domain_achievable_ceiling_bp_for_world(
-                world,
-                share_bp,
-                spent,
-                total_samples,
-                gen_cap,
-                spec_cap,
+            let dom_id = corp_science::cosmic_domain_for_frontier(frontier);
+            let observed = best_observation(&data, world.corps.get(&cid).into_iter(), dom_id);
+            let cur_fom = prev_fom.max(baseline_with_data(&data, prev_own_gen, &thresholds));
+            let out = rule(
+                &data,
+                "compute_achievable_ceiling_and_advance",
+                json!({
+                    "thresholds": thresholds,
+                    "focus_share_bp": share_bp,
+                    "monthly_budget_milli": spent.raw(),
+                    "empirical_samples": total_samples,
+                    "generalist_cap_bp": gen_cap,
+                    "specialist_cap_bp": spec_cap,
+                    "has_empirical_probes": observed.is_some(),
+                    "best_ok_y_bp": observed,
+                    "cur_fom_bp": cur_fom,
+                    "focus_lut_bp": focus_lut(world.try_luts(),share_bp),
+                    "damping_bp": doc_damping_bp,
+                }),
             );
-            // Empirical Cosmos-Physics Ceiling (ZERO `cosmic_truth` read!):
-            // Once a Corp has real experimental observations in this domain (`>= 2`), pushing beyond
-            // conventional Gen.3 (`thresholds[1] + 250`) requires empirically discovered high-yield physics in THIS cosmos!
-            let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(frontier);
-            let empirical_phys_cap_bp = corp_empirical_domain_fom_cap_bp(
-                world.corps.get(&cid),
-                dom_id,
-                thresholds[1] + 250,
-                spec_cap,
-            );
-            let ceil_bp = org_ceil_bp.min(empirical_phys_cap_bp);
-            let cur_fom = prev_fom.max(baseline_fom_for_gen(prev_own_gen, &thresholds));
-            let next_fom = advance_fom_toward_ceiling_bp(
-                cur_fom,
-                ceil_bp,
-                spent,
-                share_bp,
-                doc_damping_bp,
-            );
-            let (new_gen, _, _) = eval_monthly_rd_generation_and_climate(
-                world,
-                next_fom,
-                host_priv_cap_bp,
-                &thresholds,
-            );
+            let ceil_bp = num(&out, "effective_ceiling_bp");
+            let next_fom = num(&out, "next_fom_bp");
+            let new_gen = num(&out, "certified_gen") as u8;
             computed_advances.push((
                 frontier,
                 spent,
@@ -3463,9 +3280,9 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
                 let entry = plan
                     .frontiers
                     .entry(frontier)
-                    .or_insert_with(|| CorpFrontierProgress::new(frontier));
+                    .or_insert_with(|| CorpFrontierProgress::for_corp(frontier, &data, &cid));
                 if entry.route_id.is_empty() {
-                    let (rid, rzh) = frontier.default_route_for_corp(&cid);
+                    let (rid, rzh) = frontier.default_route_with_data(&data, &cid);
                     entry.route_id = rid.to_string();
                     entry.route_zh = rzh.to_string();
                 }
@@ -3498,7 +3315,9 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
                     entry.focus_share_bp = 0;
                     let ind_floor = thresholds[1];
                     if entry.figure_of_merit_bp > ind_floor {
-                        entry.figure_of_merit_bp = (entry.figure_of_merit_bp - 10).max(ind_floor);
+                        entry.figure_of_merit_bp = (entry.figure_of_merit_bp
+                            - (param(&data, "corp_rd_unfunded_entropy_bp") as i64))
+                            .max(ind_floor);
                     }
                     entry.achievable_ceiling_bp = entry.figure_of_merit_bp.max(10_000);
                 }
@@ -3510,30 +3329,30 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
         if let Some(c) = world.corps.get_mut(&cid) {
             c.monthly_rd_acc += total_paid;
             for (frontier, spent) in law_mat_advances {
-                let (_, _, cat, _, mat_fam, _) =
-                    frontier.route_mapping_for_lineage(&frontier.default_route_for_corp(&cid).0);
-                let law_dom = cat.governing_law();
-                let vel = (crate::v2::corp_science::isqrt_i64(spent.raw()) as u32)
-                    .clamp(15, 420);
-                if let Some(law) = c.science.physics_laws.get_mut(&law_dom) {
-                    let cap = (7_600 + law.empirical_test_count.saturating_mul(550)).min(10_000);
-                    if law.fit_precision_bp < cap {
-                        law.fit_precision_bp = (law.fit_precision_bp + vel).min(cap);
-                    } else if law.fit_precision_bp < 10_000 {
-                        law.fit_precision_bp = (law.fit_precision_bp + (vel / 5).max(8)).min(10_000);
-                    }
+                let (_, _, cat, _, mat_fam, _) = frontier
+                    .route_with_data(&data, frontier.default_route_with_data(&data, &cid).0);
+                let law = c.science.physics_laws.get_mut(&cat.governing_law());
+                let mat = c.science.materials.get_mut(&mat_fam);
+                // Multiple frontiers can share a material. Read each updated value in order.
+                let out = rule(
+                    &data,
+                    "compute_achievable_ceiling_and_advance",
+                    json!({
+                        "advance_budget_milli": spent.raw(),
+                        "law_test_count": law.as_ref().map(|l|l.empirical_test_count),
+                        "cur_law_fit_bp": law.as_ref().map(|l|l.fit_precision_bp),
+                        "mat_test_count": mat.as_ref().map(|m|m.empirical_test_count),
+                        "cur_mat_char_bp": mat.as_ref().map(|m|m.characterization_bp),
+                    }),
+                );
+                if let Some(l) = law {
+                    l.fit_precision_bp = num(&out, "next_law_fit_bp") as u32;
                 }
-                if let Some(mat) = c.science.materials.get_mut(&mat_fam) {
-                    let cap = (7_800 + mat.empirical_test_count.saturating_mul(550)).min(10_000);
-                    if mat.characterization_bp < cap {
-                        mat.characterization_bp = (mat.characterization_bp + vel).min(cap);
-                    } else if mat.characterization_bp < 10_000 {
-                        mat.characterization_bp =
-                            (mat.characterization_bp + (vel / 5).max(8)).min(10_000);
-                    }
+                if let Some(m) = mat {
+                    m.characterization_bp = num(&out, "next_mat_char_bp") as u32;
                 }
             }
-            crate::v2::corp_science::sync_science_unlocked_tags(c);
+            corp_science::sync_science_unlocked_tags_with_data(&data, c);
         }
 
         let funded: Vec<TechFrontier> = funded_amounts.into_iter().map(|(f, _)| f).collect();
@@ -3547,7 +3366,8 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
         }
 
         if !stalled.is_empty() {
-            let stalled_names: Vec<&str> = stalled.iter().map(|f| f.label_zh()).collect();
+            let stalled_names: Vec<&str> =
+                stalled.iter().map(|f| f.label_with_data(&data)).collect();
             notes.push(format!(
                 "科研现金流预警：可用营运现金不足以覆盖全部预设预算，[{}] 本月暂停拨款；建议集中经费主攻核心专精领域",
                 stalled_names.join("、"),
@@ -3567,7 +3387,7 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
             };
             notes.push(format!(
                 "专精指标达标定代：「{}」（{} · 物理品质因数 {}.{:02}x）跨过客观工程标尺，晋升至 Gen.{}{extra}！",
-                f.label_zh(),
+                f.label_with_data(&data),
                 route_zh,
                 fom_bp / 10_000,
                 (fom_bp % 10_000) / 100,
@@ -3578,90 +3398,57 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
 
     Ok(notes)
 }
-
-/// Pure-empirical physical FoM ceiling (`10_000..=spec_cap`) derived strictly from `corp`'s OWN
-/// recorded observations (`domain_states[dom_id].pool`, ZERO `cosmic_truth` read!).
-/// - Before a corp runs empirical probes (`total_inserted < 2`), conventional engineering works up to `spec_cap`
-///   only in sandbox tests or reaches Gen.3 baseline; once `>= 2` empirical observations exist in a match,
-///   surpassing industrial Gen.3 (`conventional_floor_bp`) requires empirically proven high-yield discoveries!
-fn corp_empirical_domain_fom_cap_bp(
-    corp_opt: Option<&crate::v2::types::CorpState>,
-    dom_id: &str,
-    conventional_floor_bp: i64,
-    spec_cap: i64,
-) -> i64 {
-    let Some(corp) = corp_opt else {
-        return spec_cap;
-    };
-    let Some(ds) = corp.science.domain_states.get(dom_id) else {
-        return spec_cap;
-    };
-    if ds.pool.total_inserted < 2 {
-        return spec_cap;
-    }
-    let best_ok_y = ds
-        .pool
-        .all_observations()
-        .into_iter()
-        .filter(|o| o.failure_code == 0)
-        .map(|o| o.y_bp)
+fn best_observation<'a>(
+    data: &CompiledV2Data,
+    corps: impl Iterator<Item = &'a crate::v2::types::CorpState>,
+    domain: &str,
+) -> Option<i64> {
+    let min = param(data, "min_empirical_probes") as u64;
+    corps
+        .filter_map(|c| c.science.domain_states.get(domain))
+        .filter(|ds| ds.pool.total_inserted as u64 >= min)
+        .map(|ds| {
+            ds.pool
+                .all_observations()
+                .into_iter()
+                .filter(|o| o.failure_code == 0)
+                .map(|o| o.y_bp)
+                .max()
+                .unwrap_or(10_000)
+        })
         .max()
-        .unwrap_or(10_000);
-    let emp_fom = 10_000 + (((best_ok_y - 10_000).max(0) * 86) / 100);
-    emp_fom.max(conventional_floor_bp).clamp(10_000, spec_cap)
 }
-
-/// Galactic empirical FoM ceiling for independent component vendors serving `dom_id` (ZERO hidden-truth leak!):
-/// reflects the highest empirically discovered yield across galactic labs when probes have been run,
-/// floored at industrial Gen.3 (`conventional_floor_bp`).
-fn galactic_empirical_domain_fom_cap_bp(
-    world: &WorldV2,
-    dom_id: &str,
-    conventional_floor_bp: i64,
-    spec_cap: i64,
-) -> i64 {
-    let mut any_probed = false;
-    let mut best_ok_y = 10_000i64;
-    for c in world.corps.values() {
-        if let Some(ds) = c.science.domain_states.get(dom_id) {
-            if ds.pool.total_inserted >= 2 {
-                any_probed = true;
-                for o in ds.pool.all_observations() {
-                    if o.failure_code == 0 && o.y_bp > best_ok_y {
-                        best_ok_y = o.y_bp;
-                    }
-                }
-            }
-        }
-    }
-    if !any_probed {
-        return spec_cap;
-    }
-    let emp_fom = 10_000 + (((best_ok_y - 10_000).max(0) * 86) / 100);
-    emp_fom.max(conventional_floor_bp).clamp(10_000, spec_cap)
-}
-
-/// Pure-integer baseline evaluator for a civilized polity's Private Capital & Social Development
-/// Innovation Climate (`0` Lua VM calls — safe inside read-only `SeatView` fallback projection).
-fn compute_polity_private_innovation_climate_pure(
+fn innovation_plan(
     world: &WorldV2,
     pid: &str,
     prev_cum_venture: Milli,
-) -> PolityPrivateInnovationClimate {
+) -> (
+    PolityPrivateInnovationClimate,
+    Vec<String>,
+    Option<(AccountId, Milli)>,
+) {
+    let data = world.data_arc();
+    let cfg = &catalog(&data)["innovation_climate"];
+    let missing_science = num(cfg, "unobserved_science_bp");
     let Some(pol) = world.polities.get(pid) else {
-        return PolityPrivateInnovationClimate {
-            polity_id: pid.to_string(),
-            effective_tax_bp: 1_500,
-            social_development_bp: 10_000,
-            basic_science_foundation_bp: 5_000,
-            private_capital_index_bp: 10_000,
-            private_rd_efficiency_bp: 11_500,
-            neglect_margin_bonus_bp: 2_500,
-            monopoly_neglected_frontiers: TechFrontier::ALL.to_vec(),
-            last_month_venture_inflow: Milli::ZERO,
-            cumulative_venture_inflow: prev_cum_venture,
-            corp_forced_broad_rd: false,
-        };
+        let fallback = &cfg["unknown_polity"];
+        return (
+            PolityPrivateInnovationClimate {
+                polity_id: pid.to_string(),
+                effective_tax_bp: num(fallback, "effective_tax_bp") as u16,
+                social_development_bp: 10_000,
+                basic_science_foundation_bp: num(fallback, "basic_science_foundation_bp") as u32,
+                private_capital_index_bp: 10_000,
+                private_rd_efficiency_bp: num(fallback, "private_rd_efficiency_bp"),
+                neglect_margin_bonus_bp: num(fallback, "neglect_margin_bonus_bp"),
+                monopoly_neglected_frontiers: TechFrontier::ALL.to_vec(),
+                last_month_venture_inflow: Milli::ZERO,
+                cumulative_venture_inflow: prev_cum_venture,
+                corp_forced_broad_rd: false,
+            },
+            Vec::new(),
+            None,
+        );
     };
 
     // 1. Blended effective tax burden: 65% HiTech/HeavyAlloy corporate tax + 35% imperial poll tax rate
@@ -3670,13 +3457,13 @@ fn compute_polity_private_innovation_climate_pure(
         .sector_tax_bp
         .get(&crate::v2::types::FirmSector::HiTech)
         .copied()
-        .unwrap_or(1_500) as i64;
+        .unwrap_or(param(&data, "vendor_default_profit_tax_bp") as _) as i64;
     let alloy_tax = pol
         .fiscal
         .sector_tax_bp
         .get(&crate::v2::types::FirmSector::HeavyAlloy)
         .copied()
-        .unwrap_or(1_500) as i64;
+        .unwrap_or(param(&data, "vendor_default_profit_tax_bp") as _) as i64;
     let poll_idx = match pol.fiscal.poll_tax_tier {
         crate::v2::types::PollTaxTier::VeryLow => 0usize,
         crate::v2::types::PollTaxTier::Low => 1,
@@ -3685,8 +3472,6 @@ fn compute_polity_private_innovation_climate_pure(
         crate::v2::types::PollTaxTier::VeryHigh => 4,
     };
     let poll_tax = world.rules_cfg.poll_tax_rates_bp[poll_idx] as i64;
-    let corp_tax_avg = (hitech_tax + alloy_tax) / 2;
-    let effective_tax_bp = ((corp_tax_avg * 65 + poll_tax * 35) / 100).clamp(400, 4_800) as u16;
 
     // 2. Social development level: operational planets' avg infra_score_bp + ImperialAcademy + HiTech scale
     let mut op_planets = 0i64;
@@ -3706,17 +3491,16 @@ fn compute_polity_private_innovation_climate_pure(
                 .copied()
                 .unwrap_or(0) as i64;
             if let Some(hf) = pl.dev.firms.get(&crate::v2::types::FirmSector::HiTech) {
-                hitech_scale_pts += (hf.installed_scale.raw() / 1_000).clamp(0, 600);
+                hitech_scale_pts += (hf.installed_scale.raw() / 1_000).clamp(
+                    0,
+                    num(
+                        &catalog(&data)["innovation_climate"],
+                        "hitech_scale_pts_cap",
+                    ),
+                );
             }
         }
     }
-    let avg_infra = if op_planets > 0 {
-        infra_sum / op_planets
-    } else {
-        10_000
-    };
-    let dev_bonus = (academy_levels * 480).min(2_400) + (hitech_scale_pts * 8).min(2_200);
-    let social_development_bp = (avg_infra + dev_bonus).clamp(6_500, 18_000) as u32;
 
     // 3. Existing basic & public scientific foundation (private R&D builds atop basic science!)
     let host_corp_id = world.host_corp_id_for_polity(pid);
@@ -3741,7 +3525,7 @@ fn compute_polity_private_innovation_climate_pure(
                     .sum();
                 (l_sum / l_cnt, m_sum / m_cnt)
             })
-            .unwrap_or((4_000, 4_000));
+            .unwrap_or((missing_science, missing_science));
         let act = world
             .contracts
             .patent_ecosystem
@@ -3751,7 +3535,7 @@ fn compute_polity_private_innovation_climate_pure(
             .unwrap_or_default();
         (l_avg, m_avg, act)
     } else {
-        (4_000, 4_000, Vec::new())
+        (missing_science, missing_science, Vec::new())
     };
     let pub_pool_avg: i64 = TechFrontier::ALL
         .iter()
@@ -3764,75 +3548,99 @@ fn compute_polity_private_innovation_climate_pure(
                 .copied()
                 .unwrap_or(1) as i64
         })
-        .sum::<i64>()
-        * 250;
-    let basic_science_foundation_bp =
-        ((law_avg_bp * 45 + mat_avg_bp * 35) / 100 + (academy_levels * 320).min(1_600) + pub_pool_avg)
-            .clamp(2_000, 10_000) as u32;
-
-    // 4. Private capital vitality index: domestic private savings per planet × low-tax retention × social dev
-    let pool_cr = (world
-        .ledger
-        .balance(&AccountId::DomesticCorpPool(pid.to_string()))
-        .raw()
-        / 1_000)
-        .max(0);
-    let hh_cr = (world
-        .ledger
-        .balance(&AccountId::Households(pid.to_string()))
-        .raw()
-        / 1_000)
-        .max(0);
-    let savings_per_planet = (pool_cr * 2 + hh_cr) / op_planets.max(1);
-    let liquidity_bp = (5_500 + (savings_per_planet / 4)).clamp(4_500, 13_500);
-    // Low tax (`<= 12%`) boosts private capital retention up to 1.25x; heavy tax (`>= 28%`) drains down to 0.55x!
-    let tax_retention_bp = (12_600 - (effective_tax_bp as i64 * 17) / 10).clamp(5_200, 12_500);
-    let dev_mult_bp = (7_500 + ((social_development_bp as i64 - 8_000) * 45) / 100).clamp(7_000, 13_000);
-    let private_capital_index_bp = ((((liquidity_bp as i128 * tax_retention_bp as i128) / 10_000)
-        * dev_mult_bp as i128)
-        / 10_000)
-        .clamp(3_000, 16_500) as u32;
-
-    // 5. Private independent R&D efficiency vs official/monopoly baseline (`10_000 bp`):
-    //    Prosperous low-tax society (`priv_cap >= 11_000`) -> `1.30x..1.55x` faster per credit than monopoly!
-    //    Extractive high-tax / underdeveloped society (`priv_cap <= 6_500`) -> `0.55x..0.80x` stalled!
-    let rcfg = &world.data().shipbuilding_formulas.rd_specialization;
-    let vendor_agility_cap_bp = (8_500 + (private_capital_index_bp as i64 * 4_500) / 10_000)
-        .clamp(7_000, rcfg.vendor_agility_max_mult_bp.max(7_000));
-    let private_rd_efficiency_bp = (5_200 + ((private_capital_index_bp as i64 - 3_000) * 76) / 100)
-        .clamp(5_500, vendor_agility_cap_bp);
-
-    // 6. Monopoly-neglected niches & scarcity margin premium (`+20%..+40%`)
+        .sum::<i64>();
     let monopoly_neglected_frontiers: Vec<TechFrontier> = TechFrontier::ALL
         .into_iter()
         .filter(|f| !active_frontiers.contains(f))
         .collect();
-    let neglect_margin_bonus_bp = if active_frontiers.is_empty() {
-        1_800
-    } else if active_frontiers.len() <= 2 {
-        (2_200 + ((private_capital_index_bp as i64).saturating_sub(8_000) / 5)).clamp(2_000, 4_000)
-    } else {
-        1_200
-    };
+    let neglected = &monopoly_neglected_frontiers;
+    let mut targets: Vec<String> = world
+        .contracts
+        .patent_ecosystem
+        .vendors
+        .values()
+        .filter(|v| {
+            !v.is_full_buyout()
+                && v.home_polity_id == pid
+                && (neglected.contains(&v.primary_frontier)
+                    || v.secondary_frontier
+                        .is_some_and(|sf| neglected.contains(&sf)))
+        })
+        .map(|v| v.id.clone())
+        .collect();
+    if targets.is_empty() {
+        targets = world
+            .contracts
+            .patent_ecosystem
+            .vendors
+            .values()
+            .filter(|v| {
+                !v.is_full_buyout() && !v.embargo_foreign && neglected.contains(&v.primary_frontier)
+            })
+            .take(num(cfg, "max_foreign_vc_targets") as usize)
+            .map(|v| v.id.clone())
+            .collect();
+    }
 
-    // 7. When private capital is starved (`< rcfg.private_capital_broad_rd_threshold_bp`), independent vendors
-    //    can't carry the neglected niches -> host monopoly MegaCorp is forced to broaden in-house R&D across 3–4 directions!
-    let corp_forced_broad_rd =
-        (private_capital_index_bp as i64) < rcfg.private_capital_broad_rd_threshold_bp;
-
-    PolityPrivateInnovationClimate {
-        polity_id: pid.to_string(),
-        effective_tax_bp,
-        social_development_bp,
-        basic_science_foundation_bp,
-        private_capital_index_bp,
-        private_rd_efficiency_bp,
-        neglect_margin_bonus_bp,
+    let pool = AccountId::DomesticCorpPool(pid.to_owned());
+    let hh = AccountId::Households(pid.to_owned());
+    let out = rule(
+        &data,
+        "evaluate_private_innovation_climate_and_vc",
+        json!({
+            "hitech_tax_bp": hitech_tax,
+            "alloy_tax_bp": alloy_tax,
+            "poll_tax_bp": poll_tax,
+            "op_planets": op_planets,
+            "infra_sum_bp": infra_sum,
+            "academy_levels": academy_levels,
+            "hitech_scale_pts": hitech_scale_pts,
+            "law_avg_bp": law_avg_bp,
+            "mat_avg_bp": mat_avg_bp,
+            "public_pool_gen_sum": pub_pool_avg,
+            "active_frontiers_count": active_frontiers.len(),
+            "pool_balance_milli": world.ledger.balance(&pool).raw(),
+            "hh_balance_milli": world.ledger.balance(&hh).raw(),
+            "neglected_count": neglected.len(),
+            "vc_target_count": targets.len(),
+        }),
+    );
+    let vc = flag(&out, "vc_eligible").then(|| {
+        (
+            match out["vc_investor_kind"].as_str() {
+                Some("pool") => pool,
+                Some("households") => hh,
+                _ => panic!("missing VC funding account"),
+            },
+            Milli(num(&out, "vc_per_vendor_milli")),
+        )
+    });
+    let mut climate = PolityPrivateInnovationClimate {
+        polity_id: pid.to_owned(),
+        effective_tax_bp: num(&out, "effective_tax_bp") as u16,
+        social_development_bp: num(&out, "social_development_bp") as u32,
+        basic_science_foundation_bp: num(&out, "basic_science_foundation_bp") as u32,
+        private_capital_index_bp: num(&out, "private_capital_index_bp") as u32,
+        private_rd_efficiency_bp: num(&out, "private_rd_efficiency_bp"),
+        neglect_margin_bonus_bp: num(&out, "neglect_margin_bonus_bp"),
         monopoly_neglected_frontiers,
         last_month_venture_inflow: Milli::ZERO,
         cumulative_venture_inflow: prev_cum_venture,
-        corp_forced_broad_rd,
-    }
+        corp_forced_broad_rd: flag(&out, "corp_forced_broad_rd"),
+    };
+    // Maintain the existing ship-pricing mod hook for the private capital constraints.
+    let limits = policy_host::eval_data_lua_policy(
+        &data,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "evaluate_rd_generation_and_climate",
+        &json!({"private_capital_index_bp":climate.private_capital_index_bp}),
+    )
+    .expect("private capital policy");
+    climate.corp_forced_broad_rd |= flag(&limits, "corp_forced_broad_rd");
+    climate.private_rd_efficiency_bp = climate
+        .private_rd_efficiency_bp
+        .min(num(&limits, "vendor_rd_agility_mult_bp"));
+    (climate, targets, vc)
 }
 
 /// Compute a civilized polity's Private Capital & Social Development Innovation Climate strictly
@@ -3844,23 +3652,7 @@ pub fn compute_polity_private_innovation_climate(
     pid: &str,
     prev_cum_venture: Milli,
 ) -> PolityPrivateInnovationClimate {
-    let mut climate = compute_polity_private_innovation_climate_pure(world, pid, prev_cum_venture);
-    if world.polities.contains_key(pid) {
-        let thresholds = resolve_world_rd_gen_thresholds_bp(world);
-        let (_, lua_forced_broad, lua_vendor_agility_mult_bp) =
-            eval_monthly_rd_generation_and_climate(
-                world,
-                10_000,
-                i64::from(climate.private_capital_index_bp),
-                &thresholds,
-            );
-        climate.corp_forced_broad_rd = lua_forced_broad;
-        climate.private_rd_efficiency_bp = climate
-            .private_rd_efficiency_bp
-            .min(lua_vendor_agility_mult_bp)
-            .max(5_500);
-    }
-    climate
+    innovation_plan(world, pid, prev_cum_venture).0
 }
 
 /// Recompute every civilized polity's private-capital innovation climate and deploy real,
@@ -3884,93 +3676,27 @@ fn refresh_polity_private_innovation_climates_and_venture_inflow(
             .get(&pid)
             .map(|c| c.cumulative_venture_inflow)
             .unwrap_or(Milli::ZERO);
-        let mut climate = compute_polity_private_innovation_climate(world, &pid, prev_cum);
-
-        // Private venture capital inflow into agile independent vendors serving monopoly-neglected niches!
-        // Triggered whenever domestic private capital is healthy (`>= 8_500 bp`) & society has surplus savings.
-        if climate.private_capital_index_bp >= 8_500
-            && !climate.monopoly_neglected_frontiers.is_empty()
-        {
-            let pool_acc = AccountId::DomesticCorpPool(pid.clone());
-            let hh_acc = AccountId::Households(pid.clone());
-            let pool_surplus =
-                (world.ledger.balance(&pool_acc) - Milli::from_int(1_800)).max(Milli::ZERO);
-            let hh_surplus =
-                (world.ledger.balance(&hh_acc) - Milli::from_int(8_000)).max(Milli::ZERO);
-            let (investor_acc, avail_cap) = if pool_surplus >= Milli::from_int(80) {
-                (pool_acc, pool_surplus)
-            } else if hh_surplus >= Milli::from_int(80) {
-                (hh_acc, hh_surplus)
-            } else {
-                (pool_acc, Milli::ZERO)
-            };
-
-            if avail_cap >= Milli::from_int(60) {
-                // Target independent (non-buyout!) domestic vendors — or friendly trade-partner vendors
-                // if home polity has no local vendor covering a neglected niche!
-                let neglected = &climate.monopoly_neglected_frontiers;
-                let mut targets: Vec<String> = world
-                    .contracts
-                    .patent_ecosystem
-                    .vendors
-                    .values()
-                    .filter(|v| {
-                        !v.is_full_buyout()
-                            && v.home_polity_id == pid
-                            && (neglected.contains(&v.primary_frontier)
-                                || v.secondary_frontier.is_some_and(|sf| neglected.contains(&sf)))
-                    })
-                    .map(|v| v.id.clone())
-                    .collect();
-                if targets.is_empty() {
-                    targets = world
-                        .contracts
-                        .patent_ecosystem
-                        .vendors
-                        .values()
-                        .filter(|v| {
-                            !v.is_full_buyout()
-                                && !v.embargo_foreign
-                                && neglected.contains(&v.primary_frontier)
-                        })
-                        .take(2)
-                        .map(|v| v.id.clone())
-                        .collect();
-                }
-
-                if !targets.is_empty() {
-                    let intensity = ((climate.private_capital_index_bp - 8_000) as i64)
-                        .clamp(500, 8_500);
-                    let sci_mult = (7_500 + (climate.basic_science_foundation_bp as i64) / 2)
-                        .clamp(8_000, 12_500);
-                    let raw_venture_cr = ((intensity * sci_mult) / 500_000).clamp(25, 220);
-                    let total_budget = Milli::from_int(raw_venture_cr).min(avail_cap.mul_bp(1_200));
-                    let per_vendor = Milli(total_budget.raw() / (targets.len() as i64));
-                    if per_vendor >= Milli::from_int(15) {
-                        let mut injected = Milli::ZERO;
-                        for vid in targets {
-                            let vacc = AccountId::NpcEco(format!("vendor:{vid}"));
-                            if world.ledger.balance(&investor_acc) >= per_vendor {
-                                world.ledger.transfer(
-                                    investor_acc.clone(),
-                                    vacc,
-                                    per_vendor,
-                                    format!("private_venture_rd_capital:{pid}:{vid}"),
-                                    None,
-                                )?;
-                                if let Some(v) =
-                                    world.contracts.patent_ecosystem.vendors.get_mut(&vid)
-                                {
-                                    v.monthly_revenue_acc += per_vendor;
-                                }
-                                injected += per_vendor;
-                            }
-                        }
-                        climate.last_month_venture_inflow = injected;
-                        climate.cumulative_venture_inflow += injected;
+        let (mut climate, targets, vc) = innovation_plan(world, &pid, prev_cum);
+        if let Some((investor_acc, per_vendor)) = vc {
+            let mut injected = Milli::ZERO;
+            for vid in targets {
+                let vacc = AccountId::NpcEco(format!("vendor:{vid}"));
+                if world.ledger.balance(&investor_acc) >= per_vendor {
+                    world.ledger.transfer(
+                        investor_acc.clone(),
+                        vacc,
+                        per_vendor,
+                        format!("private_venture_rd_capital:{pid}:{vid}"),
+                        None,
+                    )?;
+                    if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
+                        v.monthly_revenue_acc += per_vendor;
                     }
+                    injected += per_vendor;
                 }
             }
+            climate.last_month_venture_inflow = injected;
+            climate.cumulative_venture_inflow += injected;
         }
 
         world
@@ -4073,8 +3799,7 @@ pub fn settle_corp_job_vendor_royalties(
                         )?;
                         world.contracts.patent_ecosystem.corp_vendor_licenses[idx]
                             .total_royalties_paid += pay;
-                        if let Some(l_mut) =
-                            world.contracts.patent_ecosystem.listings.get_mut(lid)
+                        if let Some(l_mut) = world.contracts.patent_ecosystem.listings.get_mut(lid)
                         {
                             l_mut.hulls_royalty_collected += 1;
                             l_mut.last_month_royalties += pay;
@@ -4136,6 +3861,7 @@ fn settle_corp_vendor_license_hull_royalties(world: &mut WorldV2) -> Result<(), 
 fn settle_civilian_demand_and_patent_royalties_month(
     world: &mut WorldV2,
 ) -> Result<Vec<String>, CoreError> {
+    let data = world.data_arc();
     let notes = Vec::new();
     let polity_ids: Vec<String> = world
         .polities
@@ -4161,12 +3887,6 @@ fn settle_civilian_demand_and_patent_royalties_month(
             continue;
         }
 
-        let pop_factor = (total_pop / 600).clamp(1, 30) as u32;
-        let target_hauling = 2 + planet_count * 2 + pop_factor / 2;
-        let target_mining = 2 + planet_count + pop_factor / 3;
-        let target_solar = 1 + planet_count + pop_factor / 4;
-        let target_survey = 1 + (planet_count + 1) / 2;
-
         // Advance in-build civilian batches & natural hull retirement
         let net_demand = {
             let st = world
@@ -4180,10 +3900,6 @@ fn settle_civilian_demand_and_patent_royalties_month(
                     active_civilian_hulls: 4,
                     ..Default::default()
                 });
-            st.target_hauling_hulls = target_hauling;
-            st.target_mining_hulls = target_mining;
-            st.target_solar_hulls = target_solar;
-            st.target_survey_hulls = target_survey;
 
             let mut completed_now = 0u32;
             for batch in &mut st.in_build_batches {
@@ -4197,24 +3913,31 @@ fn settle_civilian_demand_and_patent_royalties_month(
             st.in_build_batches.retain(|b| b.months_remaining > 0);
             st.active_civilian_hulls = st.active_civilian_hulls.saturating_add(completed_now);
 
-            // Natural civilian hull wear & replacement cycle (~1 hull retired every 2 months once fleet >= 4)
-            st.attrition_counter += 1;
-            if st.active_civilian_hulls >= 4 && st.attrition_counter >= 2 {
-                st.attrition_counter = 0;
-                let retire = (st.active_civilian_hulls / 6).max(1);
-                st.active_civilian_hulls = st.active_civilian_hulls.saturating_sub(retire);
-            }
-
-            let target_total = st.total_target_hulls();
-            let covered = st.active_civilian_hulls.saturating_add(st.in_build_hulls());
-            let net = target_total.saturating_sub(covered);
-            st.last_month_net_demand = net;
+            let out = rule(
+                &data,
+                "evaluate_civilian_demand_and_vendor_choice",
+                json!({
+                    "mode": "demand",
+                    "operational_planets": planet_count,
+                    "total_population": total_pop,
+                    "active_civilian_hulls": st.active_civilian_hulls,
+                    "attrition_counter": st.attrition_counter,
+                    "in_build_hulls": st.in_build_hulls(),
+                }),
+            );
+            st.target_hauling_hulls = num(&out, "target_hauling_hulls") as u32;
+            st.target_mining_hulls = num(&out, "target_mining_hulls") as u32;
+            st.target_solar_hulls = num(&out, "target_solar_hulls") as u32;
+            st.target_survey_hulls = num(&out, "target_survey_hulls") as u32;
+            st.active_civilian_hulls = num(&out, "next_active_hulls") as u32;
+            st.attrition_counter = num(&out, "next_attrition_counter") as u32;
+            st.last_month_net_demand = num(&out, "net_demand") as u32;
             st.last_month_hulls_ordered = 0;
             st.last_month_vendor_sourced_hulls = 0;
             st.last_month_alt_lineage_diverted_hulls = 0;
             st.last_month_domestic_fallback_hulls = 0;
             st.last_month_private_spend = Milli::ZERO;
-            net
+            num(&out, "to_order") as u32
         };
 
         if net_demand == 0 {
@@ -4222,29 +3945,32 @@ fn settle_civilian_demand_and_patent_royalties_month(
         }
 
         // Order up to 4 small civilian hulls per polity per month (funded strictly by local private sector!)
-        let to_order = net_demand.min(4);
+        let to_order = net_demand;
         let month_idx = (world.clock.month_index() as usize)
             .max(world.contracts.patent_ecosystem.months_settled as usize);
 
         for slot_i in 0..(to_order as usize) {
             let sector = CivilianShipSector::ALL[(month_idx + slot_i) % 4];
-            let req_frontiers = sector.required_frontiers();
+            let req_frontiers = sector.required_with_data(&data);
 
             // Private buyer account: DomesticCorpPool (above 1,600 Cr floor) or Households (above 7,500 Cr floor)
             let pool_acc = AccountId::DomesticCorpPool(pid.clone());
             let hh_acc = AccountId::Households(pid.clone());
-            let pool_surplus =
-                (world.ledger.balance(&pool_acc) - Milli::from_int(1_600)).max(Milli::ZERO);
-            let hh_surplus =
-                (world.ledger.balance(&hh_acc) - Milli::from_int(7_500)).max(Milli::ZERO);
+            let pool_surplus = (world.ledger.balance(&pool_acc)
+                - Milli::from_int(param(&data, "civilian_pool_floor_cr")))
+            .max(Milli::ZERO);
+            let hh_surplus = (world.ledger.balance(&hh_acc)
+                - Milli::from_int(param(&data, "civilian_hh_floor_cr")))
+            .max(Milli::ZERO);
 
-            let (buyer_acc, buyer_avail) = if pool_surplus >= Milli::from_int(220) {
-                (pool_acc, pool_surplus)
-            } else if hh_surplus >= Milli::from_int(220) {
-                (hh_acc.clone(), hh_surplus)
-            } else {
-                break;
-            };
+            let (buyer_acc, buyer_avail) =
+                if pool_surplus >= Milli::from_int(param(&data, "civilian_min_surplus_cr")) {
+                    (pool_acc, pool_surplus)
+                } else if hh_surplus >= Milli::from_int(param(&data, "civilian_min_surplus_cr")) {
+                    (hh_acc.clone(), hh_surplus)
+                } else {
+                    break;
+                };
 
             let mut hull_spent = Milli::ZERO;
             let mut used_vendor = false;
@@ -4262,28 +3988,7 @@ fn settle_civilian_demand_and_patent_royalties_month(
                         part_price,
                         diverted_from_monopoly,
                     } => {
-                        // Monopoly-neglect scarcity margin: when the polity's monopoly MegaCorp ignores `frontier`,
-                        // independent component makers earn real scarcity pricing premium (`+20%..+40%`), pulling
-                        // private capital & faster innovation into the neglected niche!
-                        let margin_bp = world
-                            .contracts
-                            .patent_ecosystem
-                            .polity_innovation_climate
-                            .get(&pid)
-                            .filter(|cl| cl.monopoly_neglected_frontiers.contains(&frontier))
-                            .map(|cl| cl.neglect_margin_bonus_bp)
-                            .unwrap_or(0);
-                        let is_indep = world
-                            .contracts
-                            .patent_ecosystem
-                            .vendors
-                            .get(&vendor_id)
-                            .is_some_and(|v| !v.is_full_buyout());
-                        let eff_price = if is_indep && margin_bp > 0 {
-                            part_price.mul_bp(10_000 + margin_bp)
-                        } else {
-                            part_price
-                        };
+                        let eff_price = part_price;
                         let vacc = AccountId::NpcEco(format!("vendor:{vendor_id}"));
                         let cur_buyer_bal = world.ledger.balance(&buyer_acc);
                         if cur_buyer_bal < eff_price {
@@ -4293,7 +3998,10 @@ fn settle_civilian_demand_and_patent_royalties_month(
                             buyer_acc.clone(),
                             vacc.clone(),
                             eff_price,
-                            format!("civilian_ship_component:{}:{vendor_id}", sector.label_zh()),
+                            format!(
+                                "civilian_ship_component:{}:{vendor_id}",
+                                sector.spec(&data)["label_zh"].as_str().unwrap()
+                            ),
                             None,
                         )?;
                         hull_spent += eff_price;
@@ -4311,11 +4019,7 @@ fn settle_civilian_demand_and_patent_royalties_month(
 
                         // Settle per-hull patent royalty if an active superior PublishedPatentListing applies!
                         settle_listing_royalty_on_hull_part(
-                            world,
-                            &pid,
-                            &vendor_id,
-                            frontier,
-                            &vacc,
+                            world, &pid, &vendor_id, frontier, &vacc,
                         )?;
                     }
                     VendorSelectionOutcome::DomesticBaselineFallback { fallback_cost } => {
@@ -4338,7 +4042,8 @@ fn settle_civilian_demand_and_patent_royalties_month(
             }
 
             // Local civilian drydock assembly wages (`45 Cr`, `buyer -> Households(pid)`)
-            let wage = Milli::from_int(45).min(buyer_avail.saturating_sub_milli(hull_spent));
+            let wage = Milli::from_int(param(&data, "civilian_assembly_wage_cr"))
+                .min(buyer_avail.saturating_sub_milli(hull_spent));
             if wage.raw() > 0 && buyer_acc != hh_acc && world.ledger.balance(&buyer_acc) >= wage {
                 world.ledger.transfer(
                     buyer_acc,
@@ -4361,7 +4066,7 @@ fn settle_civilian_demand_and_patent_royalties_month(
                     st.in_build_batches.push(CivilianInBuildBatch {
                         sector,
                         hulls: 1,
-                        months_remaining: 2,
+                        months_remaining: param(&data, "civilian_build_months") as _,
                     });
                     st.last_month_hulls_ordered += 1;
                     st.cumulative_hulls_built += 1;
@@ -4414,16 +4119,12 @@ fn select_vendor_for_polity_build(
     slot_salt: usize,
 ) -> VendorSelectionOutcome {
     let book = &world.contracts.patent_ecosystem;
-    let mut had_monopoly_or_embargo_in_domain = false;
-    let mut candidates: Vec<(String, i64, Milli, bool)> = Vec::new();
-
-    let mut domain_idx: usize = 0;
+    let mut candidates = Vec::new();
     for v in book.vendors.values() {
         if !v.serves_frontier(frontier) {
             continue;
         }
-        let cur_domain_idx = domain_idx;
-        domain_idx += 1;
+        let cur_domain_idx = candidates.len();
         let owner_host_pid = v
             .equity_holder_corp
             .as_ref()
@@ -4439,48 +4140,43 @@ fn select_vendor_for_polity_build(
                     .and_then(|p| p.diplomacy.get(&v.home_polity_id)),
                 Some(DiplomaticState::War { .. })
             );
-
-        if v.is_full_buyout() {
-            had_monopoly_or_embargo_in_domain = true;
-        }
-        if (v.embargo_foreign && (is_foreign_to_owner || is_foreign_to_vendor)) || at_war {
-            had_monopoly_or_embargo_in_domain = true;
-            continue;
-        }
-
-        // Price-value + dual-sourcing scoring: small civilian yards balance tech_gen against unit part cost
-        // and dual-source across independent physics lineages; 100%-annexed conglomerate vendors suffer
-        // strong order diversion from rival polities and risk-averse civilian shipbuilders!
-        let price_cr = (v.base_part_price.raw() / 1_000).clamp(50, 140);
-        let mut score = (v.tech_gen as i64) * 650 + (140 - price_cr) * 28;
-        if v.primary_frontier == frontier {
-            score += 120;
-        }
-        if v.is_full_buyout() {
-            if is_foreign_to_owner {
-                score -= 2_400; // Foreign yards strongly divert to independent lineage!
-            } else {
-                score -= 1_100; // Domestic independent civilian yards also diversify away!
-            }
-        }
-        let pid_byte = polity_id.as_bytes().last().copied().unwrap_or(0) as usize;
-        if (slot_salt + pid_byte + cur_domain_idx) % 2 == 0 {
-            score += 360;
-        }
-        candidates.push((v.id.clone(), score, v.base_part_price, v.is_full_buyout()));
+        candidates.push(json!({
+            "id": v.id,
+            "is_full_buyout": v.is_full_buyout(),
+            "blocked": (v.embargo_foreign && (is_foreign_to_owner || is_foreign_to_vendor)) || at_war,
+            "base_part_price_milli": v.base_part_price.raw(),
+            "tech_gen": v.tech_gen,
+            "is_primary": v.primary_frontier==frontier,
+            "is_foreign_to_owner": is_foreign_to_owner,
+            "domain_idx": cur_domain_idx,
+        }));
     }
-
-    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if let Some((best_id, _, price, best_is_buyout)) = candidates.first() {
-        VendorSelectionOutcome::Selected {
-            vendor_id: best_id.clone(),
-            part_price: *price,
-            diverted_from_monopoly: had_monopoly_or_embargo_in_domain && !*best_is_buyout,
+    let margin = book
+        .polity_innovation_climate
+        .get(polity_id)
+        .filter(|cl| cl.monopoly_neglected_frontiers.contains(&frontier))
+        .map(|cl| cl.neglect_margin_bonus_bp)
+        .unwrap_or(0);
+    let out = rule(
+        &world.data_arc(),
+        "evaluate_civilian_demand_and_vendor_choice",
+        json!({
+            "mode": "choice",
+            "vendors": candidates,
+            "slot_salt": slot_salt,
+            "polity_last_byte": polity_id.as_bytes().last().copied().unwrap_or_default(),
+            "neglect_margin_bonus_bp": margin,
+        }),
+    );
+    if flag(&out, "use_fallback") {
+        VendorSelectionOutcome::DomesticBaselineFallback {
+            fallback_cost: Milli(num(&out, "fallback_cost_milli")),
         }
     } else {
-        // Every cross-national vendor in this domain is embargoed/at war -> Domestic Baseline Fallback!
-        VendorSelectionOutcome::DomesticBaselineFallback {
-            fallback_cost: Milli::from_int(112), // +18% cost/mass low-efficiency domestic baseline, ZERO soft-lock!
+        VendorSelectionOutcome::Selected {
+            vendor_id: out["vendor_id"].as_str().unwrap().to_owned(),
+            part_price: Milli(num(&out, "eff_price_milli")),
+            diverted_from_monopoly: flag(&out, "diverted_from_monopoly"),
         }
     }
 }
@@ -4532,7 +4228,10 @@ fn settle_listing_royalty_on_hull_part(
     };
 
     let v_bal = world.ledger.balance(vendor_acc);
-    let pay = royalty.min((v_bal - Milli::from_int(120)).max(Milli::ZERO));
+    let pay = royalty.min(
+        (v_bal - Milli::from_int(param(world.data(), "vendor_royalty_cash_floor_cr")))
+            .max(Milli::ZERO),
+    );
     if pay.raw() <= 0 {
         return Ok(());
     }
@@ -4590,6 +4289,9 @@ fn settle_listing_royalty_on_hull_part(
     }
     if let Some(c) = world.corps.get_mut(&owner_corp_id) {
         c.monthly_revenue_acc += pay;
+        c.science
+            .maintenance_summary
+            .last_month_passive_other_revenue += pay;
         c.science.royalties_this_month += pay;
     }
     world
@@ -4607,6 +4309,8 @@ fn settle_listing_royalty_on_hull_part(
 fn settle_vendors_pnl_rd_and_dividends_month(
     world: &mut WorldV2,
 ) -> Result<Vec<String>, CoreError> {
+    let data = world.data_arc();
+    let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let mut notes = Vec::new();
     let vendor_ids: Vec<String> = world
         .contracts
@@ -4627,8 +4331,6 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             reinvest_bp,
             equity_bp,
             holder_corp,
-            vol_mult_bp,
-            damp_bp,
             primary_f,
         ) = {
             let v = &world.contracts.patent_ecosystem.vendors[&vid];
@@ -4642,17 +4344,11 @@ fn settle_vendors_pnl_rd_and_dividends_month(
                 v.rd_reinvest_bp,
                 v.corp_equity_bp,
                 v.equity_holder_corp.clone(),
-                v.volume_learning_mult_bp(),
-                v.conglomerate_damping_bp(),
                 v.primary_frontier,
             )
         };
 
-        let home_pid = if world
-            .polities
-            .get(&home_pid)
-            .is_some_and(|p| !p.defeated)
-        {
+        let home_pid = if world.polities.get(&home_pid).is_some_and(|p| !p.defeated) {
             home_pid
         } else {
             let fallback = holder_corp
@@ -4690,9 +4386,60 @@ fn settle_vendors_pnl_rd_and_dividends_month(
         let hh_acc = AccountId::Households(home_pid.clone());
         let pol_acc = AccountId::Polity(home_pid.clone());
 
-        // 1) Operating manufacturing payroll (`28%` of revenue -> `Households(home_polity)`)
-        let want_opex = rev.mul_bp(2_800);
-        let opex_paid = want_opex.min(world.ledger.balance(&vacc));
+        let v = &world.contracts.patent_ecosystem.vendors[&vid];
+        let cl = world
+            .contracts
+            .patent_ecosystem
+            .polity_innovation_climate
+            .get(&home_pid);
+        let observed = best_observation(
+            &data,
+            world.corps.values(),
+            corp_science::cosmic_domain_for_frontier(primary_f),
+        );
+        let share = param(
+            &data,
+            if v.is_full_buyout() {
+                "vendor_buyout_focus_bp"
+            } else if v.secondary_frontier.is_some() {
+                "vendor_dual_domain_focus_bp"
+            } else {
+                "vendor_single_domain_focus_bp"
+            },
+        ) as u16;
+        let pnl = rule(
+            &data,
+            "evaluate_vendor_quotes_pnl_and_antimonopoly",
+            json!({
+                "mode": "pnl",
+                "thresholds": thresholds,
+                "revenue_milli": rev.raw(),
+                "vendor_cash_milli": world.ledger.balance(&vacc).raw(),
+                "royalties_paid_milli": royalties_paid.raw(),
+                "effective_tax_bp": cl.map(|c|c.effective_tax_bp),
+                "corp_equity_bp": equity_bp,
+                "rd_reinvest_bp": reinvest_bp,
+                "is_neglected_niche": cl.is_some_and(|c|c.monopoly_neglected_frontiers.contains(&primary_f)),
+                "has_holder_corp": holder_corp.is_some(),
+                "has_climate": cl.is_some(),
+                "climate_private_rd_eff_bp": cl.map(|c|c.private_rd_efficiency_bp),
+                "climate_basic_sci_bp": cl.map(|c|c.basic_science_foundation_bp),
+                "has_secondary_frontier": v.secondary_frontier.is_some(),
+                "next_cumulative_orders": v.cumulative_civilian_orders.saturating_add(u64::from(civ_orders)),
+                "civ_orders": civ_orders,
+                "tech_gen": v.tech_gen,
+                "mil_spec_gen": v.mil_spec_gen,
+                "cur_fom_bp": v.figure_of_merit_bp,
+                "prev_ceiling_bp": v.achievable_ceiling_bp,
+                "prev_rd_progress_milli": v.rd_progress.raw(),
+                "spec_cap_bp": world.rules_cfg.rd_specialist_ceiling_bp,
+                "gen_cap_bp": world.rules_cfg.rd_generalist_ceiling_bp,
+                "has_galactic_probes": observed.is_some(),
+                "galactic_best_ok_y_bp": observed,
+                "focus_lut_bp": focus_lut(world.try_luts(),share),
+            }),
+        );
+        let opex_paid = Milli(num(&pnl, "opex_paid_milli"));
         if opex_paid.raw() > 0 {
             world.ledger.transfer(
                 vacc.clone(),
@@ -4703,23 +4450,7 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             )?;
         }
 
-        let gross_profit = (rev - opex_paid - royalties_paid).max(Milli::ZERO);
-
-        // 2) Corporate income tax driven by home polity's REAL tax policy (low-tax societies let
-        //    private innovators retain far more profit for R&D; high-tax extractive states choke them!)
-        let home_climate = world
-            .contracts
-            .patent_ecosystem
-            .polity_innovation_climate
-            .get(&home_pid)
-            .cloned();
-        let vendor_tax_bp = home_climate
-            .as_ref()
-            .map(|c| c.effective_tax_bp as i64)
-            .unwrap_or(VENDOR_PROFIT_TAX_BP)
-            .clamp(500, 4_500);
-        let want_tax = gross_profit.mul_bp(vendor_tax_bp);
-        let tax_paid = want_tax.min(world.ledger.balance(&vacc));
+        let tax_paid = Milli(num(&pnl, "tax_paid_milli"));
         if tax_paid.raw() > 0 {
             world.ledger.transfer(
                 vacc.clone(),
@@ -4733,21 +4464,8 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             }
         }
 
-        let net_profit = (gross_profit - tax_paid).max(Milli::ZERO);
-
-        // 3) Specialized R&D reinvestment (`25%..=45%` of post-tax net profit + higher reinvestment when
-        //    private capital & neglect margins are booming -> `Households(home_polity)`)
-        let working_reserve = Milli::from_int(350);
-        let free_cash = (world.ledger.balance(&vacc) - working_reserve).max(Milli::ZERO);
-        let is_neglected_niche = home_climate
-            .as_ref()
-            .is_some_and(|cl| cl.monopoly_neglected_frontiers.contains(&primary_f));
-        let eff_reinvest_bp = if is_neglected_niche && equity_bp < 10_000 {
-            (reinvest_bp as i64 + 1_200).min(6_000)
-        } else {
-            reinvest_bp as i64
-        };
-        let rd_spend = net_profit.mul_bp(eff_reinvest_bp).min(free_cash);
+        let net_profit = Milli(num(&pnl, "net_profit_milli"));
+        let rd_spend = Milli(num(&pnl, "rd_spend_milli"));
         if rd_spend.raw() > 0 {
             world.ledger.transfer(
                 vacc.clone(),
@@ -4758,20 +4476,13 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             )?;
         }
 
-        // 4) Shareholder dividends from post-R&D net profit (`NpcEco -> Corp` proportional to equity_bp + `NpcEco -> Households`)
-        // --- [p3-blindbox-century] Sweep excess retained cash above 2,400 Cr capex cushion so vendors never hoard galaxy liquidity over a century ---
-        let free_after_rd = (world.ledger.balance(&vacc) - working_reserve).max(Milli::ZERO);
-        let excess_retained = (world.ledger.balance(&vacc) - Milli::from_int(2_400)).max(Milli::ZERO);
-        let div_pool = ((net_profit - rd_spend)
-            .max(Milli::ZERO)
-            .mul_bp(VENDOR_DIVIDEND_PAYOUT_BP)
-            + excess_retained)
-            .min(free_after_rd);
+        let founder_div = Milli(num(&pnl, "founder_div_milli"));
+        let want_corp_div = Milli(num(&pnl, "corp_div_milli"));
+        let div_pool = founder_div + want_corp_div;
         let mut corp_div_paid = Milli::ZERO;
         if div_pool.raw() > 0 {
             if equity_bp > 0 {
                 if let Some(ref cid) = holder_corp {
-                    let want_corp_div = div_pool.mul_bp(equity_bp as i64);
                     if want_corp_div.raw() > 0 {
                         world.ledger.transfer(
                             vacc.clone(),
@@ -4783,8 +4494,9 @@ fn settle_vendors_pnl_rd_and_dividends_month(
                         corp_div_paid = want_corp_div;
                         if let Some(c) = world.corps.get_mut(cid) {
                             c.monthly_revenue_acc += want_corp_div;
-                            c.science.maintenance_summary.last_month_passive_other_revenue +=
-                                want_corp_div;
+                            c.science
+                                .maintenance_summary
+                                .last_month_passive_other_revenue += want_corp_div;
                         }
                         world
                             .contracts
@@ -4797,7 +4509,6 @@ fn settle_vendors_pnl_rd_and_dividends_month(
                     }
                 }
             }
-            let founder_div = (div_pool - corp_div_paid).max(Milli::ZERO);
             if founder_div.raw() > 0 {
                 world.ledger.transfer(
                     vacc,
@@ -4809,34 +4520,6 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             }
         }
 
-        // 5) Advance Vendor specialized physical Figure-of-Merit driven by:
-        //    - Private capital agility (`private_rd_efficiency_bp`: `1.35x..1.55x` vs monopoly `1.0x` in low-tax
-        //      developed societies; drops to `0.55x..0.75x` in high-tax capital-starved societies!);
-        //    - Existing basic-science foundation (`basic_science_foundation_bp`);
-        //    - Galactic/home empirical physics discovery ceiling (ZERO hidden-truth leak!);
-        //    - 100% buyout conglomerate subsidiaries lose independent agility & civilian volume learning!
-        let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
-        let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
-        let thresholds = resolve_world_rd_gen_thresholds_bp(world);
-        let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(primary_f);
-        let galactic_emp_cap =
-            galactic_empirical_domain_fom_cap_bp(world, dom_id, thresholds[1] + 350, spec_cap);
-        let data_arc = world.data_arc();
-        let luts_opt = world.runtime_luts.clone();
-        let private_eff_bp: i64 = if equity_bp >= 10_000 {
-            damp_bp // 100% monopoly buyout -> bureaucratic drag (`75%`)
-        } else {
-            let base_eff = home_climate
-                .as_ref()
-                .map(|c| c.private_rd_efficiency_bp)
-                .unwrap_or(11_500);
-            let basic_sci_boost = home_climate
-                .as_ref()
-                .map(|c| (c.basic_science_foundation_bp as i64 * 1_600) / 10_000)
-                .unwrap_or(400);
-            let niche_hustle = if is_neglected_niche { 1_100 } else { 0 };
-            (base_eff + basic_sci_boost + niche_hustle).clamp(5_500, 16_500)
-        };
         let mut upgraded_to: Option<(u8, i64)> = None;
         if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
             v.last_month_revenue = rev;
@@ -4851,58 +4534,13 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             v.monthly_royalty_paid_acc = Milli::ZERO;
             v.monthly_civilian_orders_acc = 0;
 
-            let v_focus_bp: u16 = if v.is_full_buyout() {
-                3_200 // Absorbed into sprawling conglomerate bureaucracy -> loses boutique pinnacle focus!
-            } else if v.secondary_frontier.is_none() {
-                10_000 // 100% single-domain specialist
-            } else {
-                7_200 // Dual-lineage specialist
-            };
-            let eff_samples = ((v.cumulative_civilian_orders.min(80_000) as i128 * vol_mult_bp as i128)
-                / 10_000) as u32;
-            let sample_equiv_budget =
-                Milli::from_int(((civ_orders as i64) * vol_mult_bp) / 1_600);
-            let eff_budget = rd_spend + sample_equiv_budget;
-
-            if eff_budget.raw() > 0 {
-                let raw_ceil = compute_domain_achievable_ceiling_bp_with_bundle(
-                    &data_arc,
-                    luts_opt.as_deref(),
-                    v_focus_bp,
-                    eff_budget.max(Milli::from_int(35)),
-                    eff_samples,
-                    gen_cap,
-                    spec_cap,
-                );
-                let ceil_bp = raw_ceil.min(galactic_emp_cap);
-                v.achievable_ceiling_bp = ceil_bp;
-                let cur_fom = v
-                    .figure_of_merit_bp
-                    .max(baseline_fom_for_gen(v.tech_gen, &thresholds));
-                let next_fom = advance_fom_toward_ceiling_bp(
-                    cur_fom,
-                    ceil_bp,
-                    eff_budget,
-                    v_focus_bp,
-                    private_eff_bp,
-                );
-                v.figure_of_merit_bp = next_fom;
-                let new_gen = classify_gen_from_fom_bp(next_fom, &thresholds);
-                if new_gen > v.tech_gen {
-                    v.tech_gen = new_gen;
-                    if v.corp_equity_bp >= 1_000 {
-                        v.mil_spec_gen = v.tech_gen;
-                    } else {
-                        v.mil_spec_gen = v.tech_gen.saturating_sub(1).max(1);
-                    }
-                    upgraded_to = Some((v.tech_gen, next_fom));
-                }
-                let cur_floor = if v.tech_gen <= 1 {
-                    10_000
-                } else {
-                    thresholds[(v.tech_gen - 2) as usize]
-                };
-                v.rd_progress = Milli((next_fom - cur_floor).max(0) * 1_000);
+            v.achievable_ceiling_bp = num(&pnl, "achievable_ceiling_bp");
+            v.figure_of_merit_bp = num(&pnl, "next_fom_bp");
+            v.tech_gen = num(&pnl, "next_gen") as u8;
+            v.mil_spec_gen = num(&pnl, "next_mil_spec_gen") as u8;
+            v.rd_progress = Milli(num(&pnl, "rd_progress_milli"));
+            if flag(&pnl, "upgraded") {
+                upgraded_to = Some((v.tech_gen, v.figure_of_merit_bp));
             }
         }
 
@@ -4921,7 +4559,7 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             }
             notes.push(format!(
                 "专精部件商达标定代：「{vname}」凭高专注迭代与民船实装飞轮将「{}」物理指标推升至 {}.{:02}x，晋升 Gen.{new_gen}！",
-                primary_f.label_zh(),
+                primary_f.label_with_data(&data),
                 fom_bp / 10_000,
                 (fom_bp % 10_000) / 100,
             ));
@@ -4951,9 +4589,12 @@ fn settle_imperial_anti_monopoly_levy_month(world: &mut WorldV2) -> Result<Vec<S
             continue;
         };
         // Escalating anti-monopoly levy: `95 Cr * count * (1 + (count - 1) / 2)`
-        let base_levy = Milli::from_int(ANTI_MONOPOLY_LEVY_PER_VENDOR_CR * buyout_count);
-        let mult_bp = 10_000 + (buyout_count.saturating_sub(1)) * 2_500;
-        let want_levy = base_levy.mul_bp(mult_bp);
+        let levy = rule(
+            &world.data_arc(),
+            "evaluate_vendor_quotes_pnl_and_antimonopoly",
+            json!({"mode":"anti_monopoly_levy","buyout_count":buyout_count}),
+        );
+        let want_levy = Milli(num(&levy, "want_levy_milli"));
 
         let corp_acc = AccountId::Corp(cid.clone());
         let paid = want_levy.min(world.ledger.balance(&corp_acc));
@@ -5202,6 +4843,7 @@ pub struct ViewPatentEcosystem {
 
 pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosystem {
     let book = &world.contracts.patent_ecosystem;
+    let data = world.data_arc();
     let resolved_thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let thresholds = &resolved_thresholds;
     let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
@@ -5211,12 +4853,16 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         Seat::Lord { polity_id } => world.host_corp_id_for_polity(polity_id),
         Seat::System => Some(world.player_corp_id.clone()),
     };
-    let corp_id: &String = resolved_host_corp
-        .as_ref()
-        .unwrap_or(&world.player_corp_id);
-    let default_plan = CorpFrontierRdPlan::default();
-    let plan = book.corp_rd_plans.get(corp_id).unwrap_or(&default_plan);
-    let quote = plan.quote();
+    let corp_id: &String = resolved_host_corp.as_ref().unwrap_or(&world.player_corp_id);
+    let fallback;
+    let plan = match book.corp_rd_plans.get(corp_id) {
+        Some(plan) => plan,
+        None => {
+            fallback = CorpFrontierRdPlan::for_corp(&data, corp_id);
+            &fallback
+        }
+    };
+    let quote = plan.quote_with_data(&data);
 
     let host_polity = world
         .corps
@@ -5225,7 +4871,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         .unwrap_or(world.player_polity_id.as_str());
     let now_month = world.clock.month_index();
 
-    let keels = book.unlocked_keel_materials_with_thresholds(corp_id, thresholds);
+    let keels = book.keels(&data, corp_id, thresholds);
     let unlocked_keel_materials = keels
         .iter()
         .map(|k| match k {
@@ -5234,14 +4880,11 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             KeelMaterialTier::InertialGravityMesh => "inertial_gravity_mesh".to_string(),
         })
         .collect();
-    let unlocked_keel_materials_zh = keels
-        .iter()
-        .map(|k| k.label_zh().to_string())
-        .collect();
+    let unlocked_keel_materials_zh = keels.iter().map(|k| k.label_zh().to_string()).collect();
 
     let ref_b = plan
         .monthly_budget_per_frontier
-        .max(Milli::from_int(100));
+        .max(Milli::from_int(param(&data, "default_rd_budget_cr")));
     let mut multiplier_ladder = Vec::new();
     for n in 1u8..=6u8 {
         let share_bp = (10_000u32 / (n as u32)) as u16;
@@ -5250,7 +4893,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             world,
             share_bp,
             ref_b,
-            25,
+            param(&data, "projection_samples") as u32,
             gen_cap,
             spec_cap,
         );
@@ -5274,8 +4917,8 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
                 .frontiers
                 .get(&f)
                 .cloned()
-                .unwrap_or_else(|| CorpFrontierProgress::new(f));
-            let (def_rid, def_rzh) = f.default_route_for_corp(corp_id);
+                .unwrap_or_else(|| CorpFrontierProgress::for_corp(f, &data, corp_id));
+            let (def_rid, def_rzh) = f.default_route_with_data(&data, corp_id);
             let route_id = if fp.route_id.is_empty() {
                 def_rid.to_string()
             } else {
@@ -5288,10 +4931,10 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             };
             let cur_fom = fp
                 .figure_of_merit_bp
-                .max(baseline_fom_for_gen(fp.own_gen, thresholds));
+                .max(baseline_with_data(&data, fp.own_gen, thresholds));
             let own_gen = classify_gen_from_fom_bp(cur_fom, thresholds).max(fp.own_gen);
             let (eff_gen, eff_fom, _, eff_route_zh) =
-                book.effective_corp_frontier_profile(corp_id, f, thresholds);
+                book.profile_with_data(&data, corp_id, f, thresholds);
             let b = plan.budget_for_frontier(f);
             let share_bp = plan.focus_share_for_frontier(f);
             let ceil_bp = if b > Milli::ZERO {
@@ -5337,7 +4980,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             };
             ViewFrontierStatus {
                 id: f.as_str().to_string(),
-                label_zh: f.label_zh().to_string(),
+                label_zh: f.label_with_data(&data).to_string(),
                 active: b > Milli::ZERO,
                 corp_own_gen: own_gen,
                 corp_effective_gen: eff_gen,
@@ -5346,8 +4989,12 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
                 progress: prog_milli,
                 work_required: req_milli,
                 progress_pct: pct,
-                domestic_fallback_name_zh: f.domestic_fallback_name_zh().to_string(),
-                domestic_fallback_efficiency_bp: f.domestic_fallback_efficiency_bp(),
+                domestic_fallback_name_zh: f.spec(&data)["domestic_fallback_name_zh"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                domestic_fallback_efficiency_bp: param(&data, "domestic_fallback_efficiency_bp")
+                    as u16,
                 independent_lineage_count: lin_cnt,
                 stalled_last_month: plan.last_month_stalled_frontiers.contains(&f),
                 figure_of_merit_bp: cur_fom,
@@ -5372,7 +5019,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             let cash = world.ledger.balance(&v.account_id());
             let vfom = v
                 .figure_of_merit_bp
-                .max(baseline_fom_for_gen(v.tech_gen, thresholds));
+                .max(baseline_with_data(&data, v.tech_gen, thresholds));
             let cur_floor = if v.tech_gen <= 1 {
                 10_000
             } else {
@@ -5418,9 +5065,11 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             } else {
                 None
             };
-            let (q_single, _) = v.license_fee_quote(corp_id, VendorLicenseMode::SingleHull);
-            let (q_ph_up, q_ph_roy) = v.license_fee_quote(corp_id, VendorLicenseMode::PerHull);
-            let (q_excl, _) = v.license_fee_quote(corp_id, VendorLicenseMode::Exclusive);
+            let q = v.quotes(&data, corp_id, 0, cash);
+            let q_single = Milli(num(&q, "single_hull_upfront_milli"));
+            let q_ph_up = Milli(num(&q, "per_hull_upfront_milli"));
+            let q_ph_roy = Milli(num(&q, "per_hull_royalty_milli"));
+            let q_excl = Milli(num(&q, "exclusive_upfront_milli"));
 
             ViewComponentVendor {
                 id: v.id.clone(),
@@ -5428,11 +5077,13 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
                 home_polity_id: v.home_polity_id.clone(),
                 home_polity_name: home_name,
                 primary_frontier: v.primary_frontier.as_str().to_string(),
-                primary_frontier_zh: v.primary_frontier.label_zh().to_string(),
+                primary_frontier_zh: v.primary_frontier.label_with_data(&data).to_string(),
                 primary_lineage_id: v.primary_lineage_id.clone(),
                 primary_lineage_zh: v.primary_lineage_zh.clone(),
                 secondary_frontier: v.secondary_frontier.map(|f| f.as_str().to_string()),
-                secondary_frontier_zh: v.secondary_frontier.map(|f| f.label_zh().to_string()),
+                secondary_frontier_zh: v
+                    .secondary_frontier
+                    .map(|f| f.label_with_data(&data).to_string()),
                 secondary_lineage_zh: v.secondary_lineage_zh.clone(),
                 tech_gen: v.tech_gen,
                 mil_spec_gen: v.mil_spec_gen,
@@ -5441,21 +5092,21 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
                 achievable_ceiling_bp: v.achievable_ceiling_bp.max(vfom),
                 rd_reinvest_bp: v.rd_reinvest_bp,
                 cash_balance: cash,
-                enterprise_valuation: v.enterprise_valuation(cash),
+                enterprise_valuation: Milli(num(&q, "enterprise_valuation_milli")),
                 corp_equity_bp: v.corp_equity_bp,
                 embargo_foreign: v.embargo_foreign,
                 can_license: blocked_reason.is_none(),
                 blocked_reason,
-                volume_learning_mult_bp: v.volume_learning_mult_bp(),
-                conglomerate_damping_bp: v.conglomerate_damping_bp(),
+                volume_learning_mult_bp: v.learning_with_data(&data),
+                conglomerate_damping_bp: v.damping_with_data(&data),
                 quote_single_hull_fee: q_single,
                 quote_per_hull_upfront: q_ph_up,
                 quote_per_hull_royalty: q_ph_roy,
                 quote_exclusive_fee: q_excl,
-                quote_buy_15pct_cost: v.equity_acquisition_cost(1_500, cash),
-                quote_buy_30pct_cost: v.equity_acquisition_cost(3_000, cash),
-                quote_buy_49pct_cost: v.equity_acquisition_cost(4_900, cash),
-                quote_buy_100pct_cost: v.equity_acquisition_cost(10_000, cash),
+                quote_buy_15pct_cost: v.equity_cost_with_data(&data, 1_500, cash),
+                quote_buy_30pct_cost: v.equity_cost_with_data(&data, 3_000, cash),
+                quote_buy_49pct_cost: v.equity_cost_with_data(&data, 4_900, cash),
+                quote_buy_100pct_cost: v.equity_cost_with_data(&data, 10_000, cash),
                 last_month_revenue: v.last_month_revenue,
                 last_month_net_profit: v.last_month_net_profit,
                 last_month_rd_spend: v.last_month_rd_spend,
@@ -5478,7 +5129,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             source_id: l.source_id.clone(),
             title: l.title.clone(),
             frontier: l.frontier.as_str().to_string(),
-            frontier_zh: l.frontier.label_zh().to_string(),
+            frontier_zh: l.frontier.label_with_data(&data).to_string(),
             tech_gen: l.tech_gen,
             mode: l.mode.as_str().to_string(),
             mode_zh: l.mode.label_zh().to_string(),
@@ -5506,7 +5157,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             frontiers_zh: l
                 .frontiers
                 .iter()
-                .map(|f| f.label_zh().to_string())
+                .map(|f| f.label_with_data(&data).to_string())
                 .collect(),
             licensed_gen: l.licensed_gen,
             mode: l.mode.as_str().to_string(),
@@ -5557,7 +5208,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         .get(host_polity)
         .cloned()
         .unwrap_or_else(|| {
-            compute_polity_private_innovation_climate_pure(world, host_polity, Milli::ZERO)
+            compute_polity_private_innovation_climate(world, host_polity, Milli::ZERO)
         });
     let private_innovation_climate = ViewPrivateInnovationClimate {
         polity_id: climate_src.polity_id,
@@ -5570,7 +5221,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         monopoly_neglected_frontiers_zh: climate_src
             .monopoly_neglected_frontiers
             .iter()
-            .map(|f| f.label_zh().to_string())
+            .map(|f| f.label_with_data(&data).to_string())
             .collect(),
         last_month_venture_inflow: climate_src.last_month_venture_inflow,
         cumulative_venture_inflow: climate_src.cumulative_venture_inflow,
@@ -5594,7 +5245,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         stalled_frontiers_zh: plan
             .last_month_stalled_frontiers
             .iter()
-            .map(|f| f.label_zh().to_string())
+            .map(|f| f.label_with_data(&data).to_string())
             .collect(),
         unlocked_keel_materials,
         unlocked_keel_materials_zh,
@@ -5604,7 +5255,10 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         listings,
         corp_vendor_licenses,
         civilian_demand,
-        anti_monopoly_levy_per_vendor: Milli::from_int(ANTI_MONOPOLY_LEVY_PER_VENDOR_CR),
+        anti_monopoly_levy_per_vendor: Milli::from_int(param(
+            &data,
+            "anti_monopoly_levy_per_vendor_cr",
+        )),
         last_month_anti_monopoly_levy: book.last_month_anti_monopoly_levy,
         cumulative_anti_monopoly_levy: book.cumulative_anti_monopoly_levy,
         last_month_patent_royalties_to_corp: book.last_month_patent_royalties_to_corp,
@@ -5663,6 +5317,104 @@ mod tests {
             .verify_invariants()
             .expect("SFC invariants after command");
         rec.message
+    }
+
+    #[test]
+    fn active_bundle_controls_vendor_catalog_quotes_research_climate_and_cash_flows() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        let mut w = make_test_world();
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let vid = "tianshu_lattice";
+        let seat = Seat::Corp {
+            corp_id: cid.clone(),
+        };
+        let before = project_patent_ecosystem(&w, &seat);
+        let initial = before.vendors.iter().find(|v| v.id == vid).unwrap();
+        let external = w.ledger.cumulative_external_flow;
+        let mut data = w.data().clone();
+        let branch = &mut data.merged_json_root["shipbuilding"]["vendors_and_regional_yards"];
+        branch["vendor_seeds"][0]["name_zh"] = json!("实测部件商");
+        branch["patent_ecosystem"]["license_per_hull_upfront_per_gen_cr"] = json!(9);
+        branch["patent_ecosystem"]["valuation_per_gen_bonus_cr"] = json!(700);
+        branch["patent_ecosystem"]["anti_monopoly_levy_per_vendor_cr"] = json!(17);
+        branch["patent_ecosystem"]["civilian_max_monthly_orders"] = json!(0);
+        branch["patent_ecosystem"]["vendor_opex_bp"] = json!(10_000);
+        branch["innovation_climate"]["min_private_capital_bp"] = json!(14_000);
+        let script = data
+            .lua_sources
+            .get_mut("science/vendors_and_regional.lua")
+            .unwrap();
+        *script = script
+            .replace("next_fom_bp = next_fom,", "next_fom_bp = next_fom + 7,")
+            .replace("raw_ceiling_bp = ceil_bp,", "raw_ceiling_bp = 12345,")
+            .replace("samples_add = samples_add,", "samples_add = 19,")
+            .replace("sku_tuning_bp = sku_tune,", "sku_tuning_bp = 6101,");
+        data.bundle_hash.push_str("-vendor-override");
+        let data = Arc::new(data);
+        let host = V2LuaPolicyHost::compile_and_bake(data.clone()).unwrap();
+        w.bundle_hash = data.bundle_hash.clone();
+        w.bind_runtime(data, host.luts());
+        // Recreate only the test catalog against the same funded accounts.
+        w.contracts.patent_ecosystem.vendors.clear();
+        ensure_patent_ecosystem_initialized(&mut w);
+        let after = project_patent_ecosystem(&w, &seat);
+        let quote = after.vendors.iter().find(|v| v.id == vid).unwrap();
+        assert_eq!(w.contracts.patent_ecosystem.vendors[vid].name, "实测部件商");
+        assert_eq!(quote.quote_per_hull_upfront, Milli::from_int(18));
+        assert_ne!(quote.quote_buy_15pct_cost, initial.quote_buy_15pct_cost);
+        let acc = AccountId::Corp(cid.clone());
+        let balance = w.ledger.balance(&acc);
+        license_vendor_patent(&mut w, &cid, vid.into(), "per_hull".into()).unwrap();
+        assert_eq!(
+            balance - w.ledger.balance(&acc),
+            quote.quote_per_hull_upfront
+        );
+        // The upfront payment changes vendor cash and therefore the equity valuation.
+        let licensed = project_patent_ecosystem(&w, &seat);
+        let equity = licensed
+            .vendors
+            .iter()
+            .find(|v| v.id == vid)
+            .unwrap()
+            .quote_buy_15pct_cost;
+        assert_ne!(equity, quote.quote_buy_15pct_cost);
+        let balance = w.ledger.balance(&acc);
+        acquire_vendor_equity(&mut w, &cid, vid.into(), 1_500).unwrap();
+        assert_eq!(balance - w.ledger.balance(&acc), equity);
+        let f = TechFrontier::KeelGravityMaterials;
+        assert_eq!(
+            w.corps[&cid].science.components["comp_frontier_keel_gravity_materials_gen2"].tuning_bp,
+            6101
+        );
+        set_active_rd_frontiers(&mut w, &cid, vec![f.slug().into()], Milli::from_int(100)).unwrap();
+        let fp = &w.contracts.patent_ecosystem.corp_rd_plans[&cid].frontiers[&f];
+        assert_eq!(fp.achievable_ceiling_bp, 12345);
+        let samples = fp.empirical_samples;
+        on_science_probe_observed(
+            &mut w,
+            &cid,
+            corp_science::cosmic_domain_for_frontier(f),
+            11000,
+            10000,
+            0,
+            1,
+        );
+        assert_eq!(
+            w.contracts.patent_ecosystem.corp_rd_plans[&cid].frontiers[&f].empirical_samples,
+            samples + 19
+        );
+        settle_patent_ecosystem_month(&mut w).unwrap();
+        let book = &w.contracts.patent_ecosystem;
+        assert!(book.polity_innovation_climate[&pid].private_capital_index_bp >= 14_000);
+        assert_eq!(
+            book.civilian_demand.by_polity[&pid].last_month_hulls_ordered,
+            0
+        );
+        assert_eq!(book.vendors[vid].last_month_net_profit, Milli::ZERO);
+        assert_eq!(after.anti_monopoly_levy_per_vendor, Milli::from_int(17));
+        assert_eq!(w.ledger.cumulative_external_flow, external);
+        w.ledger.verify_invariants().unwrap();
     }
 
     #[test]
@@ -5734,7 +5486,9 @@ mod tests {
         assert_eq!(q6.escalated_org_cost, Milli::from_int(720));
 
         let corp_before = world.ledger.balance(&AccountId::Corp(cid.clone()));
-        let hh_before = world.ledger.balance(&AccountId::Households(host_pid.clone()));
+        let hh_before = world
+            .ledger
+            .balance(&AccountId::Households(host_pid.clone()));
         settle_corp_multi_frontier_rd_month(&mut world).unwrap();
         let paid_m1 = world.contracts.patent_ecosystem.corp_rd_plans[&cid].last_month_paid_cost;
         assert_eq!(paid_m1, q6.total_monthly_required);
@@ -5743,13 +5497,18 @@ mod tests {
             paid_m1
         );
         assert_eq!(
-            world.ledger.balance(&AccountId::Households(host_pid.clone())) - hh_before,
+            world
+                .ledger
+                .balance(&AccountId::Households(host_pid.clone()))
+                - hh_before,
             paid_m1
         );
 
         // Run 108 months (9 years) of 6-line Generalist R&D, recycling civilian revenue Households -> Corp internally
         for _ in 0..108 {
-            let hh_bal = world.ledger.balance(&AccountId::Households(host_pid.clone()));
+            let hh_bal = world
+                .ledger
+                .balance(&AccountId::Households(host_pid.clone()));
             if hh_bal > Milli::from_int(2_000) {
                 world
                     .ledger
@@ -5781,20 +5540,16 @@ mod tests {
                 gen_cap
             );
         }
-        assert!(
-            world
-                .contracts
-                .patent_ecosystem
-                .unlocked_keel_materials(&cid)
-                .contains(&KeelMaterialTier::CarbonNanoKeel)
-        );
-        assert!(
-            world
-                .contracts
-                .patent_ecosystem
-                .unlocked_keel_materials(&cid)
-                .contains(&KeelMaterialTier::InertialGravityMesh)
-        );
+        assert!(world
+            .contracts
+            .patent_ecosystem
+            .unlocked_keel_materials(&cid)
+            .contains(&KeelMaterialTier::CarbonNanoKeel));
+        assert!(world
+            .contracts
+            .patent_ecosystem
+            .unlocked_keel_materials(&cid)
+            .contains(&KeelMaterialTier::InertialGravityMesh));
 
         // 2) Compare against a 1-line Focused Specialist (`90 Cr/month` = 1/8th the generalist's 720 Cr total budget,
         //    `focus_share_bp = 10_000 bp` + real hull/bench empirical samples) over the same 108 months!
@@ -5836,12 +5591,10 @@ mod tests {
             }
             settle_corp_multi_frontier_rd_month(&mut spec_world).unwrap();
         }
-        let generalist_torch =
-            &world.contracts.patent_ecosystem.corp_rd_plans[&cid].frontiers
-                [&TechFrontier::MagneticTorchPropulsion];
-        let specialist_torch =
-            &spec_world.contracts.patent_ecosystem.corp_rd_plans[&spec_cid].frontiers
-                [&TechFrontier::MagneticTorchPropulsion];
+        let generalist_torch = &world.contracts.patent_ecosystem.corp_rd_plans[&cid].frontiers
+            [&TechFrontier::MagneticTorchPropulsion];
+        let specialist_torch = &spec_world.contracts.patent_ecosystem.corp_rd_plans[&spec_cid]
+            .frontiers[&TechFrontier::MagneticTorchPropulsion];
         assert!(
             specialist_torch.own_gen >= 5 && specialist_torch.figure_of_merit_bp >= 12_600,
             "Focused 90 Cr/month specialist must reach World-Class Gen.5+ (>=12,600 bp), got Gen.{} ({} bp)",
@@ -5861,7 +5614,7 @@ mod tests {
         let mut route_a_world = make_test_world();
         let mut route_b_world = make_test_world();
         let r_cid = route_a_world.player_corp_id.clone();
-        let mut ion_specs = evaluate_component_specs(
+        let mut ion_specs = corp_science::evaluate_component_specs(
             &route_a_world.corps[&r_cid].science,
             ComponentCategory::Thruster,
             "ion_cruiser",
@@ -5874,7 +5627,7 @@ mod tests {
         ion_specs.isp_milli = (ion_specs.isp_milli * 12_400) / 10_000;
         ion_specs.reliability_bp = 9_450;
 
-        let mut torch_specs = evaluate_component_specs(
+        let mut torch_specs = corp_science::evaluate_component_specs(
             &route_b_world.corps[&r_cid].science,
             ComponentCategory::Thruster,
             "fusion_torch",
@@ -5909,7 +5662,12 @@ mod tests {
             [&TechFrontier::MagneticTorchPropulsion];
         assert_eq!(fp_a.route_id, "helicon_mirror_drive");
         assert_eq!(fp_b.route_id, "z_pinch_torch");
-        for sub in ["fusion_torch", "plasma_pinch", "chemical_vector", "z_pinch_torch"] {
+        for sub in [
+            "fusion_torch",
+            "plasma_pinch",
+            "chemical_vector",
+            "z_pinch_torch",
+        ] {
             assert_eq!(
                 TechFrontier::MagneticTorchPropulsion
                     .route_mapping_for_lineage(sub)
@@ -5918,7 +5676,12 @@ mod tests {
                 "subtype `{sub}` must map to z_pinch_torch"
             );
         }
-        for sub in ["ion_cruiser", "helicon_mirror_drive", "mirror_drive", "hall_ion"] {
+        for sub in [
+            "ion_cruiser",
+            "helicon_mirror_drive",
+            "mirror_drive",
+            "hall_ion",
+        ] {
             assert_eq!(
                 TechFrontier::MagneticTorchPropulsion
                     .route_mapping_for_lineage(sub)
@@ -5970,7 +5733,10 @@ mod tests {
             saw_stall,
             "Excess frontiers must stall safely once Corp cash approaches operating reserve"
         );
-        assert_eq!(cash_tight_world.ledger.cumulative_external_flow, tight_init_ext);
+        assert_eq!(
+            cash_tight_world.ledger.cumulative_external_flow,
+            tight_init_ext
+        );
         cash_tight_world.ledger.verify_invariants().unwrap();
         assert_eq!(world.ledger.cumulative_external_flow, initial_ext);
         world.ledger.verify_invariants().unwrap();
@@ -5993,8 +5759,9 @@ mod tests {
 
         // License Gen-2 `tianshu_lattice` (`KeelGravityMaterials`) without researching 5 frontiers!
         let corp_cash_before = world.ledger.balance(&AccountId::Corp(cid.clone()));
-        let vendor_cash_before =
-            world.ledger.balance(&AccountId::NpcEco("vendor:tianshu_lattice".into()));
+        let vendor_cash_before = world
+            .ledger
+            .balance(&AccountId::NpcEco("vendor:tianshu_lattice".into()));
         exec_corp_cmd(
             &mut world,
             1,
@@ -6004,9 +5771,10 @@ mod tests {
             },
         );
         let corp_spent = corp_cash_before - world.ledger.balance(&AccountId::Corp(cid.clone()));
-        let vendor_gained =
-            world.ledger.balance(&AccountId::NpcEco("vendor:tianshu_lattice".into()))
-                - vendor_cash_before;
+        let vendor_gained = world
+            .ledger
+            .balance(&AccountId::NpcEco("vendor:tianshu_lattice".into()))
+            - vendor_cash_before;
         assert!(corp_spent > Milli::ZERO);
         assert_eq!(corp_spent, vendor_gained);
         assert!(
@@ -6478,8 +6246,14 @@ mod tests {
             settle_patent_ecosystem_month(&mut world_poor).unwrap();
         }
 
-        let cl_rich = &world_rich.contracts.patent_ecosystem.polity_innovation_climate[&pid];
-        let cl_poor = &world_poor.contracts.patent_ecosystem.polity_innovation_climate[&pid];
+        let cl_rich = &world_rich
+            .contracts
+            .patent_ecosystem
+            .polity_innovation_climate[&pid];
+        let cl_poor = &world_poor
+            .contracts
+            .patent_ecosystem
+            .polity_innovation_climate[&pid];
         assert!(
             cl_rich.private_capital_index_bp > cl_poor.private_capital_index_bp + 3_000,
             "Low-tax developed society ({}) must have far stronger private capital than extractive state ({})",
@@ -6530,8 +6304,8 @@ mod tests {
     #[cfg(feature = "lua-runtime")]
     #[test]
     fn patent_fom_thresholds_and_climate_reflect_lua_json_override() {
-        use std::sync::Arc;
         use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
 
         let mut world = make_test_world();
         let init_ext = world.ledger.cumulative_external_flow;

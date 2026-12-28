@@ -7,26 +7,69 @@ use std::collections::BTreeMap;
 
 const DOMESTIC: JitProcurementChannel = JitProcurementChannel::DomesticOnly;
 
-fn free_cash(w: &WorldV2, c: &CorpState) -> Milli {
-    let fixed = market::fixed_operating_costs(c, false).2;
-    let protected = fixed
-        + fixed
-        + c.wages_payable
-        + c.science.basic_monthly_budget
-        + c.science.materials_monthly_budget;
+fn compute_protected_cash(w: &WorldV2, c: &CorpState, opex_months_ptr: &str, data_ptr: &str, default_months: i64) -> Milli {
+    let opex_months = w
+        .try_luts()
+        .map(|l| l.rule_i64(opex_months_ptr, w.data().i64_at(data_ptr, default_months)))
+        .unwrap_or_else(|| w.data().i64_at(data_ptr, default_months))
+        .max(0);
+    let inc_wages = w
+        .try_luts()
+        .map(|l| {
+            l.rule_i64(
+                "/industry_daily/include_wages_payable",
+                w.data().i64_at("/shipbuilding/workshops_and_yards/cash_reserves/include_wages_payable", 1),
+            )
+        })
+        .unwrap_or_else(|| {
+            w.data().i64_at("/shipbuilding/workshops_and_yards/cash_reserves/include_wages_payable", 1)
+        })
+        > 0;
+    let inc_sci = w
+        .try_luts()
+        .map(|l| {
+            l.rule_i64(
+                "/industry_daily/include_science_budgets",
+                w.data().i64_at("/shipbuilding/workshops_and_yards/cash_reserves/include_science_budgets", 1),
+            )
+        })
+        .unwrap_or_else(|| {
+            w.data().i64_at("/shipbuilding/workshops_and_yards/cash_reserves/include_science_budgets", 1)
+        })
+        > 0;
+
+    let fixed = crate::v2::vic3_economy::fixed_operating_costs_with_data(w.data(), c, false).2;
+    let mut protected = Milli(fixed.raw().saturating_mul(opex_months));
+    if inc_wages {
+        protected += c.wages_payable;
+    }
+    if inc_sci {
+        protected += c.science.basic_monthly_budget + c.science.materials_monthly_budget;
+    }
     (w.ledger.balance(&AccountId::Corp(c.id.clone())) - protected).max(Milli::ZERO)
 }
 
-/// Working cash available for already-prepaid military contracts: keeps 1 full month of
+fn free_cash(w: &WorldV2, c: &CorpState) -> Milli {
+    compute_protected_cash(
+        w,
+        c,
+        "/industry_daily/free_cash_fixed_opex_months",
+        "/shipbuilding/workshops_and_yards/cash_reserves/free_cash_fixed_opex_months",
+        2,
+    )
+}
+
+/// Working cash available for already-prepaid military contracts: keeps configured months of
 /// active fixed operating costs + science budgets (which settle before payroll on Day 30)
 /// + any accrued wages payable so payroll is never endangered, without double-counting opex.
 fn committed_cash(w: &WorldV2, c: &CorpState) -> Milli {
-    let fixed = market::fixed_operating_costs(c, false).2;
-    let protected = fixed
-        + c.wages_payable
-        + c.science.basic_monthly_budget
-        + c.science.materials_monthly_budget;
-    (w.ledger.balance(&AccountId::Corp(c.id.clone())) - protected).max(Milli::ZERO)
+    compute_protected_cash(
+        w,
+        c,
+        "/industry_daily/committed_cash_fixed_opex_months",
+        "/shipbuilding/workshops_and_yards/cash_reserves/committed_cash_fixed_opex_months",
+        1,
+    )
 }
 
 fn replacement_cash_budget(w: &WorldV2, c: &CorpState, job: &ShipyardJobV2) -> Milli {

@@ -39,10 +39,34 @@ impl CrisisMode {
     }
 
     pub fn max_half_slots(self, configured: u8) -> u8 {
+        let data = sc_v2_data::types::CompiledV2Data::official_base_static();
+        self.max_half_slots_with_data(data, configured)
+    }
+
+    pub fn max_half_slots_with_data(
+        self,
+        data: &sc_v2_data::types::CompiledV2Data,
+        configured: u8,
+    ) -> u8 {
+        let stag_min = data
+            .i64_at("/combat/intel_and_mobilization/crisis_budget/staggered_min_slots", 2)
+            .clamp(1, 255) as u8;
+        let stag_max = data
+            .i64_at("/combat/intel_and_mobilization/crisis_budget/staggered_max_slots", 12)
+            .clamp(stag_min as i64, 255) as u8;
+        let conc_floor = data
+            .i64_at("/combat/intel_and_mobilization/crisis_budget/concurrent_min_floor", 6)
+            .clamp(1, 255) as u8;
+        let conc_max = data
+            .i64_at("/combat/intel_and_mobilization/crisis_budget/concurrent_max_slots", 16)
+            .clamp(4, 255) as u8;
+        let sandbox = data
+            .i64_at("/combat/intel_and_mobilization/crisis_budget/sandbox_slots", 255)
+            .clamp(1, 255) as u8;
         match self {
-            Self::Staggered => configured.clamp(2, 12),
-            Self::Concurrent => configured.max(6).clamp(4, 16),
-            Self::Sandbox => 255,
+            Self::Staggered => configured.clamp(stag_min, stag_max),
+            Self::Concurrent => configured.max(conc_floor).clamp(4, conc_max),
+            Self::Sandbox => sandbox,
         }
     }
 }
@@ -54,22 +78,89 @@ pub struct GalacticCompositePowerSnapshot {
     pub active_warship_power: i64,
     pub industrial_baseline_power: i64,
     pub avg_tech_fom_bp: i64,
-    /// Peak-ratcheted composite power (`>= 70%` of historical peak, preventing post-war paper-tiger dips).
+    /// Peak-ratcheted composite power (`>= peak_ratchet_pct%` of historical peak, preventing post-war paper-tiger dips).
     pub composite_power: i64,
 }
 
 #[inline]
-fn hull_composite_power_i64(specs: &FrozenShipSpecs) -> i64 {
+fn hull_composite_power_i64(specs: &FrozenShipSpecs, armor_div: i64, hp_div: i64) -> i64 {
     specs
         .firepower_milli
-        .saturating_add(specs.armor_milli / 2)
-        .saturating_add(specs.max_hp_milli / 10)
+        .saturating_add(specs.armor_milli / armor_div.max(1))
+        .saturating_add(specs.max_hp_milli / hp_div.max(1))
         .max(1)
 }
 
 /// Compute unified civilized galactic composite power (standing fleets + planetary/shipyard industrial
-/// capacity × average MegaCorp frontier tech FoM + 70% peak ratchet) in strict integer math.
+/// capacity × average MegaCorp frontier tech FoM + peak ratchet) from `baked_combat.lua` (`0` daily Lua calls!).
 pub fn evaluate_galactic_composite_power(world: &WorldV2) -> GalacticCompositePowerSnapshot {
+    let luts = world.try_luts();
+    let rule = |ptr: &str, dptr: &str, fb: i64| -> i64 {
+        luts.map(|l| l.rule_i64(ptr, fb))
+            .unwrap_or_else(|| world.data().i64_at(dptr, fb))
+    };
+    let armor_div = rule(
+        "/crisis_power/hull_power_armor_div",
+        "/combat/intel_and_mobilization/crisis_budget/hull_power_armor_div",
+        2,
+    )
+    .max(1);
+    let hp_div = rule(
+        "/crisis_power/hull_power_hp_div",
+        "/combat/intel_and_mobilization/crisis_budget/hull_power_hp_div",
+        10,
+    )
+    .max(1);
+    let ship_cap = rule(
+        "/crisis_power/single_ship_power_cap",
+        "/combat/intel_and_mobilization/crisis_budget/single_ship_power_cap",
+        24_000_000,
+    )
+    .max(1);
+    let planet_w = rule(
+        "/crisis_power/planet_ind_weight",
+        "/combat/intel_and_mobilization/crisis_budget/planet_ind_weight",
+        360_000,
+    ) as i128;
+    let pop_w = rule(
+        "/crisis_power/pop_100_ind_weight",
+        "/combat/intel_and_mobilization/crisis_budget/pop_100_ind_weight",
+        12_000,
+    ) as i128;
+    let berth_w = rule(
+        "/crisis_power/berth_ind_weight",
+        "/combat/intel_and_mobilization/crisis_budget/berth_ind_weight",
+        420_000,
+    ) as i128;
+    let fom_min = rule(
+        "/crisis_power/fom_min_bp",
+        "/combat/intel_and_mobilization/crisis_budget/fom_min_bp",
+        10_000,
+    ) as i128;
+    let fom_max = rule(
+        "/crisis_power/fom_max_bp",
+        "/combat/intel_and_mobilization/crisis_budget/fom_max_bp",
+        18_000,
+    )
+    .max(fom_min as i64) as i128;
+    let ind_div = rule(
+        "/crisis_power/ind_composite_div",
+        "/combat/intel_and_mobilization/crisis_budget/ind_composite_div",
+        2,
+    )
+    .max(1) as i128;
+    let comp_floor = rule(
+        "/crisis_power/composite_floor",
+        "/combat/intel_and_mobilization/crisis_budget/composite_floor",
+        2_400_000,
+    ) as i128;
+    let ratchet_pct = rule(
+        "/crisis_power/peak_ratchet_pct",
+        "/combat/intel_and_mobilization/crisis_budget/peak_ratchet_pct",
+        70,
+    )
+    .clamp(0, 100) as i128;
+
     let mut active_warship_power: i128 = 0;
     for sh in world.assets.ships.values() {
         if sh.hp_milli <= 0 || !military::is_warship(sh.specs.hull_class) {
@@ -89,8 +180,9 @@ pub fn evaluate_galactic_composite_power(world: &WorldV2) -> GalacticCompositePo
             _ => false,
         };
         if is_civ {
-            active_warship_power = active_warship_power
-                .saturating_add(hull_composite_power_i64(&sh.specs).min(24_000_000) as i128);
+            active_warship_power = active_warship_power.saturating_add(
+                hull_composite_power_i64(&sh.specs, armor_div, hp_div).min(ship_cap) as i128,
+            );
         }
     }
 
@@ -118,30 +210,29 @@ pub fn evaluate_galactic_composite_power(world: &WorldV2) -> GalacticCompositePo
         total_berths = total_berths.saturating_add(b.max(1));
     }
 
-    // Average MegaCorp engineering FoM across active frontier plans (`10_000 bp` baseline -> `13_400+` Gen.6).
     let mut fom_sum: i128 = 0;
     let mut fom_cnt: i128 = 0;
     for plan in world.contracts.patent_ecosystem.corp_rd_plans.values() {
         for fp in plan.frontiers.values() {
-            let v = fp.figure_of_merit_bp.max(10_000) as i128;
+            let v = (fp.figure_of_merit_bp as i128).max(fom_min);
             fom_sum += v;
             fom_cnt += 1;
         }
     }
     let avg_tech_fom_bp: i128 = if fom_cnt > 0 {
-        (fom_sum / fom_cnt).clamp(10_000, 18_000)
+        (fom_sum / fom_cnt).clamp(fom_min, fom_max)
     } else {
-        10_000
+        fom_min
     };
 
-    let raw_ind = op_planets * 360_000 + pop_k_sum * 12_000 + total_berths * 420_000;
+    let raw_ind = op_planets * planet_w + pop_k_sum * pop_w + total_berths * berth_w;
     let industrial_baseline_power: i128 = (raw_ind * avg_tech_fom_bp) / 10_000;
     let current_composite = active_warship_power
-        .saturating_add(industrial_baseline_power / 2)
-        .max(2_400_000);
+        .saturating_add(industrial_baseline_power / ind_div)
+        .max(comp_floor);
 
-    // 70% historical peak ratchet prevents post-war dips from making crises artificially weak.
-    let peak_floor = (world.governance.wild_factions.peak_galactic_composite_power as i128 * 70) / 100;
+    let peak_floor =
+        (world.governance.wild_factions.peak_galactic_composite_power as i128 * ratchet_pct) / 100;
     let composite_power = current_composite.max(peak_floor);
 
     GalacticCompositePowerSnapshot {
@@ -184,7 +275,7 @@ pub fn wild_faction_half_slot_cost_world(world: &WorldV2, kind: WildFactionKind)
         .factions
         .get(kind.polity_id())
         .map(|f| f.half_slot_cost)
-        .unwrap_or_else(|| wild_faction_half_slot_cost(kind))
+        .expect("validated wild faction definition")
 }
 
 /// Whether the Void Bio-Swarm is currently active OR inside its 24-month pre-breach reservation window
@@ -218,9 +309,19 @@ pub fn is_void_swarm_reserving_or_active(world: &WorldV2) -> bool {
 
 /// Count currently consumed crisis half-slots across Void Swarm + all 4 Wild Factions.
 pub fn current_used_crisis_half_slots(world: &WorldV2) -> u8 {
+    let swarm_cost = world
+        .try_luts()
+        .map(|l| l.rule_i64("/crisis_power/swarm_half_slot_cost", 2))
+        .unwrap_or_else(|| {
+            world.data().i64_at(
+                "/combat/intel_and_mobilization/crisis_budget/swarm_half_slot_cost",
+                2,
+            )
+        })
+        .clamp(0, 255) as u8;
     let mut used: u8 = 0;
     if is_void_swarm_reserving_or_active(world) {
-        used = used.saturating_add(2);
+        used = used.saturating_add(swarm_cost);
     }
 
     for f in world.governance.wild_factions.factions.values() {
@@ -245,7 +346,7 @@ pub fn can_open_wild_crisis_front(world: &WorldV2, kind: WildFactionKind) -> boo
     {
         return false;
     }
-    let max_slots = mode.max_half_slots(world.rules_cfg.max_crisis_half_slots);
+    let max_slots = mode.max_half_slots_with_data(world.data(), world.rules_cfg.max_crisis_half_slots);
     let used = current_used_crisis_half_slots(world);
     let cost = wild_faction_half_slot_cost_world(world, kind);
     used.saturating_add(cost) <= max_slots
@@ -272,10 +373,24 @@ pub fn count_unoccupied_operational_planets(world: &WorldV2, polity_id: &str) ->
         .count()
 }
 
+#[inline]
+fn y45_guard_day(world: &WorldV2) -> u64 {
+    world
+        .try_luts()
+        .map(|l| l.rule_i64("/crisis_power/y45_last_colony_guard_day", Y45_LAST_COLONY_GUARD_DAY as i64))
+        .unwrap_or_else(|| {
+            world.data().i64_at(
+                "/combat/intel_and_mobilization/crisis_budget/y45_last_colony_guard_day",
+                Y45_LAST_COLONY_GUARD_DAY as i64,
+            )
+        })
+        .max(0) as u64
+}
+
 /// Anti-extinction Y045 guard checked strictly AT COMMIT TIME right before a Wild Faction seizes
 /// a human planet (`06_final_design.md §3.2` — closes PA-B2 / Carbon B3!).
 pub fn wild_may_seize_planet_at_commit(world: &WorldV2, planet_id: &str) -> bool {
-    if world.clock.day >= Y45_LAST_COLONY_GUARD_DAY {
+    if world.clock.day >= y45_guard_day(world) {
         return true;
     }
     let Some(pl) = world.galaxy.planets.get(planet_id) else {
@@ -292,8 +407,52 @@ pub fn wild_may_seize_planet_at_commit(world: &WorldV2, planet_id: &str) -> bool
 
 /// Whether `polity_id` has spare colonies beyond the Y45 last-colony guard for wild target selection.
 pub fn polity_has_spare_colonies_for_wild_target(world: &WorldV2, polity_id: &PolityId) -> bool {
-    if world.clock.day >= Y45_LAST_COLONY_GUARD_DAY {
+    if world.clock.day >= y45_guard_day(world) {
         return count_unoccupied_operational_planets(world, polity_id) >= 1;
     }
     count_unoccupied_operational_planets(world, polity_id) > 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::engine::new_world_v2;
+    use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+    use crate::v2::types::{GalaxySpec, V2RulesConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn crisis_budget_composite_power_respects_baked_lua_weight_override() {
+        let mut w = new_world_v2(
+            "cb_override".into(),
+            &GalaxySpec {
+                map_seed: "cb_seed".into(),
+                system_count: 32,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "皇室".into(),
+            "巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let base = evaluate_galactic_composite_power(&w);
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-cb-override", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/intel_and_mobilization/crisis_budget/planet_ind_weight")
+            .unwrap() = serde_json::json!(1_000_000);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let updated = evaluate_galactic_composite_power(&w);
+        assert!(updated.industrial_baseline_power > base.industrial_baseline_power);
+        assert!(updated.composite_power > base.composite_power);
+    }
 }

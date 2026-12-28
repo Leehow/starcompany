@@ -26,7 +26,7 @@ use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::corp_industry;
 use crate::v2::corp_science;
-use crate::v2::military::{compute_frozen_blueprint_specs, is_warship};
+use crate::v2::military::{is_warship};
 use crate::v2::types::{
     fnv1a64, AccountId, BlueprintId, BlueprintV2, ContractId, ControllerKind,
     CorpId, CorpState, DeliveryLot, DeliveryLotStatus, DetRng, DiplomaticState, EscrowSubAccount,
@@ -84,141 +84,121 @@ pub fn is_ship_titan_chassis(world: &WorldV2, ship_id: &str, blueprint_id: &str)
     })
 }
 
+#[inline]
+fn pitch_rule_i64(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    lut_ptr: &str,
+    data_ptr: &str,
+    fallback: i64,
+) -> i64 {
+    let df = data.i64_at(data_ptr, fallback);
+    luts.map(|l| l.rule_i64(lut_ptr, df)).unwrap_or(df)
+}
+
+#[inline]
+fn pitch_scale_profile_key(scale: YardScale, is_titan: bool) -> &'static str {
+    if is_titan {
+        "titan"
+    } else {
+        match scale {
+            YardScale::Capital => "capital",
+            YardScale::Medium => "medium",
+            YardScale::Small => "small",
+        }
+    }
+}
+
 /// Evaluate whether `polity` can economically and demographically sustain adding one more new hull
 /// of `(scale, is_titan)` vs modernizing existing hulls (4.8x superior ROI per credit-year!).
 ///
-/// Contains STRICTLY ZERO hardcoded hull-count constants (`0` magic `5` or `20` caps!):
-/// convergence emerges organically from real `OriginCohort` payroll + `PortCall` resupply upkeep
-/// + planetary `PlanetPopPool` demographic base + 18-year new-build opportunity cost.
+/// Sourced 100% from Layer-1 `data/v2/shipbuilding/pitch_and_admiralty.json` and Layer-2
+/// `scripts/v2/shipbuilding/admiralty_pitch.lua::evaluate_emergent_naval_sustainability`.
 pub fn evaluate_emergent_naval_sustainability(
     world: &WorldV2,
     polity: &PolityState,
     scale: YardScale,
     is_titan: bool,
 ) -> EmergentNavalSustainability {
-    let pitch_cfg = &world.data().peacetime_and_pitch.pitch;
     let at_war = polity
         .diplomacy
         .values()
         .any(|d| matches!(d, DiplomaticState::War { .. }));
-    let base_tax_rev = (polity.last_monthly_tax_revenue + polity.last_monthly_tariff_revenue)
-        .max(Milli::from_int(320));
-    let treasury_surplus = (world.ledger.balance(&AccountId::Polity(polity.id.clone()))
-        - Milli::from_int(pitch_cfg.treasury_surplus_floor_cr.max(0)))
-    .max(Milli::ZERO);
-    // Accumulated sovereign wealth surplus (amortized over `treasury_amortize_months`) supports flagship upkeep,
-    // while `PlanetPopPool` demographic ceiling independently prevents small-pop states from over-building!
-    let amortize_months = pitch_cfg.treasury_amortize_months.max(1);
-    let reserve_flow = Milli(treasury_surplus.raw() / amortize_months);
-    let recurring_monthly_revenue = base_tax_rev + reserve_flow;
+    let raw_tax_and_tariff = polity.last_monthly_tax_revenue + polity.last_monthly_tariff_revenue;
+    let treasury = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
     let total_empire_persons: i64 = polity
         .pop_pools
         .values()
         .map(|pool| pool.total_persons())
         .sum();
 
-    // Sustainable recurring naval readiness share of Crown revenue (from `peacetime_and_pitch.json`)
-    let naval_share_bp: i64 = if at_war {
-        pitch_cfg.wartime_naval_revenue_share_bp
-    } else {
-        pitch_cfg.peacetime_naval_revenue_share_bp
-    };
-    let sustainable_naval_monthly_budget = recurring_monthly_revenue.mul_bp(naval_share_bp);
-
-    // Per-hull monthly `OriginCohort` garrison stipend + `PortCall` food/propellant/ordnance resupply
-    // + orbital drydock overhaul reserve, calibrated directly to V2 `public_finance` & `space_city` unit prices:
-    let food_p = vic3_economy::domestic_price(world, &polity.id, "food").max(Milli::from_int(1));
-    let energy_p = vic3_economy::domestic_price(world, &polity.id, "energy").max(Milli::from_int(1));
-    let alloy_p = vic3_economy::domestic_price(world, &polity.id, "alloys").max(Milli::from_int(3));
-
-    let hull_monthly_burden_and_demo = |s_scale: YardScale, s_titan: bool, embarked: i64| -> (Milli, i64) {
-        if s_titan {
-            // 1.5M–5M space-city Titan mobile metropolis (`Master Spec §1.2 #3 & §5.1`)
-            let persons = embarked.max(1_650_000);
-            let stipend = Milli::from_int(165);
-            let port_supply = vic3_economy::mul_milli(Milli::from_int(65), food_p)
-                + vic3_economy::mul_milli(Milli::from_int(80), energy_p)
-                + vic3_economy::mul_milli(Milli::from_int(26), alloy_p);
-            (stipend + port_supply + Milli::from_int(95), persons.max(1_850_000))
-        } else {
-            match s_scale {
-                YardScale::Capital => {
-                    // Capital battle-group (`OriginCohort` + `PortCall` resupply + heavy drydock reserve ~65..80 Cr/m)
-                    let persons = embarked.max(75_000);
-                    let stipend = Milli::from_int(22);
-                    let port_supply = vic3_economy::mul_milli(Milli::from_int(9), food_p)
-                        + vic3_economy::mul_milli(Milli::from_int(11), energy_p)
-                        + vic3_economy::mul_milli(Milli::from_int(4), alloy_p);
-                    (stipend + port_supply + Milli::from_int(14), persons)
-                }
-                YardScale::Medium => {
-                    // Medium cruiser squadron (~18..24 Cr/m + 18k demographic support footprint)
-                    let persons = embarked.max(18_000);
-                    let stipend = Milli::from_int(6);
-                    let port_supply = vic3_economy::mul_milli(Milli::from_int(3), food_p)
-                        + vic3_economy::mul_milli(Milli::from_int(4), energy_p)
-                        + vic3_economy::mul_milli(Milli::from_int(1), alloy_p);
-                    (stipend + port_supply + Milli::from_int(4), persons)
-                }
-                YardScale::Small => {
-                    let persons = embarked.max(1_200);
-                    let port_supply = vic3_economy::mul_milli(Milli::from_int(1), food_p)
-                        + vic3_economy::mul_milli(Milli::from_int(1), energy_p);
-                    (port_supply + Milli::from_int(2), persons)
-                }
-            }
-        }
-    };
+    let food_p = vic3_economy::domestic_price(world, &polity.id, "food");
+    let energy_p = vic3_economy::domestic_price(world, &polity.id, "energy");
+    let alloy_p = vic3_economy::domestic_price(world, &polity.id, "alloys");
 
     let owner = OwnerId::Polity(polity.id.clone());
-    let mut current_fleet_monthly_burden = Milli::ZERO;
-    let mut current_scale_monthly_burden = Milli::ZERO;
-    let mut current_scale_demographic_footprint: i64 = 0;
-
+    let mut active_ships: Vec<serde_json::Value> = Vec::new();
     for sh in world.assets.ships.values() {
         if sh.owner == owner && sh.hp_milli > 0 && is_warship(sh.specs.hull_class) {
             let s_titan = is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id);
             let s_scale = sh.specs.hull_class.yard_scale();
             let embarked = crate::v2::ship_cohorts::total_shipboard_persons(world, &sh.id);
-            let (b_cost, demo_fp) = hull_monthly_burden_and_demo(s_scale, s_titan, embarked);
             let sla_cost = world
                 .assets
                 .ship_maintenance
                 .get(&sh.id)
                 .map(|m| m.last_month_sla_due.max(m.base_hull_sla_fee))
                 .unwrap_or(Milli::ZERO);
-            let hull_burden = b_cost + sla_cost;
-            current_fleet_monthly_burden += hull_burden;
-            if (is_titan && s_titan) || (!is_titan && s_scale == scale) {
-                current_scale_monthly_burden += hull_burden;
-                current_scale_demographic_footprint += demo_fp;
-            }
+            let counts_for_target = (is_titan && s_titan) || (!is_titan && s_scale == scale);
+            active_ships.push(serde_json::json!({
+                "profile_key": pitch_scale_profile_key(s_scale, s_titan),
+                "counts_for_target": counts_for_target,
+                "embarked_persons": embarked,
+                "sla_milli": sla_cost.raw(),
+            }));
         }
     }
 
-    // Include already-contracted queued/in-production warships so concurrent tenders don't overshoot budget!
+    let mut pending_contracts: Vec<serde_json::Value> = Vec::new();
     for pc in world.contracts.procurements.values() {
-        if pc.buyer_polity == polity.id && pc.status == ProcurementStatus::Active && is_warship(pc.hull_class) {
+        if pc.buyer_polity == polity.id
+            && pc.status == ProcurementStatus::Active
+            && is_warship(pc.hull_class)
+        {
             let pending_lots = pc
                 .lots
                 .iter()
-                .filter(|l| matches!(l.status, DeliveryLotStatus::Queued | DeliveryLotStatus::InProduction))
+                .filter(|l| {
+                    matches!(
+                        l.status,
+                        DeliveryLotStatus::Queued | DeliveryLotStatus::InProduction
+                    )
+                })
                 .count() as i64;
             if pending_lots > 0 {
-                let p_titan = pc.blueprint_id.as_deref().is_some_and(|bpid| {
-                    is_ship_titan_chassis(world, "", bpid)
-                });
+                let p_titan = pc
+                    .blueprint_id
+                    .as_deref()
+                    .is_some_and(|bpid| is_ship_titan_chassis(world, "", bpid));
                 let p_scale = pc.hull_class.yard_scale();
-                let (mut b_cost, demo_fp) = hull_monthly_burden_and_demo(p_scale, p_titan, 0);
-                if pc.seller_is_player_corp || world.corps.contains_key(&pc.seller_id) {
-                    b_cost += crate::v2::types::base_hull_monthly_sla_milli(pc.hull_class, p_titan);
-                }
-                let tot_b = Milli(b_cost.raw() * pending_lots);
-                current_fleet_monthly_burden += tot_b;
-                if (is_titan && p_titan) || (!is_titan && p_scale == scale) {
-                    current_scale_monthly_burden += tot_b;
-                    current_scale_demographic_footprint += demo_fp * pending_lots;
-                }
+                let sla_milli = if pc.seller_is_player_corp || world.corps.contains_key(&pc.seller_id)
+                {
+                    crate::v2::types::base_hull_monthly_sla_milli_with_data(
+                        world.data(),
+                        pc.hull_class,
+                        p_titan,
+                    )
+                    .raw()
+                } else {
+                    0
+                };
+                let counts_for_target = (is_titan && p_titan) || (!is_titan && p_scale == scale);
+                pending_contracts.push(serde_json::json!({
+                    "profile_key": pitch_scale_profile_key(p_scale, p_titan),
+                    "counts_for_target": counts_for_target,
+                    "pending_lots": pending_lots,
+                    "sla_milli": sla_milli,
+                }));
             }
         }
     }
@@ -232,69 +212,79 @@ pub fn evaluate_emergent_naval_sustainability(
             YardScale::Small => HullClass::Corvette,
         }
     };
-    let (raw_marginal_burden, marginal_demo) = hull_monthly_burden_and_demo(scale, is_titan, 0);
-    let marginal_burden =
-        raw_marginal_burden + crate::v2::types::base_hull_monthly_sla_milli(rep_hull, is_titan);
-    let projected_fleet_burden = current_fleet_monthly_burden + marginal_burden;
-    let projected_scale_monthly_burden = current_scale_monthly_burden + marginal_burden;
+    let rep_base_sla =
+        crate::v2::types::base_hull_monthly_sla_milli_with_data(world.data(), rep_hull, is_titan);
 
-    let sustainable_scale_monthly_ceiling = if is_titan {
-        sustainable_naval_monthly_budget.mul_bp(5_800)
-    } else {
-        match scale {
-            YardScale::Capital => sustainable_naval_monthly_budget.mul_bp(5_500),
-            YardScale::Medium => sustainable_naval_monthly_budget.mul_bp(8_200),
-            YardScale::Small => sustainable_naval_monthly_budget,
-        }
-    };
-
-    let demo_share_bp: i128 = if is_titan {
-        7_200
-    } else {
-        match scale {
-            YardScale::Capital => 6_800,
-            YardScale::Medium => 8_500,
-            YardScale::Small => 9_500,
-        }
-    };
-    let sustainable_demographic_ceiling =
-        ((total_empire_persons as i128 * demo_share_bp) / 10_000) as i64;
-
-    // Modernization refit costs 30% of new hull, delivers 5x faster (3.6 yrs vs 18 yrs), and adds
-    // +0 marginal monthly OriginCohort/PortCall upkeep -> ~4.80x superior ROI per credit-year!
-    let modernization_refit_roi_ratio_bp: i64 = match scale {
-        YardScale::Capital => 48_500,
-        YardScale::Medium => 44_000,
-        YardScale::Small => 22_000,
-    };
-
-    let fiscal_ok = projected_fleet_burden <= sustainable_naval_monthly_budget
-        && projected_scale_monthly_burden <= sustainable_scale_monthly_ceiling;
-    let demo_ok = current_scale_demographic_footprint + marginal_demo
-        <= sustainable_demographic_ceiling;
-    let can_sustain_additional_hull = match scale {
-        YardScale::Small if !is_titan => projected_fleet_burden <= sustainable_naval_monthly_budget.mul_bp(11_500),
-        _ => fiscal_ok && demo_ok,
-    };
+    let lua_ctx = serde_json::json!({
+        "at_war": at_war,
+        "raw_tax_and_tariff_milli": raw_tax_and_tariff.raw(),
+        "treasury_milli": treasury.raw(),
+        "total_empire_persons": total_empire_persons,
+        "food_price_milli": food_p.raw(),
+        "energy_price_milli": energy_p.raw(),
+        "alloys_price_milli": alloy_p.raw(),
+        "target_profile": pitch_scale_profile_key(scale, is_titan),
+        "rep_base_sla_milli": rep_base_sla.raw(),
+        "active_ships": active_ships,
+        "pending_contracts": pending_contracts,
+    });
+    let res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/admiralty_pitch.lua",
+        "evaluate_emergent_naval_sustainability",
+        &lua_ctx,
+    )
+    .expect("shipbuilding/admiralty_pitch.lua:evaluate_emergent_naval_sustainability must evaluate");
 
     EmergentNavalSustainability {
-        recurring_monthly_revenue,
-        sustainable_naval_monthly_budget,
-        current_fleet_monthly_burden,
-        projected_scale_monthly_burden,
-        sustainable_scale_monthly_ceiling,
+        recurring_monthly_revenue: Milli(
+            res.get("recurring_monthly_revenue_milli")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+        ),
+        sustainable_naval_monthly_budget: Milli(
+            res.get("sustainable_naval_monthly_budget_milli")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+        ),
+        current_fleet_monthly_burden: Milli(
+            res.get("current_fleet_monthly_burden_milli")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+        ),
+        projected_scale_monthly_burden: Milli(
+            res.get("projected_scale_monthly_burden_milli")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+        ),
+        sustainable_scale_monthly_ceiling: Milli(
+            res.get("sustainable_scale_monthly_ceiling_milli")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+        ),
         total_empire_persons,
-        current_scale_demographic_footprint,
-        marginal_hull_demographic_footprint: marginal_demo,
-        sustainable_demographic_ceiling,
-        modernization_refit_roi_ratio_bp,
-        can_sustain_additional_hull,
+        current_scale_demographic_footprint: res
+            .get("current_scale_demographic_footprint")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        marginal_hull_demographic_footprint: res
+            .get("marginal_hull_demographic_footprint")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        sustainable_demographic_ceiling: res
+            .get("sustainable_demographic_ceiling")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        modernization_refit_roi_ratio_bp: res
+            .get("modernization_refit_roi_ratio_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(22_000),
+        can_sustain_additional_hull: res
+            .get("can_sustain_additional_hull")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     }
 }
-
-/// Minimum prototype drydock labor hours guaranteeing multi-day sea-trial instrumentation
-/// so `step_ship_pitch_day` deterministically intercepts prototype launch across all yard scales.
-const MIN_PROTOTYPE_DRYDOCK_LABOR: u32 = 600;
 
 #[inline]
 fn fmt_milli_int(m: Milli) -> String {
@@ -599,7 +589,10 @@ pub struct BlueprintPitchProposal {
 }
 
 fn default_overrun_share_bp() -> u16 {
-    5_000
+    sc_v2_data::types::CompiledV2Data::official_base_static().u16_at(
+        "/shipbuilding/pitch_and_admiralty/admiralty_eval/default_overrun_share_bp",
+        5_000,
+    )
 }
 
 /// Transparent, zero-hardcoding additive quote for upgrading a specific ship (or class baseline)
@@ -962,10 +955,10 @@ pub fn extract_tech_lineage_signature(
 }
 
 /// Deterministically derive hidden multi-subsystem coupling bias from
-/// `hash(rng_secret, tech_lineage_signature, material_family, process_id, hull_class)`.
-/// Renaming or cloning a `BlueprintV2` with identical tech/material/process/hull yields
-/// the EXACT same `HiddenCouplingBias` (zero reroll exploit!).
-pub fn derive_hidden_coupling_bias(
+/// `hash(rng_secret, tech_lineage_signature, material_family, process_id, hull_class)`
+/// parameterized by Layer-1 `data/v2/shipbuilding/pitch_and_admiralty.json`.
+pub fn derive_hidden_coupling_bias_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
     rng_secret: &str,
     corp: Option<&CorpState>,
     bp: &BlueprintV2,
@@ -978,20 +971,64 @@ pub fn derive_hidden_coupling_bias(
     let lineage_hash = fnv1a64(canonical.as_bytes());
     let mut rng = DetRng::from_parts(rng_secret, "v2_ship_pitch_sea_trial_bias", lineage_hash);
 
-    // Manufacturing process discipline shifts coupling risk without changing determinism:
-    // proc_budget_cast carries higher negative structural/thermal variance, proc_mil_spec tighter tolerance.
-    let proc_shift_bp: i64 = match bp.process_id.as_str() {
-        "proc_budget_cast" => -220,
-        "proc_mil_spec" => 120,
-        "proc_precision_light" => 80,
-        "proc_cryo_thermal" => 100,
-        _ => 0,
-    };
+    let default_shift = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/process_coupling_shifts_bp/default",
+        0,
+    );
+    let proc_ptr = format!(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/process_coupling_shifts_bp/{}",
+        bp.process_id
+    );
+    let proc_shift_bp = data.i64_at(&proc_ptr, default_shift);
 
-    let delta_fire_bp = (rng.range_i64(-1_280, 1_120) + proc_shift_bp).clamp(-1_400, 1_200);
-    let delta_dv_bp = (rng.range_i64(-1_280, 1_120) + proc_shift_bp).clamp(-1_400, 1_200);
-    let delta_armor_bp = (rng.range_i64(-1_280, 1_120) + proc_shift_bp).clamp(-1_400, 1_200);
-    let delta_cost_bp = (rng.range_i64(-550, 1_250) - proc_shift_bp / 2).clamp(-800, 1_400);
+    let perf_rng_min = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/perf_rng_min_bp",
+        -1_280,
+    );
+    let perf_rng_max = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/perf_rng_max_bp",
+        1_120,
+    );
+    let perf_clamp_min = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/perf_clamp_min_bp",
+        -1_400,
+    );
+    let perf_clamp_max = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/perf_clamp_max_bp",
+        1_200,
+    );
+    let cost_rng_min = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/cost_rng_min_bp",
+        -550,
+    );
+    let cost_rng_max = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/cost_rng_max_bp",
+        1_250,
+    );
+    let cost_shift_div = data
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/cost_proc_shift_div",
+            2,
+        )
+        .max(1);
+    let cost_clamp_min = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/cost_clamp_min_bp",
+        -800,
+    );
+    let cost_clamp_max = data.i64_at(
+        "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/cost_clamp_max_bp",
+        1_400,
+    );
+
+    let delta_fire_bp = (rng.range_i64(perf_rng_min, perf_rng_max) + proc_shift_bp)
+        .clamp(perf_clamp_min, perf_clamp_max);
+    let delta_dv_bp = (rng.range_i64(perf_rng_min, perf_rng_max) + proc_shift_bp)
+        .clamp(perf_clamp_min, perf_clamp_max);
+    let delta_armor_bp = (rng.range_i64(perf_rng_min, perf_rng_max) + proc_shift_bp)
+        .clamp(perf_clamp_min, perf_clamp_max);
+    let delta_cost_bp = (rng.range_i64(cost_rng_min, cost_rng_max)
+        - proc_shift_bp / cost_shift_div)
+        .clamp(cost_clamp_min, cost_clamp_max);
 
     HiddenCouplingBias {
         delta_fire_bp,
@@ -1002,15 +1039,123 @@ pub fn derive_hidden_coupling_bias(
     }
 }
 
-/// Tiny `±150 bp` hull-serial manufacturing tolerance (`-150..=+150 bp`).
+/// Deterministically derive hidden multi-subsystem coupling bias from
+/// `hash(rng_secret, tech_lineage_signature, material_family, process_id, hull_class)`.
+/// Renaming or cloning a `BlueprintV2` with identical tech/material/process/hull yields
+/// the EXACT same `HiddenCouplingBias` (zero reroll exploit!).
+pub fn derive_hidden_coupling_bias(
+    rng_secret: &str,
+    corp: Option<&CorpState>,
+    bp: &BlueprintV2,
+) -> HiddenCouplingBias {
+    derive_hidden_coupling_bias_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        rng_secret,
+        corp,
+        bp,
+    )
+}
+
+/// Hull-serial manufacturing tolerance parameterized by `pitch_and_admiralty.json`.
+pub fn derive_hull_serial_tolerance_bp_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    rng_secret: &str,
+    lineage_hash: u64,
+    hull_serial_index: u32,
+) -> i64 {
+    let abs_bp = data
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/coupling_and_uncertainty/serial_tolerance_abs_bp",
+            150,
+        )
+        .max(0);
+    let salt = lineage_hash
+        .wrapping_add((hull_serial_index as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    let mut rng = DetRng::from_parts(rng_secret, "v2_ship_pitch_serial_tol", salt);
+    rng.range_i64(-abs_bp, abs_bp)
+}
+
+/// Bounded hull-serial manufacturing tolerance.
 pub fn derive_hull_serial_tolerance_bp(
     rng_secret: &str,
     lineage_hash: u64,
     hull_serial_index: u32,
 ) -> i64 {
-    let salt = lineage_hash.wrapping_add((hull_serial_index as u64).wrapping_mul(0x9e3779b97f4a7c15));
-    let mut rng = DetRng::from_parts(rng_secret, "v2_ship_pitch_serial_tol", salt);
-    rng.range_i64(-150, 150)
+    derive_hull_serial_tolerance_bp_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        rng_secret,
+        lineage_hash,
+        hull_serial_index,
+    )
+}
+
+/// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family
+/// through active Layer-2 `scripts/v2/shipbuilding/admiralty_pitch.lua::compute_public_pitch_uncertainty`.
+/// Never reads `rng_secret` or hidden `true_*` constants!
+pub fn compute_public_pitch_uncertainty_bp_with_data(
+    data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    pitch_book: &PitchBook,
+    corp: Option<&CorpState>,
+    bp: &BlueprintV2,
+    cfg: &sc_v2_data::types::PitchPolicyData,
+    tb_cfg: &sc_v2_data::types::TestbedData,
+) -> (String, i64) {
+    let sig = extract_tech_lineage_signature(corp, bp);
+    let calibrated_opt = pitch_book
+        .calibrated_family_uncertainties_bp
+        .get(&sig.family_key)
+        .copied();
+    let (law_count, sum_law_band_bp) = corp
+        .map(|c| {
+            let cnt = c.science.physics_laws.len() as i64;
+            let sum: i64 = c
+                .science
+                .physics_laws
+                .values()
+                .map(|l| crate::v2::corp_science::law_uncertainty_band_bp_with_data(data, l) as i64)
+                .sum();
+            (cnt, sum)
+        })
+        .unwrap_or((0, 0));
+    let mut testbeds: Vec<serde_json::Value> = Vec::new();
+    if let Some(c) = corp {
+        for tb in pitch_book.testbed_ships.values() {
+            if tb.corp_id != c.id {
+                continue;
+            }
+            let comp_matches = tb
+                .mounted_component_id
+                .as_ref()
+                .is_some_and(|cid| bp.specs.part_bom.contains_key(cid));
+            testbeds.push(serde_json::json!({
+                "cumulative_test_months": i64::from(tb.cumulative_test_months),
+                "comp_matches": comp_matches,
+            }));
+        }
+    }
+
+    let lua_ctx = serde_json::json!({
+        "has_calibrated": calibrated_opt.is_some(),
+        "calibrated_bp": calibrated_opt.unwrap_or(0),
+        "min_family_uncertainty_bp": cfg.min_family_uncertainty_bp,
+        "default_family_uncertainty_bp": cfg.default_family_uncertainty_bp,
+        "law_count": law_count,
+        "sum_law_band_bp": sum_law_band_bp,
+        "process_id": bp.process_id,
+        "per_testbed_reduction_bp": tb_cfg.pitch_uncertainty_reduction_per_testbed_bp,
+        "testbed_reduction_cap_bp": tb_cfg.pitch_uncertainty_reduction_cap_bp,
+        "testbeds": testbeds,
+    });
+    let unc_bp = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        "shipbuilding/admiralty_pitch.lua",
+        "compute_public_pitch_uncertainty",
+        &lua_ctx,
+    )
+    .ok()
+    .and_then(|v| v.get("uncertainty_bp").and_then(|x| x.as_i64()))
+    .unwrap_or_else(|| cfg.default_family_uncertainty_bp.max(cfg.min_family_uncertainty_bp));
+    (sig.family_key, unc_bp)
 }
 
 /// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family
@@ -1022,58 +1167,14 @@ pub fn compute_public_pitch_uncertainty_bp_with_policies(
     cfg: &sc_v2_data::types::PitchPolicyData,
     tb_cfg: &sc_v2_data::types::TestbedData,
 ) -> (String, i64) {
-    let min_unc = cfg.min_family_uncertainty_bp.clamp(50, 3_000);
-    let sig = extract_tech_lineage_signature(corp, bp);
-    if let Some(&calibrated) = pitch_book
-        .calibrated_family_uncertainties_bp
-        .get(&sig.family_key)
-    {
-        return (sig.family_key, calibrated.clamp(min_unc, 3_000));
-    }
-
-    let mut base_unc: i64 = cfg.default_family_uncertainty_bp.max(min_unc);
-    if let Some(c) = corp {
-        if !c.science.physics_laws.is_empty() {
-            let sum_band: i64 = c
-                .science
-                .physics_laws
-                .values()
-                .map(|l| corp_science::law_uncertainty_band_bp(l) as i64)
-                .sum();
-            let avg_band = sum_band / (c.science.physics_laws.len().max(1) as i64);
-            // Whole-ship multi-subsystem integration uncertainty sits above single-bench uncertainty
-            base_unc = (avg_band / 2 + 650).clamp(600, 2_200);
-        }
-    }
-    if bp.process_id == "proc_budget_cast" {
-        base_unc = (base_unc + 250).min(2_400);
-    } else if bp.process_id == "proc_mil_spec" {
-        base_unc = (base_unc - 150).max(450);
-    }
-    // Standing reusable Comprehensive Testbed vessels reduce integration uncertainty BEFORE laying any capital keel!
-    if let Some(c) = corp {
-        let per_tb = tb_cfg.pitch_uncertainty_reduction_per_testbed_bp.max(0);
-        let cap_bp = tb_cfg.pitch_uncertainty_reduction_cap_bp.max(0);
-        let mut testbed_discount_bp: i64 = 0;
-        for tb in pitch_book.testbed_ships.values() {
-            if tb.corp_id != c.id {
-                continue;
-            }
-            let tenure_months = i64::from(tb.cumulative_test_months).min(6);
-            let tenure_disc = (per_tb * tenure_months) / 6;
-            let comp_match_disc = tb
-                .mounted_component_id
-                .as_ref()
-                .filter(|cid| bp.specs.part_bom.contains_key(*cid))
-                .map_or(0, |_| per_tb / 2);
-            let single_tb_disc = (tenure_disc + comp_match_disc).min(per_tb);
-            testbed_discount_bp = (testbed_discount_bp + single_tb_disc).min(cap_bp);
-        }
-        if testbed_discount_bp > 0 {
-            base_unc = (base_unc - testbed_discount_bp).max(min_unc);
-        }
-    }
-    (sig.family_key, base_unc)
+    compute_public_pitch_uncertainty_bp_with_data(
+        &sc_v2_data::types::CompiledV2Data::official_base(),
+        pitch_book,
+        corp,
+        bp,
+        cfg,
+        tb_cfg,
+    )
 }
 
 /// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family
@@ -1133,7 +1234,7 @@ pub struct SlipwayClassEconomics {
 }
 
 /// Compute slow-tempo `ProgramBuildSchedule` and realized slipway-day margin economics
-/// for a pitched blueprint (`Master Spec §1.1, §1.2, §2.1, §4.1`).
+/// for a pitched blueprint via `scripts/v2/shipbuilding/admiralty_pitch.lua::compute_program_build_schedule_core`.
 pub fn compute_program_build_schedule(
     world: &WorldV2,
     corp_id: &str,
@@ -1142,111 +1243,105 @@ pub fn compute_program_build_schedule(
     pitch_kind: PitchKind,
 ) -> ProgramBuildSchedule {
     let scale = bp.hull_class.yard_scale();
+    let (_, base_berth_labor, _, monthly_opex_per_berth_cr, _) =
+        corp_industry::yard_scale_spec_with_data(world.data(), scale);
     let corp_opt = world.corps.get(corp_id);
     let wf_eff_bp = corp_opt
         .map(|c| corp_industry::compute_corp_workforce_efficiency_bp(world, c))
         .unwrap_or(10_000);
     let daily_labor = corp_opt
         .map(|c| {
-            let rate = corp_industry::yard_effective_daily_labor(c, scale, wf_eff_bp);
+            let rate = crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(world.data(), world.try_luts(), c, scale, wf_eff_bp);
             if rate > 0 {
                 rate
             } else {
-                scale.base_daily_labor_per_berth()
+                base_berth_labor
             }
         })
-        .unwrap_or_else(|| scale.base_daily_labor_per_berth())
+        .unwrap_or(base_berth_labor)
         .max(1);
 
-    // Real JIT material + workshop cost in domestic/cheapest market
     let mut bom_cost = Milli::ZERO;
     for (res, &qty) in &bp.specs.material_bom {
         let p = vic3_economy::domestic_price(world, polity_id, res);
         bom_cost += vic3_economy::mul_milli(qty, p);
     }
-    if bom_cost <= Milli::ZERO {
-        bom_cost = bp.specs.estimated_cost.max(Milli::from_int(320));
-    }
 
-    let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
-    let scaled_labor_hours = ((bp.specs.labor_hours as u64) * time_scale_bp / 10_000)
-        .max(240) as u32;
     let is_titan = bp
         .block_layout
         .as_ref()
         .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
-    let series_slipway_days = scaled_labor_hours
-        .div_ceil(daily_labor)
-        .max(match scale {
-            YardScale::Small => ((90 * time_scale_bp) / 10_000).max(12) as u32,
-            YardScale::Medium => ((900 * time_scale_bp) / 10_000).max(45) as u32,
-            YardScale::Capital => {
-                let base_d = if is_titan { 28_800 } else { 4_320 };
-                ((base_d * time_scale_bp) / 10_000).max(120) as u32
-            }
-        });
-
-    let proto_bare_hull_pct = world
-        .data()
-        .shipbuilding_formulas
-        .bare_hull_outfitting
-        .prototype_bare_hull_labor_pct
-        .max(1);
-    let prototype_drydock_days = ((scaled_labor_hours as u64 * proto_bare_hull_pct) / 100)
-        .max(MIN_PROTOTYPE_DRYDOCK_LABOR as u64)
-        .div_ceil(daily_labor as u64)
-        .max(18) as u32;
-
-    // Three-clock slow-tempo full program construction horizon (now 1:1 with real drydock labor!):
-    // Small: ~4–8 months | Medium: ~3–6 years | Capital: ~14–19 years | Titan: ~110–165 years (6 sections).
-    let (structural_sections, slow_tempo_new_build_days): (u8, u32) = if is_titan {
-        (6, series_slipway_days)
-    } else {
-        match scale {
-            YardScale::Small => (1, series_slipway_days),
-            YardScale::Medium => (3, series_slipway_days),
-            YardScale::Capital => (4, series_slipway_days),
-        }
-    };
-
-    // Daily slipway operating overhead (`monthly_opex_per_berth / 30` + direct wage integration)
     let daily_berth_opex =
-        Milli((scale.monthly_opex_per_berth() * 1_000) / (DAYS_PER_MONTH_V2 as i64));
-    let workshop_overhead = bom_cost.mul_bp(800);
-    let slipway_opex_total = Milli(daily_berth_opex.raw() * (series_slipway_days as i64));
-    let estimated_direct_cost = bom_cost + workshop_overhead + slipway_opex_total;
+        Milli((monthly_opex_per_berth_cr * 1_000) / (DAYS_PER_MONTH_V2 as i64));
 
-    let cap_score = ship_capability_score(&bp.specs);
+    let data_arc = world.data_arc();
+    let cap_score = ship_capability_score_with_data(&data_arc, &bp.specs) as i64;
     let baseline_specs =
-        compute_frozen_blueprint_specs(bp.hull_class, 1, 1, 1, 0, "proc_standard");
-    let base_score = ship_capability_score(&baseline_specs).max(1);
-    let tech_premium_bp =
-        (((cap_score - base_score).max(0) * 6_500) / base_score).clamp(0, 4_500) as i64;
+        crate::v2::military::compute_frozen_blueprint_specs_for_data(world.data(), bp.hull_class, 1, 1, 1, 0, "proc_standard");
+    let base_score = ship_capability_score_with_data(&data_arc, &baseline_specs).max(1) as i64;
 
-    // Monopoly margin structure (Master Spec §1.2 #1 & #2 + Cross-Scale Physics Surplus):
-    // Bigger hulls unlock Square-Cube volume, Lawson fusion confinement, long-nozzle Δv, and heavy-armor
-    // breakthroughs; the resulting engineering surplus lets monopoly yards earn progressively higher margins
-    // AND profit/slipway-day (`Medium 3.2x–4.5x`, `Capital 4.8x–6.5x`, `Titan 6.5x–9.0x` Small) while buyers
-    // STILL receive strictly higher combat/cargo performance per credit spent!
-    let monopoly_markup_bp: i64 = if is_titan {
-        28_500 + (tech_premium_bp * 4) / 5
-    } else {
-        match scale {
-            YardScale::Small => 11_600 + tech_premium_bp / 10,
-            YardScale::Medium => 19_500 + tech_premium_bp / 2,
-            YardScale::Capital => 23_500 + (tech_premium_bp * 2) / 3,
-        }
-    };
+    let lua_ctx = serde_json::json!({
+        "ship_build_time_scale_bp": i64::from(world.rules_cfg.ship_build_time_scale_bp),
+        "daily_labor": i64::from(daily_labor),
+        "bp_labor_hours": i64::from(bp.specs.labor_hours),
+        "scale_key": pitch_scale_profile_key(scale, is_titan),
+        "bom_cost_milli": bom_cost.raw(),
+        "estimated_cost_milli": bp.specs.estimated_cost.raw(),
+        "daily_berth_opex_milli": daily_berth_opex.raw(),
+        "cap_score": cap_score,
+        "base_score": base_score,
+    });
+    let core_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/admiralty_pitch.lua",
+        "compute_program_build_schedule_core",
+        &lua_ctx,
+    )
+    .expect("shipbuilding/admiralty_pitch.lua:compute_program_build_schedule_core must evaluate");
 
-    let monopoly_series_unit_price = estimated_direct_cost
-        .mul_bp(monopoly_markup_bp)
-        .max(estimated_direct_cost + Milli::from_int(110));
-    let series_net_profit = (monopoly_series_unit_price - estimated_direct_cost).max(Milli::ZERO);
-    let net_profit_per_slipway_day =
-        Milli(series_net_profit.raw() / (series_slipway_days.max(1) as i64));
+    let structural_sections = core_res
+        .get("structural_sections")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1)
+        .clamp(1, 255) as u8;
+    let series_slipway_days = core_res
+        .get("series_slipway_days")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(90)
+        .max(1) as u32;
+    let prototype_drydock_days = core_res
+        .get("prototype_drydock_days")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(18)
+        .max(1) as u32;
+    let slow_tempo_new_build_days = series_slipway_days;
+    let estimated_direct_cost = Milli(
+        core_res
+            .get("estimated_direct_cost_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+    );
+    let tech_premium_bp = core_res
+        .get("tech_premium_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let monopoly_markup_bp = core_res
+        .get("monopoly_markup_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(11_600);
+    let monopoly_series_unit_price = Milli(
+        core_res
+            .get("monopoly_series_unit_price_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+    );
+    let net_profit_per_slipway_day = Milli(
+        core_res
+            .get("net_profit_per_slipway_day_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+    );
 
-    // Derive modernization refit cost & schedule from FIRST-PRINCIPLES component diff against the polity's
-    // actual oldest veteran hull of this class (or Gen.1 class baseline if none exists yet) — ZERO hardcoded 30%/10%!
     let sample_veteran = world
         .assets
         .ships
@@ -1270,9 +1365,17 @@ pub fn compute_program_build_schedule(
     );
     let modernization_refit_days = refit_quote.refit_drydock_days;
     let modernization_refit_unit_price = refit_quote.net_contract_price;
+    let ratio_min = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/schedule_and_pricing/refit_cost_ratio_min_bp",
+        500,
+    ) as i128;
+    let ratio_max = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/schedule_and_pricing/refit_cost_ratio_max_bp",
+        9_500,
+    ) as i128;
     let modernization_refit_cost_bp = (((modernization_refit_unit_price.raw() as i128 * 10_000)
         / monopoly_series_unit_price.raw().max(1) as i128)
-        .clamp(500, 9_500)) as u16;
+        .clamp(ratio_min, ratio_max.max(ratio_min))) as u16;
     let refit_net_profit_per_slipway_day = refit_quote.net_profit_per_slipway_day;
 
     ProgramBuildSchedule {
@@ -1292,7 +1395,7 @@ pub fn compute_program_build_schedule(
     }
 }
 
-/// Pure-integer first-principles component-diff modernization refit calculator (ZERO hardcoded 30% / 1/10 shortcuts!).
+/// Pure-integer first-principles component-diff modernization refit calculator.
 /// Diffs `ship_opt`'s currently installed parts/subsystems against `target_bp`, prices ONLY the swapped parts
 /// using live domestic JIT prices, adds drydock berth opex + conversion tooling + R&D amortization + monopoly margin,
 /// and automatically deducts depreciated salvage value for stripped old parts!
@@ -1309,9 +1412,42 @@ pub fn compute_component_diff_refit_quote(
 ) -> RefitQuoteBreakdown {
     let refit_cfg = &world.data().shipbuilding_formulas.component_diff_refit;
     let scale = target_bp.hull_class.yard_scale();
+    let min_scaled_labor = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/schedule_and_pricing/min_scaled_labor_hours",
+            240,
+        )
+        .max(1) as u64;
+    let empty_part_default_share_bp = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/schedule_and_pricing/refit_diff_prep/empty_part_default_share_bp",
+            1_500,
+        );
+    let axis_trigger_pct = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/schedule_and_pricing/refit_diff_prep/axis_perf_gain_trigger_pct",
+            105,
+        )
+        .max(100);
+    let fallback_min_axis_share_bp = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/schedule_and_pricing/refit_diff_prep/fallback_min_axis_share_bp",
+            1_800,
+        );
+    let fallback_min_new_bom_cr = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/schedule_and_pricing/refit_diff_prep/fallback_min_new_bom_cr",
+            80,
+        );
+
     let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
-    let scaled_hull_labor =
-        ((target_bp.specs.labor_hours as u64) * time_scale_bp / 10_000).max(240) as i128;
+    let scaled_hull_labor = ((target_bp.specs.labor_hours as u64) * time_scale_bp / 10_000)
+        .max(min_scaled_labor) as i128;
 
     let mut changed_parts_count: u32 = 0;
     let mut retained_parts_count: u32 = 0;
@@ -1319,7 +1455,6 @@ pub fn compute_component_diff_refit_quote(
     let old_bom_ref: BTreeMap<String, Milli>;
     let mut avg_old_wear_bp: i128 = 0;
 
-    // Determine exact fraction of ship subsystems replaced (keel/hull shell ~30% is NEVER rebuilt!).
     let changed_subsystem_share_bp: u32 = if let Some(sh) = ship_opt {
         old_bom_ref = sh.specs.material_bom.clone();
         if let Some(maint) = world.assets.ship_maintenance.get(&sh.id) {
@@ -1338,7 +1473,6 @@ pub fn compute_component_diff_refit_quote(
         }
 
         if !target_bp.specs.part_bom.is_empty() && !sh.specs.part_bom.is_empty() {
-            // Exact SKU-by-SKU component diff (`part_bom` + optional LEGO cell fit-out diff)!
             let mut total_target_parts: u32 = 0;
             for (cid, &new_qty) in &target_bp.specs.part_bom {
                 let nq = new_qty.max(1);
@@ -1360,9 +1494,8 @@ pub fn compute_component_diff_refit_quote(
                 }
             }
             if total_target_parts == 0 {
-                1_500
+                empty_part_default_share_bp
             } else {
-                // Non-keel modular subsystems represent `non_keel_material_share_bp` of hull materials; scale proportionally to changed parts!
                 let ratio = ((changed_parts_count as i128
                     * refit_cfg.non_keel_material_share_bp as i128)
                     / total_target_parts as i128)
@@ -1373,7 +1506,6 @@ pub fn compute_component_diff_refit_quote(
                 ratio as u32
             }
         } else {
-            // Subsystem-axis diff against the ship's current blueprint tiers (Thruster/Armor/Weapon/Automation/Process)
             let old_bp_opt = world
                 .corps
                 .values()
@@ -1391,7 +1523,7 @@ pub fn compute_component_diff_refit_quote(
                 .unwrap_or((1, 1, 1, 0, "proc_standard"));
             let mut share_bp: u32 = 0;
             if target_bp.thruster_tier != ot
-                || (sh.specs.delta_v_milli * 105 < target_bp.specs.delta_v_milli * 100)
+                || (sh.specs.delta_v_milli * axis_trigger_pct < target_bp.specs.delta_v_milli * 100)
             {
                 share_bp += refit_cfg.axis_thruster_share_bp;
                 changed_parts_count += 1;
@@ -1401,7 +1533,8 @@ pub fn compute_component_diff_refit_quote(
                 retained_parts_count += 1;
             }
             if target_bp.weapon_tier != ow
-                || (sh.specs.firepower_milli * 105 < target_bp.specs.firepower_milli * 100)
+                || (sh.specs.firepower_milli * axis_trigger_pct
+                    < target_bp.specs.firepower_milli * 100)
             {
                 share_bp += refit_cfg.axis_weapon_share_bp;
                 changed_parts_count += 1;
@@ -1411,7 +1544,7 @@ pub fn compute_component_diff_refit_quote(
                 retained_parts_count += 1;
             }
             if target_bp.armor_tier != oa
-                || (sh.specs.armor_milli * 105 < target_bp.specs.armor_milli * 100)
+                || (sh.specs.armor_milli * axis_trigger_pct < target_bp.specs.armor_milli * 100)
             {
                 share_bp += refit_cfg.axis_armor_share_bp;
                 changed_parts_count += 1;
@@ -1435,13 +1568,12 @@ pub fn compute_component_diff_refit_quote(
             share_bp.clamp(refit_cfg.axis_min_share_bp, refit_cfg.axis_max_share_bp)
         }
     } else {
-        // No existing ship yet: benchmark against a Gen.1 baseline hull of the same class
         let base_specs =
-            compute_frozen_blueprint_specs(target_bp.hull_class, 1, 1, 1, 0, "proc_standard");
+            crate::v2::military::compute_frozen_blueprint_specs_for_data(world.data(), target_bp.hull_class, 1, 1, 1, 0, "proc_standard");
         old_bom_ref = base_specs.material_bom;
         let mut share_bp: u32 = 0;
         if target_bp.thruster_tier > 1
-            || target_bp.specs.delta_v_milli > base_specs.delta_v_milli * 105 / 100
+            || target_bp.specs.delta_v_milli > base_specs.delta_v_milli * axis_trigger_pct / 100
         {
             share_bp += refit_cfg.axis_thruster_share_bp;
             changed_parts_count += 1;
@@ -1450,7 +1582,8 @@ pub fn compute_component_diff_refit_quote(
             retained_parts_count += 1;
         }
         if target_bp.weapon_tier > 1
-            || target_bp.specs.firepower_milli > base_specs.firepower_milli * 105 / 100
+            || target_bp.specs.firepower_milli
+                > base_specs.firepower_milli * axis_trigger_pct / 100
         {
             share_bp += refit_cfg.axis_weapon_share_bp;
             changed_parts_count += 1;
@@ -1459,7 +1592,7 @@ pub fn compute_component_diff_refit_quote(
             retained_parts_count += 1;
         }
         if target_bp.armor_tier > 1
-            || target_bp.specs.armor_milli > base_specs.armor_milli * 105 / 100
+            || target_bp.specs.armor_milli > base_specs.armor_milli * axis_trigger_pct / 100
         {
             share_bp += refit_cfg.axis_armor_share_bp;
             changed_parts_count += 1;
@@ -1475,16 +1608,13 @@ pub fn compute_component_diff_refit_quote(
             retained_parts_count += 1;
         }
         if share_bp == 0 {
-            share_bp = 1_800u32.max(refit_cfg.axis_min_share_bp);
+            share_bp = fallback_min_axis_share_bp.max(refit_cfg.axis_min_share_bp);
             changed_parts_count = 1;
             changed_parts_summary.push("核心子系统模块化延寿换代".into());
         }
         share_bp.clamp(refit_cfg.axis_min_share_bp, refit_cfg.axis_max_share_bp)
     };
 
-    // 1. New swapped-part BOM & live JIT material cost + automatic depreciated salvage recovery of stripped old parts!
-    // Old stripped parts automatically trade in at `salvage_base_rate_bp` of replacement value (discounted by accumulated wear),
-    // reducing BOTH the shipyard's JIT raw-material outlay AND the buyer's net invoice (100% SFC conserved!).
     let salvage_rate_bp: i128 = (((refit_cfg.salvage_base_rate_bp as i128)
         * (10_000 - (avg_old_wear_bp / 2).clamp(0, 5_000)))
         / 10_000)
@@ -1515,14 +1645,14 @@ pub fn compute_component_diff_refit_quote(
             .specs
             .estimated_cost
             .mul_bp(changed_subsystem_share_bp as i64)
-            .max(Milli::from_int(80));
+            .max(Milli::from_int(fallback_min_new_bom_cr));
         old_parts_salvage_credit = new_parts_bom_cost.mul_bp_floor(salvage_rate_bp as i64);
     }
 
-    // 2–5. Evaluate drydock labor, duration, dock opex, conversion overhead, R&D amortization,
-    //      direct cost, monopoly profit, net contract price, and profit per slipway day via Layer-2 Lua!
+    let (_, _, _, monthly_opex_per_berth_cr, _) =
+        corp_industry::yard_scale_spec_with_data(world.data(), scale);
     let daily_berth_opex =
-        Milli((scale.monthly_opex_per_berth() * 1_000) / (DAYS_PER_MONTH_V2 as i64));
+        Milli((monthly_opex_per_berth_cr * 1_000) / (DAYS_PER_MONTH_V2 as i64));
     let active_frontiers = world
         .contracts
         .patent_ecosystem
@@ -1644,11 +1774,12 @@ pub fn compute_slipway_economics_comparison(
                 b.weapon_tier = tier;
                 b.automation_tier = 1;
                 b.process_id = "proc_mil_spec".into();
-                b.specs = compute_frozen_blueprint_specs(hull, tier, tier, tier, 1, "proc_mil_spec");
+                b.specs = crate::v2::military::compute_frozen_blueprint_specs_for_data(world.data(), hull, tier, tier, tier, 1, "proc_mil_spec");
             }
             return b;
         }
-        let specs = compute_frozen_blueprint_specs(
+        let specs = crate::v2::military::compute_frozen_blueprint_specs_for_data(
+            world.data(),
             hull,
             tier,
             tier,
@@ -1757,15 +1888,55 @@ pub fn compute_slipway_economics_comparison(
 
 // ============================= Non-Cheating Admiralty AI Evaluator =============================
 
-#[inline]
-pub fn ship_capability_score(specs: &FrozenShipSpecs) -> i128 {
+/// Evaluate ship capability score via Layer-2 `scripts/v2/shipbuilding/admiralty_pitch.lua::compute_ship_capability_score`.
+pub fn ship_capability_score_with_data(
+    data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    specs: &FrozenShipSpecs,
+) -> i128 {
+    let lua_ctx = serde_json::json!({
+        "firepower_milli": specs.firepower_milli,
+        "armor_milli": specs.armor_milli,
+        "max_hp_milli": specs.max_hp_milli,
+        "delta_v_milli": specs.delta_v_milli,
+        "penetration_milli": specs.penetration_milli,
+        "pd_intercept_milli": specs.pd_intercept_milli,
+        "ew_power_bp": i64::from(specs.ew_power_bp),
+    });
+    crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        "shipbuilding/admiralty_pitch.lua",
+        "compute_ship_capability_score",
+        &lua_ctx,
+    ).expect("validated admiralty policy")["score"]
+        .as_i64().expect("integer capability score") as i128
+}
+
+pub(crate) fn ship_capability_score_baked(
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    specs: &FrozenShipSpecs,
+) -> i128 {
+    let weights = luts.rule_at("/daily_corp/capability_score_weights").expect("baked capability weights");
+    let weight = |key: &str| i128::from(weights[key].as_i64().expect("integer capability weight"));
+    let fw = weight("firepower_w");
+    let aw = weight("armor_w");
+    let hp_div = weight("hp_div").max(1);
+    let hw = weight("hp_w");
+    let dvw = weight("dv_w");
+    let pw = weight("pen_w");
+    let ew_mult = weight("ew_mult");
+    let pew = weight("pd_ew_w");
     let fire = specs.firepower_milli.max(0) as i128;
     let armor = specs.armor_milli.max(0) as i128;
-    let hp_scaled = (specs.max_hp_milli.max(0) / 5) as i128;
+    let hp_scaled = (specs.max_hp_milli.max(0) as i128) / hp_div;
     let dv = specs.delta_v_milli.max(0) as i128;
     let pen = specs.penetration_milli.max(0) as i128;
-    let pd_ew = specs.pd_intercept_milli.max(0) as i128 + (specs.ew_power_bp as i128) * 4;
-    fire * 42 + armor * 26 + hp_scaled * 14 + dv * 10 + pen * 5 + pd_ew * 3
+    let pd_ew = specs.pd_intercept_milli.max(0) as i128 + (specs.ew_power_bp as i128) * ew_mult;
+    fire * fw + armor * aw + hp_scaled * hw + dv * dvw + pen * pw + pd_ew * pew
+}
+
+#[inline]
+pub fn ship_capability_score(specs: &FrozenShipSpecs) -> i128 {
+    ship_capability_score_with_data(&sc_v2_data::types::CompiledV2Data::official_base(), specs)
 }
 
 /// Strictly firewalled public input to Admiralty AI — contains ZERO `rng_secret` or hidden bias!
@@ -1817,6 +1988,7 @@ pub fn build_admiralty_eval_input(
     polity: &PolityState,
     proposal: &BlueprintPitchProposal,
 ) -> AdmiraltyEvalInput {
+    let data_arc = world.data_arc();
     let owner = OwnerId::Polity(polity.id.clone());
     let owned_sys_count = world
         .galaxy
@@ -1848,9 +2020,10 @@ pub fn build_admiralty_eval_input(
             if sh.specs.hull_class == proposal.hull_class {
                 active_same_class_count += 1;
                 oldest_class_age_months = oldest_class_age_months.max(sh.age_months);
-                let replace = best_same_class
-                    .as_ref()
-                    .is_none_or(|prev| ship_capability_score(&sh.specs) > ship_capability_score(prev));
+                let replace = best_same_class.as_ref().is_none_or(|prev| {
+                    ship_capability_score_with_data(&data_arc, &sh.specs)
+                        > ship_capability_score_with_data(&data_arc, prev)
+                });
                 if replace {
                     best_same_class = Some(sh.specs.clone());
                 }
@@ -1859,13 +2032,38 @@ pub fn build_admiralty_eval_input(
     }
 
     let own_best_class_specs = best_same_class.unwrap_or_else(|| {
-        compute_frozen_blueprint_specs(proposal.hull_class, 1, 1, 1, 0, "proc_standard")
+        crate::v2::military::compute_frozen_blueprint_specs_for_data(world.data(), proposal.hull_class, 1, 1, 1, 0, "proc_standard")
     });
 
+    let war_per_sys_bp = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/sustainability/wartime_ships_per_system_bp",
+            22_500,
+        );
+    let war_min_ships = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/sustainability/wartime_min_target_ships",
+            4,
+        );
+    let peace_per_sys_bp = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/sustainability/peacetime_ships_per_system_bp",
+            15_000,
+        );
+    let peace_min_ships = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/sustainability/peacetime_min_target_ships",
+            3,
+        );
+
     let target_ships = if at_war {
-        (((owned_sys_count as u32) * 22_500) / 10_000).max(4)
+        (((owned_sys_count as u32) * war_per_sys_bp) / 10_000).max(war_min_ships)
     } else {
-        (((owned_sys_count as u32) * 15_000) / 10_000).max(3)
+        (((owned_sys_count as u32) * peace_per_sys_bp) / 10_000).max(peace_min_ships)
     };
     let scale = proposal.hull_class.yard_scale();
     let is_titan = proposal
@@ -1877,12 +2075,10 @@ pub fn build_admiralty_eval_input(
     let fleet_count_is_full =
         !at_war && (total_warships >= target_ships || !sustain.can_sustain_additional_hull);
 
-    // Public rival intelligence: inspect active ships of known/contacted rival polities
-    // (same class first, or any warship normalized to class command_size so capital threats register!).
     let mut rival_max_firepower_milli = 0i64;
     let mut rival_max_dv_milli = 0i64;
     let mut rival_max_armor_milli = 0i64;
-    let target_cmd = proposal.hull_class.command_size().max(1) as i64;
+    let target_cmd = proposal.hull_class.command_size_with_data(world.data()).max(1) as i64;
     for sh in world.assets.ships.values() {
         let OwnerId::Polity(ref other_pid) = sh.owner else {
             continue;
@@ -1898,7 +2094,7 @@ pub fn build_admiralty_eval_input(
             rival_max_dv_milli = rival_max_dv_milli.max(sh.specs.delta_v_milli);
             rival_max_armor_milli = rival_max_armor_milli.max(sh.specs.armor_milli);
         } else {
-            let other_cmd = sh.specs.hull_class.command_size().max(1) as i64;
+            let other_cmd = sh.specs.hull_class.command_size_with_data(world.data()).max(1) as i64;
             let norm_fire = (sh.specs.firepower_milli * target_cmd) / other_cmd;
             let norm_armor = (sh.specs.armor_milli * target_cmd) / other_cmd;
             rival_max_firepower_milli = rival_max_firepower_milli.max(norm_fire);
@@ -1907,13 +2103,26 @@ pub fn build_admiralty_eval_input(
         }
     }
 
+    let extra_reserve_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/admiralty_eval/treasury_extra_reserve_cr",
+        800,
+    );
+    let min_fiscal_cap_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/admiralty_eval/min_monthly_fiscal_cap_cr",
+        120,
+    );
+    let min_ref_price_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/admiralty_eval/min_monopoly_ref_price_cr",
+        600,
+    );
+
     let treasury = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
-    let reserve = super::public_finance::reserve(world, polity) + Milli::from_int(800);
+    let reserve = super::public_finance::reserve(world, polity) + Milli::from_int(extra_reserve_cr);
     let spendable_treasury = (treasury - reserve).max(Milli::ZERO);
     let monthly_net_fiscal_capacity = (polity.last_monthly_tax_revenue
         + polity.last_monthly_tariff_revenue
         - polity.last_monthly_expense)
-        .max(Milli::from_int(120));
+        .max(Milli::from_int(min_fiscal_cap_cr));
 
     let seller_has_berth = world
         .corps
@@ -1921,12 +2130,10 @@ pub fn build_admiralty_eval_input(
         .and_then(|c| c.assembly_yards.get(&scale))
         .is_some_and(|y| y.berths > 0);
 
-    // Stage 1 PrototypeApproved builds 1 full instrumented prototype lead ship in drydock
-    // (follow-on veteran hull refits after Block I certification use `modernization_refit_unit_price`).
     let monopoly_reference_price = proposal
         .schedule
         .monopoly_series_unit_price
-        .max(Milli::from_int(600));
+        .max(Milli::from_int(min_ref_price_cr));
 
     AdmiraltyEvalInput {
         pitch_id: proposal.id.clone(),
@@ -1957,6 +2164,99 @@ pub fn build_admiralty_eval_input(
     }
 }
 
+/// Pure, non-cheating, credibility-weighted Admiralty AI evaluator executing 100% through Layer-2 Lua
+/// (`scripts/v2/shipbuilding/admiralty_pitch.lua::evaluate_pitch_for_admiralty`) against `data`.
+/// Type-system enforced firewall: takes ONLY `&AdmiraltyEvalInput` — zero access to `WorldV2` or `rng_secret`!
+pub fn evaluate_pitch_for_admiralty_with_data(
+    data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    input: &AdmiraltyEvalInput,
+    cfg: &sc_v2_data::types::PitchPolicyData,
+) -> AdmiraltyPitchDecision {
+    let lua_ctx = serde_json::json!({
+        "seller_has_berth": input.seller_has_berth,
+        "yard_scale_label_zh": input.hull_class.yard_scale().label_zh(),
+        "corp_credibility_bp": input.corp_credibility_bp,
+        "uncertainty_bp": input.uncertainty_bp,
+        "negotiation_round": i64::from(input.negotiation_round),
+        "ask_price_milli": input.ask_price.raw(),
+        "monopoly_reference_price_milli": input.monopoly_reference_price.raw(),
+        "fleet_count_is_full": input.fleet_count_is_full,
+        "oldest_class_age_months": i64::from(input.oldest_class_age_months),
+        "rival_max_firepower_milli": input.rival_max_firepower_milli,
+        "rival_max_dv_milli": input.rival_max_dv_milli,
+        "rival_max_armor_milli": input.rival_max_armor_milli,
+        "spendable_treasury_milli": input.spendable_treasury.raw(),
+        "monthly_net_fiscal_capacity_milli": input.monthly_net_fiscal_capacity.raw(),
+        "at_war": input.at_war,
+        "days_per_month": DAYS_PER_MONTH_V2 as i64,
+        "policy": {
+            "min_corp_credibility_bp": cfg.min_corp_credibility_bp,
+            "max_corp_credibility_bp": cfg.max_corp_credibility_bp,
+            "default_corp_credibility_bp": cfg.default_corp_credibility_bp,
+            "min_family_uncertainty_bp": cfg.min_family_uncertainty_bp,
+            "default_family_uncertainty_bp": cfg.default_family_uncertainty_bp,
+            "peacetime_generational_gain_threshold_bp": cfg.peacetime_generational_gain_threshold_bp,
+            "max_negotiation_rounds": i64::from(cfg.max_negotiation_rounds),
+        },
+        "predicted_specs": {
+            "firepower_milli": input.predicted_specs.firepower_milli,
+            "delta_v_milli": input.predicted_specs.delta_v_milli,
+            "armor_milli": input.predicted_specs.armor_milli,
+            "max_hp_milli": input.predicted_specs.max_hp_milli,
+            "penetration_milli": input.predicted_specs.penetration_milli,
+            "pd_intercept_milli": input.predicted_specs.pd_intercept_milli,
+            "ew_power_bp": i64::from(input.predicted_specs.ew_power_bp),
+            "supply_per_day_milli": input.predicted_specs.supply_per_day_milli,
+        },
+        "own_best_class_specs": {
+            "firepower_milli": input.own_best_class_specs.firepower_milli,
+            "delta_v_milli": input.own_best_class_specs.delta_v_milli,
+            "armor_milli": input.own_best_class_specs.armor_milli,
+            "max_hp_milli": input.own_best_class_specs.max_hp_milli,
+            "penetration_milli": input.own_best_class_specs.penetration_milli,
+            "pd_intercept_milli": input.own_best_class_specs.pd_intercept_milli,
+            "ew_power_bp": i64::from(input.own_best_class_specs.ew_power_bp),
+        },
+    });
+    let res = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        "shipbuilding/admiralty_pitch.lua",
+        "evaluate_pitch_for_admiralty",
+        &lua_ctx,
+    )
+    .expect("shipbuilding/admiralty_pitch.lua:evaluate_pitch_for_admiralty must evaluate");
+
+    let reason = res
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("海军部评审完成")
+        .to_string();
+    match res.get("decision").and_then(|v| v.as_str()).unwrap_or("reject") {
+        "approve_prototype" => AdmiraltyPitchDecision::ApprovePrototype {
+            agreed_price: Milli(
+                res.get("agreed_price_milli")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(input.ask_price.raw()),
+            ),
+            reason,
+        },
+        "counter_offer" => AdmiraltyPitchDecision::CounterOffer {
+            offer_price: Milli(
+                res.get("offer_price_milli")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+            ),
+            cost_overrun_share_bp: res
+                .get("cost_overrun_share_bp")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5_000)
+                .clamp(0, 10_000) as u16,
+            reason,
+        },
+        _ => AdmiraltyPitchDecision::Reject { reason },
+    }
+}
+
 /// Pure, non-cheating, credibility-weighted Admiralty AI evaluator (`Master Spec §1.2 #6 & §4.1`).
 /// Type-system enforced firewall: takes ONLY `&AdmiraltyEvalInput` — zero access to `WorldV2` or `rng_secret`!
 pub fn evaluate_pitch_for_admiralty(input: &AdmiraltyEvalInput) -> AdmiraltyPitchDecision {
@@ -1973,213 +2273,11 @@ pub fn evaluate_pitch_for_admiralty_with_policy(
     input: &AdmiraltyEvalInput,
     cfg: &sc_v2_data::types::PitchPolicyData,
 ) -> AdmiraltyPitchDecision {
-    if !input.seller_has_berth {
-        return AdmiraltyPitchDecision::Reject {
-            reason: format!(
-                "海军部装备局驳回：船厂尚未建成对应级别「{}」泊位，无法承接该原型舰合拢施工。",
-                input.hull_class.yard_scale().label_zh()
-            ),
-        };
-    }
-
-    // 1. Credibility-weighted uncertainty haircut on PredictedSpecs:
-    // High credibility (9000 bp) -> tiny haircut; low credibility (3500 bp) -> heavy skepticism haircut.
-    let cred_lo = cfg.min_corp_credibility_bp.min(cfg.max_corp_credibility_bp);
-    let cred_hi = cfg.max_corp_credibility_bp.max(cred_lo);
-    let cred = input.corp_credibility_bp.clamp(cred_lo, cred_hi);
-    let min_unc = cfg.min_family_uncertainty_bp.clamp(50, 3_500);
-    let unc = input.uncertainty_bp.clamp(min_unc, 3_500);
-    let skepticism_discount_bp = ((unc * (10_500 - cred)) / 10_000).clamp(0, 2_500);
-
-    let mut adj_specs = input.predicted_specs.clone();
-    let keep_bp = 10_000 - skepticism_discount_bp;
-    adj_specs.firepower_milli = scale_i64_bp(adj_specs.firepower_milli, keep_bp);
-    adj_specs.delta_v_milli = scale_i64_bp(adj_specs.delta_v_milli, keep_bp);
-    adj_specs.armor_milli = scale_i64_bp(adj_specs.armor_milli, keep_bp);
-    adj_specs.max_hp_milli = scale_i64_bp(adj_specs.max_hp_milli, keep_bp);
-
-    let own_score = ship_capability_score(&input.own_best_class_specs).max(1);
-    let adj_score = ship_capability_score(&adj_specs);
-    let gen_gain_bp = (((adj_score - own_score) * 10_000) / own_score) as i64;
-
-    // 2. Check rival tech gap ("dimensionality-reduction strike / 降维打击" prevention):
-    let rival_leads_fire_bp = if input.own_best_class_specs.firepower_milli > 0 {
-        ((input.rival_max_firepower_milli - input.own_best_class_specs.firepower_milli) * 10_000)
-            / input.own_best_class_specs.firepower_milli
-    } else {
-        0
-    };
-    let rival_leads_dv_bp = if input.own_best_class_specs.delta_v_milli > 0 {
-        ((input.rival_max_dv_milli - input.own_best_class_specs.delta_v_milli) * 10_000)
-            / input.own_best_class_specs.delta_v_milli
-    } else {
-        0
-    };
-    let rival_leads_armor_bp = if input.own_best_class_specs.armor_milli > 0 {
-        ((input.rival_max_armor_milli - input.own_best_class_specs.armor_milli) * 10_000)
-            / input.own_best_class_specs.armor_milli
-    } else {
-        0
-    };
-    let max_rival_lead_bp = rival_leads_fire_bp
-        .max(rival_leads_dv_bp)
-        .max(rival_leads_armor_bp);
-
-    let closes_fire_gap = rival_leads_fire_bp >= 1_200
-        && adj_specs.firepower_milli
-            >= input.own_best_class_specs.firepower_milli
-                + (input.rival_max_firepower_milli - input.own_best_class_specs.firepower_milli) / 2;
-    let closes_dv_gap = rival_leads_dv_bp >= 1_200
-        && adj_specs.delta_v_milli
-            >= input.own_best_class_specs.delta_v_milli
-                + (input.rival_max_dv_milli - input.own_best_class_specs.delta_v_milli) / 2;
-    let closes_armor_gap = rival_leads_armor_bp >= 1_200
-        && adj_specs.armor_milli
-            >= input.own_best_class_specs.armor_milli
-                + (input.rival_max_armor_milli - input.own_best_class_specs.armor_milli) / 2;
-    let closes_rival_tech_gap =
-        (closes_fire_gap || closes_dv_gap || closes_armor_gap) && gen_gain_bp >= 700;
-
-    let veteran_aging_bonus = input.oldest_class_age_months >= 120 && gen_gain_bp >= 1_100;
-    let gen_threshold_bp = cfg.peacetime_generational_gain_threshold_bp;
-    let has_generational_gain = gen_gain_bp >= gen_threshold_bp;
-
-    // 3. Peacetime full-fleet anti-bloat & tech-iteration gate:
-    if input.fleet_count_is_full
-        && !has_generational_gain
-        && !closes_rival_tech_gap
-        && !veteran_aging_bonus
-    {
-        return AdmiraltyPitchDecision::Reject {
-            reason: format!(
-                "海军部评审驳回：现役舰队编制已满，该方案经信誉({})与不确定度(±{})折算后较现役同级舰有效代差仅 {}（低于 {} 跨代立项红线），且未形成对列强的反代差突破，拒绝重复盲目造新壳。",
-                fmt_bp_unsigned_pct_int(cred),
-                fmt_bp_unsigned_pct_int(unc),
-                fmt_bp_pct_int(gen_gain_bp),
-                fmt_bp_pct_int(gen_threshold_bp)
-            ),
-        };
-    }
-
-    // Even when fleet is not full, reject designs that are materially inferior to current baseline!
-    if !input.at_war && gen_gain_bp < -300 {
-        return AdmiraltyPitchDecision::Reject {
-            reason: format!(
-                "海军部评审驳回：信誉折算综合战力较现役基准倒退 {}，不符合列装技术标准。",
-                fmt_bp_pct_int(gen_gain_bp)
-            ),
-        };
-    }
-
-    // 4. Lifetime supply & Crown fiscal capacity check:
-    let monthly_supply_est = Milli(
-        (input.predicted_specs.supply_per_day_milli.max(100) * (DAYS_PER_MONTH_V2 as i64)) / 10,
-    );
-    if monthly_supply_est > input.monthly_net_fiscal_capacity.mul_bp(8_500) && !input.at_war {
-        return AdmiraltyPitchDecision::Reject {
-            reason: format!(
-                "海军部财政司驳回：全寿命预计月补给开销 ({} Cr/月) 超出国库月度净财力余量 ({} Cr/月)。",
-                fmt_milli_int(monthly_supply_est),
-                fmt_milli_int(input.monthly_net_fiscal_capacity)
-            ),
-        };
-    }
-
-    // 5. Compute Admiralty willingness-to-pay prototype ceiling & target counter-offer:
-    let capability_mult_bp = (10_000 + gen_gain_bp.clamp(0, 6_000) / 2
-        + if closes_rival_tech_gap { 1_100 } else { 0 }
-        + if input.at_war { 900 } else { 0 })
-    .clamp(9_500, 16_500);
-    // Prototype R&D integration premium (+10% for first-of-class prototype instrumentation)
-    let proto_ceiling = input
-        .monopoly_reference_price
-        .mul_bp(capability_mult_bp)
-        .mul_bp(11_000)
-        .min(input.spendable_treasury);
-
-    if input.spendable_treasury < input.monopoly_reference_price.mul_bp(6_000)
-        || proto_ceiling <= Milli::ZERO
-    {
-        return AdmiraltyPitchDecision::Reject {
-            reason: format!(
-                "海军部财政司驳回：国库当前可支配军购托管余量 ({} Cr) 不足以批拨该级原型舰专款。",
-                fmt_milli_int(input.spendable_treasury)
-            ),
-        };
-    }
-
-    // Step target offer slightly toward ceiling across rounds 0 -> 1 -> 2 -> 3
-    let round_step_bp: i64 = match input.negotiation_round {
-        0 => 8_800,
-        1 => 9_300,
-        2 => 9_700,
-        _ => 10_000,
-    };
-    let target_offer = proto_ceiling.mul_bp(round_step_bp);
-
-    let motive_tag = if closes_rival_tech_gap {
-        format!(
-            "弥合列强技术代差(敌领先 {})·防降维打击",
-            fmt_bp_pct_int(max_rival_lead_bp)
-        )
-    } else if has_generational_gain {
-        format!("跨代技术跃升({})", fmt_bp_pct_int(gen_gain_bp))
-    } else {
-        format!("编制补齐/现役迭代({})", fmt_bp_pct_int(gen_gain_bp))
-    };
-
-    let max_rounds = cfg.max_negotiation_rounds.max(1);
-    if input.ask_price <= target_offer
-        || (input.negotiation_round >= max_rounds && input.ask_price <= proto_ceiling)
-    {
-        return AdmiraltyPitchDecision::ApprovePrototype {
-            agreed_price: input.ask_price,
-            reason: format!(
-                "海军部批准原型首舰立项【{motive_tag}】：历史信誉 {}，接受报价 {} Cr 拨入分阶段托管账户，待海试实测校准后核定 Block I 列装与现役舰队跨代改装预算！",
-                fmt_bp_unsigned_pct_int(cred),
-                fmt_milli_int(input.ask_price)
-            ),
-        };
-    }
-
-    // Hard negotiation round cap: never emit an extra counter-offer!
-    if input.negotiation_round >= max_rounds {
-        return AdmiraltyPitchDecision::Reject {
-            reason: format!(
-                "海军部终止议价：历经 {} 轮磋商后船厂要价 ({} Cr) 仍高于海军部最高核定上限 ({} Cr)，本轮原型立项终止。",
-                max_rounds,
-                fmt_milli_int(input.ask_price),
-                fmt_milli_int(proto_ceiling)
-            ),
-        };
-    }
-
-    // Outrageous ask (> 1.45x Admiralty ceiling) rejects outright with explanation
-    if input.ask_price > proto_ceiling.mul_bp(14_500) {
-        return AdmiraltyPitchDecision::Reject {
-            reason: format!(
-                "海军部驳回天价方案：要价 {} Cr 远超基于实效代差({})核定的预算上限 {} Cr。",
-                fmt_milli_int(input.ask_price),
-                fmt_bp_pct_int(gen_gain_bp),
-                fmt_milli_int(proto_ceiling)
-            ),
-        };
-    }
-
-    // Credibility-linked cost-overrun risk sharing (higher corp credibility -> Crown shares more overrun risk)
-    let overrun_share_bp = ((2_500 + (cred * 3_500) / 10_000) as u16).clamp(2_000, 6_000);
-    let next_round = input.negotiation_round + 1;
-    AdmiraltyPitchDecision::CounterOffer {
-        offer_price: target_offer,
-        cost_overrun_share_bp: overrun_share_bp,
-        reason: format!(
-            "海军部第 {next_round}/{max_rounds} 轮还价【{motive_tag}】：鉴于技术族不确定度 ±{} 与船厂信誉 {}，提议原型托管价 {} Cr，超支风险皇室共担 {}。",
-            fmt_bp_unsigned_pct_int(unc),
-            fmt_bp_unsigned_pct_int(cred),
-            fmt_milli_int(target_offer),
-            fmt_bp_unsigned_pct_int(overrun_share_bp as i64)
-        ),
-    }
+    evaluate_pitch_for_admiralty_with_data(
+        &sc_v2_data::types::CompiledV2Data::official_base(),
+        input,
+        cfg,
+    )
 }
 
 // ============================= Authoritative Command Handlers =============================
@@ -2263,7 +2361,9 @@ pub fn pitch_blueprint_to_polity(
 
     let pitch_cfg = world.data().peacetime_and_pitch.pitch.clone();
     let testbed_cfg = world.data().shipbuilding_formulas.testbed.clone();
-    let (tech_family_key, uncertainty_bp) = compute_public_pitch_uncertainty_bp_with_policies(
+    let data_arc = world.data_arc();
+    let (tech_family_key, uncertainty_bp) = compute_public_pitch_uncertainty_bp_with_data(
+        &data_arc,
         &world.contracts.pitch_book,
         world.corps.get(corp_id),
         &bp,
@@ -2278,6 +2378,10 @@ pub fn pitch_blueprint_to_polity(
         .credibility_bp_with_policy(corp_id, &pitch_cfg);
     let pitch_id = world.ids.alloc("pitch");
     let now_day = world.clock.day;
+    let init_overrun_share = world.data().u16_at(
+        "/shipbuilding/pitch_and_admiralty/admiralty_eval/default_overrun_share_bp",
+        5_000,
+    );
 
     let intro_note = format!(
         "D{now_day} 船厂递交《{}》({})：原型报价 {} Cr，预测火力 {} / Δv {} / 装甲 {}，技术族不确定度 ±{}，当前信誉 {}。",
@@ -2307,7 +2411,7 @@ pub fn pitch_blueprint_to_polity(
         initial_ask_price: ask_prototype_price,
         current_ask_price: ask_prototype_price,
         agreed_prototype_price: None,
-        cost_overrun_share_bp: 5_000,
+        cost_overrun_share_bp: init_overrun_share,
         negotiation_round: 0,
         stage: PitchStage::Pitched,
         schedule,
@@ -2423,7 +2527,11 @@ pub fn review_blueprint_pitch(
             if offer <= Milli::ZERO {
                 return Err(CoreError::InvalidAction("还价金额必须大于 0".into()));
             }
-            let share = overrun_share_bp.unwrap_or(5_000).min(10_000);
+            let default_share = world.data().u16_at(
+                "/shipbuilding/pitch_and_admiralty/admiralty_eval/default_overrun_share_bp",
+                5_000,
+            );
+            let share = overrun_share_bp.unwrap_or(default_share).min(10_000);
             let next_round = proposal.negotiation_round + 1;
             let req_note = reason.unwrap_or_else(|| {
                 format!(
@@ -2669,7 +2777,47 @@ fn approve_and_fund_prototype(
         )));
     }
 
-    let advance_amt = agreed_price.mul_bp_floor(3_500);
+    let advance_tranche_bp = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/proto_advance_tranche_bp",
+            3_500,
+        )
+        .clamp(0, 10_000);
+    let progress_tranche_bp = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/proto_progress_tranche_bp",
+            3_500,
+        )
+        .clamp(0, 10_000 - advance_tranche_bp);
+    let synthetic_fab_cash_cap_bp = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/synthetic_fab_cash_cap_bp",
+        8_000,
+    );
+    let synthetic_staging_days = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/synthetic_staging_days",
+            120,
+        )
+        .max(1) as u64;
+    let min_proto_job_labor = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/min_proto_job_labor",
+            16,
+        )
+        .max(1);
+    let min_proto_ws_task_labor = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/min_proto_ws_task_labor",
+            4,
+        )
+        .max(1);
+
+    let advance_amt = agreed_price.mul_bp_floor(advance_tranche_bp);
 
     // Pre-check supply chain feasibility BEFORE `world.clone()` when planetary firms exist
     // so temporary material/freight shortages fail fast without cloning the entire WorldV2!
@@ -2706,7 +2854,7 @@ fn approve_and_fund_prototype(
     let mut next = world.clone();
     let contract_id = next.ids.alloc("pprog");
     let corp_acc = AccountId::Corp(proposal.corp_id.clone());
-    let progress_amt = agreed_price.mul_bp_floor(3_500);
+    let progress_amt = agreed_price.mul_bp_floor(progress_tranche_bp);
     let retention_amt = agreed_price - advance_amt - progress_amt;
 
     let esc_adv = AccountId::Escrow {
@@ -2807,14 +2955,16 @@ fn approve_and_fund_prototype(
                     job.deployment_mode = "pitch_prototype".into();
                     job.is_prototype_trial = true;
                     if !already_proto_scaled {
-                        job.total_labor =
-                            ((job.total_labor as u64 * proto_bare_hull_pct) / 100).max(16) as u32;
+                        job.total_labor = ((job.total_labor as u64 * proto_bare_hull_pct) / 100)
+                            .max(min_proto_job_labor as u64)
+                            as u32;
                     }
                 }
                 for task in &mut corp.workshop_tasks {
                     if task.ship_job_id == new_jid {
-                        task.total_labor =
-                            ((task.total_labor as u64 * proto_bare_hull_pct) / 100).max(4) as u32;
+                        task.total_labor = ((task.total_labor as u64 * proto_bare_hull_pct) / 100)
+                            .max(min_proto_ws_task_labor as u64)
+                            as u32;
                     }
                 }
             }
@@ -2848,7 +2998,11 @@ fn approve_and_fund_prototype(
                 .frozen_blueprint
                 .specs
                 .estimated_cost
-                .min(next.ledger.balance(&corp_acc).mul_bp_floor(8_000));
+                .min(
+                    next.ledger
+                        .balance(&corp_acc)
+                        .mul_bp_floor(synthetic_fab_cash_cap_bp),
+                );
             if fab_outlay > Milli::ZERO {
                 next.ledger.transfer(
                     corp_acc,
@@ -2861,7 +3015,8 @@ fn approve_and_fund_prototype(
             let jid = next.ids.alloc("sjob");
             let time_scale_bp = next.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
             let raw_labor = ((proposal.frozen_blueprint.specs.labor_hours as u64) * time_scale_bp) / 10_000;
-            let total_labor = ((raw_labor * proto_bare_hull_pct) / 100).max(16) as u32;
+            let total_labor = ((raw_labor * proto_bare_hull_pct) / 100)
+                .max(min_proto_job_labor as u64) as u32;
             let now_day = next.clock.day;
             let year = next.clock.year();
             if let Some(c) = next.corps.get_mut(&proposal.corp_id) {
@@ -2872,7 +3027,7 @@ fn approve_and_fund_prototype(
                     materials_ordered: BTreeMap::new(),
                     materials_due: BTreeMap::new(),
                     procurement_channel: JitProcurementChannel::AutoCheapest,
-                    staging_deadline_day: now_day + 120,
+                    staging_deadline_day: now_day + synthetic_staging_days,
                     locked_unused_stock: BTreeMap::new(),
                     failed_suppliers: BTreeMap::new(),
                     id: jid.clone(),
@@ -2941,9 +3096,67 @@ fn approve_and_fund_prototype(
 /// deterministic Sea-Trial Calibration (`【海试揭晓】`), and advance fleet modernization refits.
 /// Runs immediately BEFORE `corp_industry::step_corp_industry_day` inside `step_day_v2`.
 pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let rules_data = world.data_arc();
+    let rules_luts = world.runtime_luts.clone();
     let mut notes = Vec::new();
+    let progress_release_pct = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/proto_progress_release_pct",
+        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/proto_progress_release_pct",
+        50,
+    )
+    .max(1) as u32;
+    let min_daily_refit_rate = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/min_daily_refit_rate",
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_daily_refit_rate",
+        16,
+    )
+    .max(1) as u32;
+    let fallback_daily_refit_rate = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/fallback_daily_refit_rate",
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/fallback_daily_refit_rate",
+        20,
+    )
+    .max(1) as u32;
+    let undock_fleet_retreat_bp = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/undock_fleet_retreat_bp",
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/undock_fleet_retreat_bp",
+        3_500,
+    )
+    .clamp(0, 10_000) as u32;
+    let hull_rel_min_bp = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/hull_rel_min_bp",
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_min_bp",
+        6_500,
+    )
+    .max(0) as u32;
+    let hull_rel_max_bp = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/hull_rel_max_bp",
+        "/shipbuilding/logistics_and_overhaul/maintenance_settlement/hull_rel_max_bp",
+        9_920,
+    )
+    .max(hull_rel_min_bp as i64) as u32;
+    let lead_wiring_mass_pct = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/lead_ship_test_wiring_mass_pct",
+        "/shipbuilding/shipbuilding_formulas/bare_hull_outfitting/lead_ship_test_wiring_mass_pct",
+        104,
+    )
+    .max(1);
 
-    // 1. Check active PrototypeApproved builds for 50% Progress release & 100% Sea-Trial launch!
+    // 1. Check active PrototypeApproved builds for Progress release & 100% Sea-Trial launch!
     let active_pitch_ids: Vec<String> = world
         .contracts
         .pitch_book
@@ -2975,7 +3188,7 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             let scale = job
                 .yard_scale
                 .unwrap_or_else(|| proposal.hull_class.yard_scale());
-            let daily_rate = corp_industry::yard_effective_daily_labor(corp, scale, wf);
+            let daily_rate = crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(&rules_data, rules_luts.as_deref(), corp, scale, wf);
             let has_pending_mat = !job.materials_due.is_empty();
             let has_pending_ws = corp
                 .workshop_tasks
@@ -2994,7 +3207,7 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         };
 
         let pct = ((job.completed_labor as u128 * 100) / (job.total_labor.max(1) as u128)) as u32;
-        if pct >= 50 && !proposal.progress_tranche_released {
+        if pct >= progress_release_pct && !proposal.progress_tranche_released {
             release_prototype_progress_escrow(world, &pid, contract_id, &proposal.corp_id)?;
             notes.push(format!(
                 "原型舰「{}」船台合拢过半，托管账户释放中期进度款 (35%)",
@@ -3041,9 +3254,10 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             .get(&rjob.corp_id)
             .map(|c| {
                 let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
-                corp_industry::yard_effective_daily_labor(c, rjob.yard_scale, wf).max(16)
+                crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(&rules_data, rules_luts.as_deref(), c, rjob.yard_scale, wf)
+                    .max(min_daily_refit_rate)
             })
-            .unwrap_or(20);
+            .unwrap_or(fallback_daily_refit_rate);
 
         if let Some(rm) = world.contracts.pitch_book.refit_jobs.get_mut(&rid) {
             rm.completed_labor = (rm.completed_labor + daily_rate).min(rm.total_labor);
@@ -3097,7 +3311,7 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             .certified_specs
             .reliability_bp
             .max(rjob.inherited_reliability_bp)
-            .clamp(6_500, 9_920);
+            .clamp(hull_rel_min_bp, hull_rel_max_bp);
 
         if let Some(sh) = world.assets.ships.get_mut(&rjob.ship_id) {
             sh.blueprint_id = rjob.target_blueprint_id.clone();
@@ -3127,7 +3341,7 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                                 .find(|nb| nb.anchor_cell == blk.anchor_cell)
                             {
                                 if let Some(fo) = t_blk.fitout {
-                                    if fo.is_compatible_with(blk.shell) {
+                                    if fo.is_compatible_with_data(&rules_data, blk.shell) {
                                         blk.fitout = Some(fo);
                                     }
                                 }
@@ -3205,7 +3419,7 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                                 travel_days_left: 0,
                                 ship_ids: Vec::new(),
                                 doctrine: crate::v2::types::FleetDoctrine::BattleLine,
-                                retreat_threshold_bp: 3_500,
+                                retreat_threshold_bp: undock_fleet_retreat_bp,
                             },
                         );
                     }
@@ -3259,9 +3473,10 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             .get(&ojob.corp_id)
             .map(|c| {
                 let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
-                corp_industry::yard_effective_daily_labor(c, ojob.yard_scale, wf).max(16)
+                crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(&rules_data, rules_luts.as_deref(), c, ojob.yard_scale, wf)
+                    .max(min_daily_refit_rate)
             })
-            .unwrap_or(20);
+            .unwrap_or(fallback_daily_refit_rate);
         if let Some(om) = world
             .contracts
             .pitch_book
@@ -3286,13 +3501,6 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             .pitch_book
             .lead_ship_refurbished_ids
             .insert(ojob.ship_id.clone());
-        // Apply realistic Lead-Ship test-wiring/instrumentation dry mass scar (read directly from Layer-1 JSON; zero daily Lua calls!)
-        let lead_wiring_mass_pct = world
-            .data()
-            .shipbuilding_formulas
-            .bare_hull_outfitting
-            .lead_ship_test_wiring_mass_pct
-            .max(1);
         let mut lead_specs = ojob.target_specs.clone();
         lead_specs.dry_mass_milli = (lead_specs.dry_mass_milli * lead_wiring_mass_pct) / 100;
         if let Some(sh) = world.assets.ships.get_mut(&ojob.ship_id) {
@@ -3347,26 +3555,63 @@ fn mature_blueprint_components_from_sea_trial(
         }
     }
     if part_bom.is_empty() {
-        for def_id in [
-            "comp_gen0_thruster",
-            "comp_gen0_reactor",
-            "comp_gen0_shell_ceramic",
-            "comp_gen0_avionics",
-        ] {
-            part_bom.insert(def_id.to_string(), 1);
+        let defaults: Vec<String> = world
+            .data()
+            .section("/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/default_trial_part_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for def_id in defaults {
+            part_bom.insert(def_id, 1);
         }
     }
 
+    let trial_bench = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/trial_bench_cycles",
+        2,
+    );
+    let trial_sea = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/trial_sea_cycles",
+        1,
+    );
+    let trial_months = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/trial_part_months",
+        14,
+    );
+    let fallback_rel = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/fallback_comp_rel_bp",
+        8_800,
+    );
+    let min_matured_rel = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/min_matured_bp_rel_bp",
+        5_000,
+    );
+    let max_matured_rel = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/max_matured_bp_rel_bp",
+            9_920,
+        )
+        .max(min_matured_rel);
+
     let mut rel_num: u128 = 0;
     let mut rel_den: u128 = 0;
+    let data = world.data_arc();
+    let luts = world.runtime_luts.clone().expect("bound trial runtime");
     if let Some(corp) = world.corps.get_mut(corp_id) {
         for (comp_id, &qty) in &part_bom {
-            let matured = corp_science::record_component_operating_telemetry(
+            let matured = corp_science::record_component_operating_telemetry_with_bundle(
                 &mut corp.science,
+                &data,
+                &luts,
                 comp_id,
-                2,
-                1,
-                14,
+                trial_bench,
+                trial_sea,
+                u64::from(trial_months),
             );
             let r = matured.unwrap_or_else(|| {
                 corp.science
@@ -3378,14 +3623,14 @@ fn mature_blueprint_components_from_sea_trial(
                             .unwrap_or(&c.predicted_specs)
                             .reliability_bp
                     })
-                    .unwrap_or(8_800)
+                    .unwrap_or(fallback_rel)
             });
             let q = qty.max(1) as u128;
             rel_num += (r as u128) * q;
             rel_den += q;
         }
         if rel_den > 0 {
-            let avg_rel = ((rel_num / rel_den) as u32).clamp(5_000, 9_920);
+            let avg_rel = ((rel_num / rel_den) as u32).clamp(min_matured_rel, max_matured_rel);
             if let Some(bp) = corp.blueprints.get_mut(blueprint_id) {
                 bp.specs.reliability_bp = bp.specs.reliability_bp.max(avg_rel);
             }
@@ -3465,22 +3710,70 @@ fn complete_prototype_build_and_run_sea_trial(
         &proposal.frozen_blueprint,
     );
 
-    // Derive deterministic anti-reroll hidden physical coupling bias + ±150 bp hull-serial tolerance!
-    let bias = derive_hidden_coupling_bias(
+    // Derive deterministic anti-reroll hidden physical coupling bias + hull-serial tolerance!
+    let bias = derive_hidden_coupling_bias_with_data(
+        world.data(),
         &world.rng_secret,
         world.corps.get(&proposal.corp_id),
         &proposal.frozen_blueprint,
     );
-    let serial_tol_bp = derive_hull_serial_tolerance_bp(
+    let serial_tol_bp = derive_hull_serial_tolerance_bp_with_data(
+        world.data(),
         &world.rng_secret,
         bias.lineage_hash,
         hull_serial_index,
     );
 
-    let fire_delta_bp = (bias.delta_fire_bp + serial_tol_bp).clamp(-1_550, 1_350);
-    let dv_delta_bp = (bias.delta_dv_bp + serial_tol_bp / 2).clamp(-1_550, 1_350);
-    let armor_delta_bp = (bias.delta_armor_bp + serial_tol_bp).clamp(-1_550, 1_350);
-    let real_cost_delta_bp = (bias.delta_cost_bp - serial_tol_bp / 2).clamp(-900, 1_500);
+    let outcome_ctx = serde_json::json!({
+        "bias_fire_bp": bias.delta_fire_bp,
+        "bias_dv_bp": bias.delta_dv_bp,
+        "bias_armor_bp": bias.delta_armor_bp,
+        "bias_cost_bp": bias.delta_cost_bp,
+        "serial_tolerance_bp": serial_tol_bp,
+        "power_draw_milli": proposal.predicted_specs.power_draw_milli,
+        "power_gen_milli": proposal.predicted_specs.power_gen_milli,
+        "heat_gen_milli": proposal.predicted_specs.heat_gen_milli,
+        "heat_diss_milli": proposal.predicted_specs.heat_diss_milli,
+    });
+    let outcome_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/admiralty_pitch.lua",
+        "evaluate_sea_trial_outcome",
+        &outcome_ctx,
+    )?;
+    let fire_delta_bp = outcome_res
+        .get("fire_delta_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let dv_delta_bp = outcome_res
+        .get("dv_delta_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let armor_delta_bp = outcome_res
+        .get("armor_delta_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let real_cost_delta_bp = outcome_res
+        .get("real_cost_delta_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let accel_delta_bp = outcome_res
+        .get("accel_delta_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(dv_delta_bp / 2);
+    let composite_perf_delta_bp = outcome_res
+        .get("composite_perf_delta_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let outcome = match outcome_res
+        .get("outcome")
+        .and_then(|v| v.as_str())
+        .unwrap_or("on_target_or_exceeded")
+    {
+        "safety_redline_failed" => SeaTrialOutcome::SafetyRedlineFailed,
+        "minor_shortfall" => SeaTrialOutcome::MinorShortfall,
+        _ => SeaTrialOutcome::OnTargetOrExceeded,
+    };
 
     let mut measured = proposal.predicted_specs.clone();
     measured.firepower_milli = scale_i64_bp(measured.firepower_milli, 10_000 + fire_delta_bp);
@@ -3491,29 +3784,10 @@ fn complete_prototype_build_and_run_sea_trial(
     measured.missile_firepower_milli =
         scale_i64_bp(measured.missile_firepower_milli, 10_000 + fire_delta_bp);
     measured.delta_v_milli = scale_i64_bp(measured.delta_v_milli, 10_000 + dv_delta_bp);
-    measured.accel_milli = scale_i64_bp(measured.accel_milli, 10_000 + dv_delta_bp / 2);
+    measured.accel_milli = scale_i64_bp(measured.accel_milli, 10_000 + accel_delta_bp);
     measured.armor_milli = scale_i64_bp(measured.armor_milli, 10_000 + armor_delta_bp);
     measured.max_hp_milli = scale_i64_bp(measured.max_hp_milli, 10_000 + armor_delta_bp);
     measured.estimated_cost = measured.estimated_cost.mul_bp(10_000 + real_cost_delta_bp);
-
-    let composite_perf_delta_bp =
-        (fire_delta_bp * 4 + dv_delta_bp * 3 + armor_delta_bp * 3) / 10;
-    let worst_axis_bp = fire_delta_bp.min(dv_delta_bp).min(armor_delta_bp);
-    let thermal_or_power_redline = (measured.power_draw_milli > 0
-        && measured.power_gen_milli * 100 < measured.power_draw_milli * 70)
-        || (measured.heat_gen_milli > 0
-            && measured.heat_diss_milli * 100 < measured.heat_gen_milli * 70);
-
-    let outcome = if thermal_or_power_redline
-        || worst_axis_bp < -1_200
-        || composite_perf_delta_bp < -1_050
-    {
-        SeaTrialOutcome::SafetyRedlineFailed
-    } else if composite_perf_delta_bp < -399 || worst_axis_bp < -850 {
-        SeaTrialOutcome::MinorShortfall
-    } else {
-        SeaTrialOutcome::OnTargetOrExceeded
-    };
 
     // Register the real physical hull in `world.assets.ships` (NEVER deleted even on SafetyRedlineFailed!)
     let ship_id = world.ids.alloc("shp");
@@ -3822,6 +4096,10 @@ pub fn settle_sea_trial_calibration(
                 matured_specs.reliability_bp =
                     matured_specs.reliability_bp.max(sh.specs.reliability_bp);
             }
+            let minor_scale_bp = world.data().i64_at(
+                "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/minor_shortfall_follow_on_scale_bp",
+                9_000,
+            );
             certify_block_i_and_dispatch_orders(
                 world,
                 pitch_id,
@@ -3829,7 +4107,7 @@ pub fn settle_sea_trial_calibration(
                 &ship_id,
                 &matured_specs,
                 adj_price,
-                9_000,
+                minor_scale_bp,
             )
         }
         "fund_block_1a_rectification" => {
@@ -3980,6 +4258,10 @@ pub fn settle_sea_trial_calibration(
                     .agreed_prototype_price
                     .unwrap_or(proposal.current_ask_price)
             };
+            let minor_scale_bp = world.data().i64_at(
+                "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/minor_shortfall_follow_on_scale_bp",
+                9_000,
+            );
             launch_bare_hull_outfitting_job(
                 world,
                 pitch_id,
@@ -3988,7 +4270,7 @@ pub fn settle_sea_trial_calibration(
                 matured_specs,
                 None,
                 settled_price,
-                if is_minor { 9_000 } else { 10_000 },
+                if is_minor { minor_scale_bp } else { 10_000 },
                 false,
             )
         }
@@ -4025,8 +4307,19 @@ pub fn settle_sea_trial_calibration(
                 .shipbuilding_formulas
                 .bare_hull_outfitting
                 .truncate_series_discount_bp;
+            let min_scaled_labor = world
+                .data()
+                .u32_at(
+                    "/shipbuilding/pitch_and_admiralty/schedule_and_pricing/min_scaled_labor_hours",
+                    240,
+                )
+                .max(1);
+            let floor_offset_bp = world.data().i64_at(
+                "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/truncate_floor_offset_bp",
+                500,
+            );
             let lua_ctx = serde_json::json!({
-                "full_labor": i64::from(proposal.frozen_blueprint.specs.labor_hours.max(240)),
+                "full_labor": i64::from(proposal.frozen_blueprint.specs.labor_hours.max(min_scaled_labor)),
                 "has_revision": proposal.pending_revision_directive.is_some(),
                 "agreed_price_milli": base_agreed.raw(),
             });
@@ -4040,7 +4333,7 @@ pub fn settle_sea_trial_calibration(
             .and_then(|v| v.as_i64())
             .unwrap_or(default_truncate_bp)
             .clamp(1_000, 10_000);
-            let floor_disc_bp = (truncate_disc_bp - 500).max(1_000);
+            let floor_disc_bp = (truncate_disc_bp - floor_offset_bp).max(1_000);
             let disc_price = base_agreed
                 .mul_bp_floor(truncate_disc_bp)
                 .min(report.adjusted_ceiling_price.max(base_agreed.mul_bp_floor(floor_disc_bp)));
@@ -4313,11 +4606,15 @@ fn certify_block_i_and_dispatch_orders_ex(
                 .mul_bp(rep.real_cost_delta_bp);
             let crown_share = raw_overrun.mul_bp_floor(proposal.cost_overrun_share_bp as i64);
             let pol_acc = AccountId::Polity(proposal.target_polity_id.clone());
+            let extra_reserve_cr = world.data().i64_at(
+                "/shipbuilding/pitch_and_admiralty/admiralty_eval/treasury_extra_reserve_cr",
+                800,
+            );
             let reserve = world
                 .polities
                 .get(&proposal.target_polity_id)
-                .map(|p| super::public_finance::reserve(world, p) + Milli::from_int(800))
-                .unwrap_or(Milli::from_int(800));
+                .map(|p| super::public_finance::reserve(world, p) + Milli::from_int(extra_reserve_cr))
+                .unwrap_or(Milli::from_int(extra_reserve_cr));
             let avail = (world.ledger.balance(&pol_acc) - reserve).max(Milli::ZERO);
             let pay = crown_share.min(avail);
             if pay > Milli::ZERO {
@@ -4689,8 +4986,17 @@ pub fn revise_pitch_design(
             if proposal.target_polity_id != *polity_id {
                 return Err(CoreError::InvalidAction("只能对面向本国的推销案提出定向改图要求".into()));
             }
-            if proposal.revision_count >= 3 {
-                return Err(CoreError::InvalidAction("本推销案已达最大定向改图次数上限 (3 轮)".into()));
+            let max_revs = world
+                .data()
+                .i64_at(
+                    "/shipbuilding/pitch_and_admiralty/admiralty_eval/max_design_revisions",
+                    3,
+                )
+                .clamp(1, 255) as u8;
+            if proposal.revision_count >= max_revs {
+                return Err(CoreError::InvalidAction(format!(
+                    "本推销案已达最大定向改图次数上限 ({max_revs} 轮)"
+                )));
             }
             let can_request = matches!(
                 proposal.stage,
@@ -4717,7 +5023,7 @@ pub fn revise_pitch_design(
                 "铺龙骨前图纸修改"
             };
             let msg = format!(
-                "海军部发出第 {next_round}/3 轮定向改图指令 ({pitch_id} · {phase_txt})：{dir_label}（{extra_note}）。"
+                "海军部发出第 {next_round}/{max_revs} 轮定向改图指令 ({pitch_id} · {phase_txt})：{dir_label}（{extra_note}）。"
             );
             if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
                 p.revision_count = next_round;
@@ -4824,13 +5130,17 @@ pub fn revise_pitch_design(
                 &revised_bp,
                 proposal.pitch_kind,
             );
+            let min_rev_ask_cr = world.data().i64_at(
+                "/shipbuilding/pitch_and_admiralty/admiralty_eval/min_revised_ask_cr",
+                150,
+            );
             let new_ask = revised_ask_price
                 .filter(|m| m.raw() > 0)
                 .unwrap_or_else(|| {
                     proposal
                         .current_ask_price
                         .mul_bp(price_scale_bp)
-                        .max(Milli::from_int(150))
+                        .max(Milli::from_int(min_rev_ask_cr))
                 });
             let msg = format!(
                 "船厂已完成铺龙骨前定向改图「{rev_label}」并重新递交海军部审批：新报价 {} Cr（火力 {} / Δv {} / 装甲 {}）。",
@@ -4873,6 +5183,19 @@ pub fn configure_testbed_ship(
     let corp_acc = AccountId::Corp(corp_id.to_string());
     let hh_acc = AccountId::Households(host_pid.clone());
 
+    let secondhand_min_est_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/testbed_and_ai/secondhand_min_est_cost_cr",
+        300,
+    );
+    let secondhand_min_fee_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/testbed_and_ai/secondhand_min_purchase_fee_cr",
+        180,
+    );
+    let mount_rig_fee_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/testbed_and_ai/testbed_mount_rig_fee_cr",
+        45,
+    );
+
     match action.trim() {
         "convert" => {
             if world.contracts.pitch_book.testbed_ships.contains_key(ship_id) {
@@ -4896,7 +5219,9 @@ pub fn configure_testbed_ship(
                 }
                 (
                     sh.owner.clone(),
-                    sh.specs.estimated_cost.max(Milli::from_int(300)),
+                    sh.specs
+                        .estimated_cost
+                        .max(Milli::from_int(secondhand_min_est_cr)),
                     sh.blueprint_id.clone(),
                     sh.name.clone(),
                 )
@@ -4916,7 +5241,7 @@ pub fn configure_testbed_ship(
             let purchase_fee = if was_secondhand {
                 est_cost
                     .mul_bp_floor(tb_cfg.secondhand_purchase_discount_bp)
-                    .max(Milli::from_int(180))
+                    .max(Milli::from_int(secondhand_min_fee_cr))
             } else {
                 Milli::ZERO
             };
@@ -5001,7 +5326,7 @@ pub fn configure_testbed_ship(
             let Some(cid) = mounted_id else {
                 return Err(CoreError::InvalidAction("找不到可供挂装测试的部件".into()));
             };
-            let rig_fee = Milli::from_int(45);
+            let rig_fee = Milli::from_int(mount_rig_fee_cr);
             if world.ledger.balance(&corp_acc) >= rig_fee {
                 world.ledger.transfer(
                     corp_acc,
@@ -5098,6 +5423,7 @@ fn sell_bare_hull_to_voyager_or_market(
     contract_id: &str,
     ship_id: &str,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     let proposal = world.contracts.pitch_book.proposals[pitch_id].clone();
     if !world.assets.ships.contains_key(ship_id) {
         return Err(CoreError::InvalidAction(format!(
@@ -5148,6 +5474,58 @@ fn sell_bare_hull_to_voyager_or_market(
             })?,
     );
 
+    let (cur_cmd_sz, cur_fp, cur_cargo) = world
+        .assets
+        .ships
+        .get(ship_id)
+        .map(|s| {
+            (
+                s.specs.hull_class.command_size_with_data(&rules_data).max(1) as i64,
+                s.specs.firepower_milli,
+                s.specs.cargo_cap_milli,
+            )
+        })
+        .unwrap_or((1, 0, 0));
+    let conv_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "evaluate_failed_hull_conversion",
+        &serde_json::json!({
+            "mode": "voyager_ark",
+            "command_size": cur_cmd_sz,
+            "firepower_milli": cur_fp,
+            "cargo_cap_milli": cur_cargo,
+        }),
+    )?;
+    let voy_spend_bp = conv_res
+        .get("voyager_spendable_share_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(6_500);
+    let voy_accept_bp = conv_res
+        .get("voyager_min_accept_share_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(7_500);
+    let nom_spend_bp = conv_res
+        .get("nomad_spendable_share_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(5_500);
+    let nom_accept_bp = conv_res
+        .get("nomad_min_accept_share_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(7_000);
+    let iron_spend_bp = conv_res
+        .get("iron_guild_spendable_share_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(6_000);
+    let ark_fp_milli = conv_res
+        .get("firepower_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(12_000);
+    let ark_cargo_milli = conv_res
+        .get("cargo_cap_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(180_000);
+
     // Search wealthiest solvent real buyer: 1) Active Voyager Charter House -> 2) Nomad Guild -> 3) Iron Guild
     let mut best_buyer: Option<(Milli, AccountId, OwnerId, String)> = None;
     for (hid, ch) in &world.governance.voyager_book.charters {
@@ -5159,8 +5537,8 @@ fn sell_bare_hull_to_voyager_or_market(
         }
         let acc = AccountId::NobleHouse(hid.clone());
         let bal = world.ledger.balance(&acc);
-        let spendable = bal.mul_bp_floor(6_500);
-        if spendable >= voyager_ask.mul_bp_floor(7_500) {
+        let spendable = bal.mul_bp_floor(voy_spend_bp);
+        if spendable >= voyager_ask.mul_bp_floor(voy_accept_bp) {
             let take = voyager_ask.min(spendable);
             if best_buyer.as_ref().is_none_or(|b| take > b.0) {
                 best_buyer = Some((
@@ -5176,8 +5554,8 @@ fn sell_bare_hull_to_voyager_or_market(
         for (gid, g) in &world.governance.voyager_book.nomad_guilds {
             let acc = AccountId::NpcEco(format!("nomad:{gid}"));
             let bal = world.ledger.balance(&acc);
-            let spendable = bal.mul_bp_floor(5_500);
-            if spendable >= voyager_ask.mul_bp_floor(7_000) {
+            let spendable = bal.mul_bp_floor(nom_spend_bp);
+            if spendable >= voyager_ask.mul_bp_floor(nom_accept_bp) {
                 let take = voyager_ask.min(spendable);
                 if best_buyer.as_ref().is_none_or(|b| take > b.0) {
                     best_buyer = Some((
@@ -5193,7 +5571,7 @@ fn sell_bare_hull_to_voyager_or_market(
     if best_buyer.is_none() {
         let guild_acc = AccountId::NpcEco("npc_shipyard_iron".into());
         let bal = world.ledger.balance(&guild_acc);
-        let take = voyager_ask.min(bal.mul_bp_floor(6_000));
+        let take = voyager_ask.min(bal.mul_bp_floor(iron_spend_bp));
         if take > Milli::ZERO {
             best_buyer = Some((
                 take,
@@ -5227,11 +5605,10 @@ fn sell_bare_hull_to_voyager_or_market(
     };
 
     if let Some(sh) = world.assets.ships.get_mut(ship_id) {
-        let cmd_sz = sh.specs.hull_class.command_size().max(1) as i64;
         sh.name = format!("{}·毛坯改远洋武装方舟", proposal.blueprint_name);
         sh.specs.hull_class = HullClass::Freighter;
-        sh.specs.firepower_milli = (sh.specs.firepower_milli / 3).max(12_000);
-        sh.specs.cargo_cap_milli = sh.specs.cargo_cap_milli.max(cmd_sz * 180_000);
+        sh.specs.firepower_milli = ark_fp_milli;
+        sh.specs.cargo_cap_milli = ark_cargo_milli;
         sh.fleet_id = None;
     }
 
@@ -5267,6 +5644,8 @@ pub fn dispatch_block_i_modernization_and_follow_on(
     certified_bp: &BlueprintV2,
     schedule: &ProgramBuildSchedule,
 ) -> Result<(Milli, u32), CoreError> {
+    let rules_data = world.data_arc();
+    let rules_luts = world.runtime_luts.clone();
     let owner = OwnerId::Polity(polity_id.to_string());
     let already_in_refit: BTreeSet<String> = world
         .contracts
@@ -5299,7 +5678,16 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         .filter(|s| s.owner_polity.as_deref() == Some(polity_id) && s.occupied_by.is_none())
         .count() as u32;
 
-    let cert_score = ship_capability_score(&certified_bp.specs);
+    let data_arc = world.data_arc();
+    let min_upgrade_gain_bp = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_upgrade_gain_bp",
+        800,
+    ) as i128;
+    let wartime_max_hops = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/wartime_max_frontier_hops",
+        4,
+    );
+    let cert_score = ship_capability_score_with_data(&data_arc, &certified_bp.specs);
     // Tuple: (hops_to_yard, reverse_age, ship_id, ship_name)
     let mut veteran_candidates: Vec<(u32, u32, String, String)> = Vec::new();
     let mut class_total = 0u32;
@@ -5322,9 +5710,10 @@ pub fn dispatch_block_i_modernization_and_follow_on(
                 if sh.blueprint_id != certified_bp.id
                     && !in_refit
                     && !world.assets.active_boardings.contains_key(&sh.id)
-                    && ship_capability_score(&sh.specs) * 10_800 < cert_score * 10_000
+                    && ship_capability_score_with_data(&data_arc, &sh.specs)
+                        * (10_000 + min_upgrade_gain_bp)
+                        < cert_score * 10_000
                 {
-                    // Ship must be safely recallable to the shipyard (not in battle, not trapped in hostile space!)
                     let ship_sys = match &sh.location {
                         LocationId::System(s) | LocationId::Depot(s) => Some(s.clone()),
                         _ => None,
@@ -5345,8 +5734,7 @@ pub fn dispatch_block_i_modernization_and_follow_on(
                             .map(|r| r.len().saturating_sub(1) as u32)
                         };
                         if let Some(hops) = hops_opt {
-                            // Keep very distant frontier warships (`hops > 4`) on station unless near home!
-                            if hops <= 4 || !at_war {
+                            if hops <= wartime_max_hops || !at_war {
                                 veteran_candidates.push((
                                     hops,
                                     u32::MAX.saturating_sub(sh.age_months),
@@ -5360,37 +5748,42 @@ pub fn dispatch_block_i_modernization_and_follow_on(
             }
         }
     }
-    // Sort closest-to-shipyard & oldest-veteran first so near-home hulls cycle into drydock while
-    // distant deployed squadrons hold their frontier stations!
     veteran_candidates.sort();
 
-    // Spatial Quantity-vs-Quality Rotational Drydock Quota:
-    // Because each refit physically detains the warship in drydock off active duty:
-    // - At war: keep >= 75% of warships active on station (`min_on_station`);
-    // - Peacetime: keep >= 50% of warships active AND spatial sector coverage, while allowing
-    //   at least 1 peaceful rotational slot if `active_class_on_station >= 1` and not at war.
-    let min_fleet_on_station = if at_war {
-        (total_warships * 3).div_ceil(4).max(2)
-    } else {
-        let half = total_warships / 2;
-        let sector_guard = owned_systems_count.div_ceil(3);
-        half.max(sector_guard).min(total_warships.saturating_sub(1))
-    };
-    let rotational_drydock_slots = active_warships_on_station
-        .saturating_sub(min_fleet_on_station)
-        .max(if !at_war && active_class_on_station >= 1 && already_in_refit.is_empty() {
-            1
-        } else {
-            0
-        })
-        .min(2) as usize;
+    let plan_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/admiralty_pitch.lua",
+        "evaluate_modernization_dispatch_plan",
+        &serde_json::json!({
+            "at_war": at_war,
+            "total_warships": i64::from(total_warships),
+            "owned_systems_count": i64::from(owned_systems_count),
+            "active_warships_on_station": i64::from(active_warships_on_station),
+            "active_class_on_station": i64::from(active_class_on_station),
+            "any_in_refit": !already_in_refit.is_empty(),
+        }),
+    )?;
+    let rotational_drydock_slots = plan_res
+        .get("rotational_drydock_slots")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let min_spatial_coverage = plan_res
+        .get("min_spatial_coverage")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3)
+        .max(1) as u32;
 
+    let extra_reserve_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/admiralty_eval/treasury_extra_reserve_cr",
+        800,
+    );
     let pol_acc = AccountId::Polity(polity_id.to_string());
     let reserve_floor = world
         .polities
         .get(polity_id)
-        .map(|p| super::public_finance::reserve(world, p) + Milli::from_int(800))
-        .unwrap_or(Milli::from_int(800));
+        .map(|p| super::public_finance::reserve(world, p) + Milli::from_int(extra_reserve_cr))
+        .unwrap_or(Milli::from_int(extra_reserve_cr));
     let mut spendable = (world.ledger.balance(&pol_acc) - reserve_floor).max(Milli::ZERO);
 
     let scale = certified_bp.hull_class.yard_scale();
@@ -5398,30 +5791,63 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         .block_layout
         .as_ref()
         .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
-    let cap_score = ship_capability_score(&certified_bp.specs);
-    let baseline_specs =
-        compute_frozen_blueprint_specs(certified_bp.hull_class, 1, 1, 1, 0, "proc_standard");
-    let base_score = ship_capability_score(&baseline_specs).max(1);
-    let tech_premium_bp =
-        (((cap_score - base_score).max(0) * 6_500) / base_score).clamp(0, 4_500) as i64;
-    let monopoly_markup_bp: i64 = if is_titan {
-        28_500 + (tech_premium_bp * 4) / 5
-    } else {
-        match scale {
-            YardScale::Small => 11_600 + tech_premium_bp / 10,
-            YardScale::Medium => 19_500 + tech_premium_bp / 2,
-            YardScale::Capital => 23_500 + (tech_premium_bp * 2) / 3,
-        }
-    };
+    let min_daily_refit_rate = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_daily_refit_rate",
+            16,
+        )
+        .max(1);
+    let fallback_daily_refit_rate = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/fallback_daily_refit_rate",
+            20,
+        )
+        .max(1);
     let daily_labor = world
         .corps
         .get(corp_id)
         .map(|c| {
             let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
-            corp_industry::yard_effective_daily_labor(c, scale, wf).max(16)
+            crate::v2::corp_industry::yard_effective_daily_labor_with_bundle(&rules_data, rules_luts.as_deref(), c, scale, wf).max(min_daily_refit_rate)
         })
-        .unwrap_or(20);
+        .unwrap_or(fallback_daily_refit_rate);
 
+    let cap_score = cert_score as i64;
+    let baseline_specs =
+        crate::v2::military::compute_frozen_blueprint_specs_for_data(&rules_data, certified_bp.hull_class, 1, 1, 1, 0, "proc_standard");
+    let base_score =
+        ship_capability_score_with_data(&data_arc, &baseline_specs).max(1) as i64;
+    let core_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/admiralty_pitch.lua",
+        "compute_program_build_schedule_core",
+        &serde_json::json!({
+            "ship_build_time_scale_bp": i64::from(world.rules_cfg.ship_build_time_scale_bp),
+            "daily_labor": i64::from(daily_labor),
+            "bp_labor_hours": i64::from(certified_bp.specs.labor_hours),
+            "scale_key": pitch_scale_profile_key(scale, is_titan),
+            "bom_cost_milli": certified_bp.specs.estimated_cost.raw(),
+            "estimated_cost_milli": certified_bp.specs.estimated_cost.raw(),
+            "daily_berth_opex_milli": 0,
+            "cap_score": cap_score,
+            "base_score": base_score,
+        }),
+    )?;
+    let tech_premium_bp = core_res
+        .get("tech_premium_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let monopoly_markup_bp = core_res
+        .get("monopoly_markup_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(11_600);
+
+    let min_refit_price_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_refit_price_cr",
+        150,
+    );
     let mut total_budget_committed = Milli::ZERO;
     let mut refits_launched = 0u32;
 
@@ -5443,7 +5869,9 @@ pub fn dispatch_block_i_modernization_and_follow_on(
             tech_premium_bp,
             daily_labor,
         );
-        let refit_price = quote.net_contract_price.max(Milli::from_int(150));
+        let refit_price = quote
+            .net_contract_price
+            .max(Milli::from_int(min_refit_price_cr));
         if spendable < refit_price {
             break;
         }
@@ -5464,33 +5892,52 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         refits_launched += 1;
     }
 
-    // 2. Balance Quantity vs Quality across space:
-    //    Order a new Block I hull when EITHER:
-    //    (a) no veteran hulls needed refit (`refits_launched == 0`), OR
-    //    (b) active on-station warships are too scarce to guard multi-sector space AND sustain drydock rotation
-    //        (`active_warships_on_station.saturating_sub(refits_launched) < min_spatial_coverage`),
-    //    subject to real recurring fiscal + `OriginCohort` demographic sustainability (zero hardcoded hull caps!).
-    let min_spatial_coverage = owned_systems_count.div_ceil(2).max(3);
     let spatial_quantity_shortage =
         active_warships_on_station.saturating_sub(refits_launched) < min_spatial_coverage;
-    let can_sustain_follow_on = world
-        .polities
-        .get(polity_id)
-        .is_some_and(|pol| {
-            let s = evaluate_emergent_naval_sustainability(world, pol, scale, is_titan);
-            match scale {
-                YardScale::Small => s.can_sustain_additional_hull && class_total < 12,
-                YardScale::Medium | YardScale::Capital => s.can_sustain_additional_hull,
-            }
-        });
+    let small_max_class_total = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/small_follow_on_max_class_total",
+        12,
+    );
+    let can_sustain_follow_on = world.polities.get(polity_id).is_some_and(|pol| {
+        let s = evaluate_emergent_naval_sustainability(world, pol, scale, is_titan);
+        match scale {
+            YardScale::Small => s.can_sustain_additional_hull && class_total < small_max_class_total,
+            YardScale::Medium | YardScale::Capital => s.can_sustain_additional_hull,
+        }
+    });
+    let min_series_price_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_series_price_cr",
+        500,
+    );
+    let slow_mult = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/follow_on_deadline_slow_mult",
+            2,
+        )
+        .max(1) as u64;
+    let proto_mult = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/follow_on_deadline_proto_mult",
+            3,
+        )
+        .max(1) as u64;
+    let min_deadline_days = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/follow_on_min_deadline_days",
+            360,
+        )
+        .max(1) as u64;
     let series_price = schedule
         .monopoly_series_unit_price
-        .max(Milli::from_int(500));
+        .max(Milli::from_int(min_series_price_cr));
 
     if world.rules_cfg.rolling_milestone_capital_enabled
         && matches!(scale, YardScale::Medium | YardScale::Capital)
     {
-        let stages = super::contracts::split_price_into_three_rolling_stages(series_price);
+        let stages = super::contracts::split_price_into_three_rolling_stages_for_world(world, series_price);
         let stage0 = stages[0].0 + stages[0].1;
         let has_active_rmc_in_flight = world.contracts.procurements.values().any(|pc| {
             pc.buyer_polity == polity_id
@@ -5505,9 +5952,9 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         {
             let ctr_id = world.ids.alloc("b1ord");
             let deadline_day = world.clock.day
-                + (schedule.slow_tempo_new_build_days as u64 * 2)
-                    .max(schedule.prototype_drydock_days as u64 * 3)
-                    .max(360);
+                + (schedule.slow_tempo_new_build_days as u64 * slow_mult)
+                    .max(schedule.prototype_drydock_days as u64 * proto_mult)
+                    .max(min_deadline_days);
             super::contracts::award_rolling_milestone_contract_with_id(
                 world,
                 Some(&ctr_id),
@@ -5541,9 +5988,9 @@ pub fn dispatch_block_i_modernization_and_follow_on(
             pol.last_monthly_expense += series_price;
         }
         let deadline_day = world.clock.day
-            + (schedule.slow_tempo_new_build_days as u64 * 2)
-                .max(schedule.prototype_drydock_days as u64 * 3)
-                .max(360);
+            + (schedule.slow_tempo_new_build_days as u64 * slow_mult)
+                .max(schedule.prototype_drydock_days as u64 * proto_mult)
+                .max(min_deadline_days);
         world.contracts.procurements.insert(
             ctr_id.clone(),
             ProcurementContract {
@@ -5621,13 +6068,31 @@ fn launch_single_modernization_refit(
     yard_hq_sys: &str,
     hops_to_yard: u32,
 ) -> Result<String, CoreError> {
-    let refit_price = quote.net_contract_price.max(Milli::from_int(150));
+    let rules_data = world.data_arc();
+    let min_refit_price_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/min_refit_price_cr",
+        150,
+    );
+    let refit_adv_bp = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/refit_advance_tranche_bp",
+            5_000,
+        )
+        .clamp(0, 10_000);
+    let jit_fallback_bp = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/refit_jit_fallback_share_bp",
+        4_200,
+    );
+    let refit_price = quote
+        .net_contract_price
+        .max(Milli::from_int(min_refit_price_cr));
     let pol_acc = AccountId::Polity(polity_id.to_string());
     let corp_acc = AccountId::Corp(corp_id.to_string());
     let contract_id = world.ids.alloc("mrefit");
     let refit_job_id = world.ids.alloc("rfjob");
 
-    let adv = refit_price.mul_bp_floor(5_000);
+    let adv = refit_price.mul_bp_floor(refit_adv_bp);
     let ret = refit_price - adv;
 
     let esc_adv = AccountId::Escrow {
@@ -5690,7 +6155,9 @@ fn launch_single_modernization_refit(
         ) {
             Ok((paid, _, _, _)) => paid,
             Err(_) => {
-                let fallback = adv.mul_bp_floor(4_200).min(world.ledger.balance(&corp_acc));
+                let fallback = adv
+                    .mul_bp_floor(jit_fallback_bp)
+                    .min(world.ledger.balance(&corp_acc));
                 if fallback > Milli::ZERO {
                     world.ledger.transfer(
                         corp_acc,
@@ -5737,7 +6204,7 @@ fn launch_single_modernization_refit(
     let recall_transit_days_remaining = if hops_to_yard == 0 {
         0
     } else {
-        hops_to_yard.saturating_mul(crate::v2::military::hop_travel_days(ship_accel))
+        hops_to_yard.saturating_mul(crate::v2::military::hop_travel_days_for_data(&rules_data, ship_accel))
     };
 
     // Only `FullDrydockOverhaul` physically detaches the hull out of its active fleet!
@@ -5760,17 +6227,42 @@ fn launch_single_modernization_refit(
 
     // Inherit veteran hull service-proven reliability (maintenance-aged hull + wiring shake-down bonus):
     // strictly superior to a fresh green ship of the same new blueprint!
+    let vet_base_bonus = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/refit_veteran_base_bonus_bp",
+        120,
+    );
+    let vet_per_month = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/refit_veteran_per_month_bp",
+        6,
+    );
+    let vet_max_bonus = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/refit_veteran_max_bonus_bp",
+        480,
+    );
+    let vet_rel_min = world.data().u32_at(
+        "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/refit_veteran_rel_min_bp",
+        7_000,
+    );
+    let vet_rel_max = world
+        .data()
+        .u32_at(
+            "/shipbuilding/pitch_and_admiralty/modernization_and_follow_on/refit_veteran_rel_max_bp",
+            9_920,
+        )
+        .max(vet_rel_min);
     let maint_rel = world
         .assets
         .ship_maintenance
         .get(ship_id)
         .map(|m| m.hull_reliability_bp)
         .unwrap_or(veteran_rel_bp);
-    let veteran_shakedown_bonus = (120 + ship_age_months.saturating_mul(6)).min(480);
+    let veteran_shakedown_bonus = vet_base_bonus
+        .saturating_add(ship_age_months.saturating_mul(vet_per_month))
+        .min(vet_max_bonus);
     let inherited_reliability_bp = veteran_rel_bp
         .max(maint_rel)
         .saturating_add(veteran_shakedown_bonus)
-        .clamp(7_000, 9_920);
+        .clamp(vet_rel_min, vet_rel_max);
 
     let scale = certified_bp.hull_class.yard_scale();
     let min_labor = refit_cfg.min_refit_labor_hours.max(1);
@@ -5842,10 +6334,43 @@ fn execute_block_1a_rectification(
         .map(|c| c.host_polity_id.clone())
         .unwrap_or_else(|| proposal.target_polity_id.clone());
 
-    let crown_rect_share = report
-        .rect_cost
-        .mul_bp_floor((proposal.cost_overrun_share_bp as i64).clamp(3_000, 8_000));
-    let corp_rework_outlay = (report.rect_cost - crown_rect_share).max(Milli::from_int(50));
+    let rect_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "evaluate_block_1a_rectification",
+        &serde_json::json!({
+            "rect_cost_milli": report.rect_cost.raw(),
+            "cost_overrun_share_bp": i64::from(proposal.cost_overrun_share_bp),
+            "measured_specs": {
+                "firepower_milli": report.measured_specs.firepower_milli,
+                "delta_v_milli": report.measured_specs.delta_v_milli,
+                "armor_milli": report.measured_specs.armor_milli,
+                "max_hp_milli": report.measured_specs.max_hp_milli,
+                "power_gen_milli": report.measured_specs.power_gen_milli,
+                "power_draw_milli": report.measured_specs.power_draw_milli,
+                "heat_diss_milli": report.measured_specs.heat_diss_milli,
+                "heat_gen_milli": report.measured_specs.heat_gen_milli,
+            },
+            "predicted_specs": {
+                "firepower_milli": proposal.predicted_specs.firepower_milli,
+                "delta_v_milli": proposal.predicted_specs.delta_v_milli,
+                "armor_milli": proposal.predicted_specs.armor_milli,
+                "max_hp_milli": proposal.predicted_specs.max_hp_milli,
+            },
+        }),
+    )?;
+    let crown_rect_share = Milli(
+        rect_res
+            .get("crown_rect_share_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+    );
+    let corp_rework_outlay = Milli(
+        rect_res
+            .get("corp_rework_outlay_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(50_000),
+    );
 
     if world.ledger.balance(&pol_acc) < crown_rect_share {
         return Err(CoreError::InvalidAction(format!(
@@ -5886,35 +6411,51 @@ fn execute_block_1a_rectification(
         c.monthly_cogs_acc += corp_rework_outlay;
     }
 
-    // Rectify 75% of negative shortfall axes toward predicted baseline
     let mut rectified = report.measured_specs.clone();
-    let fix_axis = |meas: i64, pred: i64| -> i64 {
-        if meas < pred {
-            meas + ((pred - meas) * 75) / 100
-        } else {
-            meas
-        }
-    };
-    rectified.firepower_milli =
-        fix_axis(rectified.firepower_milli, proposal.predicted_specs.firepower_milli);
-    rectified.delta_v_milli =
-        fix_axis(rectified.delta_v_milli, proposal.predicted_specs.delta_v_milli);
-    rectified.armor_milli = fix_axis(rectified.armor_milli, proposal.predicted_specs.armor_milli);
-    rectified.max_hp_milli =
-        fix_axis(rectified.max_hp_milli, proposal.predicted_specs.max_hp_milli);
-    rectified.power_gen_milli = rectified.power_gen_milli.max(rectified.power_draw_milli);
-    rectified.heat_diss_milli = rectified.heat_diss_milli.max(rectified.heat_gen_milli);
+    rectified.firepower_milli = rect_res
+        .get("firepower_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(rectified.firepower_milli);
+    rectified.delta_v_milli = rect_res
+        .get("delta_v_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(rectified.delta_v_milli);
+    rectified.armor_milli = rect_res
+        .get("armor_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(rectified.armor_milli);
+    rectified.max_hp_milli = rect_res
+        .get("max_hp_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(rectified.max_hp_milli);
+    rectified.power_gen_milli = rect_res
+        .get("power_gen_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(rectified.power_gen_milli.max(rectified.power_draw_milli));
+    rectified.heat_diss_milli = rect_res
+        .get("heat_diss_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(rectified.heat_diss_milli.max(rectified.heat_gen_milli));
 
-    // Recover +250 bp credibility for completing honest engineering rectification
+    let cred_recovery_bp = rect_res
+        .get("credibility_recovery_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(250);
+    let follow_on_scale_bp = rect_res
+        .get("follow_on_price_scale_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(9_800);
+
     let pitch_cfg = world.data().peacetime_and_pitch.pitch.clone();
     let cur_cred = world
         .contracts
         .pitch_book
         .credibility_bp_with_policy(&proposal.corp_id, &pitch_cfg);
-    world
-        .contracts
-        .pitch_book
-        .set_credibility_bp_with_policy(&proposal.corp_id, cur_cred + 250, &pitch_cfg);
+    world.contracts.pitch_book.set_credibility_bp_with_policy(
+        &proposal.corp_id,
+        cur_cred + cred_recovery_bp,
+        &pitch_cfg,
+    );
 
     if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
         if let Some(ref mut rep) = p.sea_trial_report {
@@ -5933,7 +6474,7 @@ fn execute_block_1a_rectification(
         ship_id,
         &rectified,
         agreed_total,
-        9_800,
+        follow_on_scale_bp,
     )
 }
 
@@ -5948,6 +6489,7 @@ fn convert_redline_hull_to_merchant(
     contract_id: &str,
     ship_id: &str,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     let proposal = world.contracts.pitch_book.proposals[pitch_id].clone();
     if !world.assets.ships.contains_key(ship_id) {
         return Err(CoreError::InvalidAction(format!(
@@ -5975,12 +6517,44 @@ fn convert_redline_hull_to_merchant(
     )?;
 
     // 2. Reconfigure the physical hull in-place as a heavy merchant freighter (NEVER delete `ship_id`!)
-    let base_hull_val = proposal
-        .frozen_blueprint
-        .specs
-        .estimated_cost
-        .max(Milli::from_int(400));
-    let merchant_ask = base_hull_val.mul_bp_floor(5_500);
+    let (cur_cmd_sz, cur_fp, cur_cargo) = world
+        .assets
+        .ships
+        .get(ship_id)
+        .map(|s| {
+            (
+                s.specs.hull_class.command_size_with_data(&rules_data).max(1) as i64,
+                s.specs.firepower_milli,
+                s.specs.cargo_cap_milli,
+            )
+        })
+        .unwrap_or((1, 0, 0));
+    let conv_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "evaluate_failed_hull_conversion",
+        &serde_json::json!({
+            "mode": "redline_merchant",
+            "estimated_cost_milli": proposal.frozen_blueprint.specs.estimated_cost.raw(),
+            "command_size": cur_cmd_sz,
+            "firepower_milli": cur_fp,
+            "cargo_cap_milli": cur_cargo,
+        }),
+    )?;
+    let merchant_ask = Milli(
+        conv_res
+            .get("merchant_ask_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+    );
+    let merch_fp = conv_res
+        .get("firepower_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(8_000);
+    let merch_cargo = conv_res
+        .get("cargo_cap_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(120_000);
 
     let guild_id = "npc_shipyard_iron".to_string();
     let guild_acc = AccountId::NpcEco(guild_id.clone());
@@ -6004,11 +6578,10 @@ fn convert_redline_hull_to_merchant(
 
     crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
     if let Some(sh) = world.assets.ships.get_mut(ship_id) {
-        let cmd_sz = sh.specs.hull_class.command_size().max(1) as i64;
         sh.name = format!("{}·改重型远洋商船", proposal.blueprint_name);
         sh.specs.hull_class = HullClass::Freighter;
-        sh.specs.firepower_milli = (sh.specs.firepower_milli / 4).max(8_000);
-        sh.specs.cargo_cap_milli = sh.specs.cargo_cap_milli.max(cmd_sz * 120_000);
+        sh.specs.firepower_milli = merch_fp;
+        sh.specs.cargo_cap_milli = merch_cargo;
         sh.crew_assigned = sh.specs.crew_nominal;
         if sale_proceeds > Milli::ZERO {
             sh.owner = OwnerId::NpcEco(guild_id);
@@ -6068,6 +6641,14 @@ pub fn plan_admiralty_daily_commands(
         polity_id: polity.id.clone(),
     };
 
+    let proto_advance_bp = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/proto_advance_tranche_bp",
+        "/shipbuilding/pitch_and_admiralty/escrow_and_sea_trial/proto_advance_tranche_bp",
+        3_500,
+    );
+
     for proposal in world.contracts.pitch_book.proposals.values() {
         if proposal.target_polity_id != polity.id {
             continue;
@@ -6075,7 +6656,9 @@ pub fn plan_admiralty_daily_commands(
         match &proposal.stage {
             PitchStage::Pitched => {
                 let eval_in = build_admiralty_eval_input(world, polity, proposal);
-                match evaluate_pitch_for_admiralty_with_policy(
+                let data_arc = world.data_arc();
+                match evaluate_pitch_for_admiralty_with_data(
+                    &data_arc,
                     &eval_in,
                     &world.data().peacetime_and_pitch.pitch,
                 ) {
@@ -6103,7 +6686,7 @@ pub fn plan_admiralty_daily_commands(
                                     None,
                                     Some("pitch_prototype"),
                                     JitProcurementChannel::AutoCheapest,
-                                    agreed_price.mul_bp_floor(3_500),
+                                    agreed_price.mul_bp_floor(proto_advance_bp),
                                 );
                                 q.valid || q.can_stage
                             } else {
@@ -6213,6 +6796,28 @@ pub fn plan_corp_pitch_daily_commands(
         .pitch
         .max_negotiation_rounds
         .max(1);
+    let floor_markup_bp = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/ai_daily_counter_floor_markup_bp",
+        "/shipbuilding/pitch_and_admiralty/testbed_and_ai/ai_daily_counter_floor_markup_bp",
+        11_500,
+    );
+    let df_min_floor_milli = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/testbed_and_ai/ai_daily_counter_min_floor_cr",
+        250,
+    ) * 1_000;
+    let min_floor_milli = world
+        .try_luts()
+        .map(|l| l.rule_i64("/pitch_daily/ai_daily_counter_min_floor_milli", df_min_floor_milli))
+        .unwrap_or(df_min_floor_milli);
+    let accept_ask_share_bp = pitch_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/pitch_daily/ai_daily_counter_accept_ask_share_bp",
+        "/shipbuilding/pitch_and_admiralty/testbed_and_ai/ai_daily_counter_accept_ask_share_bp",
+        9_000,
+    );
     for proposal in world.contracts.pitch_book.proposals.values() {
         if proposal.corp_id != corp.id {
             continue;
@@ -6238,11 +6843,12 @@ pub fn plan_corp_pitch_daily_commands(
             let floor_price = proposal
                 .schedule
                 .estimated_direct_cost
-                .mul_bp(11_500)
-                .max(Milli::from_int(250));
+                .mul_bp(floor_markup_bp)
+                .max(Milli(min_floor_milli));
             if *lord_offer_price >= floor_price
                 && (*round >= max_rounds
-                    || *lord_offer_price >= proposal.current_ask_price.mul_bp(9_000))
+                    || *lord_offer_price
+                        >= proposal.current_ask_price.mul_bp(accept_ask_share_bp))
             {
                 cmds.push((
                     seat.clone(),
@@ -6319,7 +6925,12 @@ pub fn plan_corp_pitch_monthly_commands(
         return cmds;
     }
 
-    let mut best_candidate: Option<(&BlueprintV2, &PolityState, PitchKind, i64, ProgramBuildSchedule)> = None;
+    let data_arc = world.data_arc();
+    let extra_reserve_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/admiralty_eval/treasury_extra_reserve_cr",
+        800,
+    );
+    let mut best_candidate: Option<(&BlueprintV2, &PolityState, PitchKind, i64, Milli)> = None;
     for bp in corp.blueprints.values() {
         if bp.prototype_tested || !bp.specs.valid || !is_warship(bp.hull_class) {
             continue;
@@ -6348,68 +6959,89 @@ pub fn plan_corp_pitch_monthly_commands(
                         continue;
                     }
                     active_same += 1;
-                    let rep = best_active
-                        .as_ref()
-                        .is_none_or(|prev| ship_capability_score(&sh.specs) > ship_capability_score(prev));
+                    let rep = best_active.as_ref().is_none_or(|prev| {
+                        ship_capability_score_with_data(&data_arc, &sh.specs)
+                            > ship_capability_score_with_data(&data_arc, prev)
+                    });
                     if rep {
                         best_active = Some(sh.specs.clone());
                     }
                 }
             }
             let ref_specs = best_active.unwrap_or_else(|| {
-                compute_frozen_blueprint_specs(bp.hull_class, 1, 1, 1, 0, "proc_standard")
+                crate::v2::military::compute_frozen_blueprint_specs_for_data(world.data(), bp.hull_class, 1, 1, 1, 0, "proc_standard")
             });
-            let gain_bp = (((ship_capability_score(&bp.specs) - ship_capability_score(&ref_specs))
+            let ref_score = ship_capability_score_with_data(&data_arc, &ref_specs).max(1);
+            let gain_bp = (((ship_capability_score_with_data(&data_arc, &bp.specs) - ref_score)
                 * 10_000)
-                / ship_capability_score(&ref_specs).max(1)) as i64;
-            let gen_threshold_bp = world
-                .data()
-                .peacetime_and_pitch
-                .pitch
-                .peacetime_generational_gain_threshold_bp;
-            if gain_bp < gen_threshold_bp + 350 {
-                continue;
-            }
+                / ref_score) as i64;
             let sustain = evaluate_emergent_naval_sustainability(world, target_pol, scale, is_titan);
-            if is_titan && !sustain.can_sustain_additional_hull {
-                continue;
-            }
-            // Prefer 4.8x ROI FleetModernizationRefit whenever target polity already operates veteran hulls of this class!
-            let p_kind = if !is_titan && active_same > 0 && !sustain.can_sustain_additional_hull {
-                PitchKind::FleetModernizationRefit
-            } else if !is_titan && active_same >= 2 {
-                PitchKind::FleetModernizationRefit
-            } else if sustain.can_sustain_additional_hull {
-                PitchKind::NewHullProgram
-            } else {
-                continue;
-            };
-            let sched =
-                compute_program_build_schedule(world, &corp.id, &target_pol.id, bp, p_kind);
-            // --- [p3-blindbox-century] Ensure Corp cash + 35% Advance covers upfront JIT BOM lock-in + 3m payroll cushion ---
+            let sched = compute_program_build_schedule(
+                world,
+                &corp.id,
+                &target_pol.id,
+                bp,
+                PitchKind::NewHullProgram,
+            );
             let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
-            let advance_35 = sched.monopoly_series_unit_price.mul_bp(3_400);
-            if corp_cash + advance_35 < sched.estimated_direct_cost + Milli::from_int(250) {
-                continue;
-            }
-            let pol_reserve = super::public_finance::reserve(world, target_pol) + Milli::from_int(800);
+            let pol_reserve =
+                super::public_finance::reserve(world, target_pol) + Milli::from_int(extra_reserve_cr);
             let pol_spendable = (world.ledger.balance(&AccountId::Polity(target_pol.id.clone()))
                 - pol_reserve)
                 .max(Milli::ZERO);
-            if pol_spendable < sched.monopoly_series_unit_price.mul_bp(8_500) {
+
+            let Ok(cand_res) = crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "shipbuilding/admiralty_pitch.lua",
+                "evaluate_monthly_corp_pitch_candidate",
+                &serde_json::json!({
+                    "gain_bp": gain_bp,
+                    "is_titan": is_titan,
+                    "can_sustain_additional_hull": sustain.can_sustain_additional_hull,
+                    "active_same_count": i64::from(active_same),
+                    "monopoly_series_unit_price_milli": sched.monopoly_series_unit_price.raw(),
+                    "estimated_direct_cost_milli": sched.estimated_direct_cost.raw(),
+                    "corp_cash_milli": corp_cash.raw(),
+                    "polity_spendable_milli": pol_spendable.raw(),
+                }),
+            ) else {
+                continue;
+            };
+            if !cand_res
+                .get("eligible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 continue;
             }
-            let score = gain_bp + if is_titan { 4_000 } else { 0 };
+            let p_kind = match cand_res
+                .get("pitch_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("new_hull_program")
+            {
+                "fleet_modernization_refit" => PitchKind::FleetModernizationRefit,
+                _ => PitchKind::NewHullProgram,
+            };
+            let score = cand_res
+                .get("score")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(gain_bp);
+            let ask_price = Milli(
+                cand_res
+                    .get("ask_prototype_price_milli")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(sched.monopoly_series_unit_price.raw()),
+            );
             let replace = best_candidate
                 .as_ref()
                 .is_none_or(|(_, _, _, prev_s, _)| score > *prev_s);
             if replace {
-                best_candidate = Some((bp, target_pol, p_kind, score, sched));
+                best_candidate = Some((bp, target_pol, p_kind, score, ask_price));
             }
         }
     }
 
-    if let Some((bp, target_pol, p_kind, _score, sched)) = best_candidate {
+    if let Some((bp, target_pol, p_kind, _score, ask_price)) = best_candidate {
         cmds.push((
             Seat::Corp {
                 corp_id: corp.id.clone(),
@@ -6417,7 +7049,7 @@ pub fn plan_corp_pitch_monthly_commands(
             SeatCommand::PitchBlueprintToPolity {
                 blueprint_id: bp.id.clone(),
                 target_polity_id: target_pol.id.clone(),
-                ask_prototype_price: sched.monopoly_series_unit_price.mul_bp(9_800),
+                ask_prototype_price: ask_price,
                 pitch_kind: p_kind.as_str().to_string(),
             },
         ));
@@ -6430,6 +7062,8 @@ pub fn plan_corp_pitch_monthly_commands(
 /// if an AI polity still has un-upgraded veteran Medium/Capital hulls and healthy spendable treasury,
 /// dispatches an additional modernization refit order to keep slipways busy without bloating hull count!
 pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let rules_data = world.data_arc();
+    let rules_luts = world.runtime_luts.clone().expect("bound simulation LUTs");
     let mut notes = Vec::new();
 
     // Step 0A: Advance standing reusable Comprehensive Testbed ships — accelerating Duane reliability
@@ -6501,8 +7135,9 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
                     .get(cid)
                     .map(|c| c.name.clone());
                 if let Some(after_rel) =
-                    crate::v2::corp_science::record_component_operating_telemetry(
+                    crate::v2::corp_science::record_component_operating_telemetry_with_bundle(
                         &mut corp.science,
+                        &rules_data, &rules_luts,
                         cid,
                         0,
                         1,
@@ -6524,6 +7159,18 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
 
     // Step 0B: AI MegaCorps with 0 Testbed ships & comfortable cash (>= 2500 Cr) automatically
     // convert 1 owned idle Small/Medium hull (or buy 1 secondhand market hull) as a reusable Testbed!
+    let ai_testbed_min_cash_cr = world.data().i64_at(
+        "/shipbuilding/pitch_and_admiralty/testbed_and_ai/ai_testbed_min_cash_cr",
+        2_500,
+    );
+    let ai_max_active_refits = world
+        .data()
+        .i64_at(
+            "/shipbuilding/pitch_and_admiralty/testbed_and_ai/ai_monthly_max_active_refits",
+            2,
+        )
+        .max(1) as usize;
+
     let ai_corp_ids: Vec<(String, String)> = world
         .corps
         .values()
@@ -6540,7 +7187,9 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
         if already_has_tb {
             continue;
         }
-        if world.ledger.balance(&AccountId::Corp(cid.clone())) < Milli::from_int(2_500) {
+        if world.ledger.balance(&AccountId::Corp(cid.clone()))
+            < Milli::from_int(ai_testbed_min_cash_cr)
+        {
             continue;
         }
         let cand_ship = world
@@ -6550,7 +7199,10 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
             .find(|s| {
                 s.hp_milli > 0
                     && s.fleet_id.is_none()
-                    && matches!(s.specs.hull_class.yard_scale(), YardScale::Small | YardScale::Medium)
+                    && matches!(
+                        s.specs.hull_class.yard_scale(),
+                        YardScale::Small | YardScale::Medium
+                    )
                     && (s.owner == OwnerId::Corp(cid.clone())
                         || s.owner == OwnerId::Market(host_pid.clone()))
                     && !world.contracts.pitch_book.testbed_ships.contains_key(&s.id)
@@ -6587,7 +7239,7 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
             .values()
             .filter(|r| r.polity_id == prop.target_polity_id)
             .count();
-        if active_refits_for_polity >= 2 {
+        if active_refits_for_polity >= ai_max_active_refits {
             continue;
         }
         let Some(ref rep) = prop.sea_trial_report else {
@@ -6630,6 +7282,7 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
 
 #[cfg(test)]
 mod tests {
+    use crate::v2::military::compute_frozen_blueprint_specs;
     use super::*;
     use crate::v2::ai::{react_daily, V2AiWeights};
     use crate::v2::engine::{apply_command, new_world_v2, step_day_v2};
@@ -8150,5 +8803,154 @@ mod tests {
             Some(550),
             "Overriding cred_delta_on_target_bp 300 -> 550 must take effect live via Lua"
         );
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn admiralty_pitch_json_and_lua_hot_reload_changes_admiralty_decision_live() {
+        use crate::v2::policy_host::PolicyHost;
+        use sc_v2_data::types::CompiledV2Data;
+
+        let mut w = make_full_test_world("seed_admiralty_hotreload_live", true, false);
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+
+        let base_specs =
+            compute_frozen_blueprint_specs(HullClass::Cruiser, 1, 1, 1, 0, "proc_standard");
+        let eval_in = AdmiraltyEvalInput {
+            pitch_id: "pitch_hotreload_1".into(),
+            pitch_kind: PitchKind::NewHullProgram,
+            hull_class: HullClass::Cruiser,
+            ask_price: Milli::from_int(2_150),
+            negotiation_round: 0,
+            predicted_specs: base_specs.clone(),
+            uncertainty_bp: 1_000,
+            corp_credibility_bp: 7_500,
+            monopoly_reference_price: Milli::from_int(2_000),
+            fleet_count_is_full: false,
+            active_same_class_count: 1,
+            active_medium_count: 1,
+            active_capital_count: 0,
+            own_best_class_specs: base_specs.clone(),
+            oldest_class_age_months: 24,
+            rival_max_firepower_milli: 0,
+            rival_max_dv_milli: 0,
+            rival_max_armor_milli: 0,
+            spendable_treasury: Milli::from_int(20_000),
+            monthly_net_fiscal_capacity: Milli::from_int(2_000),
+            seller_has_berth: true,
+            at_war: false,
+        };
+
+        let base_decision = evaluate_pitch_for_admiralty_with_data(
+            &w.data_arc(),
+            &eval_in,
+            &w.data().peacetime_and_pitch.pitch,
+        );
+        assert_eq!(
+            base_decision,
+            AdmiraltyPitchDecision::CounterOffer {
+                offer_price: Milli::from_int(1_936),
+                cost_overrun_share_bp: 5_125,
+                reason: match &base_decision {
+                    AdmiraltyPitchDecision::CounterOffer { reason, .. } => reason.clone(),
+                    other => panic!("expected CounterOffer under official_base, got {other:?}"),
+                },
+            }
+        );
+
+        let sample_bp = w.corps[&cid]
+            .blueprints
+            .values()
+            .find(|bp| bp.hull_class.yard_scale() == YardScale::Small)
+            .expect("starter blueprint with the overridden small schedule")
+            .clone();
+        let base_sched =
+            compute_program_build_schedule(&w, &cid, &pid, &sample_bp, PitchKind::NewHullProgram);
+
+        // Write overridden `pitch_and_admiralty.json` + `admiralty_pitch.lua` on disk and hot-reload!
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sc_opt2_admiralty_pitch_hotreload_{}",
+            std::process::id()
+        ));
+        let data_dir = tmp_root.join("data");
+        let scripts_dir = tmp_root.join("scripts");
+        std::fs::create_dir_all(data_dir.join("shipbuilding")).unwrap();
+        std::fs::create_dir_all(scripts_dir.join("shipbuilding")).unwrap();
+
+        let base_bundle = CompiledV2Data::official_base();
+        let mut pa_json = base_bundle
+            .merged_json_root
+            .pointer("/shipbuilding/pitch_and_admiralty")
+            .cloned()
+            .expect("official_base has /shipbuilding/pitch_and_admiralty");
+        let base_score = ship_capability_score_baked(w.luts(), &base_specs);
+        assert_eq!(base_score, ship_capability_score_with_data(&w.data_arc(), &base_specs));
+        pa_json["capability_score_weights"]["firepower_w"] = serde_json::json!(77);
+        pa_json["admiralty_eval"]["proto_rd_premium_mult_bp"] = serde_json::json!(13000);
+        pa_json["schedule_and_pricing"]["scale_schedule"]["small"]["base_markup_bp"] =
+            serde_json::json!(16500);
+        pa_json["schedule_and_pricing"]["scale_schedule"]["medium"]["base_markup_bp"] =
+            serde_json::json!(26000);
+        std::fs::write(
+            data_dir.join("shipbuilding/pitch_and_admiralty.json"),
+            serde_json::to_string_pretty(&pa_json).unwrap(),
+        )
+        .unwrap();
+
+        let orig_lua = base_bundle
+            .lua_sources
+            .get("shipbuilding/admiralty_pitch.lua")
+            .expect("official_base has shipbuilding/admiralty_pitch.lua");
+        let mod_lua = orig_lua.replace(
+            "\"海军部批准原型首舰立项【\"",
+            "\"海军部【热重载新公式】批准原型首舰立项【\"",
+        );
+        assert_ne!(orig_lua, &mod_lua);
+        std::fs::write(scripts_dir.join("shipbuilding/admiralty_pitch.lua"), mod_lua).unwrap();
+
+        let mod_data = CompiledV2Data::load_from_dirs(&data_dir, &scripts_dir, &[])
+            .expect("hot-reloaded pitch_and_admiralty JSON + Lua bundle must compile cleanly");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        let mod_host = crate::v2::policy_host::V2LuaPolicyHost::compile_and_bake(mod_data.clone())
+            .expect("hot-reloaded pitch_and_admiralty bundle must bake cleanly");
+        let rules_cfg = w.rules_cfg.clone();
+        crate::v2::engine::update_runtime_bundle_v2(&mut w, mod_data, mod_host.luts(), rules_cfg);
+
+        let baked_score = ship_capability_score_baked(w.luts(), &base_specs);
+        assert_ne!(base_score, baked_score);
+        assert_eq!(baked_score, ship_capability_score_with_data(&w.data_arc(), &base_specs));
+        let mod_decision = evaluate_pitch_for_admiralty_with_data(
+            &w.data_arc(),
+            &eval_in,
+            &w.data().peacetime_and_pitch.pitch,
+        );
+        match mod_decision {
+            AdmiraltyPitchDecision::ApprovePrototype {
+                agreed_price,
+                reason,
+            } => {
+                assert_eq!(agreed_price, Milli::from_int(2_150));
+                assert!(
+                    reason.contains("海军部【热重载新公式】批准原型首舰立项"),
+                    "Lua script hot-reload edit must appear in Admiralty approval reason: {reason}"
+                );
+            }
+            other => panic!(
+                "Overriding proto_rd_premium_mult_bp 11000 -> 13000 must flip CounterOffer -> ApprovePrototype live, got {other:?}"
+            ),
+        }
+
+        let mod_sched =
+            compute_program_build_schedule(&w, &cid, &pid, &sample_bp, PitchKind::NewHullProgram);
+        assert!(
+            mod_sched.monopoly_series_unit_price > base_sched.monopoly_series_unit_price,
+            "Overriding scale_schedule.base_markup_bp must raise monopoly_series_unit_price live ({:?} vs {:?})",
+            mod_sched.monopoly_series_unit_price,
+            base_sched.monopoly_series_unit_price
+        );
+        assert_eq!(w.daily_lua_calls, 0);
+        w.ledger.verify_invariants().unwrap();
     }
 }

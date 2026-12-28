@@ -1,0 +1,123 @@
+{
+  "empire_palette": [
+    { "name": "星穹神圣帝国", "color": "#d4a84f" },
+    { "name": "铁幕铸造霸权", "color": "#ef4444" },
+    { "name": "青穹导航联邦", "color": "#38bdf8" },
+    { "name": "绿焰劫掠汗国", "color": "#84cc16" },
+    { "name": "苍翠星灵议会", "color": "#10b981" },
+    { "name": "黑曜暗影军团", "color": "#a855f7" },
+    { "name": "赤焰边疆公国", "color": "#f97316" }
+  ],
+  "corp_palette": [
+    "星港特许重工集团",
+    "铁幕黑铁联合船厂",
+    "青穹深空造舰财团",
+    "绿焰星海铸舰总局",
+    "苍翠轨道重工院",
+    "黑曜暗星军工联合体",
+    "赤焰边疆特许造船厂"
+  ],
+  "genesis_balances": {
+    "player_treasury_cr": 26000,
+    "ai_treasury_cr": 22000,
+    "households_cr": 14000,
+    "domestic_corp_pool_cr": 3500,
+    "corp_cash_cr": 6500,
+    "npc_eco_cash_cr": 4000,
+    "npc_eco_ids": ["npc_mining_guild", "npc_energy_grid", "npc_shipyard_iron"],
+    "war_bond_cap_cr": 8000,
+    "capital_pop": 2400,
+    "capital_reserve_persons": 2000000,
+    "frontier_reserve_persons": 500000,
+    "shipyard_bays": 3,
+    "labor_per_day_per_bay": 30,
+    "rd_team_capacity": 3
+  },
+  "starter_market_stocks": {
+    "minerals": 260,
+    "energy": 300,
+    "food": 240,
+    "rare_gas": 90,
+    "alloys": 120,
+    "consumer_goods": 140,
+    "luxury_goods": 60,
+    "composites": 60,
+    "superconductors": 40,
+    "armor_plate": 50
+  },
+  "starter_fleet": {
+    "retreat_threshold_bp": 3500,
+    "ships": [
+      { "name": "先锋护卫舰Ⅰ", "hull": "corvette", "deck_ammo": 22000 },
+      { "name": "先锋护卫舰Ⅱ", "hull": "corvette", "deck_ammo": 22000 },
+      { "name": "帝国巡洋舰Ⅰ", "hull": "cruiser", "deck_ammo": 85000 }
+    ]
+  },
+  "starter_blueprints": [
+    { "id": "bp_corvette_mk1", "name": "猎隼级护航护卫舰", "hull": "corvette", "role": "balanced", "auto_tier": 0, "process_id": "proc_standard" },
+    { "id": "bp_cruiser_mk1", "name": "壁垒级主力巡洋舰", "hull": "cruiser", "role": "heavy_brawler", "auto_tier": 0, "process_id": "proc_standard" },
+    { "id": "bp_destroyer_mk1", "name": "铁卫级防空驱逐舰", "hull": "destroyer", "role": "mirror_escort", "auto_tier": 0, "process_id": "proc_standard" },
+    { "id": "bp_battleship_mk1", "name": "天穹级战列旗舰", "hull": "battleship", "role": "heavy_brawler", "auto_tier": 0, "process_id": "proc_standard" },
+    { "id": "bp_colony_mk1", "name": "启明级殖民工程船", "hull": "colony", "role": "balanced", "auto_tier": 0, "process_id": "proc_standard" },
+    { "id": "bp_freighter_mk1", "name": "星河级重载物流货船", "hull": "freighter", "role": "balanced", "auto_tier": 0, "process_id": "proc_standard" },
+    { "id": "bp_mining_mk1", "name": "深掘级激光采矿船", "hull": "mining", "role": "balanced", "auto_tier": 0, "process_id": "proc_standard" },
+    { "id": "bp_survey_mk1", "name": "微光级深空探测艇", "hull": "survey", "role": "survey_scout", "auto_tier": 0, "process_id": "proc_budget_cast" }
+  ],
+  "legacy_rd_projects": {
+    "team_eff_curve_bp": [0, 10000, 18500, 25500],
+    "base_monthly_gain_cr": 14,
+    "max_teams_per_project": 3,
+    "projects": [
+      { "id": "rd_ai_firecontrol", "name": "AI 自动化火控与减员舰桥", "discipline": "physics", "work_required_cr": 120, "monthly_cost_cr": 80, "unlock_tag": "automation_t3" },
+      { "id": "rd_composite_armor", "name": "纳米陶钢复合装甲锻造", "discipline": "engineering", "work_required_cr": 140, "monthly_cost_cr": 90, "unlock_tag": "armor_t3" },
+      { "id": "rd_plasma_drive", "name": "高比冲磁约束等离子推进", "discipline": "engineering", "work_required_cr": 160, "monthly_cost_cr": 100, "unlock_tag": "thruster_t3" }
+    ]
+  },
+  "colony_and_events": {
+    "colony_completion_min_pop": 800,
+    "planet_pop_cap": 12000,
+    "new_colony_routing_bp": [2000, 5000, 3000],
+    "new_colony_default_hops": 2,
+    "event_shock_base_qty_cr": 60,
+    "event_price_factor_min_bp": 8000,
+    "event_price_factor_max_bp": 12500,
+    "market_price_floor_bp": 6500,
+    "market_price_ceil_bp": 18500,
+    "retreat_splinter_prefix": "撤退分舰队",
+    "reserve_splinter_prefix": "待编预备分舰队"
+  },
+  "hull_class_specs": {
+    "corvette": { "command_size": 1, "base_crew_nominal": 2000 },
+    "destroyer": { "command_size": 2, "base_crew_nominal": 8000 },
+    "cruiser": { "command_size": 4, "base_crew_nominal": 14000 },
+    "battleship": { "command_size": 8, "base_crew_nominal": 40000 },
+    "mining": { "command_size": 1, "base_crew_nominal": 1000 },
+    "freighter": { "command_size": 1, "base_crew_nominal": 1000 },
+    "colony": { "command_size": 1, "base_crew_nominal": 10000 },
+    "survey": { "command_size": 1, "base_crew_nominal": 1000 }
+  },
+  "firm_sector_default_tax_bp": {
+    "extraction": 1500,
+    "agri_bio": 1500,
+    "energy_grid": 1500,
+    "heavy_alloy": 1800,
+    "advanced_materials": 1800,
+    "precision_electronics": 1800,
+    "civilian_mfg": 1500,
+    "luxury_guild": 2200
+  },
+  "demonstrator": {
+    "max_lead_days": 3600,
+    "days_divisor": 4
+  },
+  "projection_rules": {
+    "overhaul_wear_threshold_bp": 2500,
+    "overhaul_dmg_min_bp": 800,
+    "overhaul_dmg_max_bp": 9500,
+    "overhaul_alloys_per_cmd": 8,
+    "overhaul_armor_per_cmd": 5,
+    "overhaul_min_alloys_cr": 2,
+    "overhaul_min_armor_cr": 1,
+    "aim_high_evasion_threshold_bp": 1600
+  }
+}

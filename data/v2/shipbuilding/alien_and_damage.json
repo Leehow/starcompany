@@ -1,0 +1,532 @@
+{
+  "hull_styles": {
+    "imperial_modular": {
+      "label_zh": "帝国制式模块化舰体",
+      "backdrop_asset": "",
+      "can_capture_hull": true,
+      "allows_class_intel": true,
+      "polity_id": "",
+      "deck_layer_labels_zh": {}
+    },
+    "ironfang_scrap": {
+      "label_zh": "铁牙废土拼铁窝棚舰",
+      "backdrop_asset": "/assets/ship_designer/alien/bg_ironfang_hulk.webp",
+      "can_capture_hull": true,
+      "allows_class_intel": false,
+      "polity_id": "ironfang_holds",
+      "deck_layer_labels_zh": {
+        "small": ["拼焊主窝棚层"],
+        "medium": ["上层铁皮棚户区", "底层沸渣锅炉与菌槽"],
+        "capital": ["顶层铆钉废料炮棚", "中层酋长王座与焊墙迷宫", "底舱沸渣炉与孢子菌槽"]
+      }
+    },
+    "starweave_crystal": {
+      "label_zh": "织星晶骨共鸣古舟",
+      "backdrop_asset": "/assets/ship_designer/alien/bg_starweave_ark.webp",
+      "can_capture_hull": true,
+      "allows_class_intel": true,
+      "polity_id": "starweave_court",
+      "deck_layer_labels_zh": {
+        "small": ["晶骨星帆主廊"],
+        "medium": ["上层共鸣晶廊", "下层魂火圣殿与星帆根核"],
+        "capital": ["穹顶共鸣尖塔层", "中核魂火与折光棱柱层", "底层星帆聚能根脉层"]
+      }
+    },
+    "silicant_forge": {
+      "label_zh": "硅枢无氧熔炉圣殿",
+      "backdrop_asset": "/assets/ship_designer/alien/bg_silicant_forge.webp",
+      "can_capture_hull": true,
+      "allows_class_intel": true,
+      "polity_id": "silicant_concord",
+      "deck_layer_labels_zh": {
+        "small": ["无氧工坊主甲板"],
+        "medium": ["上层无氧锻造与冷管层", "下层感应熔炉与圣柜层"],
+        "capital": ["上层真空导轨哨戒层", "中核圣铸逻辑与圣柜层", "底层感应熔炉反应轴"]
+      }
+    },
+    "inversewake_rift": {
+      "label_zh": "裂隙亚空间畸变战舰",
+      "backdrop_asset": "/assets/ship_designer/alien/bg_inversewake_rift.webp",
+      "can_capture_hull": false,
+      "allows_class_intel": true,
+      "polity_id": "inversewake_covenant",
+      "deck_layer_labels_zh": {
+        "small": ["裂隙畸变回廊"],
+        "medium": ["上层折叠相位门层", "下层低语骨骸与裂隙井"],
+        "capital": ["上层裂隙熵蚀回廊", "中核三相位折叠与骨坛", "底层低语骨骸舰桥层"]
+      }
+    },
+    "void_organism": {
+      "label_zh": "噬星活体生物巨兽",
+      "backdrop_asset": "/assets/ship_designer/alien/bg_voidswarm_bio.webp",
+      "can_capture_hull": false,
+      "allows_class_intel": false,
+      "polity_id": "void_swarm",
+      "deck_layer_labels_zh": {
+        "medium": ["表皮甲壳层 (外皮破口)", "体腔脏器层 (免疫结/主神经节)"],
+        "capital": ["表皮甲壳层 (外皮破口/背甲)", "体腔脏器层 (心脏/深核神经节)", "腹腔脉管层 (消化胃囊/免疫防线)"]
+      }
+    }
+  },
+  "polity_to_hull_style": {
+    "ironfang_holds": "ironfang_scrap",
+    "starweave_court": "starweave_crystal",
+    "silicant_concord": "silicant_forge",
+    "inversewake_covenant": "inversewake_rift",
+    "void_swarm": "void_organism"
+  },
+  "alien_cells": {
+    "ironfang_shanty_warren": {
+      "label_zh": "乱搭铁皮窝棚",
+      "short_zh": "窝棚",
+      "art_asset": "/assets/ship_designer/alien/tile_ironfang_shanty.webp",
+      "compat_compartment": "space_bay_barracks"
+    },
+    "ironfang_junk_barricade": {
+      "label_zh": "焊死废料障巷",
+      "short_zh": "废墙",
+      "art_asset": "/assets/ship_designer/alien/tile_ironfang_barricade.webp",
+      "compat_compartment": "space_bay_barracks"
+    },
+    "ironfang_slag_boiler": {
+      "label_zh": "土法沸渣锅炉",
+      "short_zh": "渣炉",
+      "art_asset": "/assets/ship_designer/alien/tile_ironfang_boiler.webp",
+      "compat_compartment": "energy_pool"
+    },
+    "ironfang_fungal_bilge": {
+      "label_zh": "底舱孢子菌槽",
+      "short_zh": "菌槽",
+      "art_asset": "/assets/ship_designer/alien/tile_ironfang_throne.webp",
+      "compat_compartment": "engine_room"
+    },
+    "ironfang_warboss_throne": {
+      "label_zh": "酋长废铁王座",
+      "short_zh": "王座",
+      "art_asset": "/assets/ship_designer/alien/tile_ironfang_throne.webp",
+      "compat_compartment": "citadel_bridge"
+    },
+    "starweave_crystal_gallery": {
+      "label_zh": "晶骨折光曲廊",
+      "short_zh": "晶廊",
+      "art_asset": "/assets/ship_designer/alien/tile_starweave_gallery.webp",
+      "compat_compartment": "space_bay_barracks"
+    },
+    "starweave_resonance_prism": {
+      "label_zh": "共鸣棱柱中枢",
+      "short_zh": "棱柱",
+      "art_asset": "/assets/ship_designer/alien/tile_starweave_prism.webp",
+      "compat_compartment": "space_bay_barracks"
+    },
+    "starweave_soul_sanctum": {
+      "label_zh": "魂火圣殿",
+      "short_zh": "魂殿",
+      "art_asset": "/assets/ship_designer/alien/tile_starweave_sanctum.webp",
+      "compat_compartment": "engine_room"
+    },
+    "starweave_sail_heart": {
+      "label_zh": "星帆聚能根核",
+      "short_zh": "帆核",
+      "art_asset": "/assets/ship_designer/alien/tile_starweave_sanctum.webp",
+      "compat_compartment": "energy_pool"
+    },
+    "starweave_spire_bridge": {
+      "label_zh": "共鸣尖塔舰桥",
+      "short_zh": "尖塔",
+      "art_asset": "/assets/ship_designer/alien/tile_starweave_spire.webp",
+      "compat_compartment": "citadel_bridge"
+    },
+    "silicant_vacuum_foundry": {
+      "label_zh": "无氧锻造工坊",
+      "short_zh": "工坊",
+      "art_asset": "/assets/ship_designer/alien/tile_silicant_foundry.webp",
+      "compat_compartment": "space_bay_barracks"
+    },
+    "silicant_induction_furnace": {
+      "label_zh": "感应熔炉能源轴",
+      "short_zh": "熔炉",
+      "art_asset": "/assets/ship_designer/alien/tile_silicant_furnace.webp",
+      "compat_compartment": "energy_pool"
+    },
+    "silicant_coolant_conduit": {
+      "label_zh": "熔融钠冷管廊",
+      "short_zh": "冷管",
+      "art_asset": "/assets/ship_designer/alien/tile_silicant_foundry.webp",
+      "compat_compartment": "service_trunk"
+    },
+    "silicant_relic_vault": {
+      "label_zh": "古纪元蓝图圣柜",
+      "short_zh": "圣柜",
+      "art_asset": "/assets/ship_designer/alien/tile_silicant_vault.webp",
+      "compat_compartment": "engine_room"
+    },
+    "silicant_cog_nexus": {
+      "label_zh": "圣铸逻辑中枢",
+      "short_zh": "中枢",
+      "art_asset": "/assets/ship_designer/alien/tile_silicant_nexus.webp",
+      "compat_compartment": "citadel_bridge"
+    },
+    "inversewake_entropy_hall": {
+      "label_zh": "裂隙熵蚀回廊",
+      "short_zh": "熵廊",
+      "art_asset": "/assets/ship_designer/alien/tile_inversewake_hall.webp",
+      "compat_compartment": "space_bay_barracks"
+    },
+    "inversewake_phase_gate": {
+      "label_zh": "三相位折叠门舱",
+      "short_zh": "相门",
+      "art_asset": "/assets/ship_designer/alien/tile_inversewake_gate.webp",
+      "compat_compartment": "service_trunk"
+    },
+    "inversewake_bone_altar": {
+      "label_zh": "哀嚎骨坛核心",
+      "short_zh": "骨坛",
+      "art_asset": "/assets/ship_designer/alien/tile_inversewake_altar.webp",
+      "compat_compartment": "engine_room"
+    },
+    "inversewake_rift_well": {
+      "label_zh": "畸变裂隙井",
+      "short_zh": "裂井",
+      "art_asset": "/assets/ship_designer/alien/tile_inversewake_hall.webp",
+      "compat_compartment": "energy_pool"
+    },
+    "inversewake_whisper_helm": {
+      "label_zh": "低语骨骸舰桥",
+      "short_zh": "骨桥",
+      "art_asset": "/assets/ship_designer/alien/tile_inversewake_helm.webp",
+      "compat_compartment": "citadel_bridge"
+    },
+    "swarm_chitin_wall": {
+      "label_zh": "穿孔甲壳体壁",
+      "short_zh": "甲壁",
+      "art_asset": "/assets/ship_designer/alien/tile_swarm_chitin.webp",
+      "compat_compartment": "space_bay_barracks"
+    },
+    "swarm_vascular_artery": {
+      "label_zh": "搏动大动脉",
+      "short_zh": "动脉",
+      "art_asset": "/assets/ship_designer/alien/tile_swarm_chitin.webp",
+      "compat_compartment": "service_trunk"
+    },
+    "swarm_digestive_cavity": {
+      "label_zh": "强酸消化胃囊",
+      "short_zh": "胃囊",
+      "art_asset": "/assets/ship_designer/alien/tile_swarm_stomach.webp",
+      "compat_compartment": "thermal_chamber"
+    },
+    "swarm_acid_sac": {
+      "label_zh": "高压喷酸生物囊",
+      "short_zh": "酸囊",
+      "art_asset": "/assets/ship_designer/alien/tile_swarm_stomach.webp",
+      "compat_compartment": "thermal_chamber"
+    },
+    "swarm_immune_node": {
+      "label_zh": "活体免疫吞噬结",
+      "short_zh": "免疫",
+      "art_asset": "/assets/ship_designer/alien/tile_swarm_immune_node.webp",
+      "compat_compartment": "engine_room"
+    },
+    "swarm_bio_plasma_heart": {
+      "label_zh": "生物等离子搏动心脏",
+      "short_zh": "心脏",
+      "art_asset": "/assets/ship_designer/alien/tile_swarm_bio_heart.webp",
+      "compat_compartment": "energy_pool"
+    },
+    "swarm_synaptic_nucleus": {
+      "label_zh": "深核生物电主神经节",
+      "short_zh": "神核",
+      "art_asset": "/assets/ship_designer/alien/tile_swarm_synaptic_nucleus.webp",
+      "compat_compartment": "citadel_bridge"
+    }
+  },
+  "internal_defenses": {
+    "blast_door": {
+      "label_zh": "装甲防爆门",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 1800,
+      "damaged_def_bp": 800,
+      "active_ap_bp": 0,
+      "damaged_ap_bp": 0,
+      "sealed_extra_def_bp": 2200,
+      "unsealed_advance_rate_bp": 8200,
+      "sealed_advance_rate_bp": 6000
+    },
+    "auto_turret": {
+      "label_zh": "自动近防机枪塔",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 1400,
+      "damaged_def_bp": 650,
+      "active_ap_bp": 1200,
+      "damaged_ap_bp": 550
+    },
+    "heavy_cannon": {
+      "label_zh": "重型通道压制炮",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 2200,
+      "damaged_def_bp": 1000,
+      "active_ap_bp": 2400,
+      "damaged_ap_bp": 1100
+    },
+    "vent_valve": {
+      "label_zh": "应急泄压阀",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 0,
+      "damaged_def_bp": 0,
+      "active_ap_bp": 0,
+      "damaged_ap_bp": 0
+    },
+    "scrap_junk_barricade": {
+      "label_zh": "废料焊墙路障",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 1800,
+      "damaged_def_bp": 800,
+      "active_ap_bp": 0,
+      "damaged_ap_bp": 0,
+      "active_advance_rate_bp": 7500
+    },
+    "jury_rigged_flak_nest": {
+      "label_zh": "不吃电铆钉土炮巢",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 1600,
+      "damaged_def_bp": 750,
+      "active_ap_bp": 1800,
+      "damaged_ap_bp": 850
+    },
+    "hardlight_prism_wall": {
+      "label_zh": "硬光折光壁",
+      "damaged_hp_bp": 5000,
+      "per_prism_def_bp": 1600,
+      "per_prism_slow_bp": 800,
+      "max_prism_hops": 2,
+      "max_prism_stack": 3
+    },
+    "harmonic_disruptor_node": {
+      "label_zh": "谐波震荡晶塔",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 1400,
+      "damaged_def_bp": 650,
+      "active_ap_bp": 1500,
+      "damaged_ap_bp": 700
+    },
+    "magnetic_forge_seal": {
+      "label_zh": "电磁铸铁闸",
+      "damaged_hp_bp": 5000,
+      "max_def_bp": 2200,
+      "max_slow_bp": 1800
+    },
+    "rail_servo_sentry": {
+      "label_zh": "导轨机仆哨戒",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 2000,
+      "damaged_def_bp": 900,
+      "active_ap_bp": 2200,
+      "damaged_ap_bp": 1000
+    },
+    "wailing_bone_ward": {
+      "label_zh": "哀嚎骨刺结界",
+      "damaged_hp_bp": 5000,
+      "active_def_bp": 1800,
+      "damaged_def_bp": 850,
+      "active_ap_bp": 1400,
+      "damaged_ap_bp": 650
+    },
+    "muscular_sphincter_valve": {
+      "label_zh": "肌肉括约肌瓣膜",
+      "damaged_hp_bp": 5000,
+      "base_def_bp": 1400,
+      "immune_scale_def_bp": 1200,
+      "active_advance_rate_bp": 7500
+    },
+    "acid_spore_polyp": {
+      "label_zh": "高压喷酸息肉囊",
+      "damaged_hp_bp": 5000,
+      "active_base_def_bp": 1200,
+      "active_immune_def_bp": 1000,
+      "active_base_ap_bp": 1600,
+      "active_immune_ap_bp": 1200,
+      "damaged_def_bp": 600,
+      "damaged_ap_bp": 800
+    }
+  },
+  "boarding_rules": {
+    "edge_rates_bp": {
+      "same_deck_bp": 10000,
+      "service_shaft_bp": 13500,
+      "bulkhead_drill_bp": 6500,
+      "rift_phase_shortcut_bp": 14500,
+      "rift_normal_corridor_bp": 7500,
+      "swarm_artery_bp": 13500
+    },
+    "outer_pd": {
+      "intact_mount_min_hp_bp": 2500,
+      "pd_active_min_hp_bp": 2000,
+      "min_power_scale_bp": 1000,
+      "point_defense_cluster_weight": 120,
+      "light_recon_pd_pod_weight": 65,
+      "external_craft_dock_rack_weight": 30
+    },
+    "imperial_caps": {
+      "max_defender_mult_bp": 18500,
+      "max_antipersonnel_bp": 4000,
+      "min_advance_rate_bp": 4500,
+      "max_advance_rate_bp": 12000
+    },
+    "alien_caps": {
+      "max_defender_mult_bp": 19000,
+      "max_antipersonnel_bp": 4500,
+      "min_advance_rate_bp": 4500,
+      "max_advance_rate_bp": 14500
+    },
+    "hazards": {
+      "ironfang_boiler_label_zh": "高压沸渣锅炉(易爆)",
+      "silicant_vacuum_base_bp": 200,
+      "silicant_furnace_extra_bp": 650,
+      "silicant_powered_label_zh": "无氧硬真空/熔炉热蚀",
+      "silicant_unpowered_label_zh": "无氧硬真空",
+      "inversewake_entropy_bp": 650,
+      "inversewake_label_zh": "亚空间熵蚀场",
+      "rift_phase_period_days": 3,
+      "rift_phase_count": 3,
+      "swarm_default_immune_bp": 1500,
+      "swarm_organ_acid_base_bp": 500,
+      "swarm_organ_acid_immune_bp": 1100,
+      "swarm_cavity_base_bp": 250,
+      "swarm_cavity_immune_bp": 650,
+      "swarm_organ_acid_label_zh": "强酸胃液/免疫炎蚀",
+      "swarm_cavity_label_zh": "活体体腔免疫应答"
+    }
+  },
+  "alien_procedural_grammar": {
+    "ironfang_scrap": {
+      "prefer_spine_shafts": false,
+      "extra_base_edge_prob_bp": 3500,
+      "blocked_edge_cum_prob_bp": 6000,
+      "boiler_div": 5,
+      "barricade_div": 5,
+      "bilge_div": 7
+    },
+    "starweave_crystal": {
+      "prefer_spine_shafts": true,
+      "cross_deck_edge_prob_bp": 2500,
+      "prisms_small": 1,
+      "prisms_medium": 2,
+      "prisms_capital_plus": 4
+    },
+    "silicant_forge": {
+      "furnaces_small": 1,
+      "furnaces_medium": 2,
+      "furnaces_capital_plus": 4
+    },
+    "inversewake_rift": {
+      "prefer_spine_shafts": true,
+      "phase_count": 3,
+      "capital_min_cells": 36,
+      "medium_min_cells": 18,
+      "wells_capital_plus": 2,
+      "wells_default": 1,
+      "gates_capital_plus": 6,
+      "gates_medium": 4,
+      "gates_small": 2
+    },
+    "void_organism": {
+      "prefer_spine_shafts": true,
+      "same_deck_extra_prob_bp": 5000,
+      "immune_nodes_capital_plus": 4,
+      "immune_nodes_medium": 2,
+      "min_entry_hops_capital_plus": 3,
+      "min_entry_hops_medium": 2,
+      "desired_entries_capital_plus": 8,
+      "desired_entries_medium": 5,
+      "fallback_entries": 4,
+      "reserve_heads_medium": 3600,
+      "reserve_heads_capital_plus": 7200
+    }
+  },
+  "ship_damage": {
+    "max_cookoff_secondary_bp_per_round": 3500,
+    "shield_channel_mult_bp": {
+      "thermal": 12000,
+      "kinetic": 8500,
+      "missile": 10000
+    },
+    "mount_hit": {
+      "mount_armor_base": 18000,
+      "dmg_div_mult": 8,
+      "dmg_min_bp": 400,
+      "dmg_max_bp": 10000,
+      "missile_pod_ammo_loss_den": 20000,
+      "residual_energy_pct": 45
+    },
+    "armor_hit": {
+      "scale_armor_mult": 1200,
+      "min_skin_hp_bp": 1500,
+      "deflect_pen_mult": 3,
+      "deflect_min_bp": 1500,
+      "skin_mit_min_bp": 1000,
+      "armor_dmg_min_scale": 5000,
+      "armor_dmg_div_mult": 14,
+      "armor_dmg_min_bp": 150,
+      "armor_dmg_max_bp": 6500,
+      "thick_stop_min_hp_bp": 3000,
+      "thick_stop_max_deflect_bp": 3500,
+      "thick_stop_residual_pct": 20,
+      "telemetry_min_dmg_bp": 800
+    },
+    "ray_penetration": {
+      "max_depth": 3,
+      "bulkhead_abs_honeycomb_bp": 4200,
+      "bulkhead_abs_citadel_energy_bp": 3600,
+      "bulkhead_abs_open_bay_bp": 1200,
+      "bulkhead_abs_default_bp": 2500,
+      "cell_hp_scale_base": 24000,
+      "cell_dmg_div_mult": 10,
+      "cell_dmg_min_bp": 120,
+      "cell_dmg_max_bp": 8500,
+      "dirty_hp_quantum_bp": 2000,
+      "overpen_hp_threshold_bp": 3500,
+      "next_cell_energy_den": 20000
+    },
+    "cookoff": {
+      "hp_threshold_bp": 3000,
+      "ammo_splash_div": 4000,
+      "raw_splash_min_bp": 800,
+      "raw_splash_max_bp": 3200,
+      "atten_honeycomb_bp": 4000,
+      "atten_citadel_bp": 5000,
+      "atten_default_bp": 10000
+    },
+    "depressurization": {
+      "breach_hp_threshold_bp": 4500,
+      "open_first_cas_pct": 45,
+      "open_first_min_bp": 300,
+      "open_first_max_bp": 3500,
+      "sealed_cas_pct": 18,
+      "sealed_min_bp": 80,
+      "sealed_max_bp": 1400
+    },
+    "aim_doctrine_weights": {
+      "base_weight": 10,
+      "thruster_nozzles": 48,
+      "weapon_mounts": 46,
+      "point_defense_airlocks": 42,
+      "thermal_power_trunk": 48,
+      "command_bridge_sensors": 50,
+      "balanced_with_mount": 14
+    },
+    "mobility": {
+      "main_engine_cap": 120,
+      "aux_engine_cap": 45,
+      "aux_online_min_hp_bp": 2500,
+      "asym_yaw_max_bp": 2800,
+      "min_avg_hull_bp": 1500,
+      "safe_thrust_pct": 115,
+      "aux_escape_floor_bp": 1500,
+      "sku_damaged_threshold_bp": 7000
+    },
+    "dockyard_repair": {
+      "clear_breach_hp_bp": 7500,
+      "clear_cookoff_hp_bp": 9000,
+      "max_recent_hit_events": 24
+    }
+  }
+}

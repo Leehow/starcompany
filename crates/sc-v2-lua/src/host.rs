@@ -480,6 +480,119 @@ impl V2LuaRuntime {
                 let _ = runtime.eval_json_policy_value(script, fn_name, &sample)?;
             }
         }
+        let module = "science/vendors_and_regional.lua";
+        for (name, ctx, field) in [
+            (
+                "compute_probe_observed_fom_bp",
+                serde_json::json!({"measured_y_bp": 12000}),
+                "next_fom_bp",
+            ),
+            (
+                "compute_achievable_ceiling_and_advance",
+                serde_json::json!({"focus_share_bp": 5000, "monthly_budget_milli": 90000}),
+                "raw_ceiling_bp",
+            ),
+            (
+                "synthesize_frontier_unlock_profile",
+                serde_json::json!({"gen":2,"fom_bp":11000}),
+                "sku_tuning_bp",
+            ),
+            (
+                "evaluate_private_innovation_climate_and_vc",
+                serde_json::json!({}),
+                "private_capital_index_bp",
+            ),
+            (
+                "evaluate_civilian_demand_and_vendor_choice",
+                serde_json::json!({}),
+                "to_order",
+            ),
+            (
+                "evaluate_vendor_quotes_pnl_and_antimonopoly",
+                serde_json::json!({}),
+                "per_hull_upfront_milli",
+            ),
+            (
+                "evaluate_vendor_quotes_pnl_and_antimonopoly",
+                serde_json::json!({"mode":"pnl"}),
+                "net_profit_milli",
+            ),
+            (
+                "clamp_and_synthesize_regional_specs",
+                serde_json::json!({"mode":"clamp_t3","is_warship":true}),
+                "max_hp_milli",
+            ),
+            (
+                "evaluate_regional_rfq_and_competition",
+                serde_json::json!({"mode":"score_raw"}),
+                "raw_score_bp",
+            ),
+            (
+                "evaluate_regional_operations_and_month",
+                serde_json::json!({"mode":"monthly_rd","yard_balance_milli":1_000_000_000}),
+                "next_progress_milli",
+            ),
+        ] {
+            let out = runtime.eval_json_policy_value(module, name, &ctx)?;
+            if name == "evaluate_regional_operations_and_month" && out["funded"] == false {
+                continue;
+            }
+            if out[field].as_i64().is_none() {
+                return Err(LuaHostError::Lua(format!(
+                    "{module}:{name} missing integer {field}"
+                )));
+            }
+        }
+        // A delivery and its month-end rollup must use the same exhaustive stage table.
+        let stages = runtime
+            .luts
+            .rule_at("/regional_daily/atrophy")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| LuaHostError::Lua("missing baked regional atrophy table".into()))?;
+        let catch_all = |row: &serde_json::Value| {
+            ["below", "idle", "lost"]
+                .iter()
+                .all(|key| row.get(*key).is_none())
+        };
+        if !stages.last().is_some_and(catch_all)
+            || stages.iter().any(|row| {
+                !matches!(
+                    row["stage"].as_str(),
+                    Some("healthy" | "rusting" | "atrophied" | "hollowed_out")
+                ) || ["below", "idle", "lost"]
+                    .iter()
+                    .any(|key| row.get(*key).is_some_and(|v| v.as_i64().is_none()))
+            })
+        {
+            return Err(LuaHostError::Lua("invalid regional atrophy table".into()));
+        }
+        for (script, name, input, field) in [
+            (
+                "shipbuilding/maintenance_and_trials.lua",
+                "compute_reliability_upkeep_mult",
+                serde_json::json!({"reliability_bp": 9000, "wear_bp": 200}),
+                "/mult_bp",
+            ),
+            (
+                "shipbuilding/admiralty_pitch.lua",
+                "compute_ship_capability_score",
+                serde_json::json!({"armor_milli": 10000}),
+                "/score",
+            ),
+            (
+                "economy/peacetime_policy.lua",
+                "settle_peacetime_ships_month_batch",
+                serde_json::json!({"ships": [{"mode":"combat_standby"}]}),
+                "/results/0",
+            ),
+        ] {
+            let result = runtime.eval_json_policy_value(script, name, &input)?;
+            if result.pointer(field).is_none() {
+                return Err(LuaHostError::Lua(format!(
+                    "{script}:{name} missing {field}"
+                )));
+            }
+        }
         Ok(runtime.luts)
     }
 
@@ -777,6 +890,7 @@ pub fn bake_luts_on_transient_truth_host(
             let raw_rules: Value = build_fn.call(()).map_err(|e| {
                 LuaHostError::Lua(format!("{rel_path} build_baked_rules failed: {e}"))
             })?;
+            let raw_rules = crate::sandbox::materialize_baked_rules(&truth_vm, raw_rules)?;
             let val: serde_json::Value = from_lua_value(&truth_vm, raw_rules)?;
             if let serde_json::Value::Object(obj) = val {
                 for (k, v) in obj {
@@ -908,7 +1022,13 @@ mod tests {
     fn official_base_bakes_luts_fast_and_matches_exact_formulas() {
         let base = CompiledV2Data::official_base();
         let luts_dry = V2LuaRuntime::dry_run_validate(base.clone()).unwrap();
-        assert_eq!(luts_dry.extra_1d.len(), 11);
+        assert_eq!(luts_dry.extra_1d.len() + 2, base.lut_registry.luts_1d.len());
+        for name in base.lut_registry.luts_1d.keys() {
+            assert!(luts_dry.eval_1d(name, 0).is_some(), "unbaked curve {name}");
+        }
+        // Nested arrays are frozen DATA proxies, not empty Lua maps.
+        assert_eq!(luts_dry.rule_at("/market_tables/sectors/mining/outputs_per_scale"),
+            base.section("/economy/macro_and_sectors/sectors/mining/outputs_per_scale"));
         assert!(luts_dry.matrices.contains_key("prm_payoff_5x8"));
         let rt = V2LuaRuntime::compile_and_bake(base).unwrap();
         let luts = rt.luts();

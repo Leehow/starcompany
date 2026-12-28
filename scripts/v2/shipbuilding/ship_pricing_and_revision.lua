@@ -1,8 +1,16 @@
--- StarCompany V2 造船定向改图、差量换件改装报价、毛坯原地舾装与退单变现公式脚本
+-- StarCompany V2 造船定向改图、差量换件改装报价、毛坯原地舾装、Block IA 返坞整改与红线退单商船改建公式
 -- (`scripts/v2/shipbuilding/ship_pricing_and_revision.lua`)
--- 全部参数从 `DATA.shipbuilding.shipbuilding_formulas` 读取，纯整数确定性，支持热重载与 Mod 覆盖。
+-- 全部参数从 `DATA.shipbuilding.shipbuilding_formulas` 与 `DATA.shipbuilding.pitch_and_admiralty` 读取，
+-- 纯整数确定性 (ZERO floats, ZERO `/`, ZERO `^`, ZERO `pairs`/`next`, ZERO mutable upvalues)，支持热重载与 Mod 覆盖。
 
 local M = {}
+
+local function mul_bp_floor_pos(val, bp)
+  if val <= 0 or bp <= 0 then
+    return 0
+  end
+  return (val // 10000) * bp + ((val % 10000) * bp) // 10000
+end
 
 -- 1. 客户 4 种定向改图公式 (`apply_targeted_design_revision`)
 function M.apply_targeted_design_revision(ctx)
@@ -252,6 +260,81 @@ function M.evaluate_rd_generation_and_climate(ctx)
     certified_gen = gen,
     corp_forced_broad_rd = forced_broad,
     vendor_rd_agility_mult_bp = vendor_mult,
+  }
+end
+
+local function fix_shortfall_axis(meas, pred, pct)
+  if meas < pred then
+    return meas + ((pred - meas) * pct) // 100
+  end
+  return meas
+end
+
+-- 6. Block IA 返坞工程整改费用分担与性能修复 (`evaluate_block_1a_rectification`)
+function M.evaluate_block_1a_rectification(ctx)
+  local rl = DATA.shipbuilding.pitch_and_admiralty.rectification_and_liquidation
+  local rect_cost = math.max(0, ctx.rect_cost_milli or 0)
+  local share_bp = CTX.clamp(
+    ctx.cost_overrun_share_bp or 5000,
+    rl.rect_crown_share_min_bp,
+    rl.rect_crown_share_max_bp
+  )
+  local crown_share = mul_bp_floor_pos(rect_cost, share_bp)
+  local corp_outlay = math.max(rl.rect_min_corp_outlay_cr * 1000, rect_cost - crown_share)
+  local pct = rl.rect_shortfall_recovery_pct
+
+  local meas = ctx.measured_specs or {}
+  local pred = ctx.predicted_specs or {}
+  local p_gen = math.max(meas.power_gen_milli or 0, meas.power_draw_milli or 0)
+  local h_diss = math.max(meas.heat_diss_milli or 0, meas.heat_gen_milli or 0)
+
+  return {
+    crown_rect_share_milli = crown_share,
+    corp_rework_outlay_milli = corp_outlay,
+    firepower_milli = fix_shortfall_axis(meas.firepower_milli or 0, pred.firepower_milli or 0, pct),
+    delta_v_milli = fix_shortfall_axis(meas.delta_v_milli or 0, pred.delta_v_milli or 0, pct),
+    armor_milli = fix_shortfall_axis(meas.armor_milli or 0, pred.armor_milli or 0, pct),
+    max_hp_milli = fix_shortfall_axis(meas.max_hp_milli or 0, pred.max_hp_milli or 0, pct),
+    power_gen_milli = p_gen,
+    heat_diss_milli = h_diss,
+    credibility_recovery_bp = rl.rect_credibility_recovery_bp,
+    follow_on_price_scale_bp = rl.rect_follow_on_price_scale_bp,
+  }
+end
+
+-- 7. 退单毛坯改行商方舟 / 红线失败船体降级改重商船参数 (`evaluate_failed_hull_conversion`)
+function M.evaluate_failed_hull_conversion(ctx)
+  local rl = DATA.shipbuilding.pitch_and_admiralty.rectification_and_liquidation
+  local cmd_sz = math.max(1, ctx.command_size or 1)
+  local cur_fp = ctx.firepower_milli or 0
+  local cur_cargo = ctx.cargo_cap_milli or 0
+  local mode = ctx.mode or "redline_merchant"
+
+  if mode == "voyager_ark" then
+    local f_div = math.max(1, rl.voyager_ark_firepower_div)
+    local next_fp = math.max(rl.voyager_ark_min_firepower_milli, cur_fp // f_div)
+    local next_cargo = math.max(cur_cargo, cmd_sz * rl.voyager_ark_cargo_per_cmd_milli)
+    return {
+      voyager_spendable_share_bp = rl.voyager_spendable_share_bp,
+      voyager_min_accept_share_bp = rl.voyager_min_accept_share_bp,
+      nomad_spendable_share_bp = rl.nomad_spendable_share_bp,
+      nomad_min_accept_share_bp = rl.nomad_min_accept_share_bp,
+      iron_guild_spendable_share_bp = rl.iron_guild_spendable_share_bp,
+      firepower_milli = next_fp,
+      cargo_cap_milli = next_cargo,
+    }
+  end
+
+  local base_val = math.max(rl.redline_merchant_min_hull_val_cr * 1000, ctx.estimated_cost_milli or 0)
+  local merchant_ask = mul_bp_floor_pos(base_val, rl.redline_merchant_ask_bp)
+  local m_div = math.max(1, rl.redline_merchant_firepower_div)
+  local next_fp = math.max(rl.redline_merchant_min_firepower_milli, cur_fp // m_div)
+  local next_cargo = math.max(cur_cargo, cmd_sz * rl.redline_merchant_cargo_per_cmd_milli)
+
+  return {
+    merchant_ask_milli = merchant_ask,
+    firepower_milli = next_fp,
+    cargo_cap_milli = next_cargo,
   }
 end
 

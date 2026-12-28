@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::military::{
-    find_system_route, hop_travel_days, polities_at_war, HOP_DELTA_V_COST_MILLI,
+    find_system_route, polities_at_war, HOP_DELTA_V_COST_MILLI,
 };
 use crate::v2::ship_blocks::{
-    self, chassis_cell_catalog, evaluate_macro_block_layout, synthesize_preset_layout,
+    self,
     BlockChassisTier, FitOutKind, HullShellKind, KeelMaterialTier, MacroBlockEvaluation,
     MacroBlockLayout, MacroCellCoordDef,
 };
@@ -411,12 +411,12 @@ pub(crate) fn resolve_combat_block_grid(world: &WorldV2, ship: &ShipInstance) ->
                     }
                 }
             };
-            let synth = synthesize_preset_layout(tier, preset);
-            let ev = evaluate_macro_block_layout(world.corps.get(&world.player_corp_id), &synth);
+            let synth = crate::v2::ship_blocks::synthesize_preset_layout_with_data(world.data(), tier, preset);
+            let ev = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(&world.data_arc(), world.corps.get(&world.player_corp_id), &synth);
             (synth, Some(ev))
         };
 
-    let coords = chassis_cell_catalog(layout.chassis);
+    let coords = crate::v2::ship_blocks::chassis_cell_catalog_with_data(world.data(), layout.chassis);
     let n_cells = coords.len();
     let mut cells: Vec<CombatCellInfo> = coords
         .into_iter()
@@ -431,10 +431,10 @@ pub(crate) fn resolve_combat_block_grid(world: &WorldV2, ship: &ShipInstance) ->
         .collect();
 
     for (b_idx, blk) in layout.blocks.iter().enumerate() {
-        if let Ok(cov) = blk.covered_cells(layout.chassis) {
+        if let Ok(cov) = blk.covered_cells_with_data(world.data(), layout.chassis) {
             let fo = blk
                 .fitout
-                .unwrap_or_else(|| FitOutKind::default_for_shell(blk.shell));
+                .unwrap_or_else(|| FitOutKind::default_for_shell_with_data(world.data(), blk.shell));
             for &cid in &cov {
                 if (cid as usize) < n_cells {
                     let info = &mut cells[cid as usize];
@@ -450,7 +450,7 @@ pub(crate) fn resolve_combat_block_grid(world: &WorldV2, ship: &ShipInstance) ->
     }
 
     let mut neighbors_of = vec![Vec::new(); n_cells];
-    for (u, v) in ship_blocks::chassis_structural_edges(layout.chassis) {
+    for (u, v) in crate::v2::ship_blocks::chassis_structural_edges_with_data(world.data(), layout.chassis) {
         if (u as usize) < n_cells && (v as usize) < n_cells {
             neighbors_of[u as usize].push(v);
             neighbors_of[v as usize].push(u);
@@ -501,36 +501,94 @@ pub(crate) fn resolve_combat_block_grid(world: &WorldV2, ship: &ShipInstance) ->
     }
 }
 
+#[inline]
+fn reg_rule_i64(world: &WorldV2, baked_ptr: &str, data_ptr: &str, fallback: i64) -> i64 {
+    world
+        .try_luts()
+        .map(|l| l.rule_i64(baked_ptr, fallback))
+        .unwrap_or_else(|| world.data().i64_at(data_ptr, fallback))
+}
+
+#[inline]
+fn hull_shell_json_key(shell: HullShellKind) -> &'static str {
+    match shell {
+        HullShellKind::OpenMegaBay => "open_mega_bay",
+        HullShellKind::SternNozzleBay => "stern_nozzle_bay",
+        HullShellKind::ExteriorApertureBay => "exterior_aperture_bay",
+        HullShellKind::HoneycombCellDeck => "honeycomb_cell_deck",
+        HullShellKind::ArmoredCitadelVault => "armored_citadel_vault",
+    }
+}
+
+#[inline]
+fn keel_mat_json_key(mat: KeelMaterialTier) -> &'static str {
+    match mat {
+        KeelMaterialTier::StandardSteel => "standard_steel",
+        KeelMaterialTier::CarbonNanoKeel => "carbon_nano_keel",
+        KeelMaterialTier::InertialGravityMesh => "inertial_gravity_mesh",
+    }
+}
+
 /// Ballistic stopping threshold (in `cell_damage_bp` units) before a shell breaches open.
-fn shell_breach_threshold_bp(shell: HullShellKind, keel_mat: KeelMaterialTier) -> u16 {
-    let base: i64 = match shell {
+/// Reads pre-baked `shell_breach_matrix` from `baked_combat.lua` (`0` daily Lua calls!).
+fn shell_breach_threshold_bp(
+    world: &WorldV2,
+    shell: HullShellKind,
+    keel_mat: KeelMaterialTier,
+) -> u16 {
+    let sk = hull_shell_json_key(shell);
+    let mk = keel_mat_json_key(keel_mat);
+    if let Some(v) = world
+        .try_luts()
+        .and_then(|l| l.rule_at(&format!("/regional/shell_breach_matrix/{sk}/{mk}")))
+        .and_then(serde_json::Value::as_i64)
+    {
+        return v.clamp(0, 10_000) as u16;
+    }
+    let fb_base = match shell {
         HullShellKind::OpenMegaBay => 1_550,
         HullShellKind::SternNozzleBay => 3_400,
         HullShellKind::ExteriorApertureBay => 3_600,
         HullShellKind::HoneycombCellDeck => 5_800,
         HullShellKind::ArmoredCitadelVault => 7_800,
     };
-    let mat_bp: i64 = match keel_mat {
+    let fb_mat = match keel_mat {
         KeelMaterialTier::StandardSteel => 10_000,
         KeelMaterialTier::CarbonNanoKeel => 11_800,
         KeelMaterialTier::InertialGravityMesh => 13_200,
     };
+    let base = world
+        .data()
+        .i64_at(&format!("/combat/naval_and_regional/regional_combat/shell_breach_base_bp/{sk}"), fb_base);
+    let mat_bp = world
+        .data()
+        .i64_at(&format!("/combat/naval_and_regional/regional_combat/keel_material_breach_mult_bp/{mk}"), fb_mat);
     ((base * mat_bp) / 10_000).clamp(1_350, 9_800) as u16
 }
 
-/// Ballistic ray attenuation (`0..=10_000 bp`): fraction of incoming ray energy absorbed by this cell,
-/// shielding deeper cells behind it. Empty skeleton corridors (`None`) absorb `0 bp` (shots pass straight through!).
-fn shell_occlusion_absorb_bp(shell: Option<HullShellKind>, already_breached: bool) -> i128 {
+/// Ballistic ray attenuation (`0..=10_000 bp`): fraction of incoming ray energy absorbed by this cell.
+fn shell_occlusion_absorb_bp(
+    world: &WorldV2,
+    shell: Option<HullShellKind>,
+    already_breached: bool,
+) -> i128 {
     let Some(sh) = shell else {
-        return 0; // Empty skeleton corridor: zero attenuation, straight penetration!
+        return 0;
     };
-    let intact_bp: i128 = match sh {
+    let sk = hull_shell_json_key(sh);
+    let fb_intact: i64 = match sh {
         HullShellKind::ArmoredCitadelVault => 8_600,
         HullShellKind::HoneycombCellDeck => 7_800,
         HullShellKind::ExteriorApertureBay => 6_000,
         HullShellKind::SternNozzleBay => 5_500,
         HullShellKind::OpenMegaBay => 3_800,
     };
+    let intact_bp = reg_rule_i64(
+        world,
+        &format!("/regional/shell_occlusion_absorb_bp/{sk}"),
+        &format!("/combat/naval_and_regional/regional_combat/shell_occlusion_absorb_bp/{sk}"),
+        fb_intact,
+    ) as i128;
     if already_breached {
         intact_bp / 2
     } else {
@@ -641,9 +699,10 @@ pub fn compute_regional_combat_modifiers(
     )
 }
 
-fn compute_regional_combat_modifiers_with_cfg(
+fn compute_regional_combat_modifiers_with_cfg_and_luts(
     state: Option<&ShipRegionalDamageState>,
     rcfg: &sc_v2_data::types::RegionalDamageAndMalfunctionData,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
 ) -> RegionalCombatModifiers {
     let Some(st) = state else {
         return RegionalCombatModifiers {
@@ -663,20 +722,39 @@ fn compute_regional_combat_modifiers_with_cfg(
     let thm_bp = st.region_bp(DamageRegion::ThermalPowerTrunk) as u32;
     let cmd_bp = st.region_bp(DamageRegion::CommandBridgeSensors) as u32;
 
-    // Even when primary turrets (`WeaponMounts == 0`) are wrecked, surviving hulls retain
-    // emergency secondary/point-blank battery output (`destroyed_weapon_firepower_cap_bp`, default `1_200 bp`)
-    // so two battered fleets can NEVER lock into an eternal 0-damage zombie stalemate!
     let wpn_cap = rcfg.destroyed_weapon_firepower_cap_bp.min(10_000);
     let firepower_scale_bp = wpn_bp.clamp(wpn_cap, 10_000);
     let pd_scale_bp = pd_bp.clamp(0, 10_000);
-    let accel_scale_bp =
-        if st.immobilized_for_boarding || thr_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP as u32 {
-            1_000
-        } else {
-            (2_500 + (thr_bp * 7_500) / 10_000).clamp(1_500, 10_000)
-        };
-    let duty_cycle_scale_bp = (3_500 + (thm_bp * 6_500) / 10_000).clamp(3_500, 10_000);
-    let accuracy_and_cmd_scale_bp = (4_200 + (cmd_bp * 5_800) / 10_000).clamp(4_200, 10_000);
+
+    let thr_pct = (thr_bp / 100).min(100) as usize;
+    let thm_pct = (thm_bp / 100).min(100) as usize;
+    let cmd_pct = (cmd_bp / 100).min(100) as usize;
+
+    let accel_scale_bp = if st.immobilized_for_boarding {
+        luts.map(|l| l.rule_i64("/regional/subsystem_curves/immobilized_accel_bp", 1_000) as u32)
+            .unwrap_or(1_000)
+    } else if let Some(v) = luts
+        .and_then(|l| l.rule_at(&format!("/regional/subsys_accel_lut/{thr_pct}")))
+        .and_then(serde_json::Value::as_u64)
+    {
+        v as u32
+    } else if thr_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP as u32 {
+        1_000
+    } else {
+        (2_500 + (thr_bp * 7_500) / 10_000).clamp(1_500, 10_000)
+    };
+
+    let duty_cycle_scale_bp = luts
+        .and_then(|l| l.rule_at(&format!("/regional/subsys_duty_lut/{thm_pct}")))
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as u32)
+        .unwrap_or_else(|| (3_500 + (thm_bp * 6_500) / 10_000).clamp(3_500, 10_000));
+
+    let accuracy_and_cmd_scale_bp = luts
+        .and_then(|l| l.rule_at(&format!("/regional/subsys_acc_lut/{cmd_pct}")))
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as u32)
+        .unwrap_or_else(|| (4_200 + (cmd_bp * 5_800) / 10_000).clamp(4_200, 10_000));
 
     RegionalCombatModifiers {
         firepower_scale_bp,
@@ -687,6 +765,13 @@ fn compute_regional_combat_modifiers_with_cfg(
         immobilized: st.immobilized_for_boarding,
         in_limp_home: st.limp_home.is_some(),
     }
+}
+
+fn compute_regional_combat_modifiers_with_cfg(
+    state: Option<&ShipRegionalDamageState>,
+    rcfg: &sc_v2_data::types::RegionalDamageAndMalfunctionData,
+) -> RegionalCombatModifiers {
+    compute_regional_combat_modifiers_with_cfg_and_luts(state, rcfg, None)
 }
 
 /// Evaluate per-round component reliability malfunction probability (`bp`) via Lua-baked
@@ -733,9 +818,10 @@ pub fn compute_ship_combat_modifiers(
     let non_civ_fp_min = rcfg.non_civ_min_firepower_scale_bp.min(10_000);
     let non_civ_acc_min = rcfg.non_civ_min_accel_scale_bp.min(10_000);
 
-    let mut mods = compute_regional_combat_modifiers_with_cfg(
+    let mut mods = compute_regional_combat_modifiers_with_cfg_and_luts(
         world.assets.ship_damage_profiles.get(ship_id),
         rcfg,
+        world.try_luts(),
     );
     if world
         .assets
@@ -900,14 +986,32 @@ pub struct RoundRegionalDamageOutcome {
     pub entered_limp_home: bool,
 }
 
-/// Structural keel minimum hull HP floor (`bp` of `max_hp_milli`) preserved whenever `keel_integrity_bp > 0`
-/// on `Capital` and `Titan` hulls (and on `Medium` hulls escaping via `LimpHome`).
-fn structural_keel_hp_floor_bp(chassis: BlockChassisTier) -> i128 {
+fn structural_keel_hp_floor_bp(world: &WorldV2, chassis: BlockChassisTier) -> i128 {
     match chassis {
-        BlockChassisTier::Titan => 1_800,   // 18% structural citadel skeleton
-        BlockChassisTier::Capital => 1_200, // 12% structural keel frame
-        BlockChassisTier::Medium => 800,    // 8% cruiser keel frame (while keel holds / limping home)
-        BlockChassisTier::Small => 0,
+        BlockChassisTier::Titan => reg_rule_i64(
+            world,
+            "/regional/keel_and_hull/keel_floor_titan_bp",
+            "/combat/naval_and_regional/regional_combat/keel_and_hull/keel_floor_titan_bp",
+            1_800,
+        ) as i128,
+        BlockChassisTier::Capital => reg_rule_i64(
+            world,
+            "/regional/keel_and_hull/keel_floor_capital_bp",
+            "/combat/naval_and_regional/regional_combat/keel_and_hull/keel_floor_capital_bp",
+            1_200,
+        ) as i128,
+        BlockChassisTier::Medium => reg_rule_i64(
+            world,
+            "/regional/keel_and_hull/keel_floor_medium_bp",
+            "/combat/naval_and_regional/regional_combat/keel_and_hull/keel_floor_medium_bp",
+            800,
+        ) as i128,
+        BlockChassisTier::Small => reg_rule_i64(
+            world,
+            "/regional/keel_and_hull/keel_floor_small_bp",
+            "/combat/naval_and_regional/regional_combat/keel_and_hull/keel_floor_small_bp",
+            0,
+        ) as i128,
     }
 }
 
@@ -925,6 +1029,8 @@ pub fn apply_round_regional_combat_damage(
     battle_round: u32,
     system_id: &str,
 ) -> RoundRegionalDamageOutcome {
+    let rules_data = world.data_arc();
+    let rules_luts = world.runtime_luts.clone().expect("bound simulation LUTs");
     let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
         return RoundRegionalDamageOutcome {
             effective_next_hp_milli: 0,
@@ -1032,6 +1138,13 @@ pub fn apply_round_regional_combat_damage(
     }
 
     if !malfunction_regions.is_empty() {
+        let malf_drop = reg_rule_i64(
+            world,
+            "/regional/subsystem_curves/malfunction_reg_drop_bp",
+            "/combat/naval_and_regional/regional_combat/subsystem_curves/malfunction_reg_drop_bp",
+            2_100,
+        )
+        .max(0) as u16;
         let state = world
             .assets
             .ship_damage_profiles
@@ -1042,7 +1155,7 @@ pub fn apply_round_regional_combat_damage(
             let cur_reg_bp = state.region_bp(*reg);
             state
                 .region_integrity_bp
-                .insert(*reg, cur_reg_bp.saturating_sub(2_100));
+                .insert(*reg, cur_reg_bp.saturating_sub(malf_drop));
             names.push(format!(
                 "{}({}.{}%)",
                 comp_name,
@@ -1060,19 +1173,109 @@ pub fn apply_round_regional_combat_damage(
     let rays = build_directional_rays(chassis, arc);
     let ray_count = rays.len().max(1) as i128;
 
-    // Normalize incoming damage relative to target `max_hp_milli` in basis points (`10_000 bp = 100% max_hp`).
     let raw_hp_dmg_bp = round_div_i128(raw_dmg_submilli * 10_000, (max_hp as i128) * 1_000).max(1);
 
-    // Focused subsystem fire converts 35% of brute hull-shattering kinetic energy into precision mount/nozzle/airlock hits!
+    let focused_hull_bp = reg_rule_i64(
+        world,
+        "/regional/keel_and_hull/focused_hull_share_bp",
+        "/combat/naval_and_regional/regional_combat/keel_and_hull/focused_hull_share_bp",
+        6_500,
+    ) as i128;
+    let focused_subsys_bp = reg_rule_i64(
+        world,
+        "/regional/keel_and_hull/focused_subsys_mult_bp",
+        "/combat/naval_and_regional/regional_combat/keel_and_hull/focused_subsys_mult_bp",
+        32_000,
+    ) as i128;
+    let ray_base_w = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/ray_base_weight",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/ray_base_weight",
+        100,
+    ) as i128;
+    let ray_outer_bonus = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/ray_focused_cell_bonus",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/ray_focused_cell_bonus",
+        260,
+    ) as i128;
+    let ray_deep_bonus = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/ray_unbreached_region_bonus",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/ray_unbreached_region_bonus",
+        110,
+    ) as i128;
+    let grid_imp_focused = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/grid_impact_focused_bp",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/grid_impact_focused_bp",
+        22_500,
+    ) as i128;
+    let grid_imp_bal = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/grid_impact_balanced_bp",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/grid_impact_balanced_bp",
+        13_500,
+    ) as i128;
+    let direct_focus_bp = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/direct_focus_drop_bp",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/direct_focus_drop_bp",
+        33_000,
+    ) as i128;
+    let decomp_mega_bp = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/decomp_megabay_rate_bp",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/decomp_megabay_rate_bp",
+        260,
+    ) as i128;
+    let decomp_std_bp = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/decomp_std_rate_bp",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/decomp_std_rate_bp",
+        110,
+    ) as i128;
+    let hosp_cas_mult = reg_rule_i64(
+        world,
+        "/regional/ray_and_decompression/hospital_casualty_mult_bp",
+        "/combat/naval_and_regional/regional_combat/ray_and_decompression/hospital_casualty_mult_bp",
+        6_000,
+    ) as i128;
+
+    let mut absorb_table = [0i128; 5];
+    let mut breach_table = [0u16; 5];
+    for (idx, sh) in [
+        HullShellKind::OpenMegaBay,
+        HullShellKind::SternNozzleBay,
+        HullShellKind::ExteriorApertureBay,
+        HullShellKind::HoneycombCellDeck,
+        HullShellKind::ArmoredCitadelVault,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        absorb_table[idx] = shell_occlusion_absorb_bp(world, Some(sh), false);
+        breach_table[idx] = shell_breach_threshold_bp(world, sh, grid.keel_material);
+    }
+    let shell_idx = |sh: HullShellKind| -> usize {
+        match sh {
+            HullShellKind::OpenMegaBay => 0,
+            HullShellKind::SternNozzleBay => 1,
+            HullShellKind::ExteriorApertureBay => 2,
+            HullShellKind::HoneycombCellDeck => 3,
+            HullShellKind::ArmoredCitadelVault => 4,
+        }
+    };
+
     let hull_dmg_mult_bp: i128 = if attacker_aim == TargetRegionDoctrine::Balanced {
         10_000
     } else {
-        6_500
+        focused_hull_bp
     };
     let precision_subsys_boost_bp: i128 = if attacker_aim == TargetRegionDoctrine::Balanced {
         10_000
     } else {
-        32_000
+        focused_subsys_bp
     };
 
     let mut newly_depressurized_cells: BTreeSet<u8> = BTreeSet::new();
@@ -1088,17 +1291,15 @@ pub fn apply_round_regional_combat_damage(
 
         let mut region_loss_acc: BTreeMap<DamageRegion, i128> = BTreeMap::new();
 
-        // Weight rays toward cells containing `attacker_aim.focused_region()` if focused!
         let focused = attacker_aim.focused_region();
         let mut ray_weights: Vec<i128> = Vec::with_capacity(rays.len());
         for ray in &rays {
-            let mut w: i128 = 100;
+            let mut w: i128 = ray_base_w;
             if let Some(target_reg) = focused {
                 for (depth, &cid) in ray.iter().enumerate() {
                     let c = &grid.cells[cid as usize];
                     if c.primary_region == Some(target_reg) {
-                        // Outer exposed target region gets strong aiming lock; deeper shielded cell gets moderate lock.
-                        w += if depth == 0 { 260 } else { 110 };
+                        w += if depth == 0 { ray_outer_bonus } else { ray_deep_bonus };
                     }
                 }
             }
@@ -1106,8 +1307,11 @@ pub fn apply_round_regional_combat_damage(
         }
         let total_ray_w: i128 = ray_weights.iter().copied().sum::<i128>().max(1);
 
-        // Cell-level impact energy scaled so outer cells realistically absorb and breach under heavy salvos.
-        let grid_impact_mult_bp: i128 = if focused.is_some() { 22_500 } else { 13_500 };
+        let grid_impact_mult_bp: i128 = if focused.is_some() {
+            grid_imp_focused
+        } else {
+            grid_imp_bal
+        };
         let total_grid_impact_bp =
             round_div_i128(raw_hp_dmg_bp * ray_count * grid_impact_mult_bp, 10_000).max(ray_count);
 
@@ -1118,51 +1322,51 @@ pub fn apply_round_regional_combat_damage(
                     break;
                 }
                 let cell = &grid.cells[cid as usize];
+                let Some(sh) = cell.shell else {
+                    continue;
+                };
                 let already_breached = state.breached_cells.contains(&cid);
-                let absorb_bp = shell_occlusion_absorb_bp(cell.shell, already_breached);
+                let intact_abs = absorb_table[shell_idx(sh)];
+                let absorb_bp = if already_breached {
+                    intact_abs / 2
+                } else {
+                    intact_abs
+                };
                 if absorb_bp == 0 {
-                    // Empty skeleton corridor (`shell == None`): zero attenuation, shot penetrates straight through!
                     continue;
                 }
 
                 let absorbed = round_div_i128(rem_ray_bp * absorb_bp, 10_000).max(1);
                 rem_ray_bp = (rem_ray_bp - absorbed).max(0);
 
-                // Accumulate structural bay damage on this specific macro-block cell
                 let prev_cell_dmg = state.cell_damage_bp.get(&cid).copied().unwrap_or(0) as i128;
                 let next_cell_dmg = (prev_cell_dmg + absorbed).min(10_000) as u16;
                 state.cell_damage_bp.insert(cid, next_cell_dmg);
 
-                if let Some(sh) = cell.shell {
-                    let thresh = shell_breach_threshold_bp(sh, grid.keel_material);
-                    if next_cell_dmg >= thresh {
-                        state.breached_cells.insert(cid);
-                        if cell.fitout == Some(FitOutKind::FusionReactorCore) {
-                            reactor_citadel_breached = true;
+                let thresh = breach_table[shell_idx(sh)];
+                if next_cell_dmg >= thresh {
+                    state.breached_cells.insert(cid);
+                    if cell.fitout == Some(FitOutKind::FusionReactorCore) {
+                        reactor_citadel_breached = true;
+                    }
+                    if sh == HullShellKind::OpenMegaBay {
+                        let mut queue = VecDeque::new();
+                        for &cov_id in &cell.covered_cells {
+                            queue.push_back(cov_id);
                         }
-                        if sh == HullShellKind::OpenMegaBay {
-                            // OpenMegaBay has zero internal blast bulkheads -> instant whole-bay depressurization!
-                            let mut queue = VecDeque::new();
-                            for &cov_id in &cell.covered_cells {
-                                queue.push_back(cov_id);
+                        queue.push_back(cid);
+                        while let Some(cur_id) = queue.pop_front() {
+                            if state.depressurized_cells.insert(cur_id) {
+                                newly_depressurized_cells.insert(cur_id);
                             }
-                            queue.push_back(cid);
-                            while let Some(cur_id) = queue.pop_front() {
-                                if state.depressurized_cells.insert(cur_id) {
-                                    newly_depressurized_cells.insert(cur_id);
-                                }
-                                for &nb in &grid.neighbors_of[cur_id as usize] {
-                                    if grid.cells[nb as usize].shell
-                                        == Some(HullShellKind::OpenMegaBay)
-                                        && !state.depressurized_cells.contains(&nb)
-                                    {
-                                        queue.push_back(nb);
-                                    }
+                            for &nb in &grid.neighbors_of[cur_id as usize] {
+                                if grid.cells[nb as usize].shell == Some(HullShellKind::OpenMegaBay)
+                                    && !state.depressurized_cells.contains(&nb)
+                                {
+                                    queue.push_back(nb);
                                 }
                             }
                         }
-                        // Note: `HoneycombCellDeck` & `ArmoredCitadelVault` auto-seal blast doors!
-                        // `breached_cells` stays strictly localized to `cid` (1 cell) and `depressurized_cells` stays untouched!
                     }
                 }
 
@@ -1180,8 +1384,6 @@ pub fn apply_round_regional_combat_damage(
             }
         }
 
-        // Direct precision fire against exposed external nozzles / airlock turrets / sensor masts
-        // degrades the targeted subsystem proportional to actual penetrating hits (0-damage ricochets do not strip mounts!).
         if raw_hp_dmg_bp > 0 {
             if let Some(target_reg) = focused {
                 let min_focus = if raw_hp_dmg_bp >= 15 {
@@ -1190,7 +1392,7 @@ pub fn apply_round_regional_combat_damage(
                     raw_hp_dmg_bp * 8
                 };
                 let direct_focus_loss =
-                    round_div_i128(raw_hp_dmg_bp * 33_000, 10_000).max(min_focus);
+                    round_div_i128(raw_hp_dmg_bp * direct_focus_bp, 10_000).max(min_focus);
                 *region_loss_acc.entry(target_reg).or_insert(0) += direct_focus_loss;
             } else {
                 let spread = (raw_hp_dmg_bp / 4).max(4);
@@ -1214,20 +1416,20 @@ pub fn apply_round_regional_combat_damage(
         state.refresh_threshold_flags();
     }
 
-    // Apply conserved decompression shock casualties on newly depressurized `OpenMegaBay` cells!
     let mut depressurization_shock_casualties: i64 = 0;
     if !newly_depressurized_cells.is_empty() {
         let total_onboard = ship_cohorts::total_shipboard_persons(world, ship_id);
         if total_onboard > 0 {
-            // Shock casualty rate per newly depressurized OpenMegaBay cell:
-            // Higher if commercial promenade / civilian habitat is inside an uncompartmentalized mega-bay;
-            // mitigated by -40% when `FieldHospitalBioLab` is aboard!
             let base_rate_per_cell_bp: i128 = if grid.promenade_or_habitat_in_megabay {
-                260 // 2.6% per exposed open promenade/habitat bay cell
+                decomp_mega_bp
             } else {
-                110 // 1.1% per open cargo/industrial bay cell
+                decomp_std_bp
             };
-            let hospital_mult_bp: i128 = if grid.hospital_cells > 0 { 6_000 } else { 10_000 };
+            let hospital_mult_bp: i128 = if grid.hospital_cells > 0 {
+                hosp_cas_mult
+            } else {
+                10_000
+            };
             let raw_shock = round_div_i128(
                 (total_onboard as i128)
                     * (newly_depressurized_cells.len() as i128)
@@ -1244,7 +1446,6 @@ pub fn apply_round_regional_combat_damage(
         }
     }
 
-    // Compute structural `keel_integrity_bp` wear and near-indestructibility clamping for Capital & Titan hulls!
     let scaled_dmg_sub = round_div_i128(raw_dmg_submilli * hull_dmg_mult_bp, 10_000);
     let (prev_hp, prev_rem, fuel_bp) = {
         let sh = &world.assets.ships[ship_id];
@@ -1255,19 +1456,51 @@ pub fn apply_round_regional_combat_damage(
     let next_rem = (total_sub % 1_000) as i64;
     let mut candidate_next_hp = (prev_hp - hp_loss).max(0);
 
-    // Shear-wall stiffening factor from `HoneycombCellDeck` + `ArmoredCitadelVault` + `KeelMaterialTier`
+    let hc_stiff = reg_rule_i64(
+        world,
+        "/regional/keel_and_hull/honeycomb_stiff_per_cell_bp",
+        "/combat/naval_and_regional/regional_combat/keel_and_hull/honeycomb_stiff_per_cell_bp",
+        1_800,
+    ) as i128;
+    let cit_stiff = reg_rule_i64(
+        world,
+        "/regional/keel_and_hull/citadel_stiff_per_cell_bp",
+        "/combat/naval_and_regional/regional_combat/keel_and_hull/citadel_stiff_per_cell_bp",
+        2_200,
+    ) as i128;
     let shear_stiff_bonus =
-        (grid.honeycomb_cells as i128) * 1_800 + (grid.citadel_cells as i128) * 2_200;
+        (grid.honeycomb_cells as i128) * hc_stiff + (grid.citadel_cells as i128) * cit_stiff;
     let mat_keel_mult_bp: i128 = match grid.keel_material {
-        KeelMaterialTier::StandardSteel => 10_000,
-        KeelMaterialTier::CarbonNanoKeel => 15_500,
-        KeelMaterialTier::InertialGravityMesh => 21_000,
+        KeelMaterialTier::StandardSteel => reg_rule_i64(
+            world,
+            "/regional/keel_and_hull/mat_mult_standard_bp",
+            "/combat/naval_and_regional/regional_combat/keel_and_hull/mat_mult_standard_bp",
+            10_000,
+        ) as i128,
+        KeelMaterialTier::CarbonNanoKeel => reg_rule_i64(
+            world,
+            "/regional/keel_and_hull/mat_mult_carbon_bp",
+            "/combat/naval_and_regional/regional_combat/keel_and_hull/mat_mult_carbon_bp",
+            15_500,
+        ) as i128,
+        KeelMaterialTier::InertialGravityMesh => reg_rule_i64(
+            world,
+            "/regional/keel_and_hull/mat_mult_gravity_bp",
+            "/combat/naval_and_regional/regional_combat/keel_and_hull/mat_mult_gravity_bp",
+            21_000,
+        ) as i128,
     };
     let girder_bonus_bp: i128 = if grid.reinforce_steel_girders {
-        2_500
+        reg_rule_i64(
+            world,
+            "/regional/keel_and_hull/steel_girder_stiff_bp",
+            "/combat/naval_and_regional/regional_combat/keel_and_hull/steel_girder_stiff_bp",
+            2_500,
+        ) as i128
     } else {
         0
     };
+    let chassis_keel_floor_bp = structural_keel_hp_floor_bp(world, chassis);
 
     let is_alien_bio_swarm = crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner);
     let has_medium_escape_route = !is_alien_bio_swarm
@@ -1329,9 +1562,8 @@ pub fn apply_round_regional_combat_damage(
                     }
 
                     if state.keel_integrity_bp > 0 {
-                        let floor_hp = ((max_hp as i128 * structural_keel_hp_floor_bp(chassis))
-                            / 10_000)
-                            .max(1) as i64;
+                        let floor_hp =
+                            ((max_hp as i128 * chassis_keel_floor_bp) / 10_000).max(1) as i64;
                         candidate_next_hp = candidate_next_hp.max(floor_hp);
                     } else {
                         candidate_next_hp = 0;
@@ -1369,9 +1601,8 @@ pub fn apply_round_regional_combat_damage(
                     }
 
                     if state.keel_integrity_bp > 0 {
-                        let floor_hp = ((max_hp as i128 * structural_keel_hp_floor_bp(chassis))
-                            / 10_000)
-                            .max(1) as i64;
+                        let floor_hp =
+                            ((max_hp as i128 * chassis_keel_floor_bp) / 10_000).max(1) as i64;
                         candidate_next_hp = candidate_next_hp.max(floor_hp);
                     } else {
                         candidate_next_hp = 0;
@@ -1387,9 +1618,8 @@ pub fn apply_round_regional_combat_damage(
                     if can_escape_port {
                         state.keel_integrity_bp =
                             state.keel_integrity_bp.saturating_sub(wear).max(2_000);
-                        let floor_hp = ((max_hp as i128 * structural_keel_hp_floor_bp(chassis))
-                            / 10_000)
-                            .max(1) as i64;
+                        let floor_hp =
+                            ((max_hp as i128 * chassis_keel_floor_bp) / 10_000).max(1) as i64;
                         candidate_next_hp = candidate_next_hp.max(floor_hp);
                     } else {
                         state.keel_integrity_bp =
@@ -1453,27 +1683,42 @@ pub fn apply_round_regional_combat_damage(
                     }
                 }
             } else {
-                for part in &mut maint.active_parts {
-                    if !part.condition.bills_monthly_upkeep() {
-                        continue;
-                    }
-                    let reg = map_part_to_damage_region(part.category, &part.subtype);
-                    let reg_bp = cur_region_bps[&reg];
-                    if reg_bp <= 1_800 {
-                        part.condition = InstalledPartCondition::Destroyed;
-                        part.last_month_upkeep_paid = Milli::ZERO;
-                        maint.destroyed_parts_count += part.quantity;
-                    } else if reg_bp <= 5_800 && part.condition == InstalledPartCondition::Active {
-                        part.condition = InstalledPartCondition::Damaged;
-                        part.wear_bp = (part.wear_bp + 350).min(10_000);
+                let part_destroy_bp = reg_rule_i64(
+                    world,
+                    "/regional/ray_and_decompression/part_destroy_integrity_bp",
+                    "/combat/naval_and_regional/regional_combat/ray_and_decompression/part_destroy_integrity_bp",
+                    1_800,
+                ) as u16;
+                let part_dmg_bp = reg_rule_i64(
+                    world,
+                    "/regional/ray_and_decompression/part_damage_integrity_bp",
+                    "/combat/naval_and_regional/regional_combat/ray_and_decompression/part_damage_integrity_bp",
+                    5_800,
+                ) as u16;
+                if let Some(maint) = world.assets.ship_maintenance.get_mut(ship_id) {
+                    for part in &mut maint.active_parts {
+                        if !part.condition.bills_monthly_upkeep() {
+                            continue;
+                        }
+                        let reg = map_part_to_damage_region(part.category, &part.subtype);
+                        let reg_bp = cur_region_bps[&reg];
+                        if reg_bp <= part_destroy_bp {
+                            part.condition = InstalledPartCondition::Destroyed;
+                            part.last_month_upkeep_paid = Milli::ZERO;
+                            maint.destroyed_parts_count += part.quantity;
+                        } else if reg_bp <= part_dmg_bp && part.condition == InstalledPartCondition::Active {
+                            part.condition = InstalledPartCondition::Damaged;
+                            part.wear_bp = (part.wear_bp + 350).min(10_000);
+                        }
                     }
                 }
             }
         }
         if let Some(corp) = world.corps.get_mut(builder_corp_id) {
             for (comp_id, add_combat) in telemetry_events {
-                crate::v2::corp_science::record_component_operating_telemetry(
+                crate::v2::corp_science::record_component_operating_telemetry_with_bundle(
                     &mut corp.science,
+                    &rules_data, &rules_luts,
                     &comp_id,
                     0,
                     add_combat,
@@ -1499,7 +1744,8 @@ pub fn apply_round_regional_combat_damage(
                     TargetRegionDoctrine::PointDefenseAirlocks => crate::v2::ship::WeaponChannel::Missile,
                     _ => crate::v2::ship::WeaponChannel::Kinetic,
                 };
-                let delta = crate::v2::ship::resolve_hit_packet(
+                let delta = crate::v2::ship::resolve_hit_packet_with_data(
+                    &rules_data, &rules_luts,
                     deck_rt,
                     crate::v2::ship::HitPacket {
                         day: world.clock.day,
@@ -1513,10 +1759,10 @@ pub fn apply_round_regional_combat_damage(
                 );
                 ord_destroyed = delta.ordnance_destroyed_milli;
                 if deck_rt.dirty_networks {
-                    crate::v2::ship::recompute_end_of_round_systems(deck_rt);
+                    crate::v2::ship::recompute_end_of_round_systems_with_data(&rules_data, &rules_luts, deck_rt);
                 }
                 if let Some(prof) = world.assets.ship_damage_profiles.get_mut(ship_id) {
-                    crate::v2::ship::project_to_five_region_damage(deck_rt, prof);
+                    crate::v2::ship::project_to_five_region_damage_with_data(&rules_data, deck_rt, prof);
                     prof.refresh_threshold_flags();
                 }
             }
@@ -1690,6 +1936,7 @@ pub fn maybe_initiate_limp_home(
     ship_id: &str,
     current_sys: &str,
 ) -> bool {
+    let rules_data = world.data_arc();
     let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
         return false;
     };
@@ -1717,14 +1964,33 @@ pub fn maybe_initiate_limp_home(
         )
     };
 
-    if already_limping || immobilized || thr_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP {
+    let thr_immob_bp = reg_rule_i64(
+        world,
+        "/regional/thresholds/thruster_immobilized_bp",
+        "/combat/naval_and_regional/regional_combat/thruster_immobilized_bp",
+        THRUSTER_IMMOBILIZED_THRESHOLD_BP as i64,
+    ) as u16;
+    let limp_subsys_bp = reg_rule_i64(
+        world,
+        "/regional/thresholds/limp_home_subsystem_bp",
+        "/combat/naval_and_regional/regional_combat/limp_home_subsystem_bp",
+        LIMP_HOME_SUBSYSTEM_THRESHOLD_BP as i64,
+    ) as u16;
+    let limp_hp_bp = reg_rule_i64(
+        world,
+        "/regional/thresholds/limp_home_hp_bp",
+        "/combat/naval_and_regional/regional_combat/limp_home_hp_bp",
+        LIMP_HOME_HP_THRESHOLD_BP as i64,
+    ) as i128;
+
+    if already_limping || immobilized || thr_bp <= thr_immob_bp {
         return false;
     }
 
     let max_hp = ship_snap.specs.max_hp_milli.max(1) as i128;
-    let hp_low = (ship_snap.hp_milli as i128) * 10_000 < max_hp * LIMP_HOME_HP_THRESHOLD_BP;
-    let wpn_crippled = wpn_bp < LIMP_HOME_SUBSYSTEM_THRESHOLD_BP;
-    let bridge_crippled = cmd_bp < LIMP_HOME_SUBSYSTEM_THRESHOLD_BP;
+    let hp_low = (ship_snap.hp_milli as i128) * 10_000 < max_hp * limp_hp_bp;
+    let wpn_crippled = wpn_bp < limp_subsys_bp;
+    let bridge_crippled = cmd_bp < limp_subsys_bp;
 
     if !(hp_low || wpn_crippled || bridge_crippled) {
         return false;
@@ -1758,7 +2024,7 @@ pub fn maybe_initiate_limp_home(
     let next_hop_days = if further_hops.is_empty() {
         0
     } else {
-        hop_travel_days(eff_accel) + 2
+        crate::v2::military::hop_travel_days_for_data(&rules_data, eff_accel) + 2
     };
 
     let now_day = world.clock.day;
@@ -1874,6 +2140,8 @@ fn step_dockyard_regional_repairs_for_ship(
     world: &mut WorldV2,
     ship_id: &str,
 ) -> Result<Option<String>, CoreError> {
+    let rules_data = world.data_arc();
+    let rules_luts = world.runtime_luts.clone().expect("bound simulation LUTs");
     let has_part_fault = world.assets.ship_maintenance.get(ship_id).is_some_and(|m| {
         m.active_parts.iter().any(|p| {
             matches!(
@@ -1990,17 +2258,81 @@ fn step_dockyard_regional_repairs_for_ship(
         return Ok(None);
     }
 
+    let yard_spares = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/yard_spares_cost_milli",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/yard_spares_cost_milli",
+        3_000,
+    )
+    .max(0);
+    let port_spares = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/starport_spares_cost_milli",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/starport_spares_cost_milli",
+        2_000,
+    )
+    .max(0);
+    let fee_per_cmd = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/repair_fee_per_cmd_size",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/repair_fee_per_cmd_size",
+        3,
+    )
+    .max(0);
+    let fee_min_cr = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/repair_fee_min_cr",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/repair_fee_min_cr",
+        6,
+    )
+    .max(0);
+    let yard_step = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/yard_reg_repair_step_bp",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/yard_reg_repair_step_bp",
+        2_600,
+    )
+    .max(1) as u16;
+    let port_step = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/starport_reg_repair_step_bp",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/starport_reg_repair_step_bp",
+        1_600,
+    )
+    .max(1) as u16;
+    let emerg_step = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/emergency_field_repair_step_bp",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/emergency_field_repair_step_bp",
+        350,
+    )
+    .max(1) as u16;
+    let emerg_cap = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/emergency_field_repair_cap_bp",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/emergency_field_repair_cap_bp",
+        7_000,
+    )
+    .clamp(1_000, 10_000) as u16;
+    let op_rejoin_bp = reg_rule_i64(
+        world,
+        "/regional/dockyard_and_exile/operational_rejoin_integrity_bp",
+        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/operational_rejoin_integrity_bp",
+        8_500,
+    )
+    .clamp(1_000, 10_000) as u16;
+
     // Consume physical repair spares (`supply_hold.repair_spares_milli` or owner depot `alloys`) + real Credit dockyard fee!
     let mut spares_used = Milli::ZERO;
     if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
-        let take = city.supply_hold.repair_spares_milli.min(Milli::from_int(3));
+        let take = city.supply_hold.repair_spares_milli.min(Milli(yard_spares));
         if take > Milli::ZERO {
             city.supply_hold.repair_spares_milli -= take;
             spares_used += take;
         }
     }
-    if spares_used < Milli::from_int(2) {
-        let want = Milli::from_int(2) - spares_used;
+    if spares_used < Milli(port_spares) {
+        let want = Milli(port_spares) - spares_used;
         let alloy_item = ItemKey::resource("alloys");
         for loc in [
             LocationId::Depot(cur_sys.clone()),
@@ -2046,8 +2378,8 @@ fn step_dockyard_regional_repairs_for_ship(
         })
         .map(|c| c.id.clone());
 
-    let cmd_sz = ship_snap.specs.hull_class.command_size() as i64;
-    let daily_fee_target = Milli::from_int((cmd_sz * 3).max(6));
+    let cmd_sz = ship_snap.specs.hull_class.command_size_with_data(&rules_data) as i64;
+    let daily_fee_target = Milli::from_int((cmd_sz * fee_per_cmd).max(fee_min_cr));
     let mut paid_fee = Milli::ZERO;
 
     if let Some(payer_acc) = owner_acc_opt {
@@ -2088,13 +2420,9 @@ fn step_dockyard_regional_repairs_for_ship(
 
     let emergency_starport_only = spares_used == Milli::ZERO && paid_fee == Milli::ZERO;
 
-    // Repair rate: faster in major shipyard (`+2,600 bp`/day), standard in planetary starport (`+1,600 bp`/day).
-    // During treasury liquidity crunches, unblockaded friendly starports still perform slow damage-control
-    // patching (`+350 bp`/day up to `7,000 bp`) and clear temporary `Malfunctioning` faults so veteran ships
-    // are never permanently immobilized with 12% firepower across centuries!
-    let base_step_bp: u16 = if local_yard_corp.is_some() { 2_600 } else { 1_600 };
+    let base_step_bp: u16 = if local_yard_corp.is_some() { yard_step } else { port_step };
     let repair_bp: u16 = if emergency_starport_only {
-        350
+        emerg_step
     } else {
         let funding_ratio_bp: u32 =
             if paid_fee >= daily_fee_target || spares_used >= Milli::from_int(1) {
@@ -2105,7 +2433,7 @@ fn step_dockyard_regional_repairs_for_ship(
         (((base_step_bp as u32) * funding_ratio_bp) / 10_000).max(600) as u16
     };
     let region_cap_bp: u16 = if emergency_starport_only {
-        7_000
+        emerg_cap
     } else {
         MAX_INTEGRITY_BP
     };
@@ -2119,7 +2447,7 @@ fn step_dockyard_regional_repairs_for_ship(
     }
 
     if let Some(deck_rt) = world.assets.ship_deck_states.get_mut(ship_id) {
-        crate::v2::ship::apply_dockyard_deck_repair_step(deck_rt, repair_bp);
+        crate::v2::ship::apply_dockyard_deck_repair_step_with_data(&rules_data, &rules_luts, deck_rt, repair_bp);
     }
 
     let mut completed_limp_overhaul = false;
@@ -2148,7 +2476,7 @@ fn step_dockyard_regional_repairs_for_ship(
         }
         st.refresh_threshold_flags();
 
-        all_operational = DamageRegion::ALL.iter().all(|&r| st.region_bp(r) >= 8_500);
+        all_operational = DamageRegion::ALL.iter().all(|&r| st.region_bp(r) >= op_rejoin_bp);
         if st.limp_home.is_some() && (limp_arrived_today || all_operational) {
             if all_operational {
                 st.limp_home = None;
@@ -2449,7 +2777,14 @@ fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<Stri
             st.starvation_zero_days
         };
 
-        if zero_days < PORTLESS_STARVATION_COLLAPSE_DAYS {
+        let collapse_days = reg_rule_i64(
+            world,
+            "/regional/thresholds/portless_starvation_collapse_days",
+            "/combat/naval_and_regional/regional_combat/portless_starvation_collapse_days",
+            PORTLESS_STARVATION_COLLAPSE_DAYS as i64,
+        )
+        .max(1) as u16;
+        if zero_days < collapse_days {
             continue;
         }
 
@@ -2539,22 +2874,42 @@ fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<Stri
                 .unwrap_or(1)
                 .max(1);
 
+            let exile_ratio_bp = reg_rule_i64(
+                world,
+                "/regional/dockyard_and_exile/exile_fuel_supply_bp",
+                "/combat/naval_and_regional/regional_combat/dockyard_and_exile/exile_fuel_supply_bp",
+                2_500,
+            )
+            .clamp(100, 10_000) as u32;
+            let exile_purse_bp = reg_rule_i64(
+                world,
+                "/regional/dockyard_and_exile/exile_seed_purse_share_bp",
+                "/combat/naval_and_regional/regional_combat/dockyard_and_exile/exile_seed_purse_share_bp",
+                5_000,
+            )
+            .clamp(0, 10_000);
+            let exile_hop_days = reg_rule_i64(
+                world,
+                "/regional/dockyard_and_exile/exile_days_per_hop",
+                "/combat/naval_and_regional/regional_combat/dockyard_and_exile/exile_days_per_hop",
+                5,
+            )
+            .max(1) as u32;
+
             if let Some(sh) = world.assets.ships.get_mut(&sid) {
                 sh.owner = OwnerId::NpcEco(guild_id.clone());
                 sh.fleet_id = None;
                 sh.location = LocationId::System(sys_now.clone());
-                // Emergency solar/drift restart mode under neutral banner
-                sh.fuel_ratio_bp = 2_500;
-                sh.supply_ratio_bp = 2_500;
+                sh.fuel_ratio_bp = exile_ratio_bp;
+                sh.supply_ratio_bp = exile_ratio_bp;
                 sh.remaining_dv_milli = (sh.specs.delta_v_milli / 4).max(HOP_DELTA_V_COST_MILLI);
             }
 
-            // Optional zero-sum survival purse transfer strictly from onboard `shipfirm:<sid>` working cash (NEVER External!)
             let firm_acc = space_city::shipfirm_account(&sid);
             let guild_acc = AccountId::NpcEco(guild_id.clone());
             let firm_cash = world.ledger.balance(&firm_acc);
             if firm_cash > Milli::from_int(10) && firm_acc != guild_acc {
-                let seed_purse = firm_cash.mul_bp_floor(5_000);
+                let seed_purse = firm_cash.mul_bp_floor(exile_purse_bp);
                 if seed_purse > Milli::ZERO {
                     world.ledger.transfer(
                         firm_acc,
@@ -2565,7 +2920,6 @@ fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<Stri
                     )?;
                 }
             }
-            // Ensure account entry exists in `ledger.balances` even at 0 balance
             world.ledger.balances.entry(guild_acc.clone()).or_insert(Milli::ZERO);
 
             if let Some(city) = world.assets.space_cities.get_mut(&sid) {
@@ -2575,8 +2929,8 @@ fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<Stri
                 st.starvation_zero_days = 0;
                 st.limp_home = None;
                 st.last_damage_note_zh = Some(format!(
-                    "母国失港断供满 15 日，全舰 {} 人自立为中立流亡游商方舟「{}」",
-                    total_persons, guild_name
+                    "母国失港断供满 {} 日，全舰 {} 人自立为中立流亡游商方舟「{}」",
+                    collapse_days, total_persons, guild_name
                 ));
             }
 
@@ -2589,7 +2943,7 @@ fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<Stri
                     ship_ids: vec![sid.clone()],
                     current_system_id: sys_now,
                     dest_system_id: dest_sys,
-                    travel_days_left: hops * 5,
+                    travel_days_left: hops * exile_hop_days,
                     cargo_lots_avg_cost: BTreeMap::new(),
                     cumulative_arbitrage_profit: Milli::ZERO,
                     cumulative_tariffs_and_dues_paid: Milli::ZERO,
@@ -2636,12 +2990,19 @@ pub fn step_regional_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             if crate::v2::wild_factions::is_non_civilized_owner(&sh.owner) {
                 let in_battle = matches!(&sh.location, LocationId::System(s) if active_battle_sys.contains(s));
                 if !in_battle {
+                    let field_regen = reg_rule_i64(
+                        world,
+                        "/regional/dockyard_and_exile/non_civ_field_regen_step_bp",
+                        "/combat/naval_and_regional/regional_combat/dockyard_and_exile/non_civ_field_regen_step_bp",
+                        600,
+                    )
+                    .max(1) as u16;
                     if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {
                         for reg in DamageRegion::ALL {
                             let cur = st.region_bp(reg);
                             if cur < MAX_INTEGRITY_BP {
                                 st.region_integrity_bp
-                                    .insert(reg, cur.saturating_add(600).min(MAX_INTEGRITY_BP));
+                                    .insert(reg, cur.saturating_add(field_regen).min(MAX_INTEGRITY_BP));
                             }
                         }
                         st.refresh_threshold_flags();
@@ -2896,6 +3257,8 @@ pub fn project_ship_regional_damage(
 
 #[cfg(test)]
 mod tests {
+    use crate::v2::ship_blocks::synthesize_preset_layout;
+    use crate::v2::ship_blocks::evaluate_macro_block_layout;
     use super::*;
     use crate::v2::ai::V2AiWeights;
     use crate::v2::engine::{apply_command, new_world_v2, step_day_v2};
@@ -3123,7 +3486,7 @@ mod tests {
         // Verify frontal empty corridor (#0) penetration: a frontal volley on `open_ship` skips empty #0 and hits cell #3 behind it!
         let grid_open = resolve_combat_block_grid(&world, &world.assets.ships[&open_ship]);
         assert_eq!(grid_open.cells[0].shell, None, "cell #0 must be empty corridor");
-        assert_eq!(shell_occlusion_absorb_bp(grid_open.cells[0].shell, false), 0);
+        assert_eq!(shell_occlusion_absorb_bp(&world, grid_open.cells[0].shell, false), 0);
 
         // Spawn an empire_0 strike fleet in `sys_battle` and issue `SetFleetTargetRegionDoctrine` via `apply_command`!
         let att_layout = synthesize_preset_layout(BlockChassisTier::Capital, "dreadnought");
@@ -4143,6 +4506,45 @@ mod tests {
             compute_ship_combat_modifiers(&world, &swarm_ship_id).firepower_scale_bp,
             6_100,
             "compute_ship_combat_modifiers must reflect overridden non_civ_min_firepower_scale_bp=6100"
+        );
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn naval_and_regional_json_hot_reload_updates_baked_shell_breach_matrix_and_subsys_luts() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let mut world = boot_two_empire_world("reg_baked_matrix_seed");
+        assert_eq!(
+            shell_breach_threshold_bp(
+                &world,
+                HullShellKind::OpenMegaBay,
+                KeelMaterialTier::StandardSteel
+            ),
+            1_550
+        );
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-reg-matrix-override", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/combat/naval_and_regional/regional_combat/shell_breach_base_bp/open_mega_bay",
+            )
+            .unwrap() = serde_json::json!(2_900);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        world.bundle_hash = custom_arc.bundle_hash.clone();
+        world.bind_runtime(custom_arc, host.luts());
+
+        assert_eq!(
+            shell_breach_threshold_bp(
+                &world,
+                HullShellKind::OpenMegaBay,
+                KeelMaterialTier::StandardSteel
+            ),
+            2_900
         );
     }
 }

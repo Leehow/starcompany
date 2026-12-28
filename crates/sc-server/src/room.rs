@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sc_core::v2::ai::V2AiWeights;
 use sc_core::v2::engine::{
-    apply_command, enable_lord_tutorial, new_world_v2, step_day_v2_with_host,
-    update_runtime_bundle_v2,
+    apply_command, enable_lord_tutorial, new_world_v2_with_bundle,
+    step_day_v2_with_host, update_runtime_bundle_v2,
 };
 use sc_core::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
 use sc_core::v2::projection::{diff_seat_views, project_both_seats, SeatView};
@@ -100,6 +100,7 @@ pub fn speed_interval(speed: u8) -> Duration {
     }
 }
 
+#[cfg(test)]
 pub fn event_triggers_keyframe_slowdown_with_data(
     data: &Arc<CompiledV2Data>,
     event_text: &str,
@@ -121,6 +122,7 @@ pub fn event_triggers_keyframe_slowdown_with_data(
     })
 }
 
+#[cfg(test)]
 pub fn event_triggers_keyframe_slowdown(event_text: &str) -> bool {
     event_triggers_keyframe_slowdown_with_data(&CompiledV2Data::official_base(), event_text)
 }
@@ -556,7 +558,10 @@ pub enum RoomMsg {
     Shutdown,
 }
 
+type PreviewBundle = (Arc<CompiledV2Data>, Arc<BakedLutBank>);
+
 struct RoomSharedSnapshot {
+    preview_bundle: PreviewBundle,
     day: u64,
     date: String,
     month_index: u32,
@@ -689,17 +694,10 @@ impl RoomManager {
         let Ok(metas) = store.list_rooms_for_restore() else {
             return;
         };
-        let (ai_weights, active_data, active_luts) = self
-            .rules_cache
-            .read()
-            .map(|c| (c.weights.clone(), c.data.clone(), c.luts.clone()))
-            .unwrap_or_else(|_| {
-                (
-                    V2AiWeights::default(),
-                    CompiledV2Data::official_base(),
-                    sc_core::v2::policy_host::official_base_luts(),
-                )
-            });
+        let (active_data, active_luts) = {
+            let cache = self.rules_cache.read().unwrap_or_else(|err| err.into_inner());
+            (cache.data.clone(), cache.luts.clone())
+        };
 
         for meta in metas {
             // Prefer exact live state ("走到哪存到哪") if invariant-clean; fall back to latest verified monthly snapshot.
@@ -724,27 +722,25 @@ impl RoomManager {
                     _ => continue,
                 },
             };
-            // Bind exact archived bundle when persisted in `v2_bundle_blobs`, else active server bundle.
+            // Never run an archived room under a different epoch or different AI weights.
             let (room_data, room_luts) = if !world.bundle_hash.is_empty()
                 && world.bundle_hash != active_data.bundle_hash
             {
-                if let Ok(Some(blob)) = store.load_bundle_blob(&world.bundle_hash) {
-                    if let Ok(d) = CompiledV2Data::from_archive_blob(&blob) {
-                        if let Ok(l) = V2LuaRuntime::dry_run_validate(d.clone()) {
-                            (d, l)
-                        } else {
-                            (active_data.clone(), active_luts.clone())
-                        }
-                    } else {
-                        (active_data.clone(), active_luts.clone())
-                    }
-                } else {
-                    (active_data.clone(), active_luts.clone())
-                }
+                let archived = store.load_bundle_blob(&world.bundle_hash).ok().flatten()
+                    .and_then(|blob| CompiledV2Data::from_archive_blob(&blob).ok())
+                    .filter(|data| data.bundle_hash == world.bundle_hash)
+                    .and_then(|data| V2LuaRuntime::dry_run_validate(data.clone()).ok().map(|luts| (data, luts)));
+                let Some(bundle) = archived else {
+                    eprintln!("[room-mgr] cannot restore {} without validated bundle {}", meta.room_id, world.bundle_hash);
+                    continue;
+                };
+                bundle
             } else {
                 (active_data.clone(), active_luts.clone())
             };
-            world.bind_runtime(room_data.clone(), room_luts.clone());
+            let ai_weights = V2AiWeights::from_data(&room_data.ai_weights);
+            world.bind_runtime(room_data, room_luts);
+            sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
             let Ok(mut room_store) = open_store(&self.db_path) else {
                 continue;
             };
@@ -819,6 +815,7 @@ impl RoomManager {
         );
 
         let shared = Arc::new(RwLock::new(RoomSharedSnapshot {
+            preview_bundle: (world.data_arc(), world.runtime_luts.clone().expect("bound preview")),
             day: world.clock.day,
             date: world.clock.format_date(),
             month_index: world.clock.month_index(),
@@ -977,7 +974,7 @@ impl RoomManager {
 
         let lord_is_ai = if req.lord_tutorial { false } else { req.lord_is_ai };
         let corp_is_ai = if req.lord_tutorial { true } else { req.corp_is_ai };
-        let mut world = new_world_v2(
+        let mut world = new_world_v2_with_bundle(
             room_id.clone(),
             &spec,
             lord_name,
@@ -985,9 +982,10 @@ impl RoomManager {
             lord_is_ai,
             corp_is_ai,
             rules_cfg,
+            active_data.clone(),
+            active_luts,
         )
         .map_err(|e| format!("初始化 V2 世界失败: {e}"))?;
-        world.bind_runtime(active_data.clone(), active_luts);
 
         if req.lord_tutorial {
             enable_lord_tutorial(&mut world);
@@ -1240,17 +1238,7 @@ impl RoomManager {
     }
 
     pub fn current_data(&self) -> Arc<CompiledV2Data> {
-        self.rules_cache
-            .read()
-            .map(|c| c.data.clone())
-            .unwrap_or_else(|_| CompiledV2Data::official_base())
-    }
-
-    pub fn current_luts(&self) -> Arc<BakedLutBank> {
-        self.rules_cache
-            .read()
-            .map(|c| c.luts.clone())
-            .unwrap_or_else(|_| sc_core::v2::policy_host::official_base_luts())
+        self.rules_cache.read().unwrap_or_else(|err| err.into_inner()).data.clone()
     }
 
     /// Hot-reload Layer-1 JSON (`data/v2/`) + Layer-2 Lua (`scripts/v2/`), enforcing:
@@ -1335,17 +1323,19 @@ impl RoomManager {
 
     /// Read-only access to the authenticated Corporation's live engineering state for CAD preview endpoints
     /// (ONLY returns `Some(CorpState)` when `token` matches `corp_token`; callers strictly run `use_true = false`!).
-    pub fn get_corp_preview_state(
+    pub fn preview_context(
         &self,
-        room_id: &str,
-        token: &str,
-    ) -> Option<sc_core::v2::types::CorpState> {
-        let handle = self.get_room_handle(room_id)?;
-        if !constant_time_eq(token, &handle.corp_token) {
-            return None;
+        room_id: Option<&str>,
+        token: Option<&str>,
+    ) -> (PreviewBundle, Option<sc_core::v2::types::CorpState>) {
+        if let (Some(handle), Some(token)) = (room_id.and_then(|id| self.get_room_handle(id)), token) {
+            if constant_time_eq(token, &handle.corp_token) {
+                let snap = handle.shared.read().unwrap_or_else(|err| err.into_inner());
+                return (snap.preview_bundle.clone(), snap.corp_state_for_preview.clone());
+            }
         }
-        let snap = handle.shared.read().ok()?;
-        snap.corp_state_for_preview.clone()
+        let cache = self.rules_cache.read().unwrap_or_else(|err| err.into_inner());
+        ((cache.data.clone(), cache.luts.clone()), None)
     }
 
     /// Authoritative Pure-Rust Live JIT Ship Build Quote computed directly inside `RoomActor`
@@ -1848,7 +1838,7 @@ impl RoomActor {
         room_id: String,
         room_name: String,
         scripts_dir: PathBuf,
-        mut world: WorldV2,
+        world: WorldV2,
         store: V2Store,
         ai_weights: V2AiWeights,
         clock: ClockController,
@@ -1858,17 +1848,9 @@ impl RoomActor {
         prev_corp_view: SeatView,
         shared: Arc<RwLock<RoomSharedSnapshot>>,
     ) -> Self {
-        let active_data = world
-            .runtime_data
-            .clone()
-            .unwrap_or_else(CompiledV2Data::official_base);
-        let policy_host = match world.runtime_luts.clone() {
-            Some(existing_luts) => V2LuaPolicyHost::from_compiled_with_luts(active_data, existing_luts),
-            None => V2LuaPolicyHost::compile_and_bake(active_data),
-        }
-        .or_else(|_| V2LuaPolicyHost::official_base())
-        .expect("room V2LuaPolicyHost must initialize cleanly");
-        world.bind_runtime(policy_host.data(), policy_host.luts());
+        let policy_host = V2LuaPolicyHost::from_compiled_with_luts(
+            world.data_arc(), world.runtime_luts.clone().expect("bound room LUTs"),
+        ).expect("validated room runtime must initialize with its own bundle");
 
         let next_server_seq = world.last_applied_seq + 1;
         let last_saved_months_settled = world.total_months_settled;
@@ -2178,6 +2160,7 @@ impl RoomActor {
             snap.lord_hash = lord_hash;
             snap.corp_view = corp_val;
             snap.corp_hash = corp_hash;
+            snap.preview_bundle = (self.world.data_arc(), self.policy_host.luts());
             snap.corp_state_for_preview = self.world.corps.get(&self.world.player_corp_id).cloned();
             snap.clock = clock;
             snap.game_over_reason = self.world.game_over_reason.clone();
@@ -2228,33 +2211,35 @@ impl RoomActor {
         receipt
     }
 
-    fn rebind_restored_snapshot_epoch(&mut self, restored: &mut WorldV2) {
-        if !restored.bundle_hash.is_empty()
-            && restored.bundle_hash != self.policy_host.data().bundle_hash
-        {
-            if let Ok(Some(blob)) = self.store.load_bundle_blob(&restored.bundle_hash) {
-                if let Ok(arch_data) = CompiledV2Data::from_archive_blob(&blob) {
-                    if let Ok(arch_host) = V2LuaPolicyHost::compile_and_bake(arch_data) {
-                        self.ai_weights = V2AiWeights::from_data(&arch_host.data().ai_weights);
-                        self.policy_host = arch_host;
-                        restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
-                        return;
-                    }
-                }
+    /// Only commit a rollback after recovering the matching epoch. A verified
+    /// in-memory world carries its own LUTs and can survive a missing archive.
+    fn verified_rollback_world(&mut self) -> Option<WorldV2> {
+        let disk = self.store.load_latest_snapshot(&self.room_id).ok().flatten();
+        for mut restored in disk.into_iter().chain(std::iter::once(self.last_verified_world.clone())) {
+            if restored.ledger.verify_invariants().is_err() {
+                continue;
             }
-            let synced_rules = V2RulesConfig::from_rules_data(
-                &self.policy_host.data().rules,
-                self.world.rules_cfg.lua_revision,
-            );
-            update_runtime_bundle_v2(
-                restored,
-                self.policy_host.data(),
-                self.policy_host.luts(),
-                synced_rules,
-            );
-            return;
+            if !restored.bundle_hash.is_empty() && restored.bundle_hash != self.policy_host.data().bundle_hash {
+                let epoch = if restored.is_runtime_bound() && restored.data().bundle_hash == restored.bundle_hash {
+                    V2LuaPolicyHost::from_compiled_with_luts(restored.data_arc(), restored.runtime_luts.clone()?).ok()
+                } else {
+                    self.store.load_bundle_blob(&restored.bundle_hash).ok().flatten()
+                        .and_then(|blob| CompiledV2Data::from_archive_blob(&blob).ok())
+                        .filter(|data| data.bundle_hash == restored.bundle_hash)
+                        .and_then(|data| {
+                            let luts = V2LuaRuntime::dry_run_validate(data.clone()).ok()?;
+                            V2LuaPolicyHost::from_compiled_with_luts(data, luts).ok()
+                        })
+                };
+                let Some(host) = epoch else { continue };
+                self.ai_weights = V2AiWeights::from_data(&host.data().ai_weights);
+                self.policy_host = host;
+            }
+            restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
+            sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut restored);
+            return Some(restored);
         }
-        restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
+        None
     }
 
     /// Fault Containment (Claude m3): freeze clock, persist audit incident, rollback to last
@@ -2282,15 +2267,13 @@ impl RoomActor {
 
         // Roll back to last verified snapshot (preferring SQLite, falling back to in-memory copy),
         // restoring the snapshot's exact archived `v2_bundle_blobs` epoch when available.
-        let mut restored = self
-            .store
-            .load_latest_snapshot(&self.room_id)
-            .ok()
-            .flatten()
-            .filter(|w| w.ledger.verify_invariants().is_ok())
-            .unwrap_or_else(|| self.last_verified_world.clone());
-        self.rebind_restored_snapshot_epoch(&mut restored);
-
+        let Some(restored) = self.verified_rollback_world() else {
+            let error = "无法恢复已验证快照的规则版本，房间已冻结。".to_owned();
+            self.frozen_fault = Some(error.clone());
+            self.clock.next_day_tick = None;
+            self.broadcast_error("ROLLBACK_EPOCH_UNAVAILABLE", error);
+            return;
+        };
         self.world = restored;
         self.last_verified_world = self.world.clone();
         self.next_server_seq = self.next_server_seq.max(self.world.last_applied_seq + 1);
@@ -2950,14 +2933,13 @@ impl RoomActor {
             }
 
             RoomMsg::RollbackLastVerified { reason } => {
-                let mut restored = self
-                    .store
-                    .load_latest_snapshot(&self.room_id)
-                    .ok()
-                    .flatten()
-                    .filter(|w| w.ledger.verify_invariants().is_ok())
-                    .unwrap_or_else(|| self.last_verified_world.clone());
-                self.rebind_restored_snapshot_epoch(&mut restored);
+                let Some(restored) = self.verified_rollback_world() else {
+                    let error = "无法恢复已验证快照的规则版本，房间已冻结。".to_owned();
+                    self.frozen_fault = Some(error.clone());
+                    self.clock.next_day_tick = None;
+                    self.broadcast_error("ROLLBACK_EPOCH_UNAVAILABLE", error);
+                    return true;
+                };
                 self.world = restored;
                 self.last_verified_world = self.world.clone();
                 self.next_server_seq = self.next_server_seq.max(self.world.last_applied_seq + 1);
@@ -3194,7 +3176,7 @@ mod tests {
             use_static_test_map: false,
         };
         let (rules, weights) = load_v2_rules_helper(&scripts_dir).unwrap();
-        let world = new_world_v2(
+        let world = sc_core::v2::engine::new_world_v2(
             "room_evt".into(),
             &spec,
             "中央帝国".into(),
@@ -3216,6 +3198,7 @@ mod tests {
         let clock_ctrl = ClockController::new(ClockMode::CoopFlexible);
         let init_clock = clock_ctrl.snapshot(false, false, None, false);
         let shared = Arc::new(RwLock::new(RoomSharedSnapshot {
+            preview_bundle: (world.data_arc(), world.runtime_luts.clone().expect("bound preview")),
             day: 0,
             date: world.clock.format_date(),
             month_index: 0,
@@ -3488,7 +3471,7 @@ mod tests {
             use_static_test_map: false,
         };
         let (rules, weights) = load_v2_rules_helper(&scripts_dir).unwrap();
-        let mut world = new_world_v2(
+        let mut world = sc_core::v2::engine::new_world_v2(
             "room_keyframe".into(),
             &spec,
             "天枢帝国".into(),
@@ -3581,6 +3564,7 @@ mod tests {
 
         let init_clock = clock_ctrl.snapshot(false, false, None, false);
         let shared = Arc::new(RwLock::new(RoomSharedSnapshot {
+            preview_bundle: (world.data_arc(), world.runtime_luts.clone().expect("bound preview")),
             day: 0,
             date: world.clock.format_date(),
             month_index: 0,

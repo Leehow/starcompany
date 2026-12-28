@@ -3,19 +3,24 @@
 //!
 //! Strict invariants (`06_final_design.md`):
 //! - 100% pure-integer deterministic Rust, ZERO `HashMap`/`HashSet`, ZERO `f32`/`f64`.
-//! - Enclosed core cells (`Capital`: 2, `Titan`: 6) map to ZERO exposed `FaceId`s and can NEVER
-//!   receive direct external boarding insertions.
-//! - `effective_defense()` is the SINGLE authoritative calculation for `BlastBulkheadDoor`,
-//!   `AutoSentryTurret` (coupled directly to `ShipDeckRuntimeState::weapon_gear`),
-//!   `HeavyCorridorCannon` (replacing flat `HeavyMarineBarracks` double-counting), and `VentValve`.
+//! - Enclosed core cells (`Capital`: 2, `Titan`: 6, plus modded `forced_enclosed_core_cells`) map to
+//!   ZERO exposed `FaceId`s and can NEVER receive direct external boarding insertions.
+//! - All 13 internal defense kinds, transit rates, outer PD weights, caps, and environmental hazard
+//!   scaling coefficients live in `data/v2/shipbuilding/alien_and_damage.json` +
+//!   `scripts/v2/formulas/baked_ship_damage.lua` (`BakedLutBank.baked_rules["/boarding_defenses/..."]`),
+//!   preserving `DailyLuaCalls == 0`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use sc_v2_data::ops::lut::BakedLutBank;
+use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::v2::ship::geometry::{
-    build_3d_structural_edges, build_deck_geometry, exposed_faces_set, map_cells_to_blocks,
-    DeckGeometryCanvas,
+    build_3d_structural_edges_with_data, build_deck_geometry_with_data, exposed_faces_set,
+    is_extra_express_edge, map_cells_to_blocks_with_data, DeckGeometryCanvas,
 };
 use crate::v2::ship::layout::{
     AlienCellKind, CellId, DeckLayout, ExternalMountKind, FaceId, FixedCompartment,
@@ -30,6 +35,15 @@ pub fn canonical_edge(u: CellId, v: CellId) -> (CellId, CellId) {
         (u, v)
     } else {
         (v, u)
+    }
+}
+
+#[inline]
+fn lut_str(luts: &BakedLutBank, pointer: &str, fallback: &'static str) -> Cow<'static, str> {
+    match luts.rule_at(pointer).and_then(Value::as_str) {
+        Some(s) if s == fallback => Cow::Borrowed(fallback),
+        Some(s) => Cow::Owned(s.to_string()),
+        None => Cow::Borrowed(fallback),
     }
 }
 
@@ -89,22 +103,16 @@ impl InternalDefenseKind {
         }
     }
 
+    pub fn label_zh_with_data<'a>(self, data: &'a CompiledV2Data) -> &'a str {
+        let ptr = format!(
+            "/shipbuilding/alien_and_damage/internal_defenses/{}/label_zh",
+            self.as_str()
+        );
+        data.str_at(&ptr, self.as_str())
+    }
+
     pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::BlastBulkheadDoor => "装甲防爆门",
-            Self::AutoSentryTurret => "自动近防机枪塔",
-            Self::HeavyCorridorCannon => "重型通道压制炮",
-            Self::VentValve => "应急泄压阀",
-            Self::ScrapJunkBarricade => "废料焊墙路障",
-            Self::JuryRiggedFlakNest => "不吃电铆钉土炮巢",
-            Self::HardlightPrismWall => "硬光折光壁",
-            Self::HarmonicDisruptorNode => "谐波震荡晶塔",
-            Self::MagneticForgeSeal => "电磁铸铁闸",
-            Self::RailServoSentry => "导轨机仆哨戒",
-            Self::WailingBoneWard => "哀嚎骨刺结界",
-            Self::MuscularSphincterValve => "肌肉括约肌瓣膜",
-            Self::AcidSporePolyp => "高压喷酸息肉囊",
-        }
+        self.label_zh_with_data(CompiledV2Data::official_base_static())
     }
 }
 
@@ -190,7 +198,7 @@ pub struct CellEffectiveDefense {
     /// Daily environmental attrition rate before unit mitigation (`bp`, e.g., `650` = 6.5%/day).
     pub hazard_loss_bp: u32,
     /// Short localized hazard name (`""` when no alien environmental hazard).
-    pub hazard_label_zh: &'static str,
+    pub hazard_label_zh: Cow<'static, str>,
 }
 
 /// Pure-integer cached 3D boarding graph derived directly from `DeckLayout` + `DeckGeometryCanvas`.
@@ -212,11 +220,11 @@ pub struct BoardingGraph {
     pub cell_faces: Vec<Vec<u8>>,
     /// Per-cell deck `z` layer (`[0]`, `[1,0]`, `[1,0,-1]`, `[1,0,-1,-2]`).
     pub cell_deck_z: Vec<i8>,
-    /// Per-cell same-deck orthogonal adjacency bitmask (`10_000 bp` transit).
+    /// Per-cell same-deck orthogonal adjacency bitmask.
     pub adj_same_deck: [u64; 64],
-    /// Per-cell cross-deck `ServiceTrunk` shaft adjacency bitmask (`13_500 bp` transit).
+    /// Per-cell cross-deck `ServiceTrunk` / `extra_edges` express shaft adjacency bitmask.
     pub adj_service_shaft: [u64; 64],
-    /// Per-cell cross-deck solid bulkhead adjacency bitmask (`6_500 bp` drill transit).
+    /// Per-cell cross-deck solid bulkhead adjacency bitmask.
     pub adj_bulkhead_vertical: [u64; 64],
     /// Per-cell persisted alien base adjacency bitmask (`AlienLayout.base_edges`).
     pub adj_alien_base: [u64; 64],
@@ -261,7 +269,7 @@ impl BoardingGraph {
     #[inline]
     pub fn cell_bit(cell: CellId) -> u64 {
         if (cell as usize) < 64 {
-            1u64 << (cell as u32)
+            1u64 << u32::from(cell)
         } else {
             0
         }
@@ -270,7 +278,7 @@ impl BoardingGraph {
     #[inline]
     pub fn face_bit(face_idx: u8) -> u128 {
         if (face_idx as usize) < 128 {
-            1u128 << (face_idx as u32)
+            1u128 << u32::from(face_idx)
         } else {
             0
         }
@@ -336,17 +344,18 @@ impl BoardingGraph {
         m & self.valid_cells_mask
     }
 
-    /// Edge transit speed multiplier (`bp`) respecting alien arteries and active Rift phase shortcuts.
+    /// Edge transit speed multiplier (`bp`) bound to `luts`, respecting alien arteries and active Rift phase shortcuts.
     #[inline]
-    pub fn active_edge_rate_bp(
+    pub fn active_edge_rate_bp_with_luts(
         &self,
+        luts: &BakedLutBank,
         from: CellId,
         to: CellId,
         rift_phase: u8,
         breached_blocked_edges: &[(CellId, CellId)],
     ) -> i128 {
         if self.architecture_style == HullArchitectureStyle::ImperialModular {
-            return self.edge_rate_bp(from, to);
+            return self.edge_rate_bp_with_luts(luts, from, to);
         }
         let bit = Self::cell_bit(to);
         if (from as usize) >= 64 || bit == 0 {
@@ -359,7 +368,10 @@ impl BoardingGraph {
                 .iter()
                 .any(|pe| pe.open_phase == rift_phase && canonical_edge(pe.a, pe.b) == edge)
         {
-            return 14_500;
+            return i128::from(luts.rule_i64(
+                "/boarding_defenses/boarding_rules/edge_rates_bp/rift_phase_shortcut_bp",
+                14_500,
+            ));
         }
         if (self.adj_alien_base[from as usize] & bit) != 0
             || breached_blocked_edges.contains(&edge)
@@ -367,25 +379,59 @@ impl BoardingGraph {
             if self.architecture_style == HullArchitectureStyle::VoidOrganism
                 && ((self.swarm_artery_mask & (Self::cell_bit(from) | bit)) != 0)
             {
-                return 13_500;
+                return i128::from(luts.rule_i64(
+                    "/boarding_defenses/boarding_rules/edge_rates_bp/swarm_artery_bp",
+                    13_500,
+                ));
             }
             if self.architecture_style == HullArchitectureStyle::InversewakeRift {
-                return 7_500;
+                return i128::from(luts.rule_i64(
+                    "/boarding_defenses/boarding_rules/edge_rates_bp/rift_normal_corridor_bp",
+                    7_500,
+                ));
             }
             if (self.adj_service_shaft[from as usize] & bit) != 0 {
-                return 13_500;
+                return i128::from(luts.rule_i64(
+                    "/boarding_defenses/boarding_rules/edge_rates_bp/service_shaft_bp",
+                    13_500,
+                ));
             }
-            return 10_000;
+            return i128::from(luts.rule_i64(
+                "/boarding_defenses/boarding_rules/edge_rates_bp/same_deck_bp",
+                10_000,
+            ));
         }
         if (self.adj_bulkhead_vertical[from as usize] & bit) != 0 {
-            return 6_500;
+            return i128::from(luts.rule_i64(
+                "/boarding_defenses/boarding_rules/edge_rates_bp/bulkhead_drill_bp",
+                6_500,
+            ));
         }
         0
     }
 
-    /// Deterministic BFS using unified `active_neighbors` (closes Codex B3!).
-    pub fn bfs_next_hop_active(
+    /// Edge transit speed multiplier (`bp`) respecting alien arteries and active Rift phase shortcuts.
+    #[inline]
+    pub fn active_edge_rate_bp(
         &self,
+        from: CellId,
+        to: CellId,
+        rift_phase: u8,
+        breached_blocked_edges: &[(CellId, CellId)],
+    ) -> i128 {
+        self.active_edge_rate_bp_with_luts(
+            &crate::v2::policy_host::official_base_luts(),
+            from,
+            to,
+            rift_phase,
+            breached_blocked_edges,
+        )
+    }
+
+    /// Deterministic BFS using unified `active_neighbors` bound to `luts` (closes Codex B3!).
+    pub fn bfs_next_hop_active_with_luts(
+        &self,
+        luts: &BakedLutBank,
         from: CellId,
         target_mask: u64,
         blocked_mask: u64,
@@ -419,9 +465,12 @@ impl BoardingGraph {
             while m != 0 {
                 let c = m.trailing_zeros() as u8;
                 m &= m - 1;
-                let nbrs =
-                    self.active_neighbors(c, rift_phase, breached_blocked_edges, allow_vertical_drill)
-                        & self.valid_cells_mask;
+                let nbrs = self.active_neighbors(
+                    c,
+                    rift_phase,
+                    breached_blocked_edges,
+                    allow_vertical_drill,
+                ) & self.valid_cells_mask;
                 let mut usable = nbrs & !visited;
                 usable &= (!blocked_mask) | start_bit;
                 while usable != 0 {
@@ -450,7 +499,8 @@ impl BoardingGraph {
             if d == u8::MAX {
                 continue;
             }
-            let rate = self.active_edge_rate_bp(from, nb, rift_phase, breached_blocked_edges);
+            let rate =
+                self.active_edge_rate_bp_with_luts(luts, from, nb, rift_phase, breached_blocked_edges);
             let better = match best {
                 None => true,
                 Some((bd, br, bc)) => d < bd || (d == bd && (rate > br || (rate == br && nb < bc))),
@@ -460,6 +510,27 @@ impl BoardingGraph {
             }
         }
         best.map(|(_, _, c)| c)
+    }
+
+    /// Deterministic BFS using unified `active_neighbors` (closes Codex B3!).
+    pub fn bfs_next_hop_active(
+        &self,
+        from: CellId,
+        target_mask: u64,
+        blocked_mask: u64,
+        rift_phase: u8,
+        breached_blocked_edges: &[(CellId, CellId)],
+        allow_vertical_drill: bool,
+    ) -> Option<CellId> {
+        self.bfs_next_hop_active_with_luts(
+            &crate::v2::policy_host::official_base_luts(),
+            from,
+            target_mask,
+            blocked_mask,
+            rift_phase,
+            breached_blocked_edges,
+            allow_vertical_drill,
+        )
     }
 
     /// Count distinct cells in `target_mask` reachable within `max_hops` over `active_neighbors` (Starweave 2-hop prism network).
@@ -492,32 +563,62 @@ impl BoardingGraph {
         (visited & target_mask).count_ones()
     }
 
-    /// Compute active Rift phase `(phase_idx: 0..=2, days_left: 1..=3)` for a given simulation day.
+    /// Compute active Rift phase `(phase_idx, days_left)` for a given simulation day bound to `luts`.
     #[inline]
-    pub fn rift_phase_at_day(&self, day: u64) -> (u8, u8) {
-        let shifted = day.saturating_add(self.phase_offset as u64);
-        let phase = ((shifted / 3) % 3) as u8;
-        let days_left = (3 - (shifted % 3)) as u8;
+    pub fn rift_phase_at_day_with_luts(&self, luts: &BakedLutBank, day: u64) -> (u8, u8) {
+        let period = luts
+            .rule_i64(
+                "/boarding_defenses/boarding_rules/hazards/rift_phase_period_days",
+                3,
+            )
+            .max(1) as u64;
+        let count = luts
+            .rule_i64("/boarding_defenses/boarding_rules/hazards/rift_phase_count", 3)
+            .max(1) as u64;
+        let shifted = day.saturating_add(u64::from(self.phase_offset));
+        let phase = ((shifted / period) % count) as u8;
+        let days_left = (period - (shifted % period)) as u8;
         (phase, days_left)
     }
 
-    /// Edge transit speed multiplier (`bp`: `13_500` shaft, `10_000` same-deck, `6_500` bulkhead drill, `0` non-adjacent).
+    /// Compute active Rift phase `(phase_idx: 0..=2, days_left: 1..=3)` for a given simulation day.
     #[inline]
-    pub fn edge_rate_bp(&self, from: CellId, to: CellId) -> i128 {
+    pub fn rift_phase_at_day(&self, day: u64) -> (u8, u8) {
+        self.rift_phase_at_day_with_luts(&crate::v2::policy_host::official_base_luts(), day)
+    }
+
+    /// Edge transit speed multiplier (`bp`) bound to `luts`.
+    #[inline]
+    pub fn edge_rate_bp_with_luts(&self, luts: &BakedLutBank, from: CellId, to: CellId) -> i128 {
         let idx = from as usize;
         let bit = Self::cell_bit(to);
         if idx >= 64 || bit == 0 {
             return 0;
         }
         if (self.adj_service_shaft[idx] & bit) != 0 {
-            13_500
+            i128::from(luts.rule_i64(
+                "/boarding_defenses/boarding_rules/edge_rates_bp/service_shaft_bp",
+                13_500,
+            ))
         } else if (self.adj_same_deck[idx] & bit) != 0 {
-            10_000
+            i128::from(luts.rule_i64(
+                "/boarding_defenses/boarding_rules/edge_rates_bp/same_deck_bp",
+                10_000,
+            ))
         } else if (self.adj_bulkhead_vertical[idx] & bit) != 0 {
-            6_500
+            i128::from(luts.rule_i64(
+                "/boarding_defenses/boarding_rules/edge_rates_bp/bulkhead_drill_bp",
+                6_500,
+            ))
         } else {
             0
         }
+    }
+
+    /// Edge transit speed multiplier (`bp`).
+    #[inline]
+    pub fn edge_rate_bp(&self, from: CellId, to: CellId) -> i128 {
+        self.edge_rate_bp_with_luts(&crate::v2::policy_host::official_base_luts(), from, to)
     }
 
     /// Primary objective masks for `CaptureHull`: `(bridge_mask, power_or_engine_mask)`.
@@ -537,18 +638,20 @@ impl BoardingGraph {
         while iter != 0 {
             let c = iter.trailing_zeros() as u8;
             iter &= iter - 1;
-            // Whitelisted 1-hop same-deck corridor & service trunk access ONLY — never penetrates CitadelBridge/Ordnance/EnergyPool!
             let adj = (self.adj_same_deck[c as usize] | self.adj_service_shaft[c as usize])
-                & !(self.citadel_mask | self.magazine_mask | self.energy_pool_mask | self.enclosed_core_mask);
+                & !(self.citadel_mask
+                    | self.magazine_mask
+                    | self.energy_pool_mask
+                    | self.enclosed_core_mask);
             expanded |= adj;
         }
         expanded & self.valid_cells_mask
     }
 
-    /// Deterministic zero-allocation bitmask BFS returning the immediate next-hop `CellId` from `from`
-    /// toward any cell in `target_mask`, respecting `blocked_mask` (e.g., sealed bulkheads).
-    pub fn bfs_next_hop(
+    /// Deterministic zero-allocation bitmask BFS bound to `luts`.
+    pub fn bfs_next_hop_with_luts(
         &self,
+        luts: &BakedLutBank,
         from: CellId,
         target_mask: u64,
         blocked_mask: u64,
@@ -561,7 +664,6 @@ impl BoardingGraph {
         if (target_mask & start_bit) != 0 {
             return Some(from);
         }
-        // Standard BFS from `target_mask` backward to `from` gives exact shortest-path first step deterministically!
         let mut visited = target_mask & self.valid_cells_mask;
         let mut frontier = visited;
         let mut dist = [u8::MAX; 64];
@@ -583,7 +685,6 @@ impl BoardingGraph {
                 m &= m - 1;
                 let nbrs = self.neighbors_mask(c, allow_vertical_drill) & self.valid_cells_mask;
                 let mut usable = nbrs & !visited;
-                // Allow stepping into `from` even if `from` is on boundary, but do not traverse through blocked intermediate cells
                 usable &= (!blocked_mask) | start_bit;
                 while usable != 0 {
                     let nb = usable.trailing_zeros() as usize;
@@ -610,7 +711,7 @@ impl BoardingGraph {
             if d == u8::MAX {
                 continue;
             }
-            let rate = self.edge_rate_bp(from, nb);
+            let rate = self.edge_rate_bp_with_luts(luts, from, nb);
             let better = match best {
                 None => true,
                 Some((bd, br, bc)) => d < bd || (d == bd && (rate > br || (rate == br && nb < bc))),
@@ -620,6 +721,24 @@ impl BoardingGraph {
             }
         }
         best.map(|(_, _, c)| c)
+    }
+
+    /// Deterministic zero-allocation bitmask BFS returning the immediate next-hop `CellId` from `from`
+    /// toward any cell in `target_mask`, respecting `blocked_mask`.
+    pub fn bfs_next_hop(
+        &self,
+        from: CellId,
+        target_mask: u64,
+        blocked_mask: u64,
+        allow_vertical_drill: bool,
+    ) -> Option<CellId> {
+        self.bfs_next_hop_with_luts(
+            &crate::v2::policy_host::official_base_luts(),
+            from,
+            target_mask,
+            blocked_mask,
+            allow_vertical_drill,
+        )
     }
 
     /// Convert a `u64` cell mask into a JSON-safe sorted `Vec<u8>`.
@@ -652,9 +771,13 @@ impl BoardingGraph {
     }
 }
 
-/// Build a 3D `BoardingGraph` directly from an authoritative `DeckLayout`.
-pub fn build_boarding_graph_from_deck_layout(layout: &DeckLayout) -> BoardingGraph {
-    let geo: DeckGeometryCanvas = build_deck_geometry(layout.chassis);
+/// Build a 3D `BoardingGraph` directly from an authoritative `DeckLayout` bound to `data`,
+/// honoring `blocked_edges`, `extra_edges` (express cross-deck shafts/tunnels), and `forced_enclosed_core_cells`!
+pub fn build_boarding_graph_from_deck_layout_with_data(
+    data: &CompiledV2Data,
+    layout: &DeckLayout,
+) -> BoardingGraph {
+    let geo: DeckGeometryCanvas = build_deck_geometry_with_data(data, layout.chassis);
     let cell_count = geo.cells.len().min(64) as u8;
     let mut valid_cells_mask = 0u64;
     let mut enclosed_core_mask = 0u64;
@@ -681,12 +804,14 @@ pub fn build_boarding_graph_from_deck_layout(layout: &DeckLayout) -> BoardingGra
         }
         let fi = idx as u8;
         face_to_idx.insert(f, fi);
-        if (f.cell as usize) < cell_faces.len() && (enclosed_core_mask & BoardingGraph::cell_bit(f.cell)) == 0 {
+        if (f.cell as usize) < cell_faces.len()
+            && (enclosed_core_mask & BoardingGraph::cell_bit(f.cell)) == 0
+        {
             cell_faces[f.cell as usize].push(fi);
         }
     }
 
-    let cell_to_block = map_cells_to_blocks(&geo, layout).unwrap_or_default();
+    let cell_to_block = map_cells_to_blocks_with_data(data, &geo, layout).unwrap_or_default();
     let mut cell_compartments: Vec<Option<FixedCompartment>> = vec![None; cell_count as usize];
     let mut citadel_mask = 0u64;
     let mut engine_mask = 0u64;
@@ -726,7 +851,7 @@ pub fn build_boarding_graph_from_deck_layout(layout: &DeckLayout) -> BoardingGra
                 if (enclosed_core_mask & bit) == 0 {
                     ventable_mask |= bit;
                 }
-                let eff_fo = fitout.unwrap_or_else(|| shell.default_fitout());
+                let eff_fo = fitout.unwrap_or_else(|| shell.default_fitout_with_data(data));
                 match eff_fo {
                     FitOutKind::HeavyMarineBarracks => barracks_mask |= bit,
                     FitOutKind::FieldHospitalBioLab => hospital_mask |= bit,
@@ -744,13 +869,19 @@ pub fn build_boarding_graph_from_deck_layout(layout: &DeckLayout) -> BoardingGra
     let mut adj_service_shaft = [0u64; 64];
     let mut adj_bulkhead_vertical = [0u64; 64];
 
-    for (u, v, cross_deck) in build_3d_structural_edges(layout.chassis, layout.legacy_topology_v1) {
+    for (u, v, cross_deck) in
+        build_3d_structural_edges_with_data(data, layout.chassis, layout.legacy_topology_v1)
+    {
         let bu = BoardingGraph::cell_bit(u);
         let bv = BoardingGraph::cell_bit(v);
         if bu == 0 || bv == 0 {
             continue;
         }
-        if !cross_deck {
+        let express = !layout.legacy_topology_v1 && is_extra_express_edge(data, layout.chassis, u, v);
+        if express {
+            adj_service_shaft[u as usize] |= bv;
+            adj_service_shaft[v as usize] |= bu;
+        } else if !cross_deck {
             adj_same_deck[u as usize] |= bv;
             adj_same_deck[v as usize] |= bu;
         } else {
@@ -818,12 +949,10 @@ pub fn build_boarding_graph_from_deck_layout(layout: &DeckLayout) -> BoardingGra
                 _ => {}
             }
         }
-        // Non-human ships NEVER expose peacetime human civilian public layouts or human SpaceBay vents
         civilian_accessible_mask = 0;
         ventable_mask = 0;
     }
 
-    // Ensure zero disconnected islands even on custom/legacy hulls by verifying connectivity
     BoardingGraph {
         chassis: layout.chassis,
         legacy_topology_v1: layout.legacy_topology_v1,
@@ -872,16 +1001,26 @@ pub fn build_boarding_graph_from_deck_layout(layout: &DeckLayout) -> BoardingGra
     }
 }
 
-/// Count intact external mounts of a given kind on `runtime` (missing `mount_hp_bp` defaults to 10,000 bp intact!).
-pub fn count_intact_external_mounts(
+/// Build a 3D `BoardingGraph` directly from an authoritative `DeckLayout`.
+pub fn build_boarding_graph_from_deck_layout(layout: &DeckLayout) -> BoardingGraph {
+    build_boarding_graph_from_deck_layout_with_data(CompiledV2Data::official_base_static(), layout)
+}
+
+/// Count intact external mounts of a given kind on `runtime` bound to `luts`.
+pub fn count_intact_external_mounts_with_luts(
+    luts: &BakedLutBank,
     runtime: &ShipDeckRuntimeState,
     kind: ExternalMountKind,
 ) -> u16 {
+    let min_hp = luts.rule_i64(
+        "/boarding_defenses/boarding_rules/outer_pd/intact_mount_min_hp_bp",
+        2_500,
+    ) as u16;
     let mut count = 0u16;
     for (face, &mounted) in &runtime.layout.external_mounts {
         if mounted == kind {
             let hp = runtime.mount_hp_bp.get(face).copied().unwrap_or(10_000);
-            if hp >= 2_500 {
+            if hp >= min_hp {
                 count = count.saturating_add(1);
             }
         }
@@ -889,29 +1028,69 @@ pub fn count_intact_external_mounts(
     count
 }
 
-/// Compute effective outer Point Defense rating for a multi-deck ship (`PointDefenseCluster` + `LightReconPdPod`).
-/// Distinguishes uninstalled (`max == 0`) from combat-disabled (`max > 0 && active == 0`).
-pub fn deck_outer_pd_stats(runtime: &ShipDeckRuntimeState) -> (i64, i64) {
+/// Count intact external mounts of a given kind on `runtime` (missing `mount_hp_bp` defaults to 10,000 bp intact!).
+pub fn count_intact_external_mounts(
+    runtime: &ShipDeckRuntimeState,
+    kind: ExternalMountKind,
+) -> u16 {
+    count_intact_external_mounts_with_luts(
+        &crate::v2::policy_host::official_base_luts(),
+        runtime,
+        kind,
+    )
+}
+
+/// Compute effective outer Point Defense rating for a multi-deck ship bound to `luts`.
+pub fn deck_outer_pd_stats_with_luts(
+    luts: &BakedLutBank,
+    runtime: &ShipDeckRuntimeState,
+) -> (i64, i64) {
+    let min_pwr_bp = luts.rule_i64(
+        "/boarding_defenses/boarding_rules/outer_pd/min_power_scale_bp",
+        1_000,
+    );
+    let min_hp_bp = luts.rule_i64(
+        "/boarding_defenses/boarding_rules/outer_pd/pd_active_min_hp_bp",
+        2_000,
+    );
+    let w_pd = luts.rule_i64(
+        "/boarding_defenses/boarding_rules/outer_pd/point_defense_cluster_weight",
+        120,
+    );
+    let w_recon = luts.rule_i64(
+        "/boarding_defenses/boarding_rules/outer_pd/light_recon_pd_pod_weight",
+        65,
+    );
+    let w_dock = luts.rule_i64(
+        "/boarding_defenses/boarding_rules/outer_pd/external_craft_dock_rack_weight",
+        30,
+    );
+
     let mut max_pd: i64 = 0;
     let mut active_pd: i64 = 0;
-    let power_scale: i64 = (runtime.weapon_gear.bp() as i64).max(1_000);
+    let power_scale: i64 = i64::from(runtime.weapon_gear.bp_with_luts(luts)).max(min_pwr_bp);
     for (face, &mounted) in &runtime.layout.external_mounts {
         let base_w: i64 = match mounted {
-            ExternalMountKind::PointDefenseCluster => 120,
-            ExternalMountKind::LightReconPdPod => 65,
-            ExternalMountKind::ExternalCraftDockRack => 30,
+            ExternalMountKind::PointDefenseCluster => w_pd,
+            ExternalMountKind::LightReconPdPod => w_recon,
+            ExternalMountKind::ExternalCraftDockRack => w_dock,
             _ => 0,
         };
         if base_w <= 0 {
             continue;
         }
         max_pd += base_w;
-        let hp = runtime.mount_hp_bp.get(face).copied().unwrap_or(10_000) as i64;
-        if hp >= 2_000 {
+        let hp = i64::from(runtime.mount_hp_bp.get(face).copied().unwrap_or(10_000));
+        if hp >= min_hp_bp {
             active_pd += (base_w * hp * power_scale) / 100_000_000;
         }
     }
     (active_pd, max_pd)
+}
+
+/// Compute effective outer Point Defense rating for a multi-deck ship (`PointDefenseCluster` + `LightReconPdPod`).
+pub fn deck_outer_pd_stats(runtime: &ShipDeckRuntimeState) -> (i64, i64) {
+    deck_outer_pd_stats_with_luts(&crate::v2::policy_host::official_base_luts(), runtime)
 }
 
 /// Backward-compatible wrapper calling `effective_defense_with_snap(..., None)`.
@@ -923,12 +1102,44 @@ pub fn effective_defense(
     sealed_mask: u64,
     seized_mask: u64,
 ) -> CellEffectiveDefense {
-    effective_defense_with_snap(graph, runtime, defense_state, cell, sealed_mask, seized_mask, None)
+    effective_defense_with_snap(
+        graph,
+        runtime,
+        defense_state,
+        cell,
+        sealed_mask,
+        seized_mask,
+        None,
+    )
 }
 
-/// Single authoritative evaluator for a cell's internal defenses & environmental hazards across
-/// Imperial Modular + all 5 Non-Human/Bio-Organism hull styles (`06_final_design.md §3.2`).
+/// Single authoritative evaluator for a cell's internal defenses & environmental hazards.
 pub fn effective_defense_with_snap(
+    graph: &BoardingGraph,
+    runtime: Option<&ShipDeckRuntimeState>,
+    defense_state: &ShipInternalDefenseState,
+    cell: CellId,
+    sealed_mask: u64,
+    seized_mask: u64,
+    alien_snap: Option<&DailyAlienBattleSnap>,
+) -> CellEffectiveDefense {
+    effective_defense_with_snap_and_luts(
+        &crate::v2::policy_host::official_base_luts(),
+        graph,
+        runtime,
+        defense_state,
+        cell,
+        sealed_mask,
+        seized_mask,
+        alien_snap,
+    )
+}
+
+/// Single authoritative evaluator bound to `luts` (`DailyLuaCalls == 0`) across Imperial Modular
+/// + all 5 Non-Human/Bio-Organism hull styles (`06_final_design.md §3.2`).
+#[allow(clippy::too_many_arguments)]
+pub fn effective_defense_with_snap_and_luts(
+    luts: &BakedLutBank,
     graph: &BoardingGraph,
     runtime: Option<&ShipDeckRuntimeState>,
     defense_state: &ShipInternalDefenseState,
@@ -959,27 +1170,43 @@ pub fn effective_defense_with_snap(
         let mut ap_bonus_bp: i128 = 0;
         let mut advance_rate_bp: i128 = 10_000;
         let mut hazard_loss_bp: u32 = 0;
-        let mut hazard_label_zh: &'static str = "";
+        let mut hazard_label_zh: Cow<'static, str> = Cow::Borrowed("");
 
         match graph.architecture_style {
             HullArchitectureStyle::IronfangScrap => {
                 if matches!(ak, Some(AlienCellKind::IronfangJunkBarricade)) {
+                    let dmg_hp = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/scrap_junk_barricade/damaged_hp_bp",
+                        5_000,
+                    ) as u16;
+                    let act_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/scrap_junk_barricade/active_def_bp",
+                        1_800,
+                    ) as u32;
+                    let dmg_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/scrap_junk_barricade/damaged_def_bp",
+                        800,
+                    ) as u32;
+                    let act_adv = i128::from(luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/scrap_junk_barricade/active_advance_rate_bp",
+                        7_500,
+                    ));
                     let st = if turret_hp == 0 {
                         DefenseOperationalState::Destroyed
-                    } else if turret_hp < 5_000 {
+                    } else if turret_hp < dmg_hp {
                         DefenseOperationalState::Damaged
                     } else {
                         DefenseOperationalState::Active
                     };
                     let db = match st {
-                        DefenseOperationalState::Active => 1_800u32,
-                        DefenseOperationalState::Damaged => 800u32,
+                        DefenseOperationalState::Active => act_db,
+                        DefenseOperationalState::Damaged => dmg_db,
                         _ => 0,
                     };
                     if matches!(st, DefenseOperationalState::Active) {
-                        advance_rate_bp = 7_500;
+                        advance_rate_bp = act_adv;
                     }
-                    def_bonus_bp += db as i128;
+                    def_bonus_bp += i128::from(db);
                     badges.push(EffectiveDefenseBadge {
                         kind: InternalDefenseKind::ScrapJunkBarricade,
                         state: st,
@@ -990,25 +1217,49 @@ pub fn effective_defense_with_snap(
                 }
                 if matches!(
                     ak,
-                    Some(AlienCellKind::IronfangWarbossThrone | AlienCellKind::IronfangShantyWarren | AlienCellKind::IronfangFungalBilge)
+                    Some(
+                        AlienCellKind::IronfangWarbossThrone
+                            | AlienCellKind::IronfangShantyWarren
+                            | AlienCellKind::IronfangFungalBilge
+                    )
                 ) {
-                    // JuryRiggedFlakNest IGNORES `!is_powered` (crude mechanical/black-powder flak!).
+                    let dmg_hp = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/jury_rigged_flak_nest/damaged_hp_bp",
+                        5_000,
+                    ) as u16;
+                    let act_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/jury_rigged_flak_nest/active_def_bp",
+                        1_600,
+                    ) as u32;
+                    let dmg_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/jury_rigged_flak_nest/damaged_def_bp",
+                        750,
+                    ) as u32;
+                    let act_ap = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/jury_rigged_flak_nest/active_ap_bp",
+                        1_800,
+                    ) as u32;
+                    let dmg_ap = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/jury_rigged_flak_nest/damaged_ap_bp",
+                        850,
+                    ) as u32;
+
                     let st = if turret_hp == 0 {
                         DefenseOperationalState::Destroyed
                     } else if seized {
                         DefenseOperationalState::Unpowered
-                    } else if turret_hp < 5_000 {
+                    } else if turret_hp < dmg_hp {
                         DefenseOperationalState::Damaged
                     } else {
                         DefenseOperationalState::Active
                     };
                     let (db, ap) = match st {
-                        DefenseOperationalState::Active => (1_600u32, 1_800u32),
-                        DefenseOperationalState::Damaged => (750u32, 850u32),
+                        DefenseOperationalState::Active => (act_db, act_ap),
+                        DefenseOperationalState::Damaged => (dmg_db, dmg_ap),
                         _ => (0, 0),
                     };
-                    def_bonus_bp += db as i128;
-                    ap_bonus_bp += ap as i128;
+                    def_bonus_bp += i128::from(db);
+                    ap_bonus_bp += i128::from(ap);
                     badges.push(EffectiveDefenseBadge {
                         kind: InternalDefenseKind::JuryRiggedFlakNest,
                         state: st,
@@ -1022,7 +1273,11 @@ pub fn effective_defense_with_snap(
                         .and_then(|rt| rt.alien_runtime.as_ref())
                         .is_some_and(|ar| ar.detonated_boilers.contains(&cell));
                     if !detonated {
-                        hazard_label_zh = "高压沸渣锅炉(易爆)";
+                        hazard_label_zh = lut_str(
+                            luts,
+                            "/boarding_defenses/boarding_rules/hazards/ironfang_boiler_label_zh",
+                            "高压沸渣锅炉(易爆)",
+                        );
                     }
                 }
             }
@@ -1034,13 +1289,34 @@ pub fn effective_defense_with_snap(
                     .map(|s| s.starweave_sail_powered)
                     .unwrap_or((graph.sail_heart_mask & !seized_mask) != 0)
                     && is_powered;
+                let max_hops = luts
+                    .rule_i64(
+                        "/boarding_defenses/internal_defenses/hardlight_prism_wall/max_prism_hops",
+                        2,
+                    )
+                    .clamp(0, 16) as u8;
+                let max_stack = luts
+                    .rule_i64(
+                        "/boarding_defenses/internal_defenses/hardlight_prism_wall/max_prism_stack",
+                        3,
+                    )
+                    .max(1) as u32;
+                let per_def = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/hardlight_prism_wall/per_prism_def_bp",
+                    1_600,
+                ) as u32;
+                let per_slow = i128::from(luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/hardlight_prism_wall/per_prism_slow_bp",
+                    800,
+                ));
+
                 let k = graph
-                    .count_cells_within_hops(cell, alive_prisms, 2, 0, &[])
-                    .min(3);
+                    .count_cells_within_hops(cell, alive_prisms, max_hops, 0, &[])
+                    .min(max_stack);
                 if k > 0 && sail_on && !seized {
-                    let bonus = 1_600 * k;
-                    def_bonus_bp += bonus as i128;
-                    advance_rate_bp = 10_000 - (800 * k as i128);
+                    let bonus = per_def * k;
+                    def_bonus_bp += i128::from(bonus);
+                    advance_rate_bp = 10_000 - (per_slow * i128::from(k));
                     badges.push(EffectiveDefenseBadge {
                         kind: InternalDefenseKind::HardlightPrismWall,
                         state: DefenseOperationalState::Active,
@@ -1059,24 +1335,49 @@ pub fn effective_defense_with_snap(
                 }
                 if matches!(
                     ak,
-                    Some(AlienCellKind::StarweaveResonancePrism | AlienCellKind::StarweaveSpireBridge | AlienCellKind::StarweaveSoulSanctum)
+                    Some(
+                        AlienCellKind::StarweaveResonancePrism
+                            | AlienCellKind::StarweaveSpireBridge
+                            | AlienCellKind::StarweaveSoulSanctum
+                    )
                 ) {
+                    let dmg_hp = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/harmonic_disruptor_node/damaged_hp_bp",
+                        5_000,
+                    ) as u16;
+                    let act_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/harmonic_disruptor_node/active_def_bp",
+                        1_400,
+                    ) as u32;
+                    let dmg_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/harmonic_disruptor_node/damaged_def_bp",
+                        650,
+                    ) as u32;
+                    let act_ap = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/harmonic_disruptor_node/active_ap_bp",
+                        1_500,
+                    ) as u32;
+                    let dmg_ap = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/harmonic_disruptor_node/damaged_ap_bp",
+                        700,
+                    ) as u32;
+
                     let st = if turret_hp == 0 {
                         DefenseOperationalState::Destroyed
                     } else if !sail_on || seized {
                         DefenseOperationalState::Unpowered
-                    } else if turret_hp < 5_000 {
+                    } else if turret_hp < dmg_hp {
                         DefenseOperationalState::Damaged
                     } else {
                         DefenseOperationalState::Active
                     };
                     let (db, ap) = match st {
-                        DefenseOperationalState::Active => (1_400u32, 1_500u32),
-                        DefenseOperationalState::Damaged => (650u32, 700u32),
+                        DefenseOperationalState::Active => (act_db, act_ap),
+                        DefenseOperationalState::Damaged => (dmg_db, dmg_ap),
                         _ => (0, 0),
                     };
-                    def_bonus_bp += db as i128;
-                    ap_bonus_bp += ap as i128;
+                    def_bonus_bp += i128::from(db);
+                    ap_bonus_bp += i128::from(ap);
                     badges.push(EffectiveDefenseBadge {
                         kind: InternalDefenseKind::HarmonicDisruptorNode,
                         state: st,
@@ -1097,22 +1398,45 @@ pub fn effective_defense_with_snap(
                     .map(|s| s.silicant_power_ratio_bp)
                     .unwrap_or(default_p)
                     .min(10_000);
-                // Permanent hard-vacuum (200 bp) + proportional molten furnace thermal radiation (up to +650 bp)
-                hazard_loss_bp = 200 + (650 * p) / 10_000;
+                let vac_base = luts.rule_i64(
+                    "/boarding_defenses/boarding_rules/hazards/silicant_vacuum_base_bp",
+                    200,
+                ) as u32;
+                let fur_extra = luts.rule_i64(
+                    "/boarding_defenses/boarding_rules/hazards/silicant_furnace_extra_bp",
+                    650,
+                ) as u32;
+                hazard_loss_bp = vac_base + (fur_extra * p) / 10_000;
                 hazard_label_zh = if p > 0 {
-                    "无氧硬真空/熔炉热蚀"
+                    lut_str(
+                        luts,
+                        "/boarding_defenses/boarding_rules/hazards/silicant_powered_label_zh",
+                        "无氧硬真空/熔炉热蚀",
+                    )
                 } else {
-                    "无氧硬真空"
+                    lut_str(
+                        luts,
+                        "/boarding_defenses/boarding_rules/hazards/silicant_unpowered_label_zh",
+                        "无氧硬真空",
+                    )
                 };
 
+                let seal_max_def = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/magnetic_forge_seal/max_def_bp",
+                    2_200,
+                ) as u32;
+                let seal_max_slow = i128::from(luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/magnetic_forge_seal/max_slow_bp",
+                    1_800,
+                ));
                 let seal_bonus = if !seized && p > 0 {
-                    (2_200 * p) / 10_000
+                    (seal_max_def * p) / 10_000
                 } else {
                     0
                 };
-                def_bonus_bp += seal_bonus as i128;
+                def_bonus_bp += i128::from(seal_bonus);
                 if p > 0 && !seized {
-                    advance_rate_bp = 10_000 - ((1_800 * p as i128) / 10_000);
+                    advance_rate_bp = 10_000 - ((seal_max_slow * i128::from(p)) / 10_000);
                 }
                 badges.push(EffectiveDefenseBadge {
                     kind: InternalDefenseKind::MagneticForgeSeal,
@@ -1126,22 +1450,47 @@ pub fn effective_defense_with_snap(
                     antipersonnel_bonus_bp: 0,
                 });
 
+                let dmg_hp = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/rail_servo_sentry/damaged_hp_bp",
+                    5_000,
+                ) as u16;
+                let act_db = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/rail_servo_sentry/active_def_bp",
+                    2_000,
+                ) as u32;
+                let dmg_db = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/rail_servo_sentry/damaged_def_bp",
+                    900,
+                ) as u32;
+                let act_ap = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/rail_servo_sentry/active_ap_bp",
+                    2_200,
+                ) as u32;
+                let dmg_ap = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/rail_servo_sentry/damaged_ap_bp",
+                    1_000,
+                ) as u32;
+
                 let st = if turret_hp == 0 {
                     DefenseOperationalState::Destroyed
                 } else if p == 0 || seized {
                     DefenseOperationalState::Unpowered
-                } else if turret_hp < 5_000 {
+                } else if turret_hp < dmg_hp {
                     DefenseOperationalState::Damaged
                 } else {
                     DefenseOperationalState::Active
                 };
                 let (db, ap) = match st {
-                    DefenseOperationalState::Active => ((2_000 * p) / 10_000, (2_200 * p) / 10_000),
-                    DefenseOperationalState::Damaged => ((900 * p) / 10_000, (1_000 * p) / 10_000),
+                    DefenseOperationalState::Active => {
+                        ((act_db * p) / 10_000, (act_ap * p) / 10_000)
+                    }
+                    DefenseOperationalState::Damaged => {
+                        ((dmg_db * p) / 10_000, (dmg_ap * p) / 10_000)
+                    }
                     _ => (0, 0),
                 };
-                def_bonus_bp += db as i128;
-                ap_bonus_bp += ap as i128;
+                def_bonus_bp += i128::from(db);
+                ap_bonus_bp += i128::from(ap);
                 badges.push(EffectiveDefenseBadge {
                     kind: InternalDefenseKind::RailServoSentry,
                     state: st,
@@ -1151,24 +1500,52 @@ pub fn effective_defense_with_snap(
                 });
             }
             HullArchitectureStyle::InversewakeRift => {
-                hazard_loss_bp = 650;
-                hazard_label_zh = "亚空间熵蚀场";
+                hazard_loss_bp = luts.rule_i64(
+                    "/boarding_defenses/boarding_rules/hazards/inversewake_entropy_bp",
+                    650,
+                ) as u32;
+                hazard_label_zh = lut_str(
+                    luts,
+                    "/boarding_defenses/boarding_rules/hazards/inversewake_label_zh",
+                    "亚空间熵蚀场",
+                );
+                let dmg_hp = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/wailing_bone_ward/damaged_hp_bp",
+                    5_000,
+                ) as u16;
+                let act_db = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/wailing_bone_ward/active_def_bp",
+                    1_800,
+                ) as u32;
+                let dmg_db = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/wailing_bone_ward/damaged_def_bp",
+                    850,
+                ) as u32;
+                let act_ap = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/wailing_bone_ward/active_ap_bp",
+                    1_400,
+                ) as u32;
+                let dmg_ap = luts.rule_i64(
+                    "/boarding_defenses/internal_defenses/wailing_bone_ward/damaged_ap_bp",
+                    650,
+                ) as u32;
+
                 let st = if turret_hp == 0 {
                     DefenseOperationalState::Destroyed
                 } else if seized {
                     DefenseOperationalState::Unpowered
-                } else if turret_hp < 5_000 {
+                } else if turret_hp < dmg_hp {
                     DefenseOperationalState::Damaged
                 } else {
                     DefenseOperationalState::Active
                 };
                 let (db, ap) = match st {
-                    DefenseOperationalState::Active => (1_800u32, 1_400u32),
-                    DefenseOperationalState::Damaged => (850u32, 650u32),
+                    DefenseOperationalState::Active => (act_db, act_ap),
+                    DefenseOperationalState::Damaged => (dmg_db, dmg_ap),
                     _ => (0, 0),
                 };
-                def_bonus_bp += db as i128;
-                ap_bonus_bp += ap as i128;
+                def_bonus_bp += i128::from(db);
+                ap_bonus_bp += i128::from(ap);
                 badges.push(EffectiveDefenseBadge {
                     kind: InternalDefenseKind::WailingBoneWard,
                     state: st,
@@ -1178,33 +1555,76 @@ pub fn effective_defense_with_snap(
                 });
             }
             HullArchitectureStyle::VoidOrganism => {
+                let default_imm = luts.rule_i64(
+                    "/boarding_defenses/boarding_rules/hazards/swarm_default_immune_bp",
+                    1_500,
+                ) as u32;
                 let imm = alien_snap
-                    .map(|s| s.immune_escalation_bp as u32)
-                    .unwrap_or(1_500);
-                // Base visceral acid + escalating living immune inflammation
+                    .map(|s| u32::from(s.immune_escalation_bp))
+                    .unwrap_or(default_imm);
                 let organ_acid = matches!(
                     ak,
                     Some(AlienCellKind::SwarmDigestiveCavity | AlienCellKind::SwarmAcidSac)
                 );
                 hazard_loss_bp = if organ_acid {
-                    500 + (1_100 * imm) / 10_000
+                    let b = luts.rule_i64(
+                        "/boarding_defenses/boarding_rules/hazards/swarm_organ_acid_base_bp",
+                        500,
+                    ) as u32;
+                    let im = luts.rule_i64(
+                        "/boarding_defenses/boarding_rules/hazards/swarm_organ_acid_immune_bp",
+                        1_100,
+                    ) as u32;
+                    b + (im * imm) / 10_000
                 } else {
-                    250 + (650 * imm) / 10_000
+                    let b = luts.rule_i64(
+                        "/boarding_defenses/boarding_rules/hazards/swarm_cavity_base_bp",
+                        250,
+                    ) as u32;
+                    let im = luts.rule_i64(
+                        "/boarding_defenses/boarding_rules/hazards/swarm_cavity_immune_bp",
+                        650,
+                    ) as u32;
+                    b + (im * imm) / 10_000
                 };
                 hazard_label_zh = if organ_acid {
-                    "强酸胃液/免疫炎蚀"
+                    lut_str(
+                        luts,
+                        "/boarding_defenses/boarding_rules/hazards/swarm_organ_acid_label_zh",
+                        "强酸胃液/免疫炎蚀",
+                    )
                 } else {
-                    "活体体腔免疫应答"
+                    lut_str(
+                        luts,
+                        "/boarding_defenses/boarding_rules/hazards/swarm_cavity_label_zh",
+                        "活体体腔免疫应答",
+                    )
                 };
 
                 if matches!(
                     ak,
-                    Some(AlienCellKind::SwarmChitinWall | AlienCellKind::SwarmImmuneNode | AlienCellKind::SwarmSynapticNucleus)
+                    Some(
+                        AlienCellKind::SwarmChitinWall
+                            | AlienCellKind::SwarmImmuneNode
+                            | AlienCellKind::SwarmSynapticNucleus
+                    )
                 ) && !seized
                 {
-                    let db = 1_400 + (1_200 * imm) / 10_000;
-                    def_bonus_bp += db as i128;
-                    advance_rate_bp = 7_500;
+                    let base_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/muscular_sphincter_valve/base_def_bp",
+                        1_400,
+                    ) as u32;
+                    let imm_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/muscular_sphincter_valve/immune_scale_def_bp",
+                        1_200,
+                    ) as u32;
+                    let act_adv = i128::from(luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/muscular_sphincter_valve/active_advance_rate_bp",
+                        7_500,
+                    ));
+                    let db = base_db + (imm_db * imm) / 10_000;
+                    def_bonus_bp += i128::from(db);
+                    advance_rate_bp = act_adv;
                     badges.push(EffectiveDefenseBadge {
                         kind: InternalDefenseKind::MuscularSphincterValve,
                         state: DefenseOperationalState::Active,
@@ -1215,26 +1635,60 @@ pub fn effective_defense_with_snap(
                 }
                 if matches!(
                     ak,
-                    Some(AlienCellKind::SwarmAcidSac | AlienCellKind::SwarmImmuneNode | AlienCellKind::SwarmBioPlasmaHeart)
+                    Some(
+                        AlienCellKind::SwarmAcidSac
+                            | AlienCellKind::SwarmImmuneNode
+                            | AlienCellKind::SwarmBioPlasmaHeart
+                    )
                 ) {
+                    let dmg_hp = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/acid_spore_polyp/damaged_hp_bp",
+                        5_000,
+                    ) as u16;
+                    let act_b_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/acid_spore_polyp/active_base_def_bp",
+                        1_200,
+                    ) as u32;
+                    let act_im_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/acid_spore_polyp/active_immune_def_bp",
+                        1_000,
+                    ) as u32;
+                    let act_b_ap = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/acid_spore_polyp/active_base_ap_bp",
+                        1_600,
+                    ) as u32;
+                    let act_im_ap = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/acid_spore_polyp/active_immune_ap_bp",
+                        1_200,
+                    ) as u32;
+                    let dmg_db = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/acid_spore_polyp/damaged_def_bp",
+                        600,
+                    ) as u32;
+                    let dmg_ap = luts.rule_i64(
+                        "/boarding_defenses/internal_defenses/acid_spore_polyp/damaged_ap_bp",
+                        800,
+                    ) as u32;
+
                     let st = if turret_hp == 0 {
                         DefenseOperationalState::Destroyed
                     } else if seized {
                         DefenseOperationalState::Unpowered
-                    } else if turret_hp < 5_000 {
+                    } else if turret_hp < dmg_hp {
                         DefenseOperationalState::Damaged
                     } else {
                         DefenseOperationalState::Active
                     };
                     let (db, ap) = match st {
-                        DefenseOperationalState::Active => {
-                            (1_200 + (1_000 * imm) / 10_000, 1_600 + (1_200 * imm) / 10_000)
-                        }
-                        DefenseOperationalState::Damaged => (600, 800),
+                        DefenseOperationalState::Active => (
+                            act_b_db + (act_im_db * imm) / 10_000,
+                            act_b_ap + (act_im_ap * imm) / 10_000,
+                        ),
+                        DefenseOperationalState::Damaged => (dmg_db, dmg_ap),
                         _ => (0, 0),
                     };
-                    def_bonus_bp += db as i128;
-                    ap_bonus_bp += ap as i128;
+                    def_bonus_bp += i128::from(db);
+                    ap_bonus_bp += i128::from(ap);
                     badges.push(EffectiveDefenseBadge {
                         kind: InternalDefenseKind::AcidSporePolyp,
                         state: st,
@@ -1247,11 +1701,28 @@ pub fn effective_defense_with_snap(
             HullArchitectureStyle::ImperialModular => unreachable!(),
         }
 
+        let max_def_mult = i128::from(luts.rule_i64(
+            "/boarding_defenses/boarding_rules/alien_caps/max_defender_mult_bp",
+            19_000,
+        ));
+        let max_ap = i128::from(luts.rule_i64(
+            "/boarding_defenses/boarding_rules/alien_caps/max_antipersonnel_bp",
+            4_500,
+        ));
+        let min_adv = i128::from(luts.rule_i64(
+            "/boarding_defenses/boarding_rules/alien_caps/min_advance_rate_bp",
+            4_500,
+        ));
+        let max_adv = i128::from(luts.rule_i64(
+            "/boarding_defenses/boarding_rules/alien_caps/max_advance_rate_bp",
+            14_500,
+        ));
+
         return CellEffectiveDefense {
             badges,
-            defender_mult_bp: (10_000 + def_bonus_bp).min(19_000),
-            antipersonnel_bp: ap_bonus_bp.min(4_500),
-            advance_rate_bp: advance_rate_bp.clamp(4_500, 14_500),
+            defender_mult_bp: (10_000 + def_bonus_bp).min(max_def_mult),
+            antipersonnel_bp: ap_bonus_bp.min(max_ap),
+            advance_rate_bp: advance_rate_bp.clamp(min_adv, max_adv),
             can_vent: false,
             hazard_loss_bp,
             hazard_label_zh,
@@ -1278,13 +1749,12 @@ pub fn effective_defense_with_snap(
     let mut ap_bonus_bp: i128 = 0;
     let mut advance_rate_bp: i128 = 10_000;
 
-    // 1. BlastBulkheadDoor: stronger on HoneycombCellDeck, CitadelBridge, EnclosedCore, or actively sealed cells.
+    // 1. BlastBulkheadDoor
     let has_heavy_door = (graph.honeycomb_mask & bit) != 0
         || (graph.citadel_mask & bit) != 0
         || (graph.enclosed_core_mask & bit) != 0
         || (sealed_mask & bit) != 0;
     if has_heavy_door {
-        // Derive door HP from minimum intact adjacent bulkhead override (default 10,000 bp)
         let mut min_door_hp: u16 = 10_000;
         let nbrs = graph.neighbors_mask(cell, false);
         let mut m = nbrs;
@@ -1296,23 +1766,54 @@ pub fn effective_defense_with_snap(
                 min_door_hp = min_door_hp.min(hp);
             }
         }
+        let dmg_hp = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/blast_door/damaged_hp_bp",
+            5_000,
+        ) as u16;
+        let act_db = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/blast_door/active_def_bp",
+            1_800,
+        ) as u32;
+        let dmg_db = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/blast_door/damaged_def_bp",
+            800,
+        ) as u32;
+        let sealed_extra_cfg = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/blast_door/sealed_extra_def_bp",
+            2_200,
+        ) as u32;
+        let unsealed_adv = i128::from(luts.rule_i64(
+            "/boarding_defenses/internal_defenses/blast_door/unsealed_advance_rate_bp",
+            8_200,
+        ));
+        let sealed_adv = i128::from(luts.rule_i64(
+            "/boarding_defenses/internal_defenses/blast_door/sealed_advance_rate_bp",
+            6_000,
+        ));
+
         let state = if min_door_hp == 0 {
             DefenseOperationalState::Destroyed
-        } else if min_door_hp < 5_000 {
+        } else if min_door_hp < dmg_hp {
             DefenseOperationalState::Damaged
         } else {
             DefenseOperationalState::Active
         };
-        let sealed_extra: u32 = if (sealed_mask & bit) != 0 { 2_200 } else { 0 };
+        let sealed_extra: u32 = if (sealed_mask & bit) != 0 {
+            sealed_extra_cfg
+        } else {
+            0
+        };
         let bonus = match state {
-            DefenseOperationalState::Active => 1_800 + sealed_extra,
-            DefenseOperationalState::Damaged => 800 + sealed_extra / 2,
+            DefenseOperationalState::Active => act_db + sealed_extra,
+            DefenseOperationalState::Damaged => dmg_db + sealed_extra / 2,
             _ => 0,
         };
         if matches!(state, DefenseOperationalState::Active) {
-            advance_rate_bp = (advance_rate_bp * if sealed_extra > 0 { 6_000 } else { 8_200 }) / 10_000;
+            advance_rate_bp =
+                (advance_rate_bp * if sealed_extra > 0 { sealed_adv } else { unsealed_adv })
+                    / 10_000;
         }
-        def_bonus_bp += bonus as i128;
+        def_bonus_bp += i128::from(bonus);
         badges.push(EffectiveDefenseBadge {
             kind: InternalDefenseKind::BlastBulkheadDoor,
             state,
@@ -1322,8 +1823,7 @@ pub fn effective_defense_with_snap(
         });
     }
 
-    // 2. AutoSentryTurret: installed in ServiceTrunk, CitadelBridge, OrdnanceMagazine, EnergyPool.
-    // Directly coupled to ship power (`weapon_gear != Emergency`)!
+    // 2. AutoSentryTurret
     let has_turret = matches!(
         comp,
         Some(
@@ -1339,22 +1839,43 @@ pub fn effective_defense_with_snap(
             .get(&cell)
             .copied()
             .unwrap_or(cell_hp_bp.min(10_000));
+        let dmg_hp = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/auto_turret/damaged_hp_bp",
+            5_000,
+        ) as u16;
+        let act_db = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/auto_turret/active_def_bp",
+            1_400,
+        ) as u32;
+        let dmg_db = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/auto_turret/damaged_def_bp",
+            650,
+        ) as u32;
+        let act_ap = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/auto_turret/active_ap_bp",
+            1_200,
+        ) as u32;
+        let dmg_ap = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/auto_turret/damaged_ap_bp",
+            550,
+        ) as u32;
+
         let state = if hp == 0 {
             DefenseOperationalState::Destroyed
         } else if !is_powered || is_vented_disabled || (seized_mask & bit) != 0 {
             DefenseOperationalState::Unpowered
-        } else if hp < 5_000 {
+        } else if hp < dmg_hp {
             DefenseOperationalState::Damaged
         } else {
             DefenseOperationalState::Active
         };
         let (db, ap) = match state {
-            DefenseOperationalState::Active => (1_400u32, 1_200u32),
-            DefenseOperationalState::Damaged => (650u32, 550u32),
+            DefenseOperationalState::Active => (act_db, act_ap),
+            DefenseOperationalState::Damaged => (dmg_db, dmg_ap),
             _ => (0, 0),
         };
-        def_bonus_bp += db as i128;
-        ap_bonus_bp += ap as i128;
+        def_bonus_bp += i128::from(db);
+        ap_bonus_bp += i128::from(ap);
         badges.push(EffectiveDefenseBadge {
             kind: InternalDefenseKind::AutoSentryTurret,
             state,
@@ -1364,32 +1885,51 @@ pub fn effective_defense_with_snap(
         });
     }
 
-    // 3. HeavyCorridorCannon: anchored in HeavyMarineBarracks and CitadelBridge approaches.
-    // Replaces legacy flat HeavyMarineBarracks defense multiplier cleanly (zero double-counting!).
-    let has_heavy_cannon =
-        (graph.barracks_mask & bit) != 0 || (graph.citadel_mask & bit) != 0;
+    // 3. HeavyCorridorCannon
+    let has_heavy_cannon = (graph.barracks_mask & bit) != 0 || (graph.citadel_mask & bit) != 0;
     if has_heavy_cannon {
         let hp = defense_state
             .heavy_cannon_hp_bp
             .get(&cell)
             .copied()
             .unwrap_or(cell_hp_bp.min(10_000));
+        let dmg_hp = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/heavy_cannon/damaged_hp_bp",
+            5_000,
+        ) as u16;
+        let act_db = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/heavy_cannon/active_def_bp",
+            2_200,
+        ) as u32;
+        let dmg_db = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/heavy_cannon/damaged_def_bp",
+            1_000,
+        ) as u32;
+        let act_ap = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/heavy_cannon/active_ap_bp",
+            2_400,
+        ) as u32;
+        let dmg_ap = luts.rule_i64(
+            "/boarding_defenses/internal_defenses/heavy_cannon/damaged_ap_bp",
+            1_100,
+        ) as u32;
+
         let state = if hp == 0 {
             DefenseOperationalState::Destroyed
         } else if is_vented_disabled {
             DefenseOperationalState::Unpowered
-        } else if hp < 5_000 {
+        } else if hp < dmg_hp {
             DefenseOperationalState::Damaged
         } else {
             DefenseOperationalState::Active
         };
         let (db, ap) = match state {
-            DefenseOperationalState::Active => (2_200u32, 2_400u32),
-            DefenseOperationalState::Damaged => (1_000u32, 1_100u32),
+            DefenseOperationalState::Active => (act_db, act_ap),
+            DefenseOperationalState::Damaged => (dmg_db, dmg_ap),
             _ => (0, 0),
         };
-        def_bonus_bp += db as i128;
-        ap_bonus_bp += ap as i128;
+        def_bonus_bp += i128::from(db);
+        ap_bonus_bp += i128::from(ap);
         badges.push(EffectiveDefenseBadge {
             kind: InternalDefenseKind::HeavyCorridorCannon,
             state,
@@ -1399,7 +1939,7 @@ pub fn effective_defense_with_snap(
         });
     }
 
-    // 4. VentValve: present on exposed non-core SpaceBay cells.
+    // 4. VentValve
     let can_vent = (graph.ventable_mask & bit) != 0 && !is_vented_disabled;
     if (graph.ventable_mask & bit) != 0 {
         badges.push(EffectiveDefenseBadge {
@@ -1415,13 +1955,30 @@ pub fn effective_defense_with_snap(
         });
     }
 
+    let max_def_mult = i128::from(luts.rule_i64(
+        "/boarding_defenses/boarding_rules/imperial_caps/max_defender_mult_bp",
+        18_500,
+    ));
+    let max_ap = i128::from(luts.rule_i64(
+        "/boarding_defenses/boarding_rules/imperial_caps/max_antipersonnel_bp",
+        4_000,
+    ));
+    let min_adv = i128::from(luts.rule_i64(
+        "/boarding_defenses/boarding_rules/imperial_caps/min_advance_rate_bp",
+        4_500,
+    ));
+    let max_adv = i128::from(luts.rule_i64(
+        "/boarding_defenses/boarding_rules/imperial_caps/max_advance_rate_bp",
+        12_000,
+    ));
+
     CellEffectiveDefense {
         badges,
-        defender_mult_bp: (10_000 + def_bonus_bp).min(18_500),
-        antipersonnel_bp: ap_bonus_bp.min(4_000),
-        advance_rate_bp: advance_rate_bp.clamp(4_500, 12_000),
+        defender_mult_bp: (10_000 + def_bonus_bp).min(max_def_mult),
+        antipersonnel_bp: ap_bonus_bp.min(max_ap),
+        advance_rate_bp: advance_rate_bp.clamp(min_adv, max_adv),
         can_vent,
         hazard_loss_bp: 0,
-        hazard_label_zh: "",
+        hazard_label_zh: Cow::Borrowed(""),
     }
 }

@@ -2,6 +2,15 @@
 use super::{contracts, corporate_market::system_hop_distance, military, types::*};
 use crate::{hooks::CoreError, milli::Milli};
 
+fn fmt_milli_2dp(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let whole = abs / 1_000;
+    let frac = (abs % 1_000) / 10;
+    format!("{sign}{whole}.{frac:02}")
+}
+
 pub(super) fn ask(w: &WorldV2, cid: &str, s: &FrozenShipSpecs) -> Milli {
     let home = &w.corps[cid].host_polity_id;
     let reference = contracts::build_npc_anchor_quote(
@@ -18,17 +27,19 @@ pub(super) fn ask(w: &WorldV2, cid: &str, s: &FrozenShipSpecs) -> Milli {
             price_cap_per_ship: Milli::ZERO,
         },
     );
-    // Commercial asking price reflects real modular cost + fixed overhead & margin,
-    // capped by the equivalent-spec replacement benchmark so domestic firms and
-    // carriers are not priced out by legacy benchmark inflation.
-    if s.estimated_cost.raw() > 0 {
-        s.estimated_cost
-            .mul_bp(14_800)
-            .min(reference.unit_price)
-            .max(s.estimated_cost.mul_bp(12_000))
-    } else {
-        reference.unit_price
-    }
+    crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_commercial_ship_ask",
+        &serde_json::json!({
+            "estimated_cost_milli": s.estimated_cost.raw(),
+            "reference_price_milli": reference.unit_price.raw(),
+        }),
+    )
+    .ok()
+    .and_then(|v| v["ask_milli"].as_i64())
+    .map(Milli)
+    .unwrap_or(reference.unit_price)
 }
 
 fn listed<'a>(w: &'a WorldV2, id: &str) -> Option<(&'a str, &'a ShipInstance)> {
@@ -144,12 +155,24 @@ pub(super) fn stock_offer(
 // Private importers pay the destination customs office. Direct sovereign
 // imports have no net customs cash flow within the same treasury.
 pub(super) fn duty(w: &WorldV2, cid: &str, dest: &str, price: Milli, hull: HullClass) -> Milli {
-    if w.corps[cid].host_polity_id == dest { return Milli::ZERO; }
-    if let Some(book) = w.ledger.mobilization.get(dest).filter(|b| b.policy.applied_month > 0) {
-        let i = if military::is_warship(hull) { 7 } else { 6 };
-        return price.mul_bp(i64::from(book.policy.active.rates[i]));
+    if w.corps[cid].host_polity_id == dest {
+        return Milli::ZERO;
     }
-    let bp = w.polities[dest].fiscal.tariffs.get("ships")
+    if let Some(book) = w.ledger.mobilization.get(dest).filter(|b| b.policy.applied_month > 0) {
+        let data = w.data();
+        let i = if military::is_warship(hull) {
+            data.u32_at("/economy/finance_contracts_supply/buyers/policy_warship_rate_idx", 7) as usize
+        } else {
+            data.u32_at("/economy/finance_contracts_supply/buyers/policy_civilian_ship_rate_idx", 6) as usize
+        };
+        if let Some(&r) = book.policy.active.rates.get(i) {
+            return price.mul_bp(i64::from(r));
+        }
+    }
+    let bp = w.polities[dest]
+        .fiscal
+        .tariffs
+        .get("ships")
         .map_or(w.rules_cfg.tariff_import_bp[1], |t| t.import_bp);
     price.mul_bp(i64::from(bp.max(0)))
 }
@@ -261,10 +284,38 @@ fn client(w: &WorldV2, id: &str) -> Option<(AccountId, OwnerId, String, String)>
                 firm.name.clone(),
             )];
             if pol == home && sys == &w.polities[home].capital_system_id {
+                let data = w.data();
                 let guild = match firm.sector {
-                    FirmSector::Mining => Some(("npc_mining_guild", "采矿行会")),
-                    FirmSector::EnergyGrid => Some(("npc_energy_grid", "能源集团")),
-                    FirmSector::HeavyAlloy => Some(("npc_shipyard_iron", "钢铁船厂")),
+                    FirmSector::Mining => Some((
+                        data.str_at(
+                            "/economy/finance_contracts_supply/buyers/capital_guilds/mining/account_key",
+                            "npc_mining_guild",
+                        ),
+                        data.str_at(
+                            "/economy/finance_contracts_supply/buyers/capital_guilds/mining/label_zh",
+                            "采矿行会",
+                        ),
+                    )),
+                    FirmSector::EnergyGrid => Some((
+                        data.str_at(
+                            "/economy/finance_contracts_supply/buyers/capital_guilds/energy_grid/account_key",
+                            "npc_energy_grid",
+                        ),
+                        data.str_at(
+                            "/economy/finance_contracts_supply/buyers/capital_guilds/energy_grid/label_zh",
+                            "能源集团",
+                        ),
+                    )),
+                    FirmSector::HeavyAlloy => Some((
+                        data.str_at(
+                            "/economy/finance_contracts_supply/buyers/capital_guilds/heavy_alloy/account_key",
+                            "npc_shipyard_iron",
+                        ),
+                        data.str_at(
+                            "/economy/finance_contracts_supply/buyers/capital_guilds/heavy_alloy/label_zh",
+                            "钢铁船厂",
+                        ),
+                    )),
                     _ => None,
                 };
                 if let Some((key, label)) = guild {
@@ -293,13 +344,23 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     let pol = &yard.host_polity_id;
     let sys = &w.polities[pol].capital_system_id;
     let price = w.ledger.offers[id];
+    let data = w.data();
+    let min_earning_months =
+        data.u32_at("/economy/finance_contracts_supply/buyers/joint_escort_min_earning_months", 2);
+    let min_spec_months =
+        data.u32_at("/economy/finance_contracts_supply/buyers/joint_escort_min_spec_months", 2);
+    let cost_reserve_mult =
+        data.i64_at("/economy/finance_contracts_supply/buyers/joint_escort_cost_reserve_mult", 2)
+            .max(1);
+    let min_firms =
+        data.u32_at("/economy/finance_contracts_supply/buyers/joint_escort_min_firms", 2) as usize;
     if ship.specs.hull_class != HullClass::Corvette
         || price <= Milli::ZERO
         || !w
             .ledger
             .mobilization
             .get(pol)
-            .is_some_and(|b| b.carrier.earning_months >= 2)
+            .is_some_and(|b| b.carrier.earning_months >= min_earning_months)
         || !reachable(w, cid, ship, pol, sys)
     {
         return Ok(false);
@@ -337,7 +398,7 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     }) {
         for f in planet.dev.firms.values() {
             if f.suspended
-                || f.specialization_months < 2
+                || f.specialization_months < min_spec_months
                 || f.last_net_profit <= Milli::ZERO
                 || f.last_sales_volume <= Milli::ZERO
             {
@@ -345,14 +406,14 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
             }
             let account = AccountId::DomesticFirm(f.id.clone());
             let costs = f.last_input_cost + f.last_wage_cost + f.last_tax_paid;
-            let surplus = w.ledger.balance(&account) - costs - costs;
+            let surplus = w.ledger.balance(&account) - Milli(costs.raw().saturating_mul(cost_reserve_mult));
             if surplus > Milli::ZERO {
                 total += i128::from(surplus.raw());
                 shares.push((account, total));
             }
         }
     }
-    if shares.len() < 2 || total < i128::from(price.raw()) {
+    if shares.len() < min_firms || total < i128::from(price.raw()) {
         return Ok(false);
     }
     let cid = cid.to_owned();
@@ -412,10 +473,10 @@ pub(super) fn clear(w: &mut WorldV2, notes: &mut Vec<String>) -> Result<(), Core
                 }
             }
             notes.push(format!(
-                "{}购入「{}」，船厂实收 {:.2}",
+                "{}购入「{}」，船厂实收 {}",
                 name,
                 w.assets.ships[&id].name,
-                price.to_f64()
+                fmt_milli_2dp(price)
             ));
         } else if joint_escort(w, &id)? {
             notes.push(format!(

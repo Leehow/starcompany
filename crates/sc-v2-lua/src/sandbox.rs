@@ -457,6 +457,28 @@ fn unwrap_readonly_table(tbl: &Table) -> Table {
     tbl.clone()
 }
 
+/// Serde iterates raw Lua keys. A frozen DATA table has no raw keys: copy its
+/// backing entries (including nested proxies) into private result tables, never
+/// exposing the mutable backing tables to Lua. Bound expansion of cyclic results.
+pub(crate) fn materialize_baked_rules(lua: &Lua, value: Value) -> Result<Value, LuaHostError> {
+    fn copy(lua: &Lua, value: Value, depth: usize, remaining: &mut usize) -> mlua::Result<Value> {
+        let Value::Table(table) = value else { return Ok(value) };
+        if depth == 0 {
+            return Err(MluaError::RuntimeError("cyclic or deeply nested baked rule".into()));
+        }
+        let result = lua.create_table()?;
+        for pair in unwrap_readonly_table(&table).pairs::<Value, Value>() {
+            let (key, child) = pair?;
+            *remaining = remaining.checked_sub(1).ok_or_else(||
+                MluaError::RuntimeError("baked rule output too large".into()))?;
+            result.raw_set(key, copy(lua, child, depth - 1, remaining)?)?;
+        }
+        Ok(Value::Table(result))
+    }
+    let mut remaining = DEFAULT_HOOK_GAS_INSTRUCTIONS as usize;
+    copy(lua, value, 64, &mut remaining).map_err(|err| LuaHostError::Lua(err.to_string()))
+}
+
 fn freeze_lua_value(lua: &Lua, val: Value) -> Result<Value, LuaHostError> {
     match val {
         Value::Table(tbl) => Ok(Value::Table(freeze_lua_table(lua, tbl)?)),

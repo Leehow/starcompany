@@ -443,13 +443,6 @@ pub fn compute_hop_distances(
     hops
 }
 
-/// Pure-integer direct-rule tax efficiency in basis points `max(2500, 10000 - 900*d - 100*d^2)`.
-#[inline]
-pub fn direct_rule_efficiency_bp(hops: u32) -> u32 {
-    let d = hops.min(20) as i64;
-    (10_000 - 900 * d - 100 * d * d).clamp(2_500, 10_000) as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,13 +495,9 @@ mod tests {
             assert!((0..=8_000).contains(&terr.label_y));
         }
 
-        // Verify pure-Rust hop distance and tax efficiency decay curve.
+        // Verify pure-Rust hop distance from capital.
         let cap_id = &w.polities[&w.player_polity_id].capital_system_id;
         let hops = compute_hop_distances(&w.galaxy, cap_id);
         assert_eq!(hops.get(cap_id).copied(), Some(0));
-        assert_eq!(direct_rule_efficiency_bp(0), 10_000);
-        assert_eq!(direct_rule_efficiency_bp(1), 9_000);
-        assert_eq!(direct_rule_efficiency_bp(2), 7_800);
-        assert_eq!(direct_rule_efficiency_bp(10), 2_500);
     }
 }

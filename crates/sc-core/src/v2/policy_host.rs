@@ -208,12 +208,56 @@ impl PolicyHost for V2LuaPolicyHost {
     }
 }
 
+/// One per-thread entry per derived rule type. The weak references keep the
+/// identities unique without retaining obsolete worlds or their bundles.
+pub(super) struct DerivedRules<T> {
+    data: std::sync::Weak<CompiledV2Data>,
+    luts: std::sync::Weak<BakedLutBank>,
+    rules: Arc<T>,
+}
+
+impl<T> DerivedRules<T> {
+    pub(super) fn load(
+        cached: &std::cell::RefCell<Option<Self>>,
+        world: &crate::v2::types::WorldV2,
+        build: impl FnOnce(&CompiledV2Data, Option<&BakedLutBank>) -> T,
+    ) -> Arc<T> {
+        let (Some(data), Some(luts)) = (&world.runtime_data, &world.runtime_luts) else {
+            return Arc::new(build(world.data(), world.try_luts()));
+        };
+        if let Some(old) = cached.borrow().as_ref() {
+            if old.data.as_ptr() == Arc::as_ptr(data) && old.luts.as_ptr() == Arc::as_ptr(luts) {
+                return old.rules.clone();
+            }
+        }
+        let rules = Arc::new(build(data, Some(luts)));
+        cached.replace(Some(Self {
+            data: Arc::downgrade(data),
+            luts: Arc::downgrade(luts),
+            rules: rules.clone(),
+        }));
+        rules
+    }
+}
+
 static OFFICIAL_BASE_LUTS: OnceLock<Arc<BakedLutBank>> = OnceLock::new();
 
 thread_local! {
     /// Deterministic per-thread `V2LuaRuntime` cache keyed by immutable content-addressed `bundle_hash`.
     static BUNDLE_LUA_RUNTIMES: std::cell::RefCell<std::collections::BTreeMap<String, V2LuaRuntime>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static POLICY_CALLS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn trace_policy_calls(run: impl FnOnce()) -> Vec<String> {
+    POLICY_CALLS.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    run();
+    POLICY_CALLS.with(|c| c.take().unwrap())
 }
 
 /// Evaluate a deterministic pure-integer Lua rule/formula script against the EXACT `CompiledV2Data`
@@ -225,6 +269,12 @@ pub fn eval_data_lua_policy(
     fn_name: &str,
     ctx_json: &serde_json::Value,
 ) -> Result<serde_json::Value, CoreError> {
+    #[cfg(test)]
+    POLICY_CALLS.with(|c| {
+        if let Some(trace) = c.borrow_mut().as_mut() {
+            trace.push(format!("{script_path}:{fn_name}"));
+        }
+    });
     let key = data.bundle_hash.clone();
     BUNDLE_LUA_RUNTIMES.with(|cell| {
         let mut cache = cell.borrow_mut();

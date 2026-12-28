@@ -26,7 +26,8 @@ local LORD_MILITARY_CMDS = {
   move_fleet = true,
   assign_ship_crew = true,
   recruit_ground_regiment = true,
-  launch_boarding_assault = true,
+  launch_marine_boarding_assault = true,
+  launch_planetary_invasion = true,
 }
 
 local LORD_COURT_CMDS = {
@@ -41,6 +42,9 @@ local LORD_COURT_CMDS = {
   purge_governor = true,
   reply_kickback = true,
   review_voyage_charter = true,
+  respond_peace_petition = true,
+  propose_parliament_bill = true,
+  whip_parliament_vote = true,
 }
 
 local CORP_SCIENCE_CMDS = {
@@ -60,26 +64,30 @@ local CORP_BP_CMDS = {
   save_blueprint = true,
   design_macro_block_blueprint = true,
   design_multi_deck_blueprint = true,
+  clone_blueprint_block = true,
 }
 
 local CORP_WORKSHOP_CMDS = {
-  configure_workshop_line = true,
+  configure_production_line = true,
   upgrade_workshop = true,
   expand_assembly_yard = true,
+  expand_shipyard_bay = true,
   unlock_tooling_improvement = true,
-  corp_market_trade = true,
+  market_trade = true,
 }
 
 local CORP_BUILD_CMDS = {
   start_ship_build = true,
   submit_rfq_quote = true,
-  submit_blueprint_pitch = true,
+  pitch_blueprint_to_polity = true,
+  build_demonstrator = true,
 }
 
 local CORP_PATENT_CMDS = {
   register_patent = true,
-  list_frontier_patent = true,
-  bid_concession_auction = true,
+  publish_patent_listing = true,
+  license_vendor_patent = true,
+  bid_concession = true,
 }
 
 function M.classify_tutorial_command(ctx)

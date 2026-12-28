@@ -1,6 +1,6 @@
 //! Monthly rent from occupied city housing and productive agricultural land.
 //! The governance pass selects the landlord. This module pays rent, never taxes.
-use super::{banking, ledger::Posting, planetary::district_spec, types::*};
+use super::{banking, ledger::Posting, planetary::district_spec_with_data, types::*};
 use crate::{hooks::CoreError, milli::Milli};
 use serde::{Deserialize, Serialize};
 
@@ -52,21 +52,93 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
     let e = &pl.dev.economy;
     let residents = pl.population.max(0).saturating_mul(PERSONS_PER_POP);
     let city_capacity = districts(PlanetDistrictKind::City)
-        * district_spec(PlanetDistrictKind::City).housing_persons;
+        * district_spec_with_data(PlanetDistrictKind::City, world.data()).housing_persons;
     let occupied = residents.min(city_capacity).min(e.housing_cap.max(0));
     let occupied_units = occupied / crate::v2::types::LABOR_PERSONS_PER_UNIT;
-    // 0.001 credits per occupied macro-housing unit (10k residents), capped at 8% of the wage income
-    // attributable to these tenants. Keep the common household cash reserve
-    // and this month's pending city tax available for settlement.
-    let wage_share = Milli(
-        (i128::from(e.household_wage_income.raw()) * i128::from(occupied)
-            / i128::from(residents.max(1))) as i64,
-    );
-    let urban = Milli(occupied_units)
-        .min(wage_share.mul_bp_floor(800))
-        .min(banking::surplus(world, pid) - e.city_consumption_tax)
-        .max(Milli::ZERO);
     let agri = districts(PlanetDistrictKind::Agri);
+    let hh_surplus = banking::surplus(world, pid);
+    let city_tax = e.city_consumption_tax;
+    let hh_wage = e.household_wage_income;
+
+    let (
+        agri_firm_id,
+        agri_suspended,
+        agri_net_profit,
+        agri_actual_output,
+        agri_util_bp,
+        agri_rev,
+        agri_after_tax,
+    ) = if let Some(f) = pl.dev.firms.get(&FirmSector::AgriFood) {
+        let from = AccountId::DomesticFirm(f.id.clone());
+        let after_tax = world.ledger.balance(&from) - f.last_tax_paid;
+        (
+            Some(f.id.clone()),
+            f.suspended,
+            f.last_net_profit.raw(),
+            f.last_actual_output.raw(),
+            i64::from(f.last_utilization_bp),
+            f.last_revenue.raw(),
+            after_tax.raw(),
+        )
+    } else {
+        (None, true, 0, 0, 0, 0, 0)
+    };
+
+    let gap = old
+        .month
+        .map_or(0, |prev| month.saturating_sub(prev).saturating_sub(1));
+    let lua_ctx = serde_json::json!({
+        "residents": residents,
+        "occupied": occupied,
+        "occupied_units": occupied_units,
+        "household_wage_milli": hh_wage.raw(),
+        "hh_surplus_milli": hh_surplus.raw(),
+        "city_tax_milli": city_tax.raw(),
+        "agri_districts": agri,
+        "agri_suspended": agri_suspended,
+        "agri_net_profit_milli": agri_net_profit,
+        "agri_actual_output_milli": agri_actual_output,
+        "agri_utilization_bp": agri_util_bp,
+        "agri_revenue_milli": agri_rev,
+        "agri_after_tax_cash_milli": agri_after_tax,
+        "prior_value_milli": old.value.raw(),
+        "gap_months": gap,
+    });
+    let rent_eval = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "governance/court_and_policy.lua",
+        "evaluate_land_rent",
+        &lua_ctx,
+    )?;
+    let urban = Milli(
+        rent_eval
+            .get("urban_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0),
+    );
+    let farm = Milli(
+        rent_eval
+            .get("farm_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0),
+    );
+    let total = Milli(
+        rent_eval
+            .get("total_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(urban.raw() + farm.raw())
+            .max(0),
+    );
+    let value = Milli(
+        rent_eval
+            .get("value_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0),
+    );
+    let pl_name = pl.name.clone();
 
     let mut tx = vec![];
     if urban.raw() > 0 {
@@ -74,34 +146,19 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
             from: AccountId::Households(pid.to_owned()),
             to: owner.clone(),
             amount: urban,
-            reason: format!("{} 居住房租", pl.name),
+            reason: format!("{pl_name} 居住房租"),
             external_kind: None,
         });
     }
-    let mut farm = Milli::ZERO;
-    if let Some(f) = pl.dev.firms.get(&FirmSector::AgriFood) {
-        if agri > 0 && !f.suspended && f.last_net_profit.raw() > 0 && f.last_actual_output.raw() > 0
-        {
-            let from = AccountId::DomesticFirm(f.id.clone());
-            let after_tax = world.ledger.balance(&from) - f.last_tax_paid;
-            let rate = i64::from(f.last_utilization_bp.min(10_000));
-            // Up to one credit per active district. An idle district or a
-            // business selling only old inventory cannot generate farm rent.
-            farm = Milli::from_int(agri)
-                .mul_bp_floor(rate)
-                .min(f.last_revenue.mul_bp_floor(500))
-                .min(f.last_net_profit.mul_bp_floor(2500))
-                .min(after_tax)
-                .max(Milli::ZERO);
-            if farm.raw() > 0 {
-                tx.push(Posting {
-                    from,
-                    to: owner,
-                    amount: farm,
-                    reason: format!("{} 农地租金", pl.name),
-                    external_kind: None,
-                });
-            }
+    if farm.raw() > 0 {
+        if let Some(fid) = agri_firm_id {
+            tx.push(Posting {
+                from: AccountId::DomesticFirm(fid),
+                to: owner,
+                amount: farm,
+                reason: format!("{pl_name} 农地租金"),
+                external_kind: None,
+            });
         }
     }
     if !tx.is_empty() {
@@ -124,23 +181,6 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
         dev.economy.corporate_tax_total =
             (dev.economy.corporate_tax_total + f.last_tax_paid - old_tax).max(Milli::ZERO);
     }
-    // Six-month EMA (1/6 current observation), valued at 60 months' rent.
-    // Gaps in tenure do not count as months of continuing income.
-    let mut prior = old.value.raw();
-    let gap = old
-        .month
-        .map_or(0, |prev| month.saturating_sub(prev).saturating_sub(1));
-    for _ in 0..gap {
-        if prior <= 0 {
-            break;
-        }
-        prior = prior / 6 * 5 + (prior % 6) * 5 / 6;
-    }
-    let total = urban + farm;
-    let value = Milli(
-        ((i128::from(prior) * 5 + i128::from(total.raw()) * 60) / 6).min(i128::from(i64::MAX))
-            as i64,
-    );
     world.ledger.land.insert(
         planet_id.to_owned(),
         Rent {
@@ -277,5 +317,34 @@ mod tests {
             Milli::ZERO
         );
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn land_rent_hot_reload_override_adjusts_urban_cap_and_valuation() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let (mut w_base, p, id) = setup();
+        let mut w_mod = w_base.clone();
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = "test_land_rent_urban_cap_override".to_string();
+        if let Some(lr) = custom
+            .merged_json_root
+            .pointer_mut("/governance/court_dynasty_policy/land_rent")
+            .and_then(|v| v.as_object_mut())
+        {
+            lr.insert("urban_wage_cap_bp".to_string(), serde_json::json!(400));
+        }
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w_mod.bundle_hash = custom_arc.bundle_hash.clone();
+        w_mod.bind_runtime(custom_arc, host.luts());
+
+        let base_total = collect(&mut w_base, &id, &p, "tenant_test").unwrap();
+        let mod_total = collect(&mut w_mod, &id, &p, "tenant_test").unwrap();
+        assert_eq!(base_total, Milli::from_int(9));
+        assert_eq!(mod_total, Milli::from_int(5));
+        assert!(w_mod.ledger.land[&id].value < w_base.ledger.land[&id].value);
     }
 }

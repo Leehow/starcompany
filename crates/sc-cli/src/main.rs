@@ -213,6 +213,8 @@ enum Commands {
         contract: Option<String>,
         #[arg(long, default_value = "export")]
         deployment: String,
+        #[arg(long, default_value = "auto_cheapest")]
+        channel: String,
     },
 
     /// Live WebSocket observer stream (prints real-time UI/clock changes without stealing human seat)
@@ -385,29 +387,55 @@ fn build_seat_command(
     command_type: Option<&str>,
     kv_args: &[String],
     raw_json: Option<&str>,
+    schema_override: Option<&[CommandSchemaSpec]>,
 ) -> Result<Value, String> {
     let val = if let Some(raw) = raw_json {
         serde_json::from_str::<Value>(raw)
             .map_err(|e| format!("--raw-json 解析失败: {e}"))?
     } else {
         let cmd_name = command_type.ok_or_else(|| {
-            "请提供命令名（如 `sc-cli cmd build_planet_district planet_id=pl_0 district=mining`）或 `--raw-json`；运行 `sc-cli schema` 查看全部 49 条命令".to_string()
+            "请提供命令名（如 `sc-cli cmd build_planet_district planet_id=pl_0 district=mining`）或 `--raw-json`；运行 `sc-cli schema` 查看全部命令".to_string()
         })?;
-        let catalog = SeatCommand::schema_catalog();
+        let builtin_catalog = SeatCommand::schema_catalog();
+        let is_builtin = builtin_catalog.iter().any(|s| s.command == cmd_name);
+        let default_full = SeatCommand::schema_catalog_with_data(
+            sc_v2_data::types::CompiledV2Data::official_base_static(),
+        );
+        let catalog: &[CommandSchemaSpec] = schema_override.unwrap_or(&default_full);
         let spec = catalog.iter().find(|s| s.command == cmd_name);
 
-        let mut obj = Map::new();
-        obj.insert("type".to_string(), Value::String(cmd_name.to_string()));
-        for pair in kv_args {
-            let (k, v) = pair.split_once('=').ok_or_else(|| {
-                format!("参数格式必须为 key=value（收到: '{pair}'）")
-            })?;
-            let field_ty = spec
-                .and_then(|sp| sp.fields.iter().find(|f| f.name == k))
-                .map(|f| f.ty.as_str());
-            obj.insert(k.to_string(), parse_typed_arg(v, field_ty));
+        if is_builtin {
+            let mut obj = Map::new();
+            obj.insert("type".to_string(), Value::String(cmd_name.to_string()));
+            for pair in kv_args {
+                let (k, v) = pair.split_once('=').ok_or_else(|| {
+                    format!("参数格式必须为 key=value（收到: '{pair}'）")
+                })?;
+                let field_ty = spec
+                    .and_then(|sp| sp.fields.iter().find(|f| f.name == k))
+                    .map(|f| f.ty.as_str());
+                obj.insert(k.to_string(), parse_typed_arg(v, field_ty));
+            }
+            Value::Object(obj)
+        } else {
+            // Zero-recompile dynamic custom command (`custom_commands.json` + `custom_actions.lua`):
+            // wrap key=value pairs automatically into `SeatCommand::CustomAction`!
+            let mut params = Map::new();
+            for pair in kv_args {
+                let (k, v) = pair.split_once('=').ok_or_else(|| {
+                    format!("参数格式必须为 key=value（收到: '{pair}'）")
+                })?;
+                let field_ty = spec
+                    .and_then(|sp| sp.fields.iter().find(|f| f.name == k))
+                    .map(|f| f.ty.as_str());
+                params.insert(k.to_string(), parse_typed_arg(v, field_ty));
+            }
+            json!({
+                "type": "custom_action",
+                "action_id": cmd_name,
+                "params": params,
+            })
         }
-        Value::Object(obj)
     };
 
     // Validate locally against authoritative `SeatCommand` enum before sending over network!
@@ -502,13 +530,18 @@ async fn run() -> Result<(), String> {
         }
 
         Commands::Schema { seat, cmd, offline } => {
+            let fallback_specs = || {
+                SeatCommand::schema_catalog_with_data(
+                    sc_v2_data::types::CompiledV2Data::official_base_static(),
+                )
+            };
             let specs: Vec<CommandSchemaSpec> = if *offline {
-                SeatCommand::schema_catalog()
+                fallback_specs()
             } else {
                 match http::get_json(&base_url, "/api/v2/schema").await {
                     Ok(v) => serde_json::from_value(v["commands"].clone())
-                        .unwrap_or_else(|_| SeatCommand::schema_catalog()),
-                    Err(_) => SeatCommand::schema_catalog(),
+                        .unwrap_or_else(|_| fallback_specs()),
+                    Err(_) => fallback_specs(),
                 }
             };
             print_schema(&specs, seat.as_deref(), cmd.as_deref(), cli.json)?;
@@ -745,7 +778,20 @@ async fn run() -> Result<(), String> {
                 cli.role.as_deref(),
                 cli.token.as_deref(),
             )?;
-            let cmd_val = build_seat_command(command_type.as_deref(), args, raw_json.as_deref())?;
+            let live_schema: Option<Vec<CommandSchemaSpec>> = if raw_json.is_none() {
+                http::get_json(&auth.server, "/api/v2/schema")
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v["commands"].clone()).ok())
+            } else {
+                None
+            };
+            let cmd_val = build_seat_command(
+                command_type.as_deref(),
+                args,
+                raw_json.as_deref(),
+                live_schema.as_deref(),
+            )?;
             let mut body = json!({
                 "room_id": auth.room_id,
                 "token": auth.token,
@@ -1127,6 +1173,7 @@ async fn run() -> Result<(), String> {
             blueprint,
             contract,
             deployment,
+            channel,
         } => {
             let auth = sess.resolve(
                 cli.server.as_deref(),
@@ -1143,7 +1190,7 @@ async fn run() -> Result<(), String> {
                     "blueprint_id": blueprint,
                     "contract_id": contract,
                     "deployment_mode": deployment,
-                    "channel": "auto_cheapest",
+                    "channel": channel,
                 }),
             )
             .await?;
@@ -1383,6 +1430,7 @@ mod tests {
                 "consumption_tax_goods=food,luxury_goods".into(),
             ],
             None,
+            None,
         )
         .unwrap();
         let parsed: SeatCommand = serde_json::from_value(cmd).unwrap();
@@ -1398,6 +1446,7 @@ mod tests {
                 "export_embargo=false".into(),
             ],
             None,
+            None,
         )
         .unwrap();
         let parsed_fine: SeatCommand = serde_json::from_value(fine).unwrap();
@@ -1410,9 +1459,20 @@ mod tests {
                 r#"target={"kind":"building","building":"alloy_foundry"}"#.into(),
             ],
             None,
+            None,
         )
         .unwrap();
         let parsed_dem: SeatCommand = serde_json::from_value(demolish).unwrap();
         assert_eq!(parsed_dem.kind_name(), "demolish_planet_structure");
+
+        let custom = build_seat_command(
+            Some("grant_civilian_festival_bounty"),
+            &["amount_cr=120".into()],
+            None,
+            None,
+        )
+        .unwrap();
+        let parsed_custom: SeatCommand = serde_json::from_value(custom).unwrap();
+        assert_eq!(parsed_custom.kind_name(), "custom_action");
     }
 }

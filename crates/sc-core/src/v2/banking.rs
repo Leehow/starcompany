@@ -59,13 +59,165 @@ pub struct BankView {
     pub equity: Milli,
     pub reserve: Milli,
 }
+
+#[inline]
+fn fmt_milli_3dp(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    format!("{sign}{}.{:03}", abs / 1_000, abs % 1_000)
+}
+
+#[derive(Clone, Copy)]
+struct BankingDailyCfg {
+    interest_year_bp_divisor: i64,
+    coupon_interval_days: u64,
+    household_spend_reserve_num: i64,
+    household_spend_reserve_den: i64,
+    household_min_reserve_milli: i64,
+    reserve_ratio_den: i64,
+    max_leverage_bp: i64,
+    sovereign_equity_limit_mult: i64,
+    corp_equity_limit_mult: i64,
+    stress_limit_bp: i64,
+    sovereign_base_annual_bp: i64,
+    corp_base_annual_bp: i64,
+    stress_surcharge_bp: i64,
+    firm_loan_months: u64,
+    max_borrow_days: u32,
+    withdraw_reserve_release_bp: i64,
+}
+
+impl BankingDailyCfg {
+    fn from_world(w: &WorldV2) -> Self {
+        let d = w.data();
+        let get = |lut_ptr: &str, data_ptr: &str, fb: i64| -> i64 {
+            let data_fb = d.i64_at(data_ptr, fb);
+            match w.try_luts() {
+                Some(luts) => luts.rule_i64(lut_ptr, data_fb),
+                None => data_fb,
+            }
+        };
+        Self {
+            interest_year_bp_divisor: get(
+                "/banking_daily/interest_year_bp_divisor",
+                "/economy/finance_contracts_supply/banking/interest_year_bp_divisor",
+                3_600_000,
+            )
+            .max(1),
+            coupon_interval_days: get(
+                "/banking_daily/coupon_interval_days",
+                "/economy/finance_contracts_supply/banking/coupon_interval_days",
+                30,
+            )
+            .max(1) as u64,
+            household_spend_reserve_num: get(
+                "/banking_daily/household_spend_reserve_num",
+                "/economy/finance_contracts_supply/banking/household_spend_reserve_num",
+                25,
+            ),
+            household_spend_reserve_den: get(
+                "/banking_daily/household_spend_reserve_den",
+                "/economy/finance_contracts_supply/banking/household_spend_reserve_den",
+                10,
+            )
+            .max(1),
+            household_min_reserve_milli: get(
+                "/banking_daily/household_min_reserve_milli",
+                "/economy/finance_contracts_supply/banking/household_min_reserve_milli",
+                2_500_000,
+            ),
+            reserve_ratio_den: get(
+                "/banking_daily/reserve_ratio_den",
+                "/economy/finance_contracts_supply/banking/reserve_ratio_den",
+                5,
+            )
+            .max(1),
+            max_leverage_bp: get(
+                "/banking_daily/max_leverage_bp",
+                "/economy/finance_contracts_supply/banking/max_leverage_bp",
+                30_000,
+            ),
+            sovereign_equity_limit_mult: get(
+                "/banking_daily/sovereign_equity_limit_mult",
+                "/economy/finance_contracts_supply/banking/sovereign_equity_limit_mult",
+                2,
+            )
+            .max(1),
+            corp_equity_limit_mult: get(
+                "/banking_daily/corp_equity_limit_mult",
+                "/economy/finance_contracts_supply/banking/corp_equity_limit_mult",
+                1,
+            )
+            .max(1),
+            stress_limit_bp: get(
+                "/banking_daily/stress_limit_bp",
+                "/economy/finance_contracts_supply/banking/stress_limit_bp",
+                5_000,
+            ),
+            sovereign_base_annual_bp: get(
+                "/banking_daily/sovereign_base_annual_bp",
+                "/economy/finance_contracts_supply/banking/sovereign_base_annual_bp",
+                400,
+            ),
+            corp_base_annual_bp: get(
+                "/banking_daily/corp_base_annual_bp",
+                "/economy/finance_contracts_supply/banking/corp_base_annual_bp",
+                800,
+            ),
+            stress_surcharge_bp: get(
+                "/banking_daily/stress_surcharge_bp",
+                "/economy/finance_contracts_supply/banking/stress_surcharge_bp",
+                400,
+            ),
+            firm_loan_months: get(
+                "/banking_daily/firm_loan_months",
+                "/economy/finance_contracts_supply/banking/firm_loan_months",
+                12,
+            )
+            .max(1) as u64,
+            max_borrow_days: get(
+                "/banking_daily/max_borrow_days",
+                "/economy/finance_contracts_supply/banking/max_borrow_days",
+                1_080,
+            )
+            .max(1) as u32,
+            withdraw_reserve_release_bp: get(
+                "/banking_daily/withdraw_reserve_release_bp",
+                "/economy/finance_contracts_supply/banking/withdraw_reserve_release_bp",
+                2_000,
+            ),
+        }
+    }
+}
+
+#[inline]
+fn interest_with_divisor(p: Milli, bp: i64, days: u64, divisor: i64) -> Milli {
+    let div = i128::from(divisor.max(1));
+    Milli(((i128::from(p.raw()) * i128::from(bp) * i128::from(days) + (div - 1)) / div) as i64)
+}
+
+pub fn interest_with_luts(
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    p: Milli,
+    bp: i64,
+    days: u64,
+) -> Milli {
+    let divisor = luts
+        .rule_i64("/banking_daily/interest_year_bp_divisor", 3_600_000)
+        .max(1);
+    interest_with_divisor(p, bp, days, divisor)
+}
+
 pub fn interest(p: Milli, bp: i64, days: u64) -> Milli {
-    Milli(((p.raw() as i128 * bp as i128 * days as i128 + 3599999) / 3600000) as i64)
+    let luts = crate::v2::policy_host::official_base_luts();
+    interest_with_luts(&luts, p, bp, days)
 }
 pub fn surplus(w: &WorldV2, id: &str) -> Milli {
     liquid_margin(w, id).max(Milli::ZERO)
 }
 fn liquid_margin(w: &WorldV2, id: &str) -> Milli {
+    let cfg = BankingDailyCfg::from_world(w);
     let spend: i64 = w
         .galaxy
         .planets
@@ -75,7 +227,10 @@ fn liquid_margin(w: &WorldV2, id: &str) -> Milli {
         })
         .map(|p| p.dev.economy.city_consumption_spend.raw())
         .sum();
-    w.ledger.balance(&AccountId::Households(id.into())) - Milli((spend * 25 / 10).max(2500000))
+    let reserve_milli = ((spend * cfg.household_spend_reserve_num)
+        / cfg.household_spend_reserve_den)
+        .max(cfg.household_min_reserve_milli);
+    w.ledger.balance(&AccountId::Households(id.into())) - Milli(reserve_milli)
 }
 pub fn init(w: &mut WorldV2, id: &str) -> Result<(), CoreError> {
     if w.ledger.banks.contains_key(id) {
@@ -84,8 +239,19 @@ pub fn init(w: &mut WorldV2, id: &str) -> Result<(), CoreError> {
     let pol = AccountId::Polity(id.into());
     let bank = AccountId::Bank(id.into());
     let hh = AccountId::Households(id.into());
-    let capital = w.ledger.balance(&pol).mul_bp_floor(1000);
-    let deposit = surplus(w, id).mul_bp_floor(1000);
+    let pol_bal = w.ledger.balance(&pol);
+    let surp = surplus(w, id);
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_bank_genesis_and_rebalance",
+        &serde_json::json!({
+            "polity_cash_milli": pol_bal.raw(),
+            "surplus_milli": surp.raw(),
+        }),
+    )?;
+    let capital = Milli(lua_out["genesis_capital_milli"].as_i64().unwrap_or(0));
+    let deposit = Milli(lua_out["genesis_deposit_milli"].as_i64().unwrap_or(0));
     if capital.raw() > 0 {
         w.ledger
             .transfer(pol, bank.clone(), capital, "国家银行实缴资本", None)?;
@@ -109,13 +275,19 @@ fn identity(w: &WorldV2, s: &Seat) -> Option<(String, AccountId)> {
         _ => None,
     }
 }
-fn due(l: &Loan, day: u64) -> Milli {
+fn due_with_div(l: &Loan, day: u64, divisor: i64) -> Milli {
     l.principal - l.paid_interest
-        + interest(l.principal, l.bp, day.min(l.due).saturating_sub(l.start))
+        + interest_with_divisor(
+            l.principal,
+            l.bp,
+            day.min(l.due).saturating_sub(l.start),
+            divisor,
+        )
 }
-fn extra(b: &Bank, a: &AccountId, day: u64) -> Milli {
+fn extra_with_div(b: &Bank, a: &AccountId, day: u64, divisor: i64) -> Milli {
     b.delinquency.get(a).map_or(Milli::ZERO, |d| {
-        interest(d.principal, d.bp, day.saturating_sub(d.since)) - d.paid_since
+        interest_with_divisor(d.principal, d.bp, day.saturating_sub(d.since), divisor)
+            - d.paid_since
     })
 }
 
@@ -129,11 +301,12 @@ pub fn guard_bond(w: &WorldV2, a: &AccountId) -> Result<(), CoreError> {
 }
 
 pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
+    let cfg = BankingDailyCfg::from_world(w);
     let (id, a) = identity(w, s)?;
     let b = w.ledger.banks.get(&id)?;
     let cash = w.ledger.balance(&AccountId::Bank(id.clone()));
     let deposits = b.deposits.values().map(|x| x.raw()).sum::<i64>();
-    let reserve = Milli((deposits + 4) / 5);
+    let reserve = Milli((deposits + cfg.reserve_ratio_den - 1) / cfg.reserve_ratio_den);
     let outstanding = Milli(b.loans.values().map(|l| l.principal.raw()).sum());
     let equity = cash + outstanding - Milli(deposits);
     let l = b.loans.get(&a);
@@ -143,29 +316,39 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
     let stress = a == sovereign
         && (b.arrears.contains_key(&sovereign)
             || p.war_bonds_issued > w.ledger.balance(&sovereign) + p.last_monthly_tax_revenue);
-    let limit = if a == sovereign {
-        equity + equity
+    let limit = Milli(equity.raw().saturating_mul(if a == sovereign {
+        cfg.sovereign_equity_limit_mult
     } else {
-        equity
-    };
+        cfg.corp_equity_limit_mult
+    }));
     let available = if l.is_some() || b.arrears.contains_key(&a) {
         Milli::ZERO
     } else {
         (cash - reserve)
-            .min(equity.mul_bp_floor(30000) - outstanding)
+            .min(equity.mul_bp_floor(cfg.max_leverage_bp) - outstanding)
             .min(if stress {
-                limit.mul_bp_floor(5000)
+                limit.mul_bp_floor(cfg.stress_limit_bp)
             } else {
                 limit
             })
             .max(Milli::ZERO)
     };
-    let overdue_interest = extra(b, &a, day);
+    let overdue_interest = extra_with_div(b, &a, day, cfg.interest_year_bp_divisor);
     let overdue = b.arrears.get(&a).copied().unwrap_or_default() + overdue_interest;
     Some(BankView {
         available,
         annual_bp: l.map_or_else(
-            || if a == sovereign { 400 } else { 800 } + if stress { 400 } else { 0 },
+            || {
+                (if a == sovereign {
+                    cfg.sovereign_base_annual_bp
+                } else {
+                    cfg.corp_base_annual_bp
+                }) + if stress {
+                    cfg.stress_surcharge_bp
+                } else {
+                    0
+                }
+            },
             |loan| loan.bp,
         ),
         principal: l.map_or(Milli::ZERO, |x| x.principal),
@@ -173,7 +356,9 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
         overdue,
         overdue_interest,
         recovered: b.recovered.get(&a).copied().unwrap_or_default(),
-        payoff: l.map_or(overdue, |x| due(x, day)),
+        payoff: l.map_or(overdue, |x| {
+            due_with_div(x, day, cfg.interest_year_bp_divisor)
+        }),
         due_day: l.map(|x| x.due),
         deposit: b.deposits.get(&a).copied().unwrap_or_default(),
         equity,
@@ -190,31 +375,43 @@ pub fn defense_credit_stats(w: &WorldV2, id: &str) -> (Milli, u64) {
         })
 }
 
-/// Evaluate defensive procurement credit limit alongside its explicit eligibility reason.
-/// Strictly requires active war AND genuine homeland attack/occupation/blockade.
-pub fn defense_credit_status(w: &WorldV2, id: &str) -> (Milli, String) {
+fn defense_credit_eval(w: &WorldV2, id: &str) -> (Milli, String, u64) {
+    let default_days = w.data()
+        .i64_at(
+            "/economy/finance_contracts_supply/banking/defense_loan_days",
+            360,
+        )
+        .max(1) as u64;
     let Some(p) = w.polities.get(id) else {
-        return (Milli::ZERO, "未知政权".into());
+        return (Milli::ZERO, "未知政权".into(), default_days);
     };
     if p.defeated {
-        return (Milli::ZERO, "政权已覆灭".into());
+        return (Milli::ZERO, "政权已覆灭".into(), default_days);
     }
     if !super::policy::defense_credit(w, id) {
-        return (Milli::ZERO, "未启用卫国授信政策".into());
+        return (Milli::ZERO, "未启用卫国授信政策".into(), default_days);
     }
     let at_war = p
         .diplomacy
         .values()
         .any(|d| matches!(d, DiplomaticState::War { .. }));
     if !at_war {
-        return (Milli::ZERO, "当前未处于战争状态".into());
+        return (Milli::ZERO, "当前未处于战争状态".into(), default_days);
     }
     if !super::policy::homeland_threatened(w, id) {
-        return (Milli::ZERO, "本土未遇袭或被占（仅卫国防御开放）".into());
+        return (
+            Milli::ZERO,
+            "本土未遇袭或被占（仅卫国防御开放）".into(),
+            default_days,
+        );
     }
     let mandate_bp = super::policy::mandate_bp(w, id).clamp(0, 10_000);
     if mandate_bp == 0 {
-        return (Milli::ZERO, "战争支持度低于 30%（授权不足）".into());
+        return (
+            Milli::ZERO,
+            "战争支持度低于 30%（授权不足）".into(),
+            default_days,
+        );
     }
     let Some(credit) = view(
         w,
@@ -222,46 +419,71 @@ pub fn defense_credit_status(w: &WorldV2, id: &str) -> (Milli, String) {
             polity_id: id.into(),
         },
     ) else {
-        return (Milli::ZERO, "国家银行尚未设立".into());
+        return (Milli::ZERO, "国家银行尚未设立".into(), default_days);
     };
     if credit.available <= Milli::ZERO {
         return (
             Milli::ZERO,
             "银行可贷流动性不足或存在未结清主权贷款/逾期".into(),
+            default_days,
         );
     }
     if credit.deposit > Milli::ZERO {
-        return (Milli::ZERO, "国库在银行尚有存款，须先动用自有存款".into());
+        return (
+            Milli::ZERO,
+            "国库在银行尚有存款，须先动用自有存款".into(),
+            default_days,
+        );
     }
     if super::mobilization::report(w, id).overdue > Milli::ZERO {
-        return (Milli::ZERO, "存在战争债券逾期，暂停新增卫国授信".into());
+        return (
+            Milli::ZERO,
+            "存在战争债券逾期，暂停新增卫国授信".into(),
+            default_days,
+        );
     }
-    // Underwrite only six months' conservative recurring fiscal surplus (20% revenue haircut),
-    // excluding one-time warship procurement spikes so a solvent defender can still finance defense.
-    // Keep half of bank equity outside the emergency programme even at full support.
     let recurring = super::public_finance::recurring_expense(w, p);
-    let net = p.last_monthly_tax_revenue.mul_bp_floor(8_000) - recurring.max(Milli::ZERO);
-    let fiscal = net.max(Milli::ZERO).mul_bp_floor(60_000) - p.war_bonds_issued;
-    // Once war support strictly exceeds the 30% authorization gate (`mandate_bp > 0`), scale the
-    // half-equity emergency ceiling by actual public war support (`30.01%..100%` of `0.5 * equity`)
-    // so crossing 30% unlocks a usable defensive tranche rather than 0.1 Cr dust.
     let support_scale_bp = super::policy::support_bp(w, id).clamp(0, 10_000);
-    let mandate = credit
-        .equity
-        .mul_bp_floor(5_000)
-        .mul_bp_floor(support_scale_bp);
-    let limit = credit.available.min(fiscal).min(mandate).max(Milli::ZERO);
+    let Ok(lua_out) = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_defense_credit",
+        &serde_json::json!({
+            "last_monthly_tax_milli": p.last_monthly_tax_revenue.raw(),
+            "recurring_expense_milli": recurring.raw(),
+            "war_bonds_issued_milli": p.war_bonds_issued.raw(),
+            "support_scale_bp": support_scale_bp,
+            "equity_milli": credit.equity.raw(),
+            "available_milli": credit.available.raw(),
+        }),
+    ) else {
+        return (Milli::ZERO, "卫国授信评估异常".into(), default_days);
+    };
+    let limit = Milli(lua_out["limit_milli"].as_i64().unwrap_or(0)).max(Milli::ZERO);
+    let loan_days = lua_out["loan_days"]
+        .as_i64()
+        .unwrap_or(default_days as i64)
+        .max(1) as u64;
     if limit <= Milli::ZERO {
         (
             Milli::ZERO,
             "保守财政偿债空间不足（已扣减战争债券与经常性支出）".into(),
+            loan_days,
         )
     } else {
         (
             limit,
             "可用（本土遇袭/被占，支持度、银行流动性与偿债能力核验通过）".into(),
+            loan_days,
         )
     }
+}
+
+/// Evaluate defensive procurement credit limit alongside its explicit eligibility reason.
+/// Strictly requires active war AND genuine homeland attack/occupation/blockade.
+pub fn defense_credit_status(w: &WorldV2, id: &str) -> (Milli, String) {
+    let (limit, reason, _) = defense_credit_eval(w, id);
+    (limit, reason)
 }
 
 /// One non-revolving advance, due after twelve 30-day months. No separate
@@ -280,14 +502,15 @@ pub(super) fn pay_defense_order(
     use super::ledger::Posting;
     let treasury = AccountId::Polity(id.into());
     let gap = total - w.ledger.balance(&treasury);
-    if gap <= Milli::ZERO || gap > defense_limit(w, id) {
+    let (limit, _, loan_days) = defense_credit_eval(w, id);
+    if gap <= Milli::ZERO || gap > limit {
         return Err(CoreError::InvalidAction(
             "国库与可用卫国无息额度不足，未付款".into(),
         ));
     }
     let start = w.clock.day;
     let due = start
-        .checked_add(360)
+        .checked_add(loan_days)
         .ok_or_else(|| CoreError::InvalidAction("贷款期限越界".into()))?;
     let bank = AccountId::Bank(id.into());
     w.ledger.commit_batch(vec![
@@ -337,6 +560,7 @@ pub struct FirmStats {
 }
 
 pub fn firm_stats(w: &WorldV2, id: &str) -> FirmStats {
+    let cfg = BankingDailyCfg::from_world(w);
     let Some(b) = w.ledger.banks.get(id) else {
         return FirmStats::default();
     };
@@ -348,7 +572,8 @@ pub fn firm_stats(w: &WorldV2, id: &str) -> FirmStats {
     }
     for (a, debt) in &b.arrears {
         if matches!(a, AccountId::DomesticFirm(_)) {
-            totals.overdue += *debt + extra(b, a, w.clock.day);
+            totals.overdue +=
+                *debt + extra_with_div(b, a, w.clock.day, cfg.interest_year_bp_divisor);
             totals.principal += b.delinquency.get(a).map_or(Milli::ZERO, |d| d.principal);
         }
     }
@@ -356,12 +581,15 @@ pub fn firm_stats(w: &WorldV2, id: &str) -> FirmStats {
 }
 
 pub fn firm_debt(w: &WorldV2, fid: &str) -> Milli {
+    let cfg = BankingDailyCfg::from_world(w);
     let a = AccountId::DomesticFirm(fid.into());
     w.ledger.banks.values().fold(Milli::ZERO, |total, b| {
         total
-            + b.loans.get(&a).map_or(Milli::ZERO, |l| due(l, w.clock.day))
+            + b.loans.get(&a).map_or(Milli::ZERO, |l| {
+                due_with_div(l, w.clock.day, cfg.interest_year_bp_divisor)
+            })
             + b.arrears.get(&a).copied().unwrap_or_default()
-            + extra(b, &a, w.clock.day)
+            + extra_with_div(b, &a, w.clock.day, cfg.interest_year_bp_divisor)
     })
 }
 
@@ -392,8 +620,7 @@ fn working_cash(w: &WorldV2, fid: &str) -> Milli {
     })
 }
 
-const FIRM_MONTHS: i64 = 12;
-fn firm_offer(w: &WorldV2, id: &str, fid: &str, expected: Milli) -> Option<(Milli, i64)> {
+fn firm_offer(w: &WorldV2, id: &str, fid: &str, expected: Milli) -> Option<(Milli, i64, u64)> {
     if expected <= Milli::ZERO || firm_debt(w, fid) > Milli::ZERO {
         return None;
     }
@@ -417,26 +644,28 @@ fn firm_offer(w: &WorldV2, id: &str, fid: &str, expected: Milli) -> Option<(Mill
     let cash = w.ledger.balance(&AccountId::Bank(id.to_owned()));
     let deposits = Milli(b.deposits.values().map(|x| x.raw()).sum());
     let active = Milli(b.loans.values().map(|l| l.principal.raw()).sum());
-    let equity = cash + active - deposits;
-    let reserve = Milli((deposits.raw() + 4) / 5);
-    let rate = 800 + 400 * i64::from(f.last_net_profit <= Milli::ZERO);
-    // The project forecast is capped by observed sales. Negative cash flow in
-    // the existing business must be covered before servicing any new debt.
-    let net = expected.min(f.last_revenue) + f.last_net_profit.min(Milli::ZERO);
-    if net.raw() <= 1 {
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_firm_credit_offer",
+        &serde_json::json!({
+            "expected_milli": expected.raw(),
+            "last_revenue_milli": f.last_revenue.raw(),
+            "last_net_profit_milli": f.last_net_profit.raw(),
+            "capital_stock_milli": f.capital_stock.raw(),
+            "bank_cash_milli": cash.raw(),
+            "deposits_milli": deposits.raw(),
+            "active_loans_milli": active.raw(),
+        }),
+    )
+    .ok()?;
+    if lua_out["eligible"].as_bool() != Some(true) {
         return None;
     }
-    // Largest first instalment = principal / 12 + one month's interest.
-    // Keep one milli for two independently rounded-up components.
-    let service =
-        Milli(((net.raw() - 1) as i128 * 120_000 / (120_000 / FIRM_MONTHS + rate) as i128) as i64);
-    let available = (cash - reserve)
-        .min(equity.mul_bp_floor(30_000) - active)
-        .min(equity)
-        .min(f.capital_stock)
-        .min(service)
-        .max(Milli::ZERO);
-    Some((available, rate))
+    let available = Milli(lua_out["available_milli"].as_i64().unwrap_or(0)).max(Milli::ZERO);
+    let rate = lua_out["rate_bp"].as_i64().unwrap_or(800);
+    let months = lua_out["loan_months"].as_i64().unwrap_or(12).max(1) as u64;
+    Some((available, rate, months))
 }
 pub fn firm_credit(w: &WorldV2, id: &str, fid: &str, expected_recurring_income: Milli) -> Milli {
     firm_offer(w, id, fid, expected_recurring_income).map_or(Milli::ZERO, |q| q.0)
@@ -450,7 +679,7 @@ pub fn lend_firm(
     requested: Milli,
     expected_recurring_income: Milli,
 ) -> Result<Milli, CoreError> {
-    let Some((limit, bp)) = firm_offer(w, id, fid, expected_recurring_income) else {
+    let Some((limit, bp, loan_months)) = firm_offer(w, id, fid, expected_recurring_income) else {
         return Ok(Milli::ZERO);
     };
     let amount = requested.min(limit);
@@ -472,7 +701,7 @@ pub fn lend_firm(
             principal: amount,
             paid_interest: Milli::ZERO,
             start: w.clock.day,
-            due: w.clock.day + FIRM_MONTHS as u64 * DAYS_PER_MONTH_V2,
+            due: w.clock.day + loan_months * DAYS_PER_MONTH_V2,
             bp,
         },
     );
@@ -494,6 +723,7 @@ pub fn return_unused_firm_credit(
     if unused == Milli::ZERO {
         return Ok(());
     }
+    let cfg = BankingDailyCfg::from_world(w);
     let a = AccountId::DomesticFirm(fid.to_owned());
     let invalid = || CoreError::InvalidAction("只能退回当日发放且尚未使用的企业贷款".into());
     let b = w.ledger.banks.get(id).ok_or_else(invalid)?;
@@ -501,7 +731,7 @@ pub fn return_unused_firm_credit(
     if unused < Milli::ZERO
         || unused > loan.principal
         || loan.start != w.clock.day
-        || loan.due.saturating_sub(w.clock.day) != FIRM_MONTHS as u64 * DAYS_PER_MONTH_V2
+        || loan.due.saturating_sub(w.clock.day) != cfg.firm_loan_months * DAYS_PER_MONTH_V2
         || b.firm_totals.issued < unused
         || b.firm_totals.loan_count == 0
     {
@@ -531,11 +761,12 @@ fn service_firm(w: &mut WorldV2, id: &str, a: &AccountId) -> Result<bool, CoreEr
     let AccountId::DomesticFirm(fid) = a else {
         unreachable!()
     };
+    let cfg = BankingDailyCfg::from_world(w);
     let day = w.clock.day;
     let l = &w.ledger.banks[id].loans[a];
     let periods = (l.due.saturating_sub(day)).div_ceil(DAYS_PER_MONTH_V2) as i64 + 1;
     let installment = Milli((l.principal.raw() + periods - 1) / periods);
-    let coupon = due(l, day) - l.principal;
+    let coupon = due_with_div(l, day, cfg.interest_year_bp_divisor) - l.principal;
     let due_now = installment + coupon;
     let paid = due_now.min((w.ledger.balance(a) - working_cash(w, fid)).max(Milli::ZERO));
     let principal_paid = (paid - coupon).max(Milli::ZERO);
@@ -585,6 +816,7 @@ pub fn operate(
     m: Milli,
     days: u32,
 ) -> Result<String, CoreError> {
+    let cfg = BankingDailyCfg::from_world(w);
     let err = || CoreError::InvalidAction("银行操作无效、额度不足或期限超限".into());
     let (id, a) = identity(w, s).ok_or_else(err)?;
     let v = view(w, s).ok_or_else(err)?;
@@ -592,7 +824,9 @@ pub fn operate(
     let day = w.clock.day;
     let mut b = w.ledger.banks[&id].clone();
     let (from, to, value) = match action {
-        "borrow" if m.raw() > 0 && m <= v.available && (1..=1080).contains(&days) => {
+        "borrow"
+            if m.raw() > 0 && m <= v.available && (1..=cfg.max_borrow_days).contains(&days) =>
+        {
             b.loans.insert(
                 a.clone(),
                 Loan {
@@ -627,7 +861,8 @@ pub fn operate(
         "withdraw"
             if m.raw() > 0
                 && m <= v.deposit
-                && w.ledger.balance(&bank) - m >= v.reserve - m.mul_bp_floor(2000) =>
+                && w.ledger.balance(&bank) - m
+                    >= v.reserve - m.mul_bp_floor(cfg.withdraw_reserve_release_bp) =>
         {
             b.deposits.insert(a.clone(), v.deposit - m);
             (bank, a, m)
@@ -640,7 +875,7 @@ pub fn operate(
     if action == "repay" && v.overdue.raw() > 0 && v.equity.raw() <= 0 {
         release_claims(w, &id)?;
     }
-    Ok(format!("银行 {action} {:.3}", value.to_f64()))
+    Ok(format!("银行 {action} {}", fmt_milli_3dp(value)))
 }
 fn release_claims(w: &mut WorldV2, id: &str) -> Result<(), CoreError> {
     if insolvent(w, id) {
@@ -665,6 +900,18 @@ fn release_claims(w: &mut WorldV2, id: &str) -> Result<(), CoreError> {
 // Recover only spendable money left after tax collection, payroll, social
 // spending and the contractual assignments already paid to third parties.
 pub fn recover_month(w: &mut WorldV2) -> Result<(), CoreError> {
+    let cfg = BankingDailyCfg::from_world(w);
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_bank_genesis_and_rebalance",
+        &serde_json::json!({}),
+    )?;
+    let polity_floor = Milli(
+        lua_out["polity_recovery_floor_milli"]
+            .as_i64()
+            .unwrap_or(1_200_000),
+    );
     let day = w.clock.day;
     for id in w.ledger.banks.keys().cloned().collect::<Vec<_>>() {
         let debtors = w.ledger.banks[&id]
@@ -674,7 +921,7 @@ pub fn recover_month(w: &mut WorldV2) -> Result<(), CoreError> {
             .collect::<Vec<_>>();
         for a in debtors {
             let floor = match &a {
-                AccountId::Polity(_) => Milli::from_int(1200),
+                AccountId::Polity(_) => polity_floor,
                 AccountId::Corp(cid) => {
                     let Some(c) = w.corps.get(cid) else { continue };
                     c.wages_payable + c.filings.last().map_or(Milli::ZERO, |f| f.wages_and_opex)
@@ -688,7 +935,7 @@ pub fn recover_month(w: &mut WorldV2) -> Result<(), CoreError> {
             }
             let was_insolvent = insolvent(w, &id);
             let b = &w.ledger.banks[&id];
-            let late_interest = extra(b, &a, day);
+            let late_interest = extra_with_div(b, &a, day, cfg.interest_year_bp_divisor);
             let total = b.arrears[&a] + late_interest;
             let paid = total.min(spare);
             w.ledger.transfer(
@@ -722,7 +969,7 @@ pub fn recover_month(w: &mut WorldV2) -> Result<(), CoreError> {
                         d.paid_since += paid.min(late_interest);
                     }
                 }
-                let carried = remaining - extra(b, &a, day);
+                let carried = remaining - extra_with_div(b, &a, day, cfg.interest_year_bp_divisor);
                 b.arrears.insert(a.clone(), carried);
             }
             sync_firm_cash(w, &a);
@@ -734,6 +981,7 @@ pub fn recover_month(w: &mut WorldV2) -> Result<(), CoreError> {
     Ok(())
 }
 pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let cfg = BankingDailyCfg::from_world(w);
     let day = w.clock.day;
     let mut notes = vec![];
 
@@ -742,14 +990,18 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
         let matured: Vec<_> = w.ledger.banks[&id]
             .loans
             .iter()
-            .filter(|(_, l)| l.due <= day || (day > l.start && (day - l.start) % 30 == 0))
+            .filter(|(_, l)| {
+                l.due <= day
+                    || (day > l.start && (day - l.start) % cfg.coupon_interval_days == 0)
+            })
             .map(|(a, l)| {
+                let d_tot = due_with_div(l, day, cfg.interest_year_bp_divisor);
                 (
                     a.clone(),
                     if day >= l.due {
-                        due(l, day)
+                        d_tot
                     } else {
-                        due(l, day) - l.principal
+                        d_tot - l.principal
                     },
                     day >= l.due,
                 )
@@ -795,7 +1047,7 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
                         c.receivership_active = true;
                     }
                 }
-                let unpaid = due(&loan, day) - paid;
+                let unpaid = due_with_div(&loan, day, cfg.interest_year_bp_divisor) - paid;
                 b.delinquency.insert(
                     a.clone(),
                     Delinquency {
@@ -833,9 +1085,17 @@ pub fn rebalance(w: &mut WorldV2) -> Result<(), CoreError> {
         if insolvent(w, &id) {
             continue;
         }
-        let target = (liquid_margin(w, &id) + saved)
-            .max(Milli::ZERO)
-            .mul_bp_floor(1000);
+        let margin = liquid_margin(w, &id);
+        let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+            w,
+            "economy/finance_and_contracts.lua",
+            "evaluate_bank_genesis_and_rebalance",
+            &serde_json::json!({
+                "liquid_margin_milli": margin.raw(),
+                "saved_milli": saved.raw(),
+            }),
+        )?;
+        let target = Milli(lua_out["rebalance_target_milli"].as_i64().unwrap_or(0));
         if target > saved {
             w.ledger
                 .transfer(hh.clone(), bank, target - saved, "居民月末储蓄", None)?;
@@ -1289,6 +1549,49 @@ mod tests {
         .unwrap();
         assert_eq!(bv.principal, expected_gap);
         assert_eq!(bv.annual_bp, 0);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn banking_hot_reload_overrides_rates_and_firm_credit_via_lua_and_baked_rules() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let (mut w, id, fid) = supplier_fixture();
+        let lord_seat = Seat::Lord {
+            polity_id: id.clone(),
+        };
+        assert_eq!(view(&w, &lord_seat).unwrap().annual_bp, 400);
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        *custom
+            .merged_json_root
+            .pointer_mut("/economy/finance_contracts_supply/banking/sovereign_base_annual_bp")
+            .unwrap() = serde_json::json!(950);
+        *custom
+            .merged_json_root
+            .pointer_mut("/economy/finance_contracts_supply/banking/firm_base_annual_bp")
+            .unwrap() = serde_json::json!(1350);
+        custom.bundle_hash = "test_banking_hot_reload_override_v1".to_string();
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        // Baked daily rules update immediately (`0` daily Lua calls on `view`/`settle`!).
+        assert_eq!(view(&w, &lord_seat).unwrap().annual_bp, 950);
+
+        // Monthly/command Lua credit underwriting (`evaluate_firm_credit_offer`) reflects 1350 bp immediately!
+        let lent = lend_firm(&mut w, &id, &fid, Milli::from_int(60), Milli::from_int(20)).unwrap();
+        assert_eq!(lent, Milli::from_int(60));
+        assert_eq!(
+            w.ledger.banks[&id].loans[&AccountId::DomesticFirm(fid)].bp,
+            1_350
+        );
+        w.clock.day += 30;
+        settle(&mut w).unwrap();
+        // 60_000 mCr * 1350 bp * 30 days / 3_600_000 = 675 mCr
+        assert_eq!(firm_stats(&w, &id).interest_paid, Milli(675));
         w.ledger.verify_invariants().unwrap();
     }
 }

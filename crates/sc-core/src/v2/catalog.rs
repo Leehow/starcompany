@@ -1,11 +1,12 @@
 //! Voluntary disclosure only. No process, parts list, costs or unpublished designs.
 use super::{
-    military::{hop_travel_days, HOP_DELTA_V_COST_MILLI},
+    military::{HOP_DELTA_V_COST_MILLI},
     types::*,
     vic3_economy::open_market_partners,
 };
 use crate::{hooks::CoreError, milli::Milli};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Demo {
@@ -33,6 +34,7 @@ pub struct Demo {
     pub delta_v_milli: i64,
     pub accel_milli: i64,
 }
+
 impl Demo {
     pub fn visible(&self, w: &WorldV2, buyer: &str) -> bool {
         if buyer == self.home {
@@ -44,6 +46,7 @@ impl Demo {
                 .any(|p| p == buyer)
     }
 }
+
 pub fn publish(
     w: &mut WorldV2,
     cid: &str,
@@ -52,6 +55,10 @@ pub fn publish(
     price: Milli,
     lead_days: u32,
 ) -> Result<String, CoreError> {
+    let rules_data = w.data_arc();
+    let max_lead_days = w
+        .data()
+        .u32_at("/rules/genesis_and_engine/demonstrator/max_lead_days", 3600);
     let c = w
         .corps
         .get(cid)
@@ -66,7 +73,7 @@ pub fn publish(
     }
     if !bp.specs.valid
         || price.raw() <= 0
-        || !(1..=3600).contains(&lead_days)
+        || !(1..=max_lead_days).contains(&lead_days)
         || !matches!(audience, "lord" | "houses" | "foreign" | "all")
     {
         return Err(CoreError::InvalidAction(
@@ -108,7 +115,7 @@ pub fn publish(
         maturity_bp: bp.maturity_bp,
         hull: s.hull_class,
         round_trip_hops: s.delta_v_milli / (2 * HOP_DELTA_V_COST_MILLI),
-        days_per_hop: hop_travel_days(s.accel_milli),
+        days_per_hop: crate::v2::military::hop_travel_days_for_data(&rules_data, s.accel_milli),
         firepower_milli: s.firepower_milli,
         armor_milli: s.armor_milli,
         crew: s.crew_nominal,
@@ -142,22 +149,43 @@ fn trial_plan(
     if !bp.specs.valid || bp.prototype_tested || w.ledger.demo_trials.contains_key(bid) {
         return Err(CoreError::InvalidAction("设计无效或已有验证记录".into()));
     }
-    let parts = bp
+    let bom_json: std::collections::BTreeMap<String, i64> = bp
         .specs
         .material_bom
         .iter()
         .filter(|(_, q)| q.raw() > 0)
-        .map(|(k, q)| {
-            (
-                k.clone(),
-                Milli(((q.raw() as i128 * 1000).isqrt() as i64).min(q.raw())),
-            )
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .map(|(k, q)| (k.clone(), q.raw()))
+        .collect();
+    if bom_json.is_empty() {
+        return Err(CoreError::InvalidAction("缺少试制物料".into()));
+    }
+    let lua_res = super::policy_host::eval_world_lua_policy(
+        w,
+        "narrative/engine_rules.lua",
+        "compute_demonstrator_plan",
+        &json!({
+            "material_bom_milli": bom_json,
+            "labor_hours": bp.specs.labor_hours,
+        }),
+    )?;
+    let mut parts = std::collections::BTreeMap::new();
+    if let Some(obj) = lua_res.get("parts_milli").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(q) = v.as_i64() {
+                if q > 0 {
+                    parts.insert(k.clone(), Milli(q));
+                }
+            }
+        }
+    }
     if parts.is_empty() {
         return Err(CoreError::InvalidAction("缺少试制物料".into()));
     }
-    let days = bp.specs.labor_hours.isqrt().max(1).div_ceil(4) as u64;
+    let days = lua_res
+        .get("days")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1)
+        .max(1) as u64;
     Ok((parts, days))
 }
 
@@ -203,6 +231,7 @@ pub fn build(w: &mut WorldV2, cid: &str, bid: &str) -> Result<String, CoreError>
     w.ledger.demo_trials.insert(bid.into(), ready);
     Ok(format!("验证舰将在第 {ready} 日完成，仅供展示"))
 }
+
 pub fn refresh(w: &mut WorldV2) {
     for card in w.ledger.demos.values_mut() {
         card.demonstrated = w
@@ -224,7 +253,14 @@ pub fn refresh(w: &mut WorldV2) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v2::{engine::new_world_v2, projection::project_seat_view};
+    use crate::v2::{
+        ai::V2AiWeights,
+        buyers, contracts,
+        engine::{apply_command, new_world_v2, step_day_v2},
+        haulers,
+    };
+
+    use crate::v2::projection::project_seat_view;
 
     fn fixture() -> (WorldV2, String, String) {
         let mut w = new_world_v2(
@@ -347,5 +383,121 @@ mod tests {
         }
         publish(&mut w, &cid, &bid, "withdraw", Milli::ZERO, 0).unwrap();
         assert!(project_seat_view(&w, &lord).fiscal.demos.is_empty());
+    }
+
+    fn world() -> WorldV2 {
+        let mut s = GalaxySpec::default();
+        s.system_count = 30;
+        s.empire_count = 2;
+        s.map_seed = "catalog".into();
+        let mut w = new_world_v2(
+            "r".into(),
+            &s,
+            "A".into(),
+            "C".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        for other in w.polities.keys().cloned().collect::<Vec<_>>() {
+            if other != w.player_polity_id {
+                let home = w.player_polity_id.clone();
+                w.polities
+                    .get_mut(&home)
+                    .unwrap()
+                    .diplomacy
+                    .insert(other.clone(), DiplomaticState::TradePact);
+                w.polities
+                    .get_mut(&other)
+                    .unwrap()
+                    .diplomacy
+                    .insert(home, DiplomaticState::TradePact);
+            }
+        }
+        w
+    }
+
+    fn cmd(w: &mut WorldV2, seq: u64, seat: Seat, cmd: SeatCommand) -> CommandReceipt {
+        apply_command(
+            w,
+            &CommandEnvelope {
+                room_id: w.room_id.clone(),
+                server_seq: seq,
+                seat,
+                nonce: seq,
+                target_day: None,
+                cmd,
+            },
+        )
+    }
+
+    #[test]
+    fn showcase_and_demonstrator_keep_processes_and_fleets_closed() {
+        let mut w = world();
+        let cid = w.player_corp_id.clone();
+        let corp = Seat::Corp {
+            corp_id: cid.clone(),
+        };
+        let mut untried = w.corps[&cid].blueprints["bp_corvette_mk1"].clone();
+        untried.id = "bp_demo".into();
+        untried.prototype_tested = false;
+        untried.maturity_bp = 0;
+        w.corps
+            .get_mut(&cid)
+            .unwrap()
+            .blueprints
+            .insert("bp_demo".into(), untried);
+
+        assert!(
+            cmd(
+                &mut w,
+                1,
+                corp.clone(),
+                SeatCommand::ShowcaseBlueprint {
+                    blueprint_id: "bp_demo".into(),
+                    audience: "all".into(),
+                    price: Milli::from_int(777),
+                    lead_days: 40,
+                }
+            )
+            .ok
+        );
+        let before_ships = w.assets.ships.len();
+        let quote = preview(&w, &cid, "bp_demo").unwrap();
+        assert!(quote.days > 0 && quote.cost > Milli::ZERO);
+        let before_cash = w.ledger.balance(&AccountId::Corp(cid.clone()));
+        assert!(
+            cmd(
+                &mut w,
+                2,
+                corp,
+                SeatCommand::BuildDemonstrator {
+                    blueprint_id: "bp_demo".into()
+                }
+            )
+            .ok
+        );
+        assert!(w.ledger.balance(&AccountId::Corp(cid.clone())) < before_cash);
+        assert_eq!(w.assets.ships.len(), before_ships);
+        assert_eq!(w.corps[&cid].blueprints["bp_demo"].maturity_bp, 0);
+        assert!(w.corps[&cid].science.patents.is_empty());
+        for _ in 0..=quote.days {
+            step_day_v2(&mut w, &V2AiWeights::default()).unwrap();
+        }
+        assert!(w.ledger.demos["bp_demo"].demonstrated);
+        assert!(!w.ledger.demos["bp_demo"].tested);
+        assert_eq!(w.assets.ships.len(), before_ships);
+
+        // Showcase alone never starts procurement, house purchases, or carrier orders.
+        let pid = w.player_polity_id.clone();
+        assert!(w.contracts.procurements.is_empty());
+        let mut purchases = Vec::new();
+        buyers::clear(&mut w, &mut purchases).unwrap();
+        assert!(purchases.is_empty());
+        haulers::settle(&mut w, &pid).unwrap();
+        assert_eq!(w.assets.ships.len(), before_ships);
+        contracts::settle_npc_procurement_deliveries(&mut w).unwrap();
+        w.ledger.verify_invariants().unwrap();
     }
 }

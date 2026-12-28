@@ -12,10 +12,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ops::lut::BakedLutBank;
 use crate::ops::math::{
     div_round_i128, isqrt_i64, isqrt_u128, log2_q24, lorentzian_1d_bp, lorentzian_2d_bp, mul_bp,
     Q24_ONE,
 };
+use crate::types::CompiledV2Data;
+use std::sync::OnceLock;
 
 pub const Q30_SHIFT: u32 = 30;
 pub const Q30_ONE: i128 = 1i128 << Q30_SHIFT;
@@ -45,6 +48,112 @@ pub const SOURCE_BENCH: u8 = 0;
 pub const SOURCE_SEA_TRIAL: u8 = 1;
 pub const SOURCE_WRECKAGE: u8 = 2;
 pub const SOURCE_RELIC: u8 = 3;
+
+/// Pure-integer empirical regression, anomaly clustering, failure risk, uncertainty, and
+/// slice/probe hyperparameters loaded from `data/v2/physics/subtypes_and_fitting.json`
+/// (`fitting`) or `BakedLutBank.baked_rules["fitting_cfg"]` (`baked_finance_science.lua`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FittingConfig {
+    pub bp_one: i64,
+    pub feature_center_bp: i64,
+    pub w_norm_bp: i64,
+    pub min_ridge_lambda_bp: i64,
+    pub min_pivot_bp: i64,
+    pub stratified_cap: usize,
+    pub calibration_ring_cap: usize,
+    pub landmarks_cap: usize,
+    pub pool_total_cap: usize,
+    pub mad_floor_bp: i64,
+    pub anomaly_radius_bp: i64,
+    pub anomaly_sigma_num: i64,
+    pub anomaly_sigma_den: i64,
+    pub anomaly_min_members: usize,
+    pub max_anomaly_clusters: usize,
+    pub m3_widths_bp: Vec<i64>,
+    pub m2_min_span_bp: i64,
+    pub m2_edge_margin_bp: i64,
+    pub m2_max_knots: usize,
+    pub m2_min_active_span_bp: i64,
+    pub cold_start_min_ok: usize,
+    pub m4_min_coupling_span_bp: i64,
+    pub confirmation_near_radius_bp: i64,
+    pub failure_scale_div: i64,
+    pub failure_mat_mismatch_pen_bp: i64,
+    pub failure_lorentz_width_bp: i64,
+    pub failure_cliff_dx2_bp: i64,
+    pub failure_obs_weight_min_bp: i64,
+    pub failure_obs_weight_max_bp: i64,
+    pub failure_instab_precursor_floor_bp: i64,
+    pub failure_instab_precursor_cap_bp: i64,
+    pub failure_prior_n_bp: i64,
+    pub failure_prior_f_bp: i64,
+    pub failure_sd_mult_pct: i64,
+    pub failure_min_half_width_bp: i64,
+    pub neighborhood_cov_radius_bp: i64,
+    pub cliff_break_high_fail_bp: i64,
+    pub cliff_break_near_fail_bp: i64,
+    pub cliff_break_near_radius_bp: i64,
+    pub unobserved_uncertainty_bp: i64,
+    pub mad_sigma_scale_bp: i64,
+    pub max_var_mult_bp: i64,
+    pub pred_band_mult_pct: i64,
+    pub extrap_max_dist_bp: i64,
+    pub extrap_slope_pct: i64,
+    pub extrap_base_add_bp: i64,
+    pub max_uncertainty_bp: i64,
+    pub slice_x1_start_bp: i64,
+    pub slice_x1_end_bp: i64,
+    pub slice_x1_step_bp: i64,
+    pub probe_grid_x1_start_bp: i64,
+    pub probe_grid_x1_end_bp: i64,
+    pub probe_grid_x1_step_bp: i64,
+    pub probe_grid_x2_start_bp: i64,
+    pub probe_grid_x2_end_bp: i64,
+    pub probe_grid_x2_step_bp: i64,
+    pub conservative_default_x1_bp: i64,
+    pub conservative_max_fail_bp: i64,
+    pub conservative_unc_div: i64,
+    pub balanced_default_x1_bp: i64,
+    pub balanced_confirm_max_fail_lower_bp: i64,
+    pub balanced_unc_div: i64,
+    pub gate_fail_num: i64,
+    pub gate_fail_den: i64,
+    pub frontier_default_x1_bp: i64,
+    pub frontier_novel_radius_bp: i64,
+    pub frontier_novel_bonus_bp: i64,
+    pub frontier_unc_mult: i64,
+    pub best_op_default_x1_bp: i64,
+    pub best_op_unc_div: i64,
+    pub best_op_extrap_pen_bp: i64,
+}
+
+static OFFICIAL_BASE_FITTING_CFG: OnceLock<FittingConfig> = OnceLock::new();
+
+impl FittingConfig {
+    pub fn from_json_value(v: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(v.clone()).ok()
+    }
+
+    pub fn from_data(data: &CompiledV2Data) -> Self {
+        data.section("/physics/subtypes_and_fitting/fitting")
+            .and_then(Self::from_json_value)
+            .expect("data/v2/physics/subtypes_and_fitting.json must contain valid `fitting` section")
+    }
+
+    pub fn from_bundle(data: &CompiledV2Data, luts: Option<&BakedLutBank>) -> Self {
+        if let Some(cfg) = luts
+            .and_then(|l| l.rule_at("/fitting_cfg"))
+            .and_then(Self::from_json_value)
+        {
+            return cfg;
+        }
+        Self::from_data(data)
+    }
+
+    pub fn official_base() -> &'static Self {
+        OFFICIAL_BASE_FITTING_CFG.get_or_init(|| Self::from_data(CompiledV2Data::official_base_static()))
+    }
+}
 
 /// Immutable raw empirical observation recorded by bench test, sea trial, wreckage, or relic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,28 +227,33 @@ impl ObservationPool {
 
     /// Insert an immutable raw observation into the bounded 112-slot pool.
     pub fn insert(&mut self, obs: Observation, is_landmark: bool) {
+        self.insert_with_cfg(obs, is_landmark, FittingConfig::official_base());
+    }
+
+    /// Insert an immutable raw observation using explicit `FittingConfig` pool capacities.
+    pub fn insert_with_cfg(&mut self, obs: Observation, is_landmark: bool, cfg: &FittingConfig) {
         let cell = coverage_cell(obs.x1_bp, obs.x2_bp);
         self.coverage_hist[cell] = self.coverage_hist[cell].saturating_add(1);
         self.total_inserted = self.total_inserted.saturating_add(1);
 
         if is_landmark {
-            if let Some(evicted) = insert_landmark_bounded(&mut self.landmarks, obs) {
-                insert_stratified_bounded(&mut self.stratified, evicted);
+            if let Some(evicted) = insert_landmark_bounded(&mut self.landmarks, obs, cfg) {
+                insert_stratified_bounded(&mut self.stratified, evicted, cfg);
             }
             return;
         }
 
         self.calibration_ring.push(obs);
-        if self.calibration_ring.len() > CALIBRATION_RING_CAP {
+        if self.calibration_ring.len() > cfg.calibration_ring_cap {
             let evicted = self.calibration_ring.remove(0);
-            let promote_landmark = self.landmarks.len() < LANDMARKS_CAP
+            let promote_landmark = self.landmarks.len() < cfg.landmarks_cap
                 && (evicted.failure_code != FAILURE_OK
                     || evicted.source_kind == SOURCE_SEA_TRIAL
                     || evicted.source_kind == SOURCE_RELIC);
             if promote_landmark {
                 self.landmarks.push(evicted);
             } else {
-                insert_stratified_bounded(&mut self.stratified, evicted);
+                insert_stratified_bounded(&mut self.stratified, evicted, cfg);
             }
         }
     }
@@ -247,9 +361,13 @@ fn median_sorted(sorted: &[i64]) -> i64 {
     }
 }
 
-fn insert_landmark_bounded(landmarks: &mut Vec<Observation>, obs: Observation) -> Option<Observation> {
+fn insert_landmark_bounded(
+    landmarks: &mut Vec<Observation>,
+    obs: Observation,
+    cfg: &FittingConfig,
+) -> Option<Observation> {
     landmarks.push(obs);
-    if landmarks.len() <= LANDMARKS_CAP {
+    if landmarks.len() <= cfg.landmarks_cap {
         return None;
     }
 
@@ -283,7 +401,7 @@ fn insert_landmark_bounded(landmarks: &mut Vec<Observation>, obs: Observation) -
             if i == j {
                 continue;
             }
-            let ds = ((oi.scale_bp - oj.scale_bp) / 4) as i128;
+            let ds = ((oi.scale_bp - oj.scale_bp) / cfg.failure_scale_div.max(1)) as i128;
             let d2 = dist_sq_2d(oi.x1_bp, oi.x2_bp, oj.x1_bp, oj.x2_bp) + ds * ds;
             if d2 < nearest_d2 {
                 nearest_d2 = d2;
@@ -299,9 +417,13 @@ fn insert_landmark_bounded(landmarks: &mut Vec<Observation>, obs: Observation) -
     Some(landmarks.remove(evict_idx))
 }
 
-fn insert_stratified_bounded(stratified: &mut Vec<Observation>, obs: Observation) {
+fn insert_stratified_bounded(
+    stratified: &mut Vec<Observation>,
+    obs: Observation,
+    cfg: &FittingConfig,
+) {
     stratified.push(obs);
-    if stratified.len() <= STRATIFIED_CAP {
+    if stratified.len() <= cfg.stratified_cap {
         return;
     }
 
@@ -875,14 +997,17 @@ impl BasisSpec {
         scale_bp: i64,
         u1_bp: i64,
         u2_bp: i64,
+        cfg: &FittingConfig,
     ) -> Vec<i128> {
         if matches!(self, Self::M0) {
             return vec![Q30_ONE];
         }
-        // Centered at 5_000 bp into [-1, +1] in Q30; Chebyshev T2(t) = 2*t^2 - 1 spans exact quadratic space
+        // Centered at feature_center_bp into [-1, +1] in Q30; Chebyshev T2(t) = 2*t^2 - 1 spans exact quadratic space
         // with balanced variance and dramatically lower Gram collinearity.
-        let t1 = norm_coord_q30(x1_bp, FEATURE_CENTER_BP, FEATURE_CENTER_BP);
-        let t2 = norm_coord_q30(x2_bp, FEATURE_CENTER_BP, FEATURE_CENTER_BP);
+        let fc = cfg.feature_center_bp.max(1);
+        let bp1 = cfg.bp_one.max(1);
+        let t1 = norm_coord_q30(x1_bp, fc, fc);
+        let t2 = norm_coord_q30(x2_bp, fc, fc);
         let t1_sq = mul_q30_checked(t1, t1).unwrap_or(0);
         let t2_sq = mul_q30_checked(t2, t2).unwrap_or(0);
         let cheb1 = (t1_sq * 2) - Q30_ONE;
@@ -901,7 +1026,7 @@ impl BasisSpec {
             Self::M0 | Self::M1 => {}
             Self::M2 { knot_x1_bp } => {
                 let hinge = (x1_bp - knot_x1_bp).max(0) as i128;
-                let active_span = (BP_ONE - knot_x1_bp).max(1_500) as i128;
+                let active_span = (bp1 - knot_x1_bp).max(cfg.m2_min_active_span_bp.max(1)) as i128;
                 // Scale active hinge span to [0, 2] in Q30 so high-energy knots keep balanced variance under ridge.
                 let h_q30 = div_round_i128(hinge * Q30_ONE * 2, active_span);
                 phi.push(h_q30);
@@ -920,7 +1045,7 @@ impl BasisSpec {
                     width_bp,
                 );
                 // Scale localized peak basis to [0, 2] in Q30 so narrow resonance peaks avoid excessive ridge shrinkage.
-                let lor_q30 = div_round_i128(lor_bp as i128 * Q30_ONE * 2, BP_ONE as i128);
+                let lor_q30 = div_round_i128(lor_bp as i128 * Q30_ONE * 2, bp1 as i128);
                 phi.push(lor_q30);
             }
             Self::M4 {
@@ -929,16 +1054,16 @@ impl BasisSpec {
                 has_u2,
             } => {
                 if has_scale {
-                    let ds = norm_coord_q30(scale_bp, BP_ONE, BP_ONE);
+                    let ds = norm_coord_q30(scale_bp, bp1, bp1);
                     let ds_t1 = mul_q30_checked(ds, t1).unwrap_or(0);
                     phi.push(ds);
                     phi.push(ds_t1);
                 }
                 if has_u1 {
-                    phi.push(norm_coord_q30(u1_bp, FEATURE_CENTER_BP, FEATURE_CENTER_BP));
+                    phi.push(norm_coord_q30(u1_bp, fc, fc));
                 }
                 if has_u2 {
-                    phi.push(norm_coord_q30(u2_bp, FEATURE_CENTER_BP, FEATURE_CENTER_BP));
+                    phi.push(norm_coord_q30(u2_bp, fc, fc));
                 }
             }
         }
@@ -953,9 +1078,10 @@ fn eval_params_point(
     scale_bp: i64,
     u1_bp: i64,
     u2_bp: i64,
+    cfg: &FittingConfig,
 ) -> i64 {
     let spec = BasisSpec::from_params(params);
-    let phi = spec.eval_phi_q30(x1_bp, x2_bp, scale_bp, u1_bp, u2_bp);
+    let phi = spec.eval_phi_q30(x1_bp, x2_bp, scale_bp, u1_bp, u2_bp, cfg);
     let mut acc_q30: i128 = 0;
     for (b, p) in params.beta_q30.iter().zip(phi.iter()) {
         acc_q30 = acc_q30.saturating_add(mul_q30_checked(*b as i128, *p).unwrap_or(0));
@@ -964,11 +1090,11 @@ fn eval_params_point(
     (params.y_center_bp as i128 + delta_bp).clamp(0, 60_000) as i64
 }
 
-fn eval_params_obs(params: &FittedModelParams, obs: &Observation) -> i64 {
-    eval_params_point(params, obs.x1_bp, obs.x2_bp, obs.scale_bp, obs.u1_bp, obs.u2_bp)
+fn eval_params_obs(params: &FittedModelParams, obs: &Observation, cfg: &FittingConfig) -> i64 {
+    eval_params_point(params, obs.x1_bp, obs.x2_bp, obs.scale_bp, obs.u1_bp, obs.u2_bp, cfg)
 }
 
-fn compute_weights(ok_obs: &[&Observation]) -> (Vec<i128>, i64, i64) {
+fn compute_weights(ok_obs: &[&Observation], cfg: &FittingConfig) -> (Vec<i128>, i64, i64) {
     let mut sum_w: i128 = 0;
     let mut sum_w_sq: i128 = 0;
     let mut sum_wy: i128 = 0;
@@ -979,12 +1105,14 @@ fn compute_weights(ok_obs: &[&Observation]) -> (Vec<i128>, i64, i64) {
         sum_wy += w * (o.y_bp as i128);
     }
     if sum_w <= 0 {
-        return (Vec::new(), BP_ONE, BP_ONE);
+        return (Vec::new(), cfg.bp_one, cfg.bp_one);
     }
     let y_center_bp = div_round_i128(sum_wy, sum_w) as i64;
-    let n_eff_bp = div_round_i128(sum_w * sum_w * (BP_ONE as i128), sum_w_sq.max(1))
-        .clamp(BP_ONE as i128, (POOL_TOTAL_CAP as i128) * (BP_ONE as i128)) as i64;
-    // Normalize total weight strictly to W_norm = 10_000 (1.0 in Q30).
+    let bp1 = cfg.bp_one.max(1) as i128;
+    let pool_cap = cfg.pool_total_cap.max(1) as i128;
+    let n_eff_bp = div_round_i128(sum_w * sum_w * bp1, sum_w_sq.max(1))
+        .clamp(bp1, pool_cap * bp1) as i64;
+    // Normalize total weight strictly to W_norm (1.0 in Q30).
     let w_norm_q30: Vec<i128> = ok_obs
         .iter()
         .map(|o| div_round_i128((o.weight_bp.max(1) as i128) * Q30_ONE, sum_w))
@@ -995,13 +1123,15 @@ fn compute_weights(ok_obs: &[&Observation]) -> (Vec<i128>, i64, i64) {
 /// Scale-invariant pure-integer Gaussian BIC score in `bp` (`10_000 == 1.0 bit`):
 /// `N * log2(max(MSE, MAD_FLOOR^2) / 10_000) + p_eff * log2(N)`.
 #[inline]
-fn bic_score_bp(mse_bp2: u128, n_ok: usize, p_eff: u16) -> i64 {
+fn bic_score_bp(mse_bp2: u128, n_ok: usize, p_eff: u16, cfg: &FittingConfig) -> i64 {
     let n = n_ok.max(1) as i64;
-    let mse_floor = (MAD_FLOOR_BP as u128) * (MAD_FLOOR_BP as u128);
+    let mad_fl = cfg.mad_floor_bp.max(1) as u128;
+    let mse_floor = mad_fl * mad_fl;
     let mse_clamped = mse_bp2.max(mse_floor).min(i64::MAX as u128) as i64;
-    let log2_mse_bp = div_round_i128(log2_q24(mse_clamped) as i128 * (BP_ONE as i128), Q24_ONE as i128);
+    let bp1 = cfg.bp_one.max(1);
+    let log2_mse_bp = div_round_i128(log2_q24(mse_clamped) as i128 * (bp1 as i128), Q24_ONE as i128);
     let log2_n_bp = div_round_i128(
-        log2_q24(n.max(2) * BP_ONE) as i128 * (BP_ONE as i128),
+        log2_q24(n.max(2) * bp1) as i128 * (bp1 as i128),
         Q24_ONE as i128,
     );
     let loss_bp = (n as i128).saturating_mul(log2_mse_bp);
@@ -1017,6 +1147,7 @@ fn fit_basis(
     y_center_bp: i64,
     spec: BasisSpec,
     lambda_bp: i64,
+    cfg: &FittingConfig,
 ) -> Result<FittedModelParams, FitError> {
     if ok_obs.is_empty() {
         return Err(FitError::InsufficientData);
@@ -1027,6 +1158,7 @@ fn fit_basis(
         ok_obs[0].scale_bp,
         ok_obs[0].u1_bp,
         ok_obs[0].u2_bp,
+        cfg,
     );
     let dim = first_phi.len();
     let mut a_q30 = vec![vec![0i128; dim]; dim];
@@ -1037,7 +1169,7 @@ fn fit_basis(
         let phi = if idx == 0 {
             first_phi.clone()
         } else {
-            spec.eval_phi_q30(o.x1_bp, o.x2_bp, o.scale_bp, o.u1_bp, o.u2_bp)
+            spec.eval_phi_q30(o.x1_bp, o.x2_bp, o.scale_bp, o.u1_bp, o.u2_bp, cfg)
         };
         let w = w_norm_q30[idx];
         let ry = (o.y_bp - y_center_bp) as i128;
@@ -1056,10 +1188,11 @@ fn fit_basis(
         phis.push(phi);
     }
 
-    // Symmetrize upper triangle and apply relative ridge regularization lambda_bp >= 500 (out of W_norm = 10_000).
-    let eff_lambda_bp = lambda_bp.max(MIN_RIDGE_LAMBDA_BP);
-    let lambda_q30 = div_round_i128(eff_lambda_bp as i128 * Q30_ONE, W_NORM_BP as i128);
-    let d_min_q30 = div_round_i128(100i128 * Q30_ONE, W_NORM_BP as i128);
+    // Symmetrize upper triangle and apply relative ridge regularization lambda_bp (out of W_norm).
+    let w_norm = cfg.w_norm_bp.max(1) as i128;
+    let eff_lambda_bp = lambda_bp.max(cfg.min_ridge_lambda_bp);
+    let lambda_q30 = div_round_i128(eff_lambda_bp as i128 * Q30_ONE, w_norm);
+    let d_min_q30 = div_round_i128(cfg.min_pivot_bp.max(1) as i128 * Q30_ONE, w_norm);
     for r in 0..dim {
         a_q30[r][r] = a_q30[r][r]
             .checked_add(lambda_q30)
@@ -1125,34 +1258,36 @@ fn fit_basis(
     let mse_bp2 = w_mse_q30 / (Q30_ONE as u128);
     let rmse_bp = isqrt_u128(mse_bp2).min(i64::MAX as u128) as i64;
     params.rmse_bp = rmse_bp;
-    params.score_bp = bic_score_bp(mse_bp2, ok_obs.len(), params.p_eff);
+    params.score_bp = bic_score_bp(mse_bp2, ok_obs.len(), params.p_eff, cfg);
 
     Ok(params)
 }
 
-fn quantile_midpoint_knots(ok_obs: &[&Observation]) -> Vec<i64> {
-    if ok_obs.len() < 4 {
+fn quantile_midpoint_knots(ok_obs: &[&Observation], cfg: &FittingConfig) -> Vec<i64> {
+    if ok_obs.len() < cfg.cold_start_min_ok {
         return Vec::new();
     }
     let mut xs: Vec<i64> = ok_obs.iter().map(|o| o.x1_bp).collect();
     xs.sort_unstable();
     let min_x = xs[0];
     let max_x = xs[xs.len() - 1];
-    if max_x - min_x < 400 {
+    if max_x - min_x < cfg.m2_min_span_bp {
         return Vec::new();
     }
     let n = xs.len();
     let mut knots = BTreeSet::new();
-    // 10-quantile observed x1 midpoints -> at most 9 knots strictly inside (min_x, max_x).
-    for q in 1..=9usize {
-        let pos = (q * (n - 1)) / 10;
+    let max_k = cfg.m2_max_knots.max(1);
+    let denom = max_k + 1;
+    // Quantile observed x1 midpoints -> at most `m2_max_knots` knots strictly inside (min_x, max_x).
+    for q in 1..=max_k {
+        let pos = (q * (n - 1)) / denom;
         let next = (pos + 1).min(n - 1);
         let mid = (xs[pos] + xs[next]) / 2;
-        if mid > min_x + 100 && mid < max_x - 100 {
+        if mid > min_x + cfg.m2_edge_margin_bp && mid < max_x - cfg.m2_edge_margin_bp {
             knots.insert(mid);
         }
     }
-    knots.into_iter().take(9).collect()
+    knots.into_iter().take(max_k).collect()
 }
 
 fn detect_anomaly_clusters(
@@ -1160,17 +1295,19 @@ fn detect_anomaly_clusters(
     baseline: &FittedModelParams,
     mad_raw_bp: i64,
     prev_clusters: &[AnomalyCluster],
+    cfg: &FittingConfig,
 ) -> Vec<AnomalyCluster> {
-    let thresh_bp = (ANOMALY_SIGMA_NUM * mad_raw_bp.max(MAD_FLOOR_BP)) / ANOMALY_SIGMA_DEN;
-    let r2 = (ANOMALY_RADIUS_BP as i128) * (ANOMALY_RADIUS_BP as i128);
+    let thresh_bp =
+        (cfg.anomaly_sigma_num * mad_raw_bp.max(cfg.mad_floor_bp)) / cfg.anomaly_sigma_den.max(1);
+    let r2 = (cfg.anomaly_radius_bp as i128) * (cfg.anomaly_radius_bp as i128);
 
-    // Collect calibration_ring observations exceeding +2.8 * max(MAD_raw, 150 bp) (or sharp same-sign cliff drops).
+    // Collect calibration_ring observations exceeding +sigma * max(MAD_raw, mad_floor_bp).
     let mut outliers: Vec<(&Observation, i64)> = pool
         .calibration_ring
         .iter()
         .filter(|o| o.failure_code == FAILURE_OK && o.weight_bp > 0)
         .filter_map(|o| {
-            let res = o.y_bp - eval_params_obs(baseline, o);
+            let res = o.y_bp - eval_params_obs(baseline, o, cfg);
             if res > thresh_bp || res < -thresh_bp {
                 Some((o, res))
             } else {
@@ -1190,6 +1327,7 @@ fn detect_anomaly_clusters(
 
     let mut used = vec![false; outliers.len()];
     let mut clusters: Vec<AnomalyCluster> = Vec::new();
+    let min_members = cfg.anomaly_min_members.max(2);
     for i in 0..outliers.len() {
         if used[i] {
             continue;
@@ -1202,14 +1340,13 @@ fn detect_anomaly_clusters(
                 continue;
             }
             let (cand_o, cand_res) = outliers[j];
-            // Must have same sign and lie within ANOMALY_RADIUS_BP (<= 600 bp).
             if (cand_res > 0) == seed_pos
                 && dist_sq_2d(seed_o.x1_bp, seed_o.x2_bp, cand_o.x1_bp, cand_o.x2_bp) <= r2
             {
                 members.push(j);
             }
         }
-        if members.len() >= 2 {
+        if members.len() >= min_members {
             let mut sum_x1: i128 = 0;
             let mut sum_x2: i128 = 0;
             let mut peak_res = seed_res;
@@ -1243,13 +1380,12 @@ fn detect_anomaly_clusters(
         }
     }
 
-    // Preserve previously registered confirmed or still-active clusters if within cap 3.
+    // Preserve previously registered confirmed or still-active clusters if within cap.
     for pc in prev_clusters {
         let already = clusters.iter().any(|c| {
             dist_sq_2d(c.center_x1_bp, c.center_x2_bp, pc.center_x1_bp, pc.center_x2_bp) <= r2
         });
         if !already {
-            // Keep if confirmed or if at least 2 observations anywhere in pool still support its vicinity.
             let support = pool
                 .all_observations()
                 .into_iter()
@@ -1257,10 +1393,10 @@ fn detect_anomaly_clusters(
                     o.failure_code == FAILURE_OK
                         && o.weight_bp > 0
                         && dist_sq_2d(o.x1_bp, o.x2_bp, pc.center_x1_bp, pc.center_x2_bp) <= r2
-                        && (o.y_bp - eval_params_obs(baseline, o)).abs() > thresh_bp
+                        && (o.y_bp - eval_params_obs(baseline, o, cfg)).abs() > thresh_bp
                 })
                 .count();
-            if pc.confirmed || support >= 2 {
+            if pc.confirmed || support >= min_members {
                 clusters.push(pc.clone());
             }
         }
@@ -1272,7 +1408,7 @@ fn detect_anomaly_clusters(
             .then_with(|| b.peak_residual_bp.abs().cmp(&a.peak_residual_bp.abs()))
             .then_with(|| a.center_x1_bp.cmp(&b.center_x1_bp))
     });
-    clusters.truncate(MAX_ANOMALY_CLUSTERS);
+    clusters.truncate(cfg.max_anomaly_clusters);
     clusters
 }
 
@@ -1280,55 +1416,62 @@ fn choose_confirmation_target(
     cand: &FittedModelParams,
     dominant: &FittedModelParams,
     ok_obs: &[&Observation],
+    cfg: &FittingConfig,
 ) -> (i64, i64) {
     match cand.tier {
         ModelTier::M3 => (
-            cand.m3_center_x1_bp.clamp(2_000, 9_500),
+            cand.m3_center_x1_bp.clamp(cfg.probe_grid_x1_start_bp, cfg.probe_grid_x1_end_bp),
             cand.m3_center_x2_bp.clamp(1_000, 9_000),
         ),
         ModelTier::M2 => {
             let mean_x2 = if ok_obs.is_empty() {
-                FEATURE_CENTER_BP
+                cfg.feature_center_bp
             } else {
                 let s: i128 = ok_obs.iter().map(|o| o.x2_bp as i128).sum();
                 div_round_i128(s, ok_obs.len() as i128) as i64
             };
-            let mut best = ((cand.hinge_knot_bp + 800).clamp(2_000, 9_500), mean_x2.clamp(1_000, 9_000));
+            let mut best = (
+                (cand.hinge_knot_bp + 800).clamp(cfg.probe_grid_x1_start_bp, cfg.probe_grid_x1_end_bp),
+                mean_x2.clamp(1_000, 9_000),
+            );
             let mut best_diff = -1i64;
-            let mut x1 = 2_000i64;
-            while x1 <= 9_500 {
-                let d = (eval_params_point(cand, x1, mean_x2, BP_ONE, 0, 0)
-                    - eval_params_point(dominant, x1, mean_x2, BP_ONE, 0, 0))
+            let mut x1 = cfg.probe_grid_x1_start_bp;
+            let step = cfg.probe_grid_x1_step_bp.max(100);
+            while x1 <= cfg.probe_grid_x1_end_bp {
+                let d = (eval_params_point(cand, x1, mean_x2, cfg.bp_one, 0, 0, cfg)
+                    - eval_params_point(dominant, x1, mean_x2, cfg.bp_one, 0, 0, cfg))
                 .abs();
                 if d > best_diff {
                     best_diff = d;
                     best = (x1, mean_x2.clamp(1_000, 9_000));
                 }
-                x1 += 500;
+                x1 += step;
             }
             best
         }
         _ => {
             // Find grid point maximizing |pred_cand - pred_dom| at max observed scale/coupling.
-            let max_scale = ok_obs.iter().map(|o| o.scale_bp).max().unwrap_or(BP_ONE);
+            let max_scale = ok_obs.iter().map(|o| o.scale_bp).max().unwrap_or(cfg.bp_one);
             let max_u1 = ok_obs.iter().map(|o| o.u1_bp).max().unwrap_or(0);
             let max_u2 = ok_obs.iter().map(|o| o.u2_bp).max().unwrap_or(0);
-            let mut best = (6_000i64, FEATURE_CENTER_BP);
+            let mut best = (6_000i64, cfg.feature_center_bp);
             let mut best_diff = -1i64;
-            let mut x1 = 2_000i64;
-            while x1 <= 9_500 {
-                let mut x2 = 2_000i64;
-                while x2 <= 8_000 {
-                    let d = (eval_params_point(cand, x1, x2, max_scale, max_u1, max_u2)
-                        - eval_params_point(dominant, x1, x2, max_scale, max_u1, max_u2))
+            let mut x1 = cfg.probe_grid_x1_start_bp;
+            let step1 = cfg.probe_grid_x1_step_bp.max(100);
+            let step2 = cfg.probe_grid_x2_step_bp.max(100);
+            while x1 <= cfg.probe_grid_x1_end_bp {
+                let mut x2 = cfg.probe_grid_x2_start_bp;
+                while x2 <= cfg.probe_grid_x2_end_bp {
+                    let d = (eval_params_point(cand, x1, x2, max_scale, max_u1, max_u2, cfg)
+                        - eval_params_point(dominant, x1, x2, max_scale, max_u1, max_u2, cfg))
                     .abs();
                     if d > best_diff {
                         best_diff = d;
                         best = (x1, x2);
                     }
-                    x2 += 1_000;
+                    x2 += step2;
                 }
-                x1 += 500;
+                x1 += step1;
             }
             best
         }
@@ -1343,9 +1486,29 @@ pub fn predict_failure_bp(
     scale_bp: i64,
     material_idx: u8,
 ) -> FailurePrediction {
+    predict_failure_bp_with_cfg(
+        pool,
+        x1_bp,
+        x2_bp,
+        scale_bp,
+        material_idx,
+        FittingConfig::official_base(),
+    )
+}
+
+/// Independent pure-integer local failure probability estimator with explicit `FittingConfig`.
+pub fn predict_failure_bp_with_cfg(
+    pool: &ObservationPool,
+    x1_bp: i64,
+    x2_bp: i64,
+    scale_bp: i64,
+    material_idx: u8,
+    cfg: &FittingConfig,
+) -> FailurePrediction {
     let all = pool.all_observations();
     let mut n_loc_bp: i128 = 0;
     let mut f_loc_bp: i128 = 0;
+    let bp1 = cfg.bp_one.max(1) as i128;
 
     for o in all {
         if o.weight_bp == 0 {
@@ -1353,18 +1516,23 @@ pub fn predict_failure_bp(
         }
         let dx1 = (o.x1_bp - x1_bp).abs();
         let dx2 = (o.x2_bp - x2_bp).abs();
-        let ds = (o.scale_bp - scale_bp).abs() / 4;
-        let mat_pen = if o.material_idx == material_idx { 0 } else { 800 };
+        let ds = (o.scale_bp - scale_bp).abs() / cfg.failure_scale_div.max(1);
+        let mat_pen = if o.material_idx == material_idx {
+            0
+        } else {
+            cfg.failure_mat_mismatch_pen_bp
+        };
         let d2 = (dx1 as i128) * (dx1 as i128)
             + (dx2 as i128) * (dx2 as i128)
             + (ds as i128) * (ds as i128)
             + (mat_pen as i128) * (mat_pen as i128);
         let dist = isqrt_u128(d2 as u128).min(i64::MAX as u128) as i64;
-        let mut k_bp = lorentzian_1d_bp(dist, 0, 1_200) as i128;
+        let mut k_bp = lorentzian_1d_bp(dist, 0, cfg.failure_lorentz_width_bp.max(1)) as i128;
 
         // Going even higher in intensity past an already-observed cliff failure does not magically become safe.
-        if o.failure_code != FAILURE_OK && x1_bp >= o.x1_bp && dx2 <= 1_500 {
-            let cliff_k = lorentzian_1d_bp(dx2 + mat_pen, 0, 1_200) as i128 / 2;
+        if o.failure_code != FAILURE_OK && x1_bp >= o.x1_bp && dx2 <= cfg.failure_cliff_dx2_bp {
+            let cliff_k =
+                lorentzian_1d_bp(dx2 + mat_pen, 0, cfg.failure_lorentz_width_bp.max(1)) as i128 / 2;
             if cliff_k > k_bp {
                 k_bp = cliff_k;
             }
@@ -1372,37 +1540,35 @@ pub fn predict_failure_bp(
         if k_bp == 0 {
             continue;
         }
-        let obs_w = (o.weight_bp as i128).clamp(2_500, 15_000);
-        let eff_k = div_round_i128(k_bp * obs_w, BP_ONE as i128);
+        let obs_w = (o.weight_bp as i128).clamp(
+            cfg.failure_obs_weight_min_bp as i128,
+            cfg.failure_obs_weight_max_bp as i128,
+        );
+        let eff_k = div_round_i128(k_bp * obs_w, bp1);
         n_loc_bp += eff_k;
         if o.failure_code != FAILURE_OK {
             f_loc_bp += eff_k;
-        } else if o.instability_bp > 7_500 {
-            let precursor_bp = (o.instability_bp - 7_500).min(2_500) as i128;
-            f_loc_bp += div_round_i128(eff_k * precursor_bp, BP_ONE as i128);
+        } else if o.instability_bp > cfg.failure_instab_precursor_floor_bp {
+            let precursor_bp = (o.instability_bp - cfg.failure_instab_precursor_floor_bp)
+                .min(cfg.failure_instab_precursor_cap_bp) as i128;
+            f_loc_bp += div_round_i128(eff_k * precursor_bp, bp1);
         }
     }
 
-    // Weak conservative Beta(0.5, 9.5) prior (5% base prior; does not trigger 75% cutoff in unexplored space!).
-    let prior_n_bp: i128 = BP_ONE as i128;
-    let prior_f_bp: i128 = 500;
-    let n_tot_bp = (prior_n_bp + n_loc_bp).max(BP_ONE as i128);
-    let p_est = div_round_i128((prior_f_bp + f_loc_bp) * (BP_ONE as i128), n_tot_bp)
-        .clamp(0, BP_ONE as i128) as i64;
+    let prior_n_bp: i128 = cfg.failure_prior_n_bp.max(1) as i128;
+    let prior_f_bp: i128 = cfg.failure_prior_f_bp as i128;
+    let n_tot_bp = (prior_n_bp + n_loc_bp).max(bp1);
+    let p_est = div_round_i128((prior_f_bp + f_loc_bp) * bp1, n_tot_bp).clamp(0, bp1) as i64;
 
-    // Pure-integer standard error around binomial variance p*(1-p)/N_eff.
-    let var_bp = div_round_i128(
-        (p_est as i128) * ((BP_ONE - p_est) as i128) * (BP_ONE as i128),
-        n_tot_bp,
-    )
-    .max(0);
-    let sd_bp = isqrt_u128(var_bp as u128).min(BP_ONE as u128) as i64;
-    let half_w = ((sd_bp * 165) / 100).max(250);
+    let var_bp = div_round_i128((p_est as i128) * ((cfg.bp_one - p_est) as i128) * bp1, n_tot_bp)
+        .max(0);
+    let sd_bp = isqrt_u128(var_bp as u128).min(cfg.bp_one.max(1) as u128) as i64;
+    let half_w = ((sd_bp * cfg.failure_sd_mult_pct) / 100).max(cfg.failure_min_half_width_bp);
 
     FailurePrediction {
         p_fail_est_bp: p_est,
         p_fail_lower_bp: (p_est - half_w).max(0),
-        p_fail_upper_bp: (p_est + half_w).min(BP_ONE),
+        p_fail_upper_bp: (p_est + half_w).min(cfg.bp_one),
     }
 }
 
@@ -1410,6 +1576,15 @@ pub fn predict_failure_bp(
 pub fn refit_domain_model(
     pool: &ObservationPool,
     prev: Option<&FittedDomainModel>,
+) -> FittedDomainModel {
+    refit_domain_model_with_cfg(pool, prev, FittingConfig::official_base())
+}
+
+/// Refit the tiered empirical physics model (`M0..M4`) using explicit `FittingConfig`.
+pub fn refit_domain_model_with_cfg(
+    pool: &ObservationPool,
+    prev: Option<&FittedDomainModel>,
+    cfg: &FittingConfig,
 ) -> FittedDomainModel {
     let all = pool.all_observations();
     let ok_obs: Vec<&Observation> = all
@@ -1426,8 +1601,8 @@ pub fn refit_domain_model(
     if n_ok == 0 {
         return FittedDomainModel {
             dominant: FittedModelParams::default(),
-            mad_raw_bp: MAD_FLOOR_BP,
-            residual_rms_bp: MAD_FLOOR_BP,
+            mad_raw_bp: cfg.mad_floor_bp,
+            residual_rms_bp: cfg.mad_floor_bp,
             n_observations,
             n_ok_observations: 0,
             n_eff_bp: 0,
@@ -1438,10 +1613,17 @@ pub fn refit_domain_model(
         };
     }
 
-    let (w_norm_q30, y_center_bp, n_eff_bp) = compute_weights(&ok_obs);
+    let (w_norm_q30, y_center_bp, n_eff_bp) = compute_weights(&ok_obs, cfg);
 
     // Step 1: Fit M0 (always available).
-    let m0_scored = match fit_basis(&ok_obs, &w_norm_q30, y_center_bp, BasisSpec::M0, MIN_RIDGE_LAMBDA_BP) {
+    let m0_scored = match fit_basis(
+        &ok_obs,
+        &w_norm_q30,
+        y_center_bp,
+        BasisSpec::M0,
+        cfg.min_ridge_lambda_bp,
+        cfg,
+    ) {
         Ok(p) => p,
         Err(_) => {
             fallback_count = fallback_count.saturating_add(1);
@@ -1452,9 +1634,9 @@ pub fn refit_domain_model(
         }
     };
 
-    // Cold-start lock: N_indep < 4 strictly stays on M0.
-    if n_ok < 4 {
-        let mad_raw_bp = pool.mad_raw_bp(|o| eval_params_obs(&m0_scored, o));
+    // Cold-start lock: N_indep < cold_start_min_ok strictly stays on M0.
+    if n_ok < cfg.cold_start_min_ok {
+        let mad_raw_bp = pool.mad_raw_bp(|o| eval_params_obs(&m0_scored, o, cfg));
         return FittedDomainModel {
             residual_rms_bp: m0_scored.rmse_bp,
             dominant: m0_scored,
@@ -1470,7 +1652,14 @@ pub fn refit_domain_model(
     }
 
     // Fit M1 (centered quadratic).
-    let m1 = match fit_basis(&ok_obs, &w_norm_q30, y_center_bp, BasisSpec::M1, MIN_RIDGE_LAMBDA_BP) {
+    let m1 = match fit_basis(
+        &ok_obs,
+        &w_norm_q30,
+        y_center_bp,
+        BasisSpec::M1,
+        cfg.min_ridge_lambda_bp,
+        cfg,
+    ) {
         Ok(p) => Some(p),
         Err(_) => {
             fallback_count = fallback_count.saturating_add(1);
@@ -1478,15 +1667,16 @@ pub fn refit_domain_model(
         }
     };
 
-    // Fit M2 (M1 + 10-quantile observed x1 midpoint hinge scan, at most 9 knots).
+    // Fit M2 (M1 + quantile observed x1 midpoint hinge scan).
     let mut best_m2: Option<FittedModelParams> = None;
-    for knot in quantile_midpoint_knots(&ok_obs) {
+    for knot in quantile_midpoint_knots(&ok_obs, cfg) {
         match fit_basis(
             &ok_obs,
             &w_norm_q30,
             y_center_bp,
             BasisSpec::M2 { knot_x1_bp: knot },
-            MIN_RIDGE_LAMBDA_BP,
+            cfg.min_ridge_lambda_bp,
+            cfg,
         ) {
             Ok(cand) => {
                 if best_m2.as_ref().is_none_or(|b| cand.score_bp < b.score_bp) {
@@ -1501,15 +1691,15 @@ pub fn refit_domain_model(
 
     // Detect localized anomaly clusters strictly from calibration_ring against baseline M1/M0.
     let baseline_for_anomaly = m1.as_ref().unwrap_or(&m0_scored);
-    let mad_raw_bp = pool.mad_raw_bp(|o| eval_params_obs(baseline_for_anomaly, o));
+    let mad_raw_bp = pool.mad_raw_bp(|o| eval_params_obs(baseline_for_anomaly, o, cfg));
     let prev_clusters = prev.map_or(&[][..], |p| p.anomaly_clusters.as_slice());
     let mut anomaly_clusters =
-        detect_anomaly_clusters(pool, baseline_for_anomaly, mad_raw_bp, prev_clusters);
+        detect_anomaly_clusters(pool, baseline_for_anomaly, mad_raw_bp, prev_clusters, cfg);
 
-    // Fit M3 ONLY if >= 1 anomaly cluster is registered (at most 3 clusters × 2 widths = 6 LDLᵀ fits!).
+    // Fit M3 ONLY if >= 1 anomaly cluster is registered.
     let mut best_m3: Option<FittedModelParams> = None;
-    for cl in anomaly_clusters.iter().take(MAX_ANOMALY_CLUSTERS) {
-        for &w in &M3_WIDTHS_BP {
+    for cl in anomaly_clusters.iter().take(cfg.max_anomaly_clusters) {
+        for &w in &cfg.m3_widths_bp {
             match fit_basis(
                 &ok_obs,
                 &w_norm_q30,
@@ -1519,7 +1709,8 @@ pub fn refit_domain_model(
                     center_x2_bp: cl.center_x2_bp,
                     width_bp: w,
                 },
-                MIN_RIDGE_LAMBDA_BP,
+                cfg.min_ridge_lambda_bp,
+                cfg,
             ) {
                 Ok(cand) => {
                     if best_m3.as_ref().is_none_or(|b| cand.score_bp < b.score_bp) {
@@ -1534,15 +1725,15 @@ pub fn refit_domain_model(
     }
 
     // Fit M4 ONLY when distinct_scale_count >= 2 or coupling variation exists.
-    let min_scale = ok_obs.iter().map(|o| o.scale_bp).min().unwrap_or(BP_ONE);
-    let max_scale = ok_obs.iter().map(|o| o.scale_bp).max().unwrap_or(BP_ONE);
+    let min_scale = ok_obs.iter().map(|o| o.scale_bp).min().unwrap_or(cfg.bp_one);
+    let max_scale = ok_obs.iter().map(|o| o.scale_bp).max().unwrap_or(cfg.bp_one);
     let min_u1 = ok_obs.iter().map(|o| o.u1_bp).min().unwrap_or(0);
     let max_u1 = ok_obs.iter().map(|o| o.u1_bp).max().unwrap_or(0);
     let min_u2 = ok_obs.iter().map(|o| o.u2_bp).min().unwrap_or(0);
     let max_u2 = ok_obs.iter().map(|o| o.u2_bp).max().unwrap_or(0);
     let has_scale = pool.distinct_scale_count() >= 2 && max_scale > min_scale;
-    let has_u1 = max_u1 - min_u1 >= 200;
-    let has_u2 = max_u2 - min_u2 >= 200;
+    let has_u1 = max_u1 - min_u1 >= cfg.m4_min_coupling_span_bp;
+    let has_u2 = max_u2 - min_u2 >= cfg.m4_min_coupling_span_bp;
 
     let best_m4: Option<FittedModelParams> = if has_scale || has_u1 || has_u2 {
         match fit_basis(
@@ -1554,7 +1745,8 @@ pub fn refit_domain_model(
                 has_u1,
                 has_u2,
             },
-            MIN_RIDGE_LAMBDA_BP,
+            cfg.min_ridge_lambda_bp,
+            cfg,
         ) {
             Ok(p) => Some(p),
             Err(_) => {
@@ -1566,7 +1758,6 @@ pub fn refit_domain_model(
         None
     };
 
-    // Helper: pick best refitted params at or below a given tier.
     let candidate_for_tier = |tier: ModelTier| -> Option<&FittedModelParams> {
         match tier {
             ModelTier::M0 => Some(&m0_scored),
@@ -1577,7 +1768,6 @@ pub fn refit_domain_model(
         }
     };
 
-    // Collect all valid candidates in tier order.
     let mut all_cands: Vec<&FittedModelParams> = vec![&m0_scored];
     if let Some(ref p) = m1 {
         all_cands.push(p);
@@ -1607,7 +1797,6 @@ pub fn refit_domain_model(
         if let Some(ref pend) = prev_model.pending_candidate {
             let new_count = pool.total_inserted.saturating_sub(pend.registered_total_inserted);
             if new_count > 0 {
-                // Inspect newly arrived non-failed observations from the tail of calibration_ring and landmarks.
                 let tail_take = (new_count as usize).min(pool.calibration_ring.len());
                 let mut new_obs: Vec<&Observation> = pool.calibration_ring
                     [pool.calibration_ring.len() - tail_take..]
@@ -1626,18 +1815,20 @@ pub fn refit_domain_model(
                 if !new_obs.is_empty() {
                     let err_cand: i128 = new_obs
                         .iter()
-                        .map(|o| (o.y_bp - eval_params_obs(&pend.params, o)).abs() as i128)
+                        .map(|o| (o.y_bp - eval_params_obs(&pend.params, o, cfg)).abs() as i128)
                         .sum();
                     let err_old: i128 = new_obs
                         .iter()
-                        .map(|o| (o.y_bp - eval_params_obs(&prev_model.dominant, o)).abs() as i128)
+                        .map(|o| {
+                            (o.y_bp - eval_params_obs(&prev_model.dominant, o, cfg)).abs() as i128
+                        })
                         .sum();
                     if err_cand < err_old {
-                        // Confirmed! Mark matching M3 anomaly cluster confirmed too.
                         confirmed_tier = Some(pend.params.tier);
                         confirmed_upgrades = confirmed_upgrades.saturating_add(1);
                         if pend.params.tier == ModelTier::M3 {
-                            let r2 = (ANOMALY_RADIUS_BP as i128) * (ANOMALY_RADIUS_BP as i128);
+                            let r2 =
+                                (cfg.anomaly_radius_bp as i128) * (cfg.anomaly_radius_bp as i128);
                             for cl in &mut anomaly_clusters {
                                 if dist_sq_2d(
                                     cl.center_x1_bp,
@@ -1651,8 +1842,8 @@ pub fn refit_domain_model(
                             }
                         }
                     } else {
-                        // Check if any new shot was actually near the confirmation target; if not, keep pending!
-                        let near_r2 = 900i128 * 900i128;
+                        let near_r = cfg.confirmation_near_radius_bp as i128;
+                        let near_r2 = near_r * near_r;
                         let shot_near_target = new_obs.iter().any(|o| {
                             dist_sq_2d(
                                 o.x1_bp,
@@ -1674,15 +1865,12 @@ pub fn refit_domain_model(
         }
     }
 
-    // Step 3: Determine allowed tier ceiling without confirmation.
-    // Cold-start unlock M0 -> M1 is immediate at n_ok >= 4; any strictly higher tier (M2/M3/M4) requires confirmation.
     let unlocked_ceiling = if let Some(ct) = confirmed_tier {
         ct.max(prev_dom_tier).max(ModelTier::M1)
     } else {
         prev_dom_tier.max(ModelTier::M1)
     };
 
-    // Pick best refitted model within `unlocked_ceiling` (allows clean simplification/downgrade if simpler model wins).
     let dominant = all_cands
         .iter()
         .copied()
@@ -1695,30 +1883,29 @@ pub fn refit_domain_model(
                 .unwrap_or_else(|| m0_scored.clone())
         });
 
-    // Step 4: If a higher-tier candidate strictly beats the current dominant model on score, record as pending_candidate.
-    let pending_candidate = if best_overall.tier > dominant.tier && best_overall.score_bp < dominant.score_bp {
-        // Keep existing registration metadata if the same tier was already pending and waiting for a target shot.
-        if let Some(prev_pend) = kept_pending.filter(|kp| kp.params.tier == best_overall.tier) {
-            Some(PendingModelCandidate {
-                params: best_overall.clone(),
-                registered_total_inserted: prev_pend.registered_total_inserted,
-                registered_day: prev_pend.registered_day,
-                confirmation_target: prev_pend.confirmation_target,
-            })
+    let pending_candidate =
+        if best_overall.tier > dominant.tier && best_overall.score_bp < dominant.score_bp {
+            if let Some(prev_pend) = kept_pending.filter(|kp| kp.params.tier == best_overall.tier) {
+                Some(PendingModelCandidate {
+                    params: best_overall.clone(),
+                    registered_total_inserted: prev_pend.registered_total_inserted,
+                    registered_day: prev_pend.registered_day,
+                    confirmation_target: prev_pend.confirmation_target,
+                })
+            } else {
+                let target = choose_confirmation_target(best_overall, &dominant, &ok_obs, cfg);
+                Some(PendingModelCandidate {
+                    params: best_overall.clone(),
+                    registered_total_inserted: pool.total_inserted,
+                    registered_day: max_day,
+                    confirmation_target: target,
+                })
+            }
         } else {
-            let target = choose_confirmation_target(best_overall, &dominant, &ok_obs);
-            Some(PendingModelCandidate {
-                params: best_overall.clone(),
-                registered_total_inserted: pool.total_inserted,
-                registered_day: max_day,
-                confirmation_target: target,
-            })
-        }
-    } else {
-        None
-    };
+            None
+        };
 
-    let final_mad = pool.mad_raw_bp(|o| eval_params_obs(&dominant, o));
+    let final_mad = pool.mad_raw_bp(|o| eval_params_obs(&dominant, o, cfg));
     FittedDomainModel {
         residual_rms_bp: dominant.rmse_bp,
         dominant,
@@ -1745,19 +1932,45 @@ impl FittedDomainModel {
         u1_bp: i64,
         u2_bp: i64,
     ) -> PredictionPoint {
-        let fail = predict_failure_bp(pool, x1_bp, x2_bp, scale_bp, material_idx);
-        let has_cov = pool.has_neighborhood_coverage(x1_bp, x2_bp, 1_500);
-        let cliff_break = fail.p_fail_est_bp >= 5_000
-            || (fail.p_fail_est_bp >= 3_500
+        self.predict_point_with_cfg(
+            pool,
+            x1_bp,
+            x2_bp,
+            scale_bp,
+            material_idx,
+            u1_bp,
+            u2_bp,
+            FittingConfig::official_base(),
+        )
+    }
+
+    /// Predict yield and uncertainty band using explicit `FittingConfig`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_point_with_cfg(
+        &self,
+        pool: &ObservationPool,
+        x1_bp: i64,
+        x2_bp: i64,
+        scale_bp: i64,
+        material_idx: u8,
+        u1_bp: i64,
+        u2_bp: i64,
+        cfg: &FittingConfig,
+    ) -> PredictionPoint {
+        let fail = predict_failure_bp_with_cfg(pool, x1_bp, x2_bp, scale_bp, material_idx, cfg);
+        let has_cov = pool.has_neighborhood_coverage(x1_bp, x2_bp, cfg.neighborhood_cov_radius_bp);
+        let near_fail_r = cfg.cliff_break_near_radius_bp as i128;
+        let cliff_break = fail.p_fail_est_bp >= cfg.cliff_break_high_fail_bp
+            || (fail.p_fail_est_bp >= cfg.cliff_break_near_fail_bp
                 && pool.all_observations().into_iter().any(|o| {
                     o.failure_code != FAILURE_OK
-                        && dist_sq_2d(o.x1_bp, o.x2_bp, x1_bp, x2_bp) <= 600i128 * 600i128
+                        && dist_sq_2d(o.x1_bp, o.x2_bp, x1_bp, x2_bp) <= near_fail_r * near_fail_r
                 }));
 
         if self.n_ok_observations == 0 {
             return PredictionPoint {
-                y_bp: BP_ONE,
-                uncertainty_bp: 2_500,
+                y_bp: cfg.bp_one,
+                uncertainty_bp: cfg.unobserved_uncertainty_bp,
                 p_fail_est_bp: fail.p_fail_est_bp,
                 p_fail_lower_bp: fail.p_fail_lower_bp,
                 is_extrapolation: true,
@@ -1765,46 +1978,47 @@ impl FittedDomainModel {
             };
         }
 
-        let y_bp = eval_params_point(&self.dominant, x1_bp, x2_bp, scale_bp, u1_bp, u2_bp);
+        let y_bp = eval_params_point(&self.dominant, x1_bp, x2_bp, scale_bp, u1_bp, u2_bp, cfg);
         let spec = BasisSpec::from_params(&self.dominant);
-        let phi_q30 = spec.eval_phi_q30(x1_bp, x2_bp, scale_bp, u1_bp, u2_bp);
+        let phi_q30 = spec.eval_phi_q30(x1_bp, x2_bp, scale_bp, u1_bp, u2_bp, cfg);
         let factor = self.dominant.factor.to_factor();
         let lev_q30 = ldlt_leverage_q30(&factor, &phi_q30);
-        let lev_bp = div_round_i128(lev_q30.saturating_mul(BP_ONE as i128), Q30_ONE).max(0);
+        let bp1 = cfg.bp_one.max(1);
+        let lev_bp = div_round_i128(lev_q30.saturating_mul(bp1 as i128), Q30_ONE).max(0);
 
-        // Empirical scale: max(1.4826 * MAD_raw, residual_rms, MAD_FLOOR_BP).
-        let mad_sigma = (self.mad_raw_bp.max(MAD_FLOOR_BP) * 14_826) / BP_ONE;
-        let sigma_bp = mad_sigma.max(self.residual_rms_bp).max(MAD_FLOOR_BP);
+        let mad_sigma = (self.mad_raw_bp.max(cfg.mad_floor_bp) * cfg.mad_sigma_scale_bp) / bp1;
+        let sigma_bp = mad_sigma.max(self.residual_rms_bp).max(cfg.mad_floor_bp);
 
-        let n_eff_clamped = self.n_eff_bp.max(BP_ONE) as i128;
-        let var_mult_bp = (BP_ONE as i128)
-            .saturating_add(div_round_i128(lev_bp.saturating_mul(BP_ONE as i128), n_eff_clamped))
-            .min(500_000) as i64;
-        let se_scale_bp = isqrt_i64(var_mult_bp.saturating_mul(BP_ONE));
+        let n_eff_clamped = self.n_eff_bp.max(bp1) as i128;
+        let var_mult_bp = (bp1 as i128)
+            .saturating_add(div_round_i128(lev_bp.saturating_mul(bp1 as i128), n_eff_clamped))
+            .min(cfg.max_var_mult_bp as i128) as i64;
+        let se_scale_bp = isqrt_i64(var_mult_bp.saturating_mul(bp1));
         let mut unc_bp = mul_bp(sigma_bp, se_scale_bp);
-        // Empirical ~1.65x prediction band width.
-        unc_bp = ((unc_bp as i128 * 165) / 100) as i64;
+        unc_bp = ((unc_bp as i128 * cfg.pred_band_mult_pct as i128) / 100) as i64;
 
-        // Distance-based honesty inflation outside observed neighborhood.
         let is_extrapolation = !has_cov;
         if is_extrapolation {
-            let mut min_dist = 10_000i64;
+            let mut min_dist = cfg.extrap_max_dist_bp;
             for o in pool.all_observations() {
                 if o.weight_bp > 0 {
                     let d = isqrt_u128(dist_sq_2d(o.x1_bp, o.x2_bp, x1_bp, x2_bp) as u128)
-                        .min(10_000) as i64;
+                        .min(cfg.extrap_max_dist_bp.max(1) as u128) as i64;
                     if d < min_dist {
                         min_dist = d;
                     }
                 }
             }
-            let extrap_add = ((min_dist - 1_500).max(0) * 35) / 100 + 350;
+            let extrap_add = ((min_dist - cfg.neighborhood_cov_radius_bp).max(0)
+                * cfg.extrap_slope_pct)
+                / 100
+                + cfg.extrap_base_add_bp;
             unc_bp = unc_bp.saturating_add(extrap_add);
         }
 
         PredictionPoint {
             y_bp,
-            uncertainty_bp: unc_bp.clamp(MAD_FLOOR_BP, 12_000),
+            uncertainty_bp: unc_bp.clamp(cfg.mad_floor_bp, cfg.max_uncertainty_bp),
             p_fail_est_bp: fail.p_fail_est_bp,
             p_fail_lower_bp: fail.p_fail_lower_bp,
             is_extrapolation,
@@ -1819,10 +2033,21 @@ impl FittedDomainModel {
         pool: &ObservationPool,
         slice: SliceContext,
     ) -> SliceCurveProjection {
+        self.project_slice_curve_with_cfg(pool, slice, FittingConfig::official_base())
+    }
+
+    /// Project explicit-slice curve & 3-tier recommended probes using explicit `FittingConfig`.
+    pub fn project_slice_curve_with_cfg(
+        &self,
+        pool: &ObservationPool,
+        slice: SliceContext,
+        cfg: &FittingConfig,
+    ) -> SliceCurveProjection {
         let mut points = Vec::with_capacity(17);
-        let mut x1 = 2_000i64;
-        while x1 <= 10_000 {
-            let p = self.predict_point(
+        let mut x1 = cfg.slice_x1_start_bp;
+        let slice_step = cfg.slice_x1_step_bp.max(100);
+        while x1 <= cfg.slice_x1_end_bp {
+            let p = self.predict_point_with_cfg(
                 pool,
                 x1,
                 slice.x2_bp,
@@ -1830,6 +2055,7 @@ impl FittedDomainModel {
                 slice.material_idx,
                 slice.u1_bp,
                 slice.u2_bp,
+                cfg,
             );
             let point_kind = if p.cliff_break {
                 "cliff_break"
@@ -1848,29 +2074,34 @@ impl FittedDomainModel {
                 p_fail_lower_bp: p.p_fail_lower_bp,
                 point_kind: point_kind.to_string(),
             });
-            x1 += 500;
+            x1 += slice_step;
         }
 
-        // Generate 3 survival-adjusted recommended probe tiers strictly from the empirical model.
         let mut candidates: Vec<(i64, i64)> = Vec::new();
-        let mut gx1 = 2_000i64;
-        while gx1 <= 9_500 {
-            let mut gx2 = 2_000i64;
-            while gx2 <= 8_000 {
+        let mut gx1 = cfg.probe_grid_x1_start_bp;
+        let step1 = cfg.probe_grid_x1_step_bp.max(100);
+        let step2 = cfg.probe_grid_x2_step_bp.max(100);
+        while gx1 <= cfg.probe_grid_x1_end_bp {
+            let mut gx2 = cfg.probe_grid_x2_start_bp;
+            while gx2 <= cfg.probe_grid_x2_end_bp {
                 candidates.push((gx1, gx2));
-                gx2 += 1_000;
+                gx2 += step2;
             }
-            gx1 += 500;
+            gx1 += step1;
         }
         if let Some(ref pend) = self.pending_candidate {
             candidates.push(pend.confirmation_target);
         }
         for cl in &self.anomaly_clusters {
-            candidates.push((cl.center_x1_bp.clamp(2_000, 9_500), cl.center_x2_bp.clamp(1_000, 9_000)));
+            candidates.push((
+                cl.center_x1_bp
+                    .clamp(cfg.probe_grid_x1_start_bp, cfg.probe_grid_x1_end_bp),
+                cl.center_x2_bp.clamp(1_000, 9_000),
+            ));
         }
 
         let eval_cand = |cx1: i64, cx2: i64| -> PredictionPoint {
-            self.predict_point(
+            self.predict_point_with_cfg(
                 pool,
                 cx1,
                 cx2,
@@ -1878,36 +2109,52 @@ impl FittedDomainModel {
                 slice.material_idx,
                 slice.u1_bp,
                 slice.u2_bp,
+                cfg,
             )
         };
 
-        // 1. Conservative probe: highest survival-adjusted lower yield with low failure risk (<= 25%).
-        let mut best_cons = (2_500i64, slice.x2_bp, eval_cand(2_500, slice.x2_bp), i64::MIN);
+        let bp1 = cfg.bp_one;
+        let mut best_cons = (
+            cfg.conservative_default_x1_bp,
+            slice.x2_bp,
+            eval_cand(cfg.conservative_default_x1_bp, slice.x2_bp),
+            i64::MIN,
+        );
         for &(cx1, cx2) in &candidates {
             let p = eval_cand(cx1, cx2);
-            if p.p_fail_est_bp > 2_500 {
+            if p.p_fail_est_bp > cfg.conservative_max_fail_bp {
                 continue;
             }
-            let surv_bp = (BP_ONE - p.p_fail_est_bp).max(0);
-            let score = mul_bp(p.y_bp - p.uncertainty_bp / 2, surv_bp);
+            let surv_bp = (bp1 - p.p_fail_est_bp).max(0);
+            let score = mul_bp(
+                p.y_bp - p.uncertainty_bp / cfg.conservative_unc_div.max(1),
+                surv_bp,
+            );
             if score > best_cons.3 {
                 best_cons = (cx1, cx2, p, score);
             }
         }
 
-        // 2. Balanced probe: prioritize pending confirmation target when feasible, else survival-adjusted UCB.
         let best_bal = if let Some(ref pend) = self.pending_candidate {
             let (tx1, tx2) = pend.confirmation_target;
             let p = eval_cand(tx1, tx2);
-            if p.p_fail_lower_bp < 7_500 {
+            if p.p_fail_lower_bp < cfg.balanced_confirm_max_fail_lower_bp {
                 (tx1, tx2, p, "确认待验证高阶反常假说靶点".to_string())
             } else {
-                let mut b = (5_000i64, slice.x2_bp, eval_cand(5_000, slice.x2_bp), i64::MIN);
+                let mut b = (
+                    cfg.balanced_default_x1_bp,
+                    slice.x2_bp,
+                    eval_cand(cfg.balanced_default_x1_bp, slice.x2_bp),
+                    i64::MIN,
+                );
                 for &(cx1, cx2) in &candidates {
                     let cp = eval_cand(cx1, cx2);
-                    let surv = (BP_ONE - cp.p_fail_est_bp).max(0);
-                    let gate = (BP_ONE - (4 * cp.p_fail_lower_bp) / 3).max(0);
-                    let sc = mul_bp(cp.y_bp, surv) + mul_bp(cp.uncertainty_bp / 2, gate);
+                    let surv = (bp1 - cp.p_fail_est_bp).max(0);
+                    let gate =
+                        (bp1 - (cfg.gate_fail_num * cp.p_fail_lower_bp) / cfg.gate_fail_den.max(1))
+                            .max(0);
+                    let sc = mul_bp(cp.y_bp, surv)
+                        + mul_bp(cp.uncertainty_bp / cfg.balanced_unc_div.max(1), gate);
                     if sc > b.3 {
                         b = (cx1, cx2, cp, sc);
                     }
@@ -1915,12 +2162,20 @@ impl FittedDomainModel {
                 (b.0, b.1, b.2, "存活折算期望收益与探索平衡点".to_string())
             }
         } else {
-            let mut b = (5_000i64, slice.x2_bp, eval_cand(5_000, slice.x2_bp), i64::MIN);
+            let mut b = (
+                cfg.balanced_default_x1_bp,
+                slice.x2_bp,
+                eval_cand(cfg.balanced_default_x1_bp, slice.x2_bp),
+                i64::MIN,
+            );
             for &(cx1, cx2) in &candidates {
                 let cp = eval_cand(cx1, cx2);
-                let surv = (BP_ONE - cp.p_fail_est_bp).max(0);
-                let gate = (BP_ONE - (4 * cp.p_fail_lower_bp) / 3).max(0);
-                let sc = mul_bp(cp.y_bp, surv) + mul_bp(cp.uncertainty_bp / 2, gate);
+                let surv = (bp1 - cp.p_fail_est_bp).max(0);
+                let gate =
+                    (bp1 - (cfg.gate_fail_num * cp.p_fail_lower_bp) / cfg.gate_fail_den.max(1))
+                        .max(0);
+                let sc = mul_bp(cp.y_bp, surv)
+                    + mul_bp(cp.uncertainty_bp / cfg.balanced_unc_div.max(1), gate);
                 if sc > b.3 {
                     b = (cx1, cx2, cp, sc);
                 }
@@ -1928,21 +2183,32 @@ impl FittedDomainModel {
             (b.0, b.1, b.2, "存活折算期望收益与探索平衡点".to_string())
         };
 
-        // 3. Frontier probe: high uncertainty exploration gated by feasibility `max(0, 10000 - 4/3 * p_fail_lower)`.
-        let mut best_front = (7_500i64, slice.x2_bp, eval_cand(7_500, slice.x2_bp), i64::MIN);
+        let mut best_front = (
+            cfg.frontier_default_x1_bp,
+            slice.x2_bp,
+            eval_cand(cfg.frontier_default_x1_bp, slice.x2_bp),
+            i64::MIN,
+        );
         for &(cx1, cx2) in &candidates {
             if (cx1, cx2) == (best_cons.0, best_cons.1) || (cx1, cx2) == (best_bal.0, best_bal.1) {
                 continue;
             }
             let cp = eval_cand(cx1, cx2);
-            let surv = (BP_ONE - cp.p_fail_est_bp).max(0);
-            let gate = (BP_ONE - (4 * cp.p_fail_lower_bp) / 3).max(0);
-            let novel_bonus = if pool.has_neighborhood_coverage(cx1, cx2, 800) {
+            let surv = (bp1 - cp.p_fail_est_bp).max(0);
+            let gate =
+                (bp1 - (cfg.gate_fail_num * cp.p_fail_lower_bp) / cfg.gate_fail_den.max(1)).max(0);
+            let novel_bonus = if pool.has_neighborhood_coverage(
+                cx1,
+                cx2,
+                cfg.frontier_novel_radius_bp,
+            ) {
                 0
             } else {
-                mul_bp(450, gate)
+                mul_bp(cfg.frontier_novel_bonus_bp, gate)
             };
-            let sc = mul_bp(cp.y_bp, surv) + mul_bp(cp.uncertainty_bp * 2, gate) + novel_bonus;
+            let sc = mul_bp(cp.y_bp, surv)
+                + mul_bp(cp.uncertainty_bp * cfg.frontier_unc_mult, gate)
+                + novel_bonus;
             if sc > best_front.3 {
                 best_front = (cx1, cx2, cp, sc);
             }
@@ -1996,13 +2262,33 @@ impl FittedDomainModel {
         u1_bp: i64,
         u2_bp: i64,
     ) -> (i64, i64, i64) {
+        self.estimated_best_operating_point_with_cfg(
+            pool,
+            scale_bp,
+            material_idx,
+            u1_bp,
+            u2_bp,
+            FittingConfig::official_base(),
+        )
+    }
+
+    /// Estimate the best operating point using explicit `FittingConfig`.
+    pub fn estimated_best_operating_point_with_cfg(
+        &self,
+        pool: &ObservationPool,
+        scale_bp: i64,
+        material_idx: u8,
+        u1_bp: i64,
+        u2_bp: i64,
+        cfg: &FittingConfig,
+    ) -> (i64, i64, i64) {
         if self.n_ok_observations == 0 {
-            return (2_500, FEATURE_CENTER_BP, BP_ONE);
+            return (cfg.best_op_default_x1_bp, cfg.feature_center_bp, cfg.bp_one);
         }
 
         let mut candidates: Vec<(i64, i64)> = Vec::new();
-        let mut x1 = 2_000i64;
-        while x1 <= 9_500 {
+        let mut x1 = cfg.probe_grid_x1_start_bp;
+        while x1 <= cfg.probe_grid_x1_end_bp {
             let mut x2 = 1_000i64;
             while x2 <= 9_000 {
                 candidates.push((x1, x2));
@@ -2024,16 +2310,22 @@ impl FittedDomainModel {
             }
         }
 
-        let mut best = (2_500i64, FEATURE_CENTER_BP, BP_ONE);
+        let mut best = (cfg.best_op_default_x1_bp, cfg.feature_center_bp, cfg.bp_one);
         let mut best_score = i64::MIN;
         for (cx1, cx2) in candidates {
-            let p = self.predict_point(pool, cx1, cx2, scale_bp, material_idx, u1_bp, u2_bp);
+            let p =
+                self.predict_point_with_cfg(pool, cx1, cx2, scale_bp, material_idx, u1_bp, u2_bp, cfg);
             if p.cliff_break {
                 continue;
             }
-            let surv = (BP_ONE - p.p_fail_est_bp).max(0);
-            let extrap_pen = if p.is_extrapolation { 800 } else { 0 };
-            let score = mul_bp(p.y_bp - p.uncertainty_bp / 4, surv) - extrap_pen;
+            let surv = (cfg.bp_one - p.p_fail_est_bp).max(0);
+            let extrap_pen = if p.is_extrapolation {
+                cfg.best_op_extrap_pen_bp
+            } else {
+                0
+            };
+            let score =
+                mul_bp(p.y_bp - p.uncertainty_bp / cfg.best_op_unc_div.max(1), surv) - extrap_pen;
             if score > best_score {
                 best_score = score;
                 best = (cx1, cx2, p.y_bp);

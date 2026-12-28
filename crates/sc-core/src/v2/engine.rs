@@ -10,7 +10,7 @@ use crate::v2::contracts;
 use crate::v2::corp_industry;
 use crate::v2::corp_logistics;
 use crate::v2::corp_science;
-use crate::v2::galaxy_gen::generate_galaxy;
+use crate::v2::galaxy_gen::generate_galaxy_with_data;
 use crate::v2::governance;
 use crate::v2::ledger::{AssetRegistry, Ledger};
 use crate::v2::military;
@@ -25,27 +25,6 @@ use crate::v2::types::{
 };
 use crate::v2::vic3_economy;
 
-const EMPIRE_PALETTE: &[(&str, &str)] = &[
-    ("星穹神圣帝国", "#d4a84f"),
-    ("铁幕铸造霸权", "#ef4444"),
-    ("青穹导航联邦", "#38bdf8"),
-    ("绿焰劫掠汗国", "#84cc16"),
-    ("苍翠星灵议会", "#10b981"),
-    ("黑曜暗影军团", "#a855f7"),
-    ("赤焰边疆公国", "#f97316"),
-];
-
-// --- [p5a-swarm-multicorp] 7-Civilization Chartered Shipyard MegaCorp Palette ---
-const CORP_PALETTE: &[&str] = &[
-    "星港特许重工集团",
-    "铁幕黑铁联合船厂",
-    "青穹深空造舰财团",
-    "绿焰星海铸舰总局",
-    "苍翠轨道重工院",
-    "黑曜暗星军工联合体",
-    "赤焰边疆特许造船厂",
-];
-
 pub fn new_world_v2(
     room_id: String,
     spec: &GalaxySpec,
@@ -55,10 +34,164 @@ pub fn new_world_v2(
     corp_is_ai: bool,
     rules_cfg: V2RulesConfig,
 ) -> Result<WorldV2, CoreError> {
+    let base_data = sc_v2_data::types::CompiledV2Data::official_base();
+    let base_luts = super::policy_host::official_base_luts();
+    new_world_v2_with_bundle(
+        room_id,
+        spec,
+        lord_name,
+        corp_name,
+        lord_is_ai,
+        corp_is_ai,
+        rules_cfg,
+        base_data,
+        base_luts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn new_world_v2_with_bundle(
+    room_id: String,
+    spec: &GalaxySpec,
+    lord_name: String,
+    corp_name: String,
+    lord_is_ai: bool,
+    corp_is_ai: bool,
+    rules_cfg: V2RulesConfig,
+    base_data: std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    base_luts: std::sync::Arc<sc_v2_data::ops::lut::BakedLutBank>,
+) -> Result<WorldV2, CoreError> {
     let mut ids = IdAllocator::new();
-    let (mut galaxy, cap_sys_ids) = generate_galaxy(spec, &mut ids)?;
+    let (mut galaxy, cap_sys_ids) = generate_galaxy_with_data(&base_data, spec, &mut ids)?;
     let mut rng = DetRng::from_parts(&spec.map_seed, "world_v2_boot", 1);
     let rng_secret = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
+
+    let empire_palette: Vec<(String, String)> = base_data
+        .section("/rules/genesis_and_engine/empire_palette")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("name")?.as_str()?.to_string(),
+                        item.get("color")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .filter(|v: &Vec<_>| !v.is_empty())
+        .ok_or_else(|| CoreError::InvalidAction("缺少 genesis_and_engine.empire_palette".into()))?;
+    let corp_palette: Vec<String> = base_data
+        .section("/rules/genesis_and_engine/corp_palette")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .filter(|v: &Vec<_>| !v.is_empty())
+        .ok_or_else(|| CoreError::InvalidAction("缺少 genesis_and_engine.corp_palette".into()))?;
+
+    let cap_pop = base_data.i64_at("/rules/genesis_and_engine/genesis_balances/capital_pop", 2_400);
+    let player_treasury_cr =
+        base_data.i64_at("/rules/genesis_and_engine/genesis_balances/player_treasury_cr", 26_000);
+    let ai_treasury_cr =
+        base_data.i64_at("/rules/genesis_and_engine/genesis_balances/ai_treasury_cr", 22_000);
+    let households_cr =
+        base_data.i64_at("/rules/genesis_and_engine/genesis_balances/households_cr", 14_000);
+    let dom_corp_pool_cr = base_data.i64_at(
+        "/rules/genesis_and_engine/genesis_balances/domestic_corp_pool_cr",
+        3_500,
+    );
+    let corp_cash_cr =
+        base_data.i64_at("/rules/genesis_and_engine/genesis_balances/corp_cash_cr", 6_500);
+    let npc_eco_cash_cr =
+        base_data.i64_at("/rules/genesis_and_engine/genesis_balances/npc_eco_cash_cr", 4_000);
+    let war_bond_cap_cr =
+        base_data.i64_at("/rules/genesis_and_engine/genesis_balances/war_bond_cap_cr", 8_000);
+    let cap_reserve_persons = base_data.i64_at(
+        "/rules/genesis_and_engine/genesis_balances/capital_reserve_persons",
+        2_000_000,
+    );
+    let frontier_reserve_persons = base_data.i64_at(
+        "/rules/genesis_and_engine/genesis_balances/frontier_reserve_persons",
+        500_000,
+    );
+    let shipyard_bays =
+        base_data.u32_at("/rules/genesis_and_engine/genesis_balances/shipyard_bays", 3);
+    let labor_per_day_per_bay = base_data.u32_at(
+        "/rules/genesis_and_engine/genesis_balances/labor_per_day_per_bay",
+        30,
+    );
+    let rd_team_capacity =
+        base_data.u32_at("/rules/genesis_and_engine/genesis_balances/rd_team_capacity", 3);
+
+    let starter_stocks: Vec<(String, i64)> = base_data
+        .section("/rules/genesis_and_engine/starter_market_stocks")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, val)| Some((k.clone(), val.as_i64()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let starter_retreat_bp = base_data.u32_at(
+        "/rules/genesis_and_engine/starter_fleet/retreat_threshold_bp",
+        3_500,
+    );
+    let starter_ships_cfg: Vec<(String, HullClass, i64)> = base_data
+        .section("/rules/genesis_and_engine/starter_fleet/ships")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let sname = item.get("name")?.as_str()?.to_string();
+                    let hc: HullClass = serde_json::from_value(item.get("hull")?.clone()).ok()?;
+                    let ammo = item.get("deck_ammo").and_then(|x| x.as_i64()).unwrap_or(22_000);
+                    Some((sname, hc, ammo))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let starter_bp_templates: Vec<(String, String, HullClass, String, u8, String)> = base_data
+        .section("/rules/genesis_and_engine/starter_blueprints")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_string();
+                    let nm = item.get("name")?.as_str()?.to_string();
+                    let hc: HullClass = serde_json::from_value(item.get("hull")?.clone()).ok()?;
+                    let role = item.get("role")?.as_str()?.to_string();
+                    let auto_tier =
+                        item.get("auto_tier").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                    let proc_id = item.get("process_id")?.as_str()?.to_string();
+                    Some((id, nm, hc, role, auto_tier, proc_id))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rd_project_templates: Vec<CorpRdProject> = base_data
+        .section("/rules/genesis_and_engine/legacy_rd_projects/projects")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some(CorpRdProject {
+                        id: item.get("id")?.as_str()?.to_string(),
+                        name: item.get("name")?.as_str()?.to_string(),
+                        discipline: item.get("discipline")?.as_str()?.to_string(),
+                        work_required: Milli::from_int(item.get("work_required_cr")?.as_i64()?),
+                        progress: Milli::ZERO,
+                        assigned_teams: 0,
+                        monthly_cost: Milli::from_int(item.get("monthly_cost_cr")?.as_i64()?),
+                        completed: false,
+                        unlock_tag: item.get("unlock_tag")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut ledger = Ledger::new();
     let mut assets = AssetRegistry::default();
@@ -70,11 +203,11 @@ pub fn new_world_v2(
         let pid = format!("empire_{idx}");
         polity_ids.push(pid.clone());
         let is_player = idx == 0;
-        let (default_name, color) = EMPIRE_PALETTE[idx % EMPIRE_PALETTE.len()];
+        let (default_name, color) = &empire_palette[idx % empire_palette.len()];
         let name = if is_player && !lord_name.trim().is_empty() {
             lord_name.trim().to_string()
         } else {
-            default_name.to_string()
+            default_name.clone()
         };
 
         // Mark capital system & planet as Operational.
@@ -91,19 +224,19 @@ pub fn new_world_v2(
         if let Some(pl) = galaxy.planets.get_mut(&cap_pid) {
             pl.stage = ColonizationStage::Operational;
             pl.owner_polity = Some(pid.clone());
-            pl.population = 2400; // 24,000 persons
+            pl.population = cap_pop;
         }
 
         // Every empire starts strictly from its single capital star system and expands outward
         // via deep-space survey -> claim -> colonize (Stellaris frontier progression).
-        let settled_planets = vec![(cap_pid.clone(), cap_sid.clone(), 2400_i64, 0_u32)];
+        let settled_planets = vec![(cap_pid.clone(), cap_sid.clone(), cap_pop, 0_u32)];
 
         // Genesis pure-Credit treasury + households + domestic corporate working capital pool (SFC I1/I2 compliant!)
         // Sovereign opening reserves cover several procurements; recurring receipts still use the tax ledger.
         let start_treasury = if is_player {
-            Milli::from_int(26_000)
+            Milli::from_int(player_treasury_cr)
         } else {
-            Milli::from_int(22_000)
+            Milli::from_int(ai_treasury_cr)
         };
         ledger.transfer(
             AccountId::External,
@@ -115,37 +248,26 @@ pub fn new_world_v2(
         ledger.transfer(
             AccountId::External,
             AccountId::Households(pid.clone()),
-            Milli::from_int(14_000),
+            Milli::from_int(households_cr),
             "genesis_households",
             Some(ExternalTxKind::Genesis),
         )?;
         ledger.transfer(
             AccountId::External,
             AccountId::DomesticCorpPool(pid.clone()),
-            Milli::from_int(3_500),
+            Milli::from_int(dom_corp_pool_cr),
             "genesis_domestic_corp_pool",
             Some(ExternalTxKind::Genesis),
         )?;
 
         // Sovereign holds ZERO raw resources: starter industrial & consumer inventory belongs to the Domestic Market!
-        for (res, amt) in [
-            ("minerals", 260),
-            ("energy", 300),
-            ("food", 240),
-            ("rare_gas", 90),
-            ("alloys", 120),
-            ("consumer_goods", 140),
-            ("luxury_goods", 60),
-            ("composites", 60),
-            ("superconductors", 40),
-            ("armor_plate", 50),
-        ] {
+        for (res, amt) in &starter_stocks {
             assets.add_stock(
                 OwnerId::Market(pid.clone()),
                 LocationId::System(cap_sid.clone()),
-                ItemKey::resource(res),
+                ItemKey::resource(res.as_str()),
                 None,
-                Milli::from_int(amt),
+                Milli::from_int(*amt),
             )?;
         }
 
@@ -154,8 +276,11 @@ pub fn new_world_v2(
         let mut fiscal = Vic3FiscalPolicy::default();
         for (pl_id, _sid, pop, ring) in &settled_planets {
             let total_persons = *pop * PERSONS_PER_POP;
-            // Standing imperial reserve in clean `1k` military units (`2,000k = 200万` on capital, `500k = 50万` on frontier worlds).
-            let raw_reserve = if *ring == 0 { 2_000_000 } else { 500_000 };
+            let raw_reserve = if *ring == 0 {
+                cap_reserve_persons
+            } else {
+                frontier_reserve_persons
+            };
             let start_reserve = raw_reserve.min(((total_persons / 20) / 1_000) * 1_000);
             pop_pools.insert(
                 pl_id.clone(),
@@ -182,18 +307,13 @@ pub fn new_world_v2(
             );
         }
 
-        // Starter naval fleet (2 Corvettes + 1 Cruiser) properly staffed from capital pool
+        // Starter naval fleet properly staffed from capital pool
         let fleet_id = ids.alloc("flt");
         let mut ship_ids = Vec::new();
-        let starter_hulls = [
-            ("先锋护卫舰Ⅰ", HullClass::Corvette),
-            ("先锋护卫舰Ⅱ", HullClass::Corvette),
-            ("帝国巡洋舰Ⅰ", HullClass::Cruiser),
-        ];
         let mut total_assigned = 0_i64;
-        for (sname, hc) in starter_hulls {
+        for (sname, hc, deck_ammo) in &starter_ships_cfg {
             let specs =
-                military::compute_frozen_blueprint_specs(hc, 1, 1, 1, 0, "proc_standard");
+                military::compute_frozen_blueprint_specs_for_data(&base_data, *hc, 1, 1, 1, 0, "proc_standard");
             let crew = specs.crew_nominal;
             total_assigned += crew as i64;
             let ship_id = ids.alloc("shp");
@@ -225,8 +345,6 @@ pub fn new_world_v2(
                     }],
                 );
             }
-            // Option 2A: Upgrade Day-0 starter ships to genuine Multi-Deck 3D layouts (Small 1-deck / Medium 2-deck)
-            // while strictly preserving exact starter `specs` & `OriginCohort` conservation!
             let (starter_tier, starter_preset) = match hc {
                 HullClass::Cruiser => (
                     crate::v2::ship_blocks::BlockChassisTier::Medium,
@@ -237,13 +355,14 @@ pub fn new_world_v2(
                     "armed_merchantman",
                 ),
             };
-            let starter_deck = crate::v2::ship::synthesize_multideck_preset(starter_tier, starter_preset);
-            let starter_macro = crate::v2::ship_blocks::synthesize_preset_layout(starter_tier, starter_preset);
-            let starter_eval = crate::v2::ship_blocks::evaluate_macro_block_layout(None, &starter_macro);
+            let starter_deck = crate::v2::ship::synthesize_multideck_preset_with_data(&base_data, starter_tier, starter_preset);
+            let starter_macro = crate::v2::ship_blocks::synthesize_preset_layout_with_data(&base_data, starter_tier, starter_preset);
+            let starter_eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(&base_data, None, &starter_macro);
             let cohorts_snap = assets.ship_cohorts.get(&ship_id).cloned().unwrap_or_default();
-            let starter_rt = crate::v2::ship::init_ship_deck_runtime_state(
+            let starter_rt = crate::v2::ship::init_ship_deck_runtime_state_with_data(
+                &base_data, &base_luts,
                 starter_deck,
-                if hc == HullClass::Cruiser { 85_000 } else { 22_000 },
+                *deck_ammo,
                 &cohorts_snap,
             );
             assets.ship_block_layouts.insert(ship_id.clone(), starter_macro);
@@ -269,7 +388,7 @@ pub fn new_world_v2(
                 travel_days_left: 0,
                 ship_ids,
                 doctrine: FleetDoctrine::BattleLine,
-                retreat_threshold_bp: 3_500,
+                retreat_threshold_bp: starter_retreat_bp,
             },
         );
 
@@ -290,13 +409,13 @@ pub fn new_world_v2(
             PolityState {
                 id: pid,
                 name,
-                color: color.to_string(),
+                color: color.clone(),
                 is_player_lord: is_player,
                 controller,
                 capital_system_id: cap_sid.clone(),
                 capital_planet_id: cap_pid,
                 war_bonds_issued: Milli::ZERO,
-                war_bond_cap: Milli::from_int(8_000),
+                war_bond_cap: Milli::from_int(war_bond_cap_cr),
                 fiscal,
                 diplomacy: BTreeMap::new(),
                 pop_pools,
@@ -332,7 +451,7 @@ pub fn new_world_v2(
     let player_corp_id = "corp_0".to_string();
     let hq_sys = cap_sys_ids[0].clone();
     let corp_title = if corp_name.trim().is_empty() {
-        "星港特许重工集团".to_string()
+        corp_palette[0].clone()
     } else {
         corp_name.trim().to_string()
     };
@@ -340,51 +459,51 @@ pub fn new_world_v2(
     ledger.transfer(
         AccountId::External,
         AccountId::Corp(player_corp_id.clone()),
-        Milli::from_int(6_500),
+        Milli::from_int(corp_cash_cr),
         "genesis_corp_cash",
         Some(ExternalTxKind::Genesis),
     )?;
     // Seed NPC economy pool for competitive concession & shipyard anchors
-    for npc_id in ["npc_mining_guild", "npc_energy_grid", "npc_shipyard_iron"] {
+    let npc_ids: Vec<String> = base_data
+        .section("/rules/genesis_and_engine/genesis_balances/npc_eco_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    for npc_id in npc_ids {
         ledger.transfer(
             AccountId::External,
-            AccountId::NpcEco(npc_id.to_string()),
-            Milli::from_int(4_000),
+            AccountId::NpcEco(npc_id),
+            Milli::from_int(npc_eco_cash_cr),
             "genesis_npc_eco",
             Some(ExternalTxKind::Genesis),
         )?;
     }
 
-    // V2.3 Zero-Hoarding Mandate: Company starts with 0 hoarded market stock & 6,500 working capital!
-    let science_book = corp_science::init_corp_science(&rng_secret);
-    let workshops_book = corp_industry::init_corp_workshops();
-    let yards_book = corp_industry::init_assembly_yards();
+    // V2.3 Zero-Hoarding Mandate: Company starts with 0 hoarded market stock & working capital from JSON!
+    let science_book = corp_science::init_corp_science_with_data(&rng_secret, &base_data);
+    let workshops_book = corp_industry::init_corp_workshops_with_data(&base_data);
+    let yards_book = corp_industry::init_assembly_yards_with_data(&base_data);
 
     let mut starter_bps = BTreeMap::new();
-    for (bp_id, bp_name, hc, role, auto_tier, proc_id) in [
-        ("bp_corvette_mk1", "猎隼级护航护卫舰", HullClass::Corvette, "balanced", 0, "proc_standard"),
-        ("bp_cruiser_mk1", "壁垒级主力巡洋舰", HullClass::Cruiser, "heavy_brawler", 0, "proc_standard"),
-        ("bp_destroyer_mk1", "铁卫级防空驱逐舰", HullClass::Destroyer, "mirror_escort", 0, "proc_standard"),
-        ("bp_battleship_mk1", "天穹级战列旗舰", HullClass::Battleship, "heavy_brawler", 0, "proc_standard"),
-        ("bp_colony_mk1", "启明级殖民工程船", HullClass::Colony, "balanced", 0, "proc_standard"),
-        ("bp_freighter_mk1", "星河级重载物流货船", HullClass::Freighter, "balanced", 0, "proc_standard"),
-        ("bp_mining_mk1", "深掘级激光采矿船", HullClass::Mining, "balanced", 0, "proc_standard"),
-        ("bp_survey_mk1", "微光级深空探测艇", HullClass::Survey, "survey_scout", 0, "proc_budget_cast"),
-    ] {
-        let slots = corp_industry::synthesize_slots_for_role(None, hc, role);
-        let specs = corp_industry::evaluate_modular_blueprint_specs(None, hc, &slots, proc_id);
+    for (bp_id, bp_name, hc, role, auto_tier, proc_id) in &starter_bp_templates {
+        let slots = corp_industry::synthesize_slots_for_role_with_data(&base_data, None, *hc, role);
+        let specs = corp_industry::evaluate_modular_blueprint_specs_with_data(&base_data, None, *hc, &slots, proc_id);
         starter_bps.insert(
-            bp_id.to_string(),
+            bp_id.clone(),
             BlueprintV2 {
-                id: bp_id.to_string(),
+                id: bp_id.clone(),
                 owner_corp: player_corp_id.clone(),
-                name: bp_name.to_string(),
-                hull_class: hc,
+                name: bp_name.clone(),
+                hull_class: *hc,
                 thruster_tier: 1,
                 armor_tier: 1,
                 weapon_tier: 1,
-                automation_tier: auto_tier,
-                process_id: proc_id.to_string(),
+                automation_tier: *auto_tier,
+                process_id: proc_id.clone(),
                 slots,
                 parent_blueprint_id: None,
                 block_number: 1,
@@ -398,48 +517,13 @@ pub fn new_world_v2(
                 specs,
                 built_count: 0,
                 created_day: 0,
-                // --- [lego-ship-architect] ---
                 block_layout: None,
                 block_eval: None,
             },
         );
     }
 
-    let rd_projects = vec![
-        CorpRdProject {
-            id: "rd_ai_firecontrol".into(),
-            name: "AI 自动化火控与减员舰桥".into(),
-            discipline: "physics".into(),
-            work_required: Milli::from_int(120),
-            progress: Milli::ZERO,
-            assigned_teams: 0,
-            monthly_cost: Milli::from_int(80),
-            completed: false,
-            unlock_tag: "automation_t3".into(),
-        },
-        CorpRdProject {
-            id: "rd_composite_armor".into(),
-            name: "纳米陶钢复合装甲锻造".into(),
-            discipline: "engineering".into(),
-            work_required: Milli::from_int(140),
-            progress: Milli::ZERO,
-            assigned_teams: 0,
-            monthly_cost: Milli::from_int(90),
-            completed: false,
-            unlock_tag: "armor_t3".into(),
-        },
-        CorpRdProject {
-            id: "rd_plasma_drive".into(),
-            name: "高比冲磁约束等离子推进".into(),
-            discipline: "engineering".into(),
-            work_required: Milli::from_int(160),
-            progress: Milli::ZERO,
-            assigned_teams: 0,
-            monthly_cost: Milli::from_int(100),
-            completed: false,
-            unlock_tag: "thruster_t3".into(),
-        },
-    ];
+    let rd_projects = rd_project_templates.clone();
 
     corps.insert(
         player_corp_id.clone(),
@@ -455,9 +539,9 @@ pub fn new_world_v2(
             } else {
                 ControllerKind::Human { session_id: None }
             },
-            shipyard_bays: 3,
-            labor_per_day_per_bay: 30,
-            rd_team_capacity: 3,
+            shipyard_bays,
+            labor_per_day_per_bay,
+            rd_team_capacity,
             rd_projects,
             unlocked_tags: BTreeSet::new(),
             blueprints: starter_bps,
@@ -504,46 +588,38 @@ pub fn new_world_v2(
         let rival_cid = format!("corp_{idx}");
         let rival_pid = polity_ids[idx].clone();
         let rival_hq_sys = cap_sys_ids[idx].clone();
-        let rival_corp_title = CORP_PALETTE[idx % CORP_PALETTE.len()].to_string();
+        let rival_corp_title = corp_palette[idx % corp_palette.len()].clone();
 
         ledger.transfer(
             AccountId::External,
             AccountId::Corp(rival_cid.clone()),
-            Milli::from_int(6_500),
+            Milli::from_int(corp_cash_cr),
             "genesis_corp_cash",
             Some(ExternalTxKind::Genesis),
         )?;
 
-        let rival_science = corp_science::init_corp_science(&rng_secret);
-        let rival_workshops = corp_industry::init_corp_workshops();
-        let rival_yards = corp_industry::init_assembly_yards();
+        let rival_science = corp_science::init_corp_science_with_data(&rng_secret, &base_data);
+        let rival_workshops = corp_industry::init_corp_workshops_with_data(&base_data);
+        let rival_yards = corp_industry::init_assembly_yards_with_data(&base_data);
 
         let mut rival_bps = BTreeMap::new();
-        for (bp_suffix, bp_name, hc, role, auto_tier, proc_id) in [
-            ("corvette_mk1", "猎隼级护航护卫舰", HullClass::Corvette, "balanced", 0, "proc_standard"),
-            ("cruiser_mk1", "壁垒级主力巡洋舰", HullClass::Cruiser, "heavy_brawler", 0, "proc_standard"),
-            ("destroyer_mk1", "铁卫级防空驱逐舰", HullClass::Destroyer, "mirror_escort", 0, "proc_standard"),
-            ("battleship_mk1", "天穹级战列旗舰", HullClass::Battleship, "heavy_brawler", 0, "proc_standard"),
-            ("colony_mk1", "启明级殖民工程船", HullClass::Colony, "balanced", 0, "proc_standard"),
-            ("freighter_mk1", "星河级重载物流货船", HullClass::Freighter, "balanced", 0, "proc_standard"),
-            ("mining_mk1", "深掘级激光采矿船", HullClass::Mining, "balanced", 0, "proc_standard"),
-            ("survey_mk1", "微光级深空探测艇", HullClass::Survey, "survey_scout", 0, "proc_budget_cast"),
-        ] {
+        for (raw_bp_id, bp_name, hc, role, auto_tier, proc_id) in &starter_bp_templates {
+            let bp_suffix = raw_bp_id.strip_prefix("bp_").unwrap_or(raw_bp_id.as_str());
             let bp_id = format!("bp_c{idx}_{bp_suffix}");
-            let slots = corp_industry::synthesize_slots_for_role(None, hc, role);
-            let specs = corp_industry::evaluate_modular_blueprint_specs(None, hc, &slots, proc_id);
+            let slots = corp_industry::synthesize_slots_for_role_with_data(&base_data, None, *hc, role);
+            let specs = corp_industry::evaluate_modular_blueprint_specs_with_data(&base_data, None, *hc, &slots, proc_id);
             rival_bps.insert(
                 bp_id.clone(),
                 BlueprintV2 {
                     id: bp_id,
                     owner_corp: rival_cid.clone(),
-                    name: bp_name.to_string(),
-                    hull_class: hc,
+                    name: bp_name.clone(),
+                    hull_class: *hc,
                     thruster_tier: 1,
                     armor_tier: 1,
                     weapon_tier: 1,
-                    automation_tier: auto_tier,
-                    process_id: proc_id.to_string(),
+                    automation_tier: *auto_tier,
+                    process_id: proc_id.clone(),
                     slots,
                     parent_blueprint_id: None,
                     block_number: 1,
@@ -563,41 +639,7 @@ pub fn new_world_v2(
             );
         }
 
-        let rival_rd_projects = vec![
-            CorpRdProject {
-                id: "rd_ai_firecontrol".into(),
-                name: "AI 自动化火控与减员舰桥".into(),
-                discipline: "physics".into(),
-                work_required: Milli::from_int(120),
-                progress: Milli::ZERO,
-                assigned_teams: 0,
-                monthly_cost: Milli::from_int(80),
-                completed: false,
-                unlock_tag: "automation_t3".into(),
-            },
-            CorpRdProject {
-                id: "rd_composite_armor".into(),
-                name: "纳米陶钢复合装甲锻造".into(),
-                discipline: "engineering".into(),
-                work_required: Milli::from_int(140),
-                progress: Milli::ZERO,
-                assigned_teams: 0,
-                monthly_cost: Milli::from_int(90),
-                completed: false,
-                unlock_tag: "armor_t3".into(),
-            },
-            CorpRdProject {
-                id: "rd_plasma_drive".into(),
-                name: "高比冲磁约束等离子推进".into(),
-                discipline: "engineering".into(),
-                work_required: Milli::from_int(160),
-                progress: Milli::ZERO,
-                assigned_teams: 0,
-                monthly_cost: Milli::from_int(100),
-                completed: false,
-                unlock_tag: "thruster_t3".into(),
-            },
-        ];
+        let rival_rd_projects = rd_project_templates.clone();
 
         corps.insert(
             rival_cid.clone(),
@@ -609,9 +651,9 @@ pub fn new_world_v2(
                 controller: ControllerKind::Ai {
                     profile: "corp_rival".into(),
                 },
-                shipyard_bays: 3,
-                labor_per_day_per_bay: 30,
-                rd_team_capacity: 3,
+                shipyard_bays,
+                labor_per_day_per_bay,
+                rd_team_capacity,
                 rd_projects: rival_rd_projects,
                 unlocked_tags: BTreeSet::new(),
                 blueprints: rival_bps,
@@ -654,10 +696,8 @@ pub fn new_world_v2(
         );
     }
 
-    let markets = vic3_economy::init_markets(&polity_ids);
+    let markets = vic3_economy::init_markets_with_data(&base_data, &polity_ids);
 
-    let base_data = sc_v2_data::types::CompiledV2Data::official_base();
-    let base_luts = super::policy_host::official_base_luts();
     let cosmos_genesis_id = format!("genesis:{}:{}", room_id, spec.map_seed);
     let bundle_hash = base_data.bundle_hash.clone();
     let cosmic_truth = super::policy_host::generate_cosmic_truth_transient(
@@ -714,7 +754,7 @@ pub fn new_world_v2(
         daily_lua_calls: 0,
         total_months_settled: 0,
         lord_tutorial: crate::v2::types::LordTutorialState::default(),
-        runtime_data: Some(base_data),
+        runtime_data: Some(base_data.clone()),
         runtime_luts: Some(base_luts),
     };
     world.logs[0] = format!(
@@ -734,7 +774,7 @@ pub fn new_world_v2(
         .collect();
     for cpid in cap_pids {
         if let Some(pl) = world.galaxy.planets.get_mut(&cpid) {
-            crate::v2::planetary::init_capital_development(pl);
+            crate::v2::planetary::init_capital_development_with_data(pl, &base_data);
         }
     }
     for pid in &polity_ids {
@@ -888,49 +928,65 @@ fn apply_command_core(
     }
     match res {
         Ok(msg) => {
-            if let Seat::Lord { polity_id } = seat {
-                if polity_id == &world.player_polity_id {
-                    match cmd {
-                        SeatCommand::SetPollTaxTier { .. }
-                        | SeatCommand::ToggleConsumptionTax { .. }
-                        | SeatCommand::SetResourceTariff { .. }
-                        | SeatCommand::SetCommodityTariffFine { .. }
-                        | SeatCommand::SetPlanetTax { .. }
-                        | SeatCommand::SetSectorTax { .. }
-                        | SeatCommand::SetCityConsumptionTax { .. }
-                        | SeatCommand::SubsidizeFirm { .. }
-                        | SeatCommand::SubsidizePlayerCorp { .. }
-                        | SeatCommand::BuildImperialProject { .. }
-                        | SeatCommand::StartEmpireWonder { .. }
-                        | SeatCommand::SetLocalIndustryPolicy { .. }
-                        | SeatCommand::SetPlanetRouting { .. }
-                        | SeatCommand::ListConcessionAuction { .. } => {
-                            world.lord_tutorial.fiscal_action_done = true;
+            match seat {
+                Seat::Lord { polity_id } => {
+                    if polity_id == &world.player_polity_id {
+                        if let Ok(flags) = super::policy_host::eval_world_lua_policy(
+                            world,
+                            "ui/tutorials_and_keyframes.lua",
+                            "classify_tutorial_command",
+                            &serde_json::json!({
+                                "seat_role": "lord",
+                                "cmd_kind": cmd.kind_name(),
+                            }),
+                        ) {
+                            if flags.get("fiscal_action_done").and_then(|v| v.as_bool()) == Some(true) {
+                                world.lord_tutorial.fiscal_action_done = true;
+                            }
+                            if flags.get("draft_or_sortie_done").and_then(|v| v.as_bool()) == Some(true) {
+                                world.lord_tutorial.draft_or_sortie_done = true;
+                            }
+                            if flags.get("court_action_done").and_then(|v| v.as_bool()) == Some(true) {
+                                world.lord_tutorial.court_action_done = true;
+                            }
                         }
-                        SeatCommand::DraftAndTrainCrew { .. }
-                        | SeatCommand::MoveFleet { .. }
-                        | SeatCommand::AssignShipCrew { .. } => {
-                            world.lord_tutorial.draft_or_sortie_done = true;
+                    }
+                    // --- [p4c-rebellion-parliament] Reactive grievance drivers ---
+                    super::rebellion_regime::on_lord_command_applied(world, polity_id, cmd);
+                }
+                Seat::Corp { corp_id } => {
+                    if let Ok(flags) = super::policy_host::eval_world_lua_policy(
+                        world,
+                        "ui/tutorials_and_keyframes.lua",
+                        "classify_tutorial_command",
+                        &serde_json::json!({
+                            "seat_role": "corp",
+                            "cmd_kind": cmd.kind_name(),
+                        }),
+                    ) {
+                        if let Some(c) = world.corps.get_mut(corp_id) {
+                            if flags.get("science_configured").and_then(|v| v.as_bool()) == Some(true) {
+                                c.tutorial.science_configured = true;
+                            }
+                            if flags.get("prototype_tested").and_then(|v| v.as_bool()) == Some(true) {
+                                c.tutorial.prototype_tested = true;
+                            }
+                            if flags.get("blueprint_saved").and_then(|v| v.as_bool()) == Some(true) {
+                                c.tutorial.blueprint_saved = true;
+                            }
+                            if flags.get("workshop_or_trade_done").and_then(|v| v.as_bool()) == Some(true) {
+                                c.tutorial.workshop_or_trade_done = true;
+                            }
+                            if flags.get("order_or_build_done").and_then(|v| v.as_bool()) == Some(true) {
+                                c.tutorial.order_or_build_done = true;
+                            }
+                            if flags.get("patent_or_concession_done").and_then(|v| v.as_bool()) == Some(true) {
+                                c.tutorial.patent_or_concession_done = true;
+                            }
                         }
-                        SeatCommand::EnfeoffNoble { .. }
-                        | SeatCommand::AppointGovernor { .. }
-                        | SeatCommand::SetGovernorRetention { .. }
-                        | SeatCommand::AuditPlanet { .. }
-                        | SeatCommand::BuildPlanetDistrict { .. }
-                        | SeatCommand::BuildPlanetBuilding { .. }
-                        // --- [phase2-voyager-nomads] ---
-                        | SeatCommand::ReviewVoyageCharter { .. }
-                        // --- [p4c-rebellion-parliament] ---
-                        | SeatCommand::RespondPeacePetition { .. }
-                        | SeatCommand::ProposeParliamentBill { .. }
-                        | SeatCommand::WhipParliamentVote { .. } => {
-                            world.lord_tutorial.court_action_done = true;
-                        }
-                        _ => {}
                     }
                 }
-                // --- [p4c-rebellion-parliament] Reactive grievance drivers ---
-                super::rebellion_regime::on_lord_command_applied(world, polity_id, cmd);
+                Seat::System => {}
             }
             push_log(world, format!("{} · {}", world.clock.format_date(), msg));
             CommandReceipt {
@@ -956,6 +1012,7 @@ fn dispatch_command_inner(
     seat: &Seat,
     cmd: &SeatCommand,
 ) -> Result<String, CoreError> {
+    let rules_data = world.data_arc();
     // --- [p4c-rebellion-parliament] Constitutional command gate under ParliamentaryRepublic ---
     if let Seat::Lord { polity_id } = seat {
         super::rebellion_regime::enforce_parliament_command_gate(world, polity_id, cmd)?;
@@ -1158,7 +1215,7 @@ fn dispatch_command_inner(
                 .get_mut(polity_id)
                 .ok_or_else(|| CoreError::InvalidAction("未知政权".into()))?;
             pol.fiscal.rd_monthly_subsidy = *monthly_amount;
-            Ok(format!("领主将月度研发补贴设为 {:.1} 信用", monthly_amount.to_f64()))
+            Ok(format!("领主将月度研发补贴设为 {} 信用", super::ledger::fmt_amount(*monthly_amount, 1)))
         }
         (Seat::Lord { polity_id }, SeatCommand::SetCorpTaxRate { new_tax_bp }) => {
             contracts::set_corp_tax_rate(world, polity_id, *new_tax_bp)
@@ -1284,18 +1341,26 @@ fn dispatch_command_inner(
                 world.lord_tutorial.court_action_done = true;
             }
             if *claim_reward {
+                let reward_cr = world
+                    .data()
+                    .ux_and_tutorials
+                    .lord_tutorial
+                    .graduation_reward_cr
+                    .max(0);
                 if !world.lord_tutorial.reward_claimed {
                     world.ledger.transfer(
                         AccountId::DomesticCorpPool(polity_id.clone()),
                         AccountId::Polity(polity_id.clone()),
-                        Milli::from_int(500),
+                        Milli::from_int(reward_cr),
                         "tutorial_lord_graduation_grant",
                         None,
                     )?;
                     world.lord_tutorial.reward_claimed = true;
                     world.lord_tutorial.completed = true;
                     world.lord_tutorial.active = false;
-                    return Ok("👑 恭喜完成太空领主新手教学关！皇家国库获赠 +500 启航嘉奖基金".into());
+                    return Ok(format!(
+                        "👑 恭喜完成太空领主新手教学关！皇家国库获赠 +{reward_cr} 启航嘉奖基金"
+                    ));
                 } else {
                     world.lord_tutorial.completed = true;
                     world.lord_tutorial.active = false;
@@ -1406,7 +1471,7 @@ fn dispatch_command_inner(
         }
         (Seat::Lord { polity_id }, SeatCommand::IssueWarBond { amount }) => {
             super::mobilization::issue(world, polity_id, *amount)?;
-            Ok(format!("居民认购战争债券 {:.1} 信用", amount.to_f64()))
+            Ok(format!("居民认购战争债券 {} 信用", super::ledger::fmt_amount(*amount, 1)))
         }
         // --- [prototype-pitch-ai] ---
         (
@@ -1549,7 +1614,8 @@ fn dispatch_command_inner(
             let t_wpn = (*weapon_tier).clamp(1, 3);
             let t_auto = (*automation_tier).clamp(0, 3);
             let (final_slots, specs) = if let Some(custom_slots) = slots {
-                let s = corp_industry::evaluate_modular_blueprint_specs(
+                let s = crate::v2::corp_industry::evaluate_modular_blueprint_specs_with_data(
+                    &rules_data,
                     world.corps.get(corp_id),
                     *hull_class,
                     custom_slots,
@@ -1584,13 +1650,15 @@ fn dispatch_command_inner(
                         ));
                     }
                 }
-                let synth = corp_industry::synthesize_slots_for_hull(
+                let synth = corp_industry::synthesize_slots_for_hull_with_data(
+                    world.data(),
                     world.corps.get(corp_id),
                     *hull_class,
                     t_auto,
                     t_arm >= 2,
                 );
-                let s = military::compute_frozen_blueprint_specs(
+                let s = crate::v2::military::compute_frozen_blueprint_specs_for_data(
+                    &rules_data,
                     *hull_class,
                     t_thr,
                     t_arm,
@@ -2081,10 +2149,16 @@ fn dispatch_command_inner(
             if *claim_reward {
                 let already = world.corps[corp_id].tutorial.reward_claimed;
                 if !already {
+                    let reward_cr = world
+                        .data()
+                        .ux_and_tutorials
+                        .corp_tutorial
+                        .graduation_reward_cr
+                        .max(0);
                     // Closed SFC reward transfer from household savings or the domestic enterprise fund.
                     let hh_acc = AccountId::Households(host_pid.clone());
-                    let bonus = Milli::from_int(500);
-                    if world.ledger.balance(&hh_acc) >= bonus + Milli::from_int(500) {
+                    let bonus = Milli::from_int(reward_cr);
+                    if world.ledger.balance(&hh_acc) >= bonus + bonus {
                         world.ledger.transfer(
                             hh_acc,
                             AccountId::Corp(corp_id.clone()),
@@ -2105,7 +2179,9 @@ fn dispatch_command_inner(
                     c.tutorial.reward_claimed = true;
                     c.tutorial.completed = true;
                     c.tutorial.active = false;
-                    return Ok("🏭 恭喜从星港重工总师研修班毕业！企业账户获拨 +500 工业启动基金".into());
+                    return Ok(format!(
+                        "🏭 恭喜从星港重工总师研修班毕业！企业账户获拨 +{reward_cr} 工业启动基金"
+                    ));
                 }
             }
             let c = world.corps.get_mut(corp_id).unwrap();
@@ -2128,6 +2204,10 @@ fn dispatch_command_inner(
             })
         }
         (Seat::Corp { corp_id }, SeatCommand::AssignRdTeams { project_id, teams }) => {
+            let max_teams = world.data().u32_at(
+                "/rules/genesis_and_engine/legacy_rd_projects/max_teams_per_project",
+                3,
+            );
             let corp = world
                 .corps
                 .get_mut(corp_id)
@@ -2154,7 +2234,7 @@ fn dispatch_command_inner(
                 .iter_mut()
                 .find(|p| p.id == *project_id && !p.completed)
                 .ok_or_else(|| CoreError::InvalidAction("未找到进行中的研发课题".into()))?;
-            proj.assigned_teams = (*teams).min(3);
+            proj.assigned_teams = (*teams).min(max_teams);
             Ok(format!("研发课题「{}」配置 {} 支研发团队", proj.name, proj.assigned_teams))
         }
         (Seat::Corp { corp_id }, SeatCommand::ExpandShipyardBay) => {
@@ -2631,6 +2711,11 @@ fn dispatch_command_inner(
             target_frontier,
         ),
 
+        (
+            seat @ (Seat::Lord { .. } | Seat::Corp { .. }),
+            SeatCommand::CustomAction { action_id, params },
+        ) => execute_custom_action(world, seat, action_id, params),
+
         // =================== System Commands ===================
         (
             Seat::System,
@@ -2659,8 +2744,222 @@ fn dispatch_command_inner(
     }
 }
 
+fn execute_custom_action(
+    world: &mut WorldV2,
+    seat: &Seat,
+    action_id: &str,
+    params: &BTreeMap<String, serde_json::Value>,
+) -> Result<String, CoreError> {
+    let (seat_role, own_polity_id, own_corp_id) = match seat {
+        Seat::Lord { polity_id } => (
+            "lord",
+            polity_id.clone(),
+            world.host_corp_id_for_polity(polity_id).unwrap_or_default(),
+        ),
+        Seat::Corp { corp_id } => (
+            "corp",
+            world
+                .corps
+                .get(corp_id)
+                .map(|c| c.host_polity_id.clone())
+                .unwrap_or_default(),
+            corp_id.clone(),
+        ),
+        Seat::System => {
+            return Err(CoreError::InvalidAction(
+                "系统席位不可执行动态玩家命令".into(),
+            ))
+        }
+    };
+    let treasury_milli = world
+        .ledger
+        .balance(&AccountId::Polity(own_polity_id.clone()))
+        .raw();
+    let corp_cash_milli = if own_corp_id.is_empty() {
+        0
+    } else {
+        world
+            .ledger
+            .balance(&AccountId::Corp(own_corp_id.clone()))
+            .raw()
+    };
+    let ctx = serde_json::json!({
+        "action_id": action_id,
+        "seat_role": seat_role,
+        "polity_id": own_polity_id,
+        "corp_id": own_corp_id,
+        "treasury_milli": treasury_milli,
+        "corp_cash_milli": corp_cash_milli,
+        "day": world.clock.day,
+        "month": world.clock.month_index(),
+        "params": params,
+    });
+    let out = super::policy_host::eval_world_lua_policy(
+        world,
+        "commands/custom_actions.lua",
+        "execute_action",
+        &ctx,
+    )?;
+    if out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err_msg = out
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("动态脚本指令被拒绝");
+        return Err(CoreError::InvalidAction(err_msg.to_string()));
+    }
+    if let Some(effects) = out.get("effects").and_then(|v| v.as_array()) {
+        for eff in effects {
+            let kind = eff
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match kind {
+                "set_custom_state" => {
+                    let scope = eff
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let allowed = match seat_role {
+                        "lord" => scope == format!("lord:{own_polity_id}") || scope == "shared",
+                        "corp" => scope == format!("corp:{own_corp_id}") || scope == "shared",
+                        _ => false,
+                    };
+                    if !allowed {
+                        return Err(CoreError::InvalidAction(format!(
+                            "动态命令越权写入自定义状态域 `{scope}`"
+                        )));
+                    }
+                    let key = eff
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::InvalidAction("set_custom_state 缺少非空 key".into())
+                        })?;
+                    let val = eff.get("value").cloned().unwrap_or(serde_json::Value::Null);
+                    world
+                        .custom_state_mut()
+                        .entry(scope.to_string())
+                        .or_default()
+                        .insert(key.to_string(), val);
+                }
+                "ledger_transfer_polity_to_households" => {
+                    if seat_role != "lord" {
+                        return Err(CoreError::InvalidAction(
+                            "仅领主席位可划拨国库资金至居民账户".into(),
+                        ));
+                    }
+                    let pid = eff
+                        .get("polity_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if pid != own_polity_id {
+                        return Err(CoreError::InvalidAction("国库划拨政权 ID 不匹配".into()));
+                    }
+                    let amt = eff.get("amount_milli").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if amt <= 0 {
+                        return Err(CoreError::InvalidAction("划拨金额必须为正整数".into()));
+                    }
+                    let memo = eff
+                        .get("memo")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("custom_action_polity_to_households");
+                    world.ledger.transfer(
+                        AccountId::Polity(own_polity_id.clone()),
+                        AccountId::Households(own_polity_id.clone()),
+                        Milli(amt),
+                        memo,
+                        None,
+                    )?;
+                }
+                "ledger_transfer_corp_to_households" => {
+                    if seat_role != "corp" {
+                        return Err(CoreError::InvalidAction(
+                            "仅公司席位可划拨企业资金至居民账户".into(),
+                        ));
+                    }
+                    let cid = eff
+                        .get("corp_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if cid != own_corp_id {
+                        return Err(CoreError::InvalidAction("企业划拨公司 ID 不匹配".into()));
+                    }
+                    let amt = eff.get("amount_milli").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if amt <= 0 {
+                        return Err(CoreError::InvalidAction("划拨金额必须为正整数".into()));
+                    }
+                    let memo = eff
+                        .get("memo")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("custom_action_corp_to_households");
+                    world.ledger.transfer(
+                        AccountId::Corp(own_corp_id.clone()),
+                        AccountId::Households(own_polity_id.clone()),
+                        Milli(amt),
+                        memo,
+                        None,
+                    )?;
+                }
+                "adjust_capital_stability_bp" => {
+                    if seat_role != "lord" {
+                        return Err(CoreError::InvalidAction(
+                            "仅领主席位可调整首都稳定度".into(),
+                        ));
+                    }
+                    let delta = eff.get("delta_bp").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    if let Some(cap_pid) = world
+                        .polities
+                        .get(&own_polity_id)
+                        .map(|p| p.capital_planet_id.clone())
+                    {
+                        if let Some(pl) = world.galaxy.planets.get_mut(&cap_pid) {
+                            pl.stability_bp = (pl.stability_bp + delta).clamp(0, 10_000);
+                        }
+                    }
+                }
+                other => {
+                    return Err(CoreError::InvalidAction(format!(
+                        "未知的动态命令效果类型 `{other}`"
+                    )));
+                }
+            }
+        }
+    }
+    world.ledger.verify_invariants()?;
+    Ok(out
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("动态指令已执行")
+        .to_string())
+}
+
 fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
+    let colony_data = world.data_arc();
     let mut notes = Vec::new();
+    let colony_min_pop = world
+        .data()
+        .i64_at("/rules/genesis_and_engine/colony_and_events/colony_completion_min_pop", 800);
+    let planet_pop_cap = world
+        .data()
+        .i64_at("/rules/genesis_and_engine/colony_and_events/planet_pop_cap", 12_000);
+    let routing_bp: [u16; 3] = world
+        .data()
+        .section("/rules/genesis_and_engine/colony_and_events/new_colony_routing_bp")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 3)
+        .map(|a| {
+            [
+                a[0].as_u64().unwrap_or(2_000) as u16,
+                a[1].as_u64().unwrap_or(5_000) as u16,
+                a[2].as_u64().unwrap_or(3_000) as u16,
+            ]
+        })
+        .unwrap_or([2_000, 5_000, 3_000]);
+    let default_hops = world
+        .data()
+        .u32_at("/rules/genesis_and_engine/colony_and_events/new_colony_default_hops", 2);
+
     // 1. Advance colony construction countdowns
     let mut completed_colonies: Vec<(String, String, String)> = Vec::new();
     let mut operational_planets: Vec<(String, String, i64)> = Vec::new();
@@ -2668,7 +2967,7 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
         if let ColonizationStage::Colony { months_left } = pl.stage {
             if months_left <= 1 {
                 pl.stage = ColonizationStage::Operational;
-                pl.population = pl.population.max(800);
+                pl.population = pl.population.max(colony_min_pop);
                 if let Some(ref pid) = pl.owner_polity {
                     completed_colonies.push((pid.clone(), pl.id.clone(), pl.system_id.clone()));
                 }
@@ -2688,7 +2987,7 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
         let (actual_births, maturing_workforce) =
             super::policy::advance_planet_demographics(world, &pid, &pl_id, cur_pop);
         if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
-            pl.population = (pl.population + actual_births).min(12_000);
+            pl.population = (pl.population + actual_births).min(planet_pop_cap);
         }
         if let Some(pol) = world.polities.get_mut(&pid) {
             if let Some(pool) = pol.pop_pools.get_mut(&pl_id) {
@@ -2700,7 +2999,7 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
 
     for (pid, pl_id, _sid) in completed_colonies {
         if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
-            crate::v2::planetary::init_new_colony_development(pl);
+            crate::v2::planetary::init_new_colony_development_with_data(pl, &colony_data);
         }
         let cap_sys = world
             .polities
@@ -2709,7 +3008,7 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
             .unwrap_or_default();
         if let Some(pol) = world.polities.get_mut(&pid) {
             pol.pop_pools.entry(pl_id.clone()).or_insert(PlanetPopPool {
-                civilian_persons: 800 * PERSONS_PER_POP,
+                civilian_persons: colony_min_pop * PERSONS_PER_POP,
                 ..Default::default()
             });
             pol.fiscal
@@ -2717,9 +3016,9 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
                 .entry(pl_id.clone())
                 .or_insert(PlanetaryResourceRouting {
                     depot_system_id: cap_sys,
-                    store_depot_bp: 2000,
-                    sell_domestic_bp: 5000,
-                    export_intl_bp: 3000,
+                    store_depot_bp: routing_bp[0],
+                    sell_domestic_bp: routing_bp[1],
+                    export_intl_bp: routing_bp[2],
                 });
         }
         world
@@ -2729,8 +3028,8 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
             .or_insert(PlanetGovRecord {
                 planet_id: pl_id.clone(),
                 governance: PlanetGovernance::DirectRule,
-                cached_hops: 2,
-                effective_hops: 2,
+                cached_hops: default_hops,
+                effective_hops: default_hops,
                 blockade_hysteresis_months: 0,
                 turnover_penalty_months: 0,
                 kickback_refused_months: 0,
@@ -2749,7 +3048,8 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
         }
     }
 
-    // 2. Advance Corporate R&D projects
+    // 2. Advance Corporate R&D projects via `narrative/engine_rules.lua`
+    let corp_data = world.data_arc();
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
     for cid in corp_ids {
         let host_polity = world
@@ -2761,7 +3061,6 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
         let mut unlocked_names = Vec::new();
 
         if let Some(corp) = world.corps.get_mut(&cid) {
-            let eff_curve = [0_i64, 10_000, 18_500, 25_500];
             for proj in &mut corp.rd_projects {
                 if proj.completed || proj.assigned_teams == 0 {
                     continue;
@@ -2779,9 +3078,16 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
                     .is_ok()
                 {
                     rd_spend_total += cost;
-                    let eff_bp = eff_curve[(proj.assigned_teams as usize).min(3)];
-                    let gain = Milli::from_int(14).mul_bp(eff_bp);
-                    proj.progress += gain;
+                    let gain_milli = super::policy_host::eval_data_lua_policy(
+                        &corp_data,
+                        "narrative/engine_rules.lua",
+                        "compute_legacy_rd_project_gain",
+                        &serde_json::json!({ "assigned_teams": proj.assigned_teams }),
+                    )
+                    .ok()
+                    .and_then(|v| v.get("gain_milli").and_then(|x| x.as_i64()))
+                    .unwrap_or(0);
+                    proj.progress += Milli(gain_milli);
                     if proj.progress.raw() >= proj.work_required.raw() {
                         proj.completed = true;
                         proj.assigned_teams = 0;
@@ -2801,6 +3107,20 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
 
 // --- [p3-blindbox-century] Consolidate stationary detached retreat splinter fleets at the same port ---
 fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
+    let retreat_prefix = world
+        .data()
+        .str_at(
+            "/rules/genesis_and_engine/colony_and_events/retreat_splinter_prefix",
+            "撤退分舰队",
+        )
+        .to_string();
+    let reserve_prefix = world
+        .data()
+        .str_at(
+            "/rules/genesis_and_engine/colony_and_events/reserve_splinter_prefix",
+            "待编预备分舰队",
+        )
+        .to_string();
     let battle_sys: std::collections::BTreeSet<String> =
         world.battles.iter().map(|b| b.system_id.clone()).collect();
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
@@ -2820,8 +3140,8 @@ fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
                 std::collections::BTreeMap::new();
             for f in pol.fleets.values() {
                 if f.owner_house.is_none()
-                    && !f.name.starts_with("撤退分舰队")
-                    && !f.name.starts_with("待编预备分舰队")
+                    && !f.name.starts_with(&retreat_prefix)
+                    && !f.name.starts_with(&reserve_prefix)
                     && f.route.is_empty()
                     && f.travel_days_left == 0
                     && !f.ship_ids.is_empty()
@@ -2846,8 +3166,8 @@ fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
             }
             let mut list = Vec::new();
             for f in pol.fleets.values() {
-                let is_retreat_splinter = f.name.starts_with("撤退分舰队");
-                let is_crewed_reserve_splinter = f.name.starts_with("待编预备分舰队")
+                let is_retreat_splinter = f.name.starts_with(&retreat_prefix);
+                let is_crewed_reserve_splinter = f.name.starts_with(&reserve_prefix)
                     && f.ship_ids.iter().all(|sid| {
                         world.assets.ships.get(sid).is_none_or(|s| {
                             !military::is_warship(s.specs.hull_class)
@@ -2930,28 +3250,40 @@ pub struct StepDayPhaseTimings {
     pub m_flush_narr_us: u64,
 }
 
-#[cfg(feature = "lua-runtime")]
 thread_local! {
-    static DEFAULT_THREAD_POLICY_HOST: std::cell::RefCell<super::policy_host::V2LuaPolicyHost> =
-        std::cell::RefCell::new(
-            super::policy_host::V2LuaPolicyHost::official_base()
-                .expect("official_base Lua policy host must boot cleanly"),
-        );
+    static BUNDLE_THREAD_POLICY_HOSTS: std::cell::RefCell<
+        std::collections::BTreeMap<String, super::policy_host::V2LuaPolicyHost>,
+    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+fn with_world_thread_policy_host<R>(
+    world: &mut WorldV2,
+    f: impl FnOnce(&mut WorldV2, &mut super::policy_host::V2LuaPolicyHost) -> Result<R, CoreError>,
+) -> Result<R, CoreError> {
+    let data = world.data_arc();
+    let luts = world
+        .runtime_luts
+        .clone()
+        .unwrap_or_else(super::policy_host::official_base_luts);
+    let key = data.bundle_hash.clone();
+    BUNDLE_THREAD_POLICY_HOSTS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(&key) {
+            if map.len() >= 4 {
+                if let Some(oldest) = map.keys().next().cloned() {
+                    map.remove(&oldest);
+                }
+            }
+            let host = super::policy_host::V2LuaPolicyHost::from_compiled_with_luts(data, luts)?;
+            map.insert(key.clone(), host);
+        }
+        let host = map.get_mut(&key).expect("policy host inserted above");
+        f(world, host)
+    })
 }
 
 pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<String>, CoreError> {
-    #[cfg(feature = "lua-runtime")]
-    {
-        DEFAULT_THREAD_POLICY_HOST.with(|cell| {
-            let mut host = cell.borrow_mut();
-            step_day_v2_inner(world, ai_weights, &mut *host, None)
-        })
-    }
-    #[cfg(not(feature = "lua-runtime"))]
-    {
-        let mut host = super::policy_host::NullPolicyHost::official_base();
-        step_day_v2_inner(world, ai_weights, &mut host, None)
-    }
+    with_world_thread_policy_host(world, |w, host| step_day_v2_inner(w, ai_weights, host, None))
 }
 
 pub fn step_day_v2_profiled(
@@ -2959,18 +3291,9 @@ pub fn step_day_v2_profiled(
     ai_weights: &V2AiWeights,
     timings: &mut StepDayPhaseTimings,
 ) -> Result<Vec<String>, CoreError> {
-    #[cfg(feature = "lua-runtime")]
-    {
-        DEFAULT_THREAD_POLICY_HOST.with(|cell| {
-            let mut host = cell.borrow_mut();
-            step_day_v2_inner(world, ai_weights, &mut *host, Some(timings))
-        })
-    }
-    #[cfg(not(feature = "lua-runtime"))]
-    {
-        let mut host = super::policy_host::NullPolicyHost::official_base();
-        step_day_v2_inner(world, ai_weights, &mut host, Some(timings))
-    }
+    with_world_thread_policy_host(world, |w, host| {
+        step_day_v2_inner(w, ai_weights, host, Some(timings))
+    })
 }
 
 /// Authoritative day-step entry with an explicit caller-owned `PolicyHost` (e.g. `RoomActor`'s
@@ -3312,37 +3635,64 @@ fn settle_monthly_narrative_events(
         }
         world.last_monthly_event_id = Some(evt.id.clone());
         if evt.supply_bonus_bp != 0 && !evt.market_resource.is_empty() {
-            let price_factor_bp =
-                (10_000i64 - i64::from(evt.supply_bonus_bp) / 2).clamp(8_000, 12_500);
-            let qty_shock =
-                Milli::from_int(60).mul_bp(i64::from(evt.supply_bonus_bp).abs());
-            let apply_book_shock = |book: &mut crate::v2::types::MarketBook| {
-                let base = book
-                    .base_prices
-                    .get(&evt.market_resource)
-                    .copied()
-                    .unwrap_or(Milli::from_int(2));
-                let lo = base.mul_bp(6_500).max(Milli(100));
-                let hi = base.mul_bp(18_500);
-                let cur = book.prices.get(&evt.market_resource).copied().unwrap_or(base);
-                let next = cur.mul_bp(price_factor_bp).max(lo).min(hi);
-                book.prices.insert(evt.market_resource.clone(), next);
-                if evt.supply_bonus_bp > 0 {
-                    *book
-                        .monthly_supply
-                        .entry(evt.market_resource.clone())
-                        .or_insert(Milli::ZERO) += qty_shock;
-                } else {
-                    *book
-                        .monthly_demand
-                        .entry(evt.market_resource.clone())
-                        .or_insert(Milli::ZERO) += qty_shock;
-                }
-            };
+            let bundle = world.data_arc();
+            let mut apply_book_shock =
+                |book: &mut crate::v2::types::MarketBook| -> Result<(), CoreError> {
+                    let base = book
+                        .base_prices
+                        .get(&evt.market_resource)
+                        .copied()
+                        .unwrap_or(Milli::from_int(2));
+                    let cur = book.prices.get(&evt.market_resource).copied().unwrap_or(base);
+                    let shock_ctx = serde_json::json!({
+                        "supply_bonus_bp": evt.supply_bonus_bp,
+                        "base_price_milli": base.raw(),
+                        "cur_price_milli": cur.raw(),
+                    });
+                    let out = match host.eval_json_policy(
+                        "narrative/engine_rules.lua",
+                        "compute_narrative_market_shock",
+                        &shock_ctx,
+                    )? {
+                        Some(v) => v,
+                        None => super::policy_host::eval_data_lua_policy(
+                            &bundle,
+                            "narrative/engine_rules.lua",
+                            "compute_narrative_market_shock",
+                            &shock_ctx,
+                        )?,
+                    };
+                    let next_milli = out
+                        .get("next_price_milli")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or_else(|| cur.raw());
+                    let qty_milli = out
+                        .get("qty_shock_milli")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let is_sup = out
+                        .get("is_supply_shock")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(evt.supply_bonus_bp > 0);
+                    book.prices
+                        .insert(evt.market_resource.clone(), Milli(next_milli));
+                    if is_sup {
+                        *book
+                            .monthly_supply
+                            .entry(evt.market_resource.clone())
+                            .or_insert(Milli::ZERO) += Milli(qty_milli);
+                    } else {
+                        *book
+                            .monthly_demand
+                            .entry(evt.market_resource.clone())
+                            .or_insert(Milli::ZERO) += Milli(qty_milli);
+                    }
+                    Ok(())
+                };
             if let Some(dom) = world.markets.domestic.get_mut(&pid) {
-                apply_book_shock(dom);
+                apply_book_shock(dom)?;
             }
-            apply_book_shock(&mut world.markets.international);
+            apply_book_shock(&mut world.markets.international)?;
         }
         world.pending_monthly_narrative_briefs.push(
             crate::v2::types::MonthlyNarrativeBrief {
@@ -5129,6 +5479,7 @@ mod tests {
         let mut ships_started = 0u32;
         let mut batches = 0u32;
         let mut science_throttled = false;
+        let mut marketed = std::collections::BTreeSet::new();
 
         // Day 0: Configure science budgets (moderate sustainable pace) & design a custom Thruster prototype
         let r0 = send(
@@ -5170,8 +5521,7 @@ mod tests {
                 ever_wages_unpaid = true;
             }
 
-            // Prudent public-SeatView cash discipline: once both custom patents are filed and cash dips
-            // below 1,600 Cr during slow-tempo deliveries, throttle monthly R&D burn to preserve payroll!
+            // Keep the two research lines active but reduce spending when cash is low.
             if component_patented && platform_patented && !science_throttled && cash.raw() < 1_600_000 {
                 let r_th = send(
                     &mut world,
@@ -5347,7 +5697,22 @@ mod tests {
                 }
             }
 
-            // Quote any open AI Lord RFQ that matches one of our blueprints
+            // Offer each registered invention once on the public patent exchange.
+            if let Some(science) = &v.corp.science {
+                for patent in &science.patents {
+                    if marketed.insert(patent.id.clone()) {
+                        let receipt = send(&mut world, SeatCommand::PublishPatentListing {
+                            frontier_or_patent_id: patent.id.clone(),
+                            license_mode: "per_hull".into(),
+                            upfront_fee: Milli::from_int(140),
+                            per_hull_royalty: Milli::from_int(35),
+                        });
+                        assert!(receipt.ok, "Patent listing failed: {}", receipt.message);
+                    }
+                }
+            }
+
+            // Quote open AI Lord RFQs matching the public blueprint catalog.
             for rfq in &v.contracts.tenders {
                 if rfq.status == crate::v2::types::RfqStatus::Open && rfq.corp_quote_unit_price.is_none() {
                     if let Some(bp) = v.corp.blueprints.iter().find(|b| {
@@ -5370,6 +5735,7 @@ mod tests {
                             );
                             if r_q.ok {
                                 rfq_quotes_sent += 1;
+
                             }
                         }
                     }
@@ -5448,7 +5814,10 @@ mod tests {
                         }
                     }
                 }
-                if !launched && cash.raw() > 2_000_000 {
+                // An export is a listing until a funded buyer takes title. Keep
+                // fulfilling contracts, but stop adding speculative inventory when
+                // the public seat already shows a completed hull awaiting a buyer.
+                if !launched && v.corp.unsold_hulls == Some(0) && cash.raw() > 2_000_000 {
                     let bp_pick = custom_bp_id
                         .clone()
                         .unwrap_or_else(|| "bp_corvette_mk1".to_string());
@@ -5532,14 +5901,14 @@ mod tests {
                     .map(|p| p.total_royalties_earned.raw())
                     .sum();
                 eprintln!(
-                    "[{months}m Zero-Cheat Closure M{:02}] cash={:.1} deliv={} patents={} royalties={:.1} mag_fit={:.1}% wages_due={:.1} distress={}",
+                    "[{months}m Zero-Cheat Closure M{:02}] cash={} deliv={} patents={} royalties={} mag_fit={}% wages_due={} distress={}",
                     (day + 1) / DAYS_PER_MONTH_V2,
-                    vf.corp.cash.unwrap_or(Milli::ZERO).to_f64(),
+                    crate::v2::ledger::fmt_amount(vf.corp.cash.unwrap_or(Milli::ZERO), 1),
                     vf.corp.total_deliveries,
                     vf.corp.patent_count,
-                    Milli(roy_total).to_f64(),
-                    mag_fit as f64 / 100.0,
-                    vf.corp.wages_payable.unwrap_or(Milli::ZERO).to_f64(),
+                    crate::v2::ledger::fmt_amount(Milli(roy_total), 1),
+                    crate::v2::ledger::fmt_amount(Milli(i64::from(mag_fit) * 10), 1),
+                    crate::v2::ledger::fmt_amount(vf.corp.wages_payable.unwrap_or(Milli::ZERO), 1),
                     vf.corp.receivership_active,
                 );
             }
@@ -5558,9 +5927,9 @@ mod tests {
             .and_then(|id| v_end.corp.blueprints.iter().find(|b| &b.id == id));
 
         eprintln!(
-            "[{months}m SUMMARY] end_cash={:.1} min_cash={:.1} deliveries={} ships_started={} l2_jobs={} bench_tests={} rfq_quotes={} comp_pat={} plat_pat={} royalties={:.1} custom_bp_built={} maturity_bp={} ever_wages_unpaid={} ever_distressed={}",
-            v_end.corp.cash.unwrap_or(Milli::ZERO).to_f64(),
-            Milli(min_cash_raw).to_f64(),
+            "[{months}m SUMMARY] end_cash={} min_cash={} deliveries={} ships_started={} l2_jobs={} bench_tests={} rfq_quotes={} comp_pat={} plat_pat={} royalties={} custom_bp_built={} maturity_bp={} ever_wages_unpaid={} ever_distressed={}",
+            crate::v2::ledger::fmt_amount(v_end.corp.cash.unwrap_or(Milli::ZERO), 1),
+            crate::v2::ledger::fmt_amount(Milli(min_cash_raw), 1),
             v_end.corp.total_deliveries,
             ships_started,
             l2_jobs_queued,
@@ -5568,7 +5937,7 @@ mod tests {
             rfq_quotes_sent,
             component_patented,
             platform_patented,
-            Milli(royalties_total).to_f64(),
+            crate::v2::ledger::fmt_amount(Milli(royalties_total), 1),
             custom_bp_end.map(|b| b.built_count).unwrap_or(0),
             custom_bp_end.map(|b| b.maturity_bp).unwrap_or(0),
             ever_wages_unpaid,
@@ -5579,6 +5948,8 @@ mod tests {
         assert!(component_patented, "Custom component should certify & patent purely from public hints");
         assert!(platform_patented, "Custom slot-engineered ship platform should complete sea trial & patent");
         assert!(l2_jobs_queued >= 1, "L2 subsystem workshop should produce custom component pre-stocks");
+        assert_eq!(marketed.len(), 2, "Both original inventions must reach the exchange");
+        assert!(v_end.patent_ecosystem.cumulative_patent_royalties_to_corp > Milli::ZERO);
         assert!(royalties_total > 0, "Open-license patents should pay real monthly royalties");
         let total_galaxy_deliveries: u32 = world.corps.values().map(|c| c.total_deliveries).sum();
         let total_galaxy_in_progress: u32 = world

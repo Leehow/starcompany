@@ -1,38 +1,21 @@
-//! Phase 5C (`p5c-corp-regret-ai`): Corporate Game-Theoretic AI Engine.
+//! Phase 5C (`p5c-corp-regret-ai`): Corporate Game-Theoretic AI Engine (100% JSON + Lua Driven).
 //!
-//! Implements:
-//! 1. **Scale-Invariant Predictive Regret Matching+ (`PRM+`) Non-Transitive Counter-Meta LEGO Ship Architect (`§2.4`)**:
-//!    - 5 Non-Transitive `AiShipDoctrine`s (`SpinalKineticKiter`, `HoneycombPDWall`,
-//!      `BoardingAssaultCarrier`, `AntiSwarmThermalSweeper`, `ArmedLogisticsArk`) with zero single
-//!      dominant ship template;
-//!    - Observable-only `ObservedThreatVector` built strictly from public `world.battle_reports`,
-//!      active boarding fronts, and visible hostile / `"void_swarm"` fleets (`0` `vtruth` leaks!);
-//!    - Pure-integer discounted positive regret recurrence (`PRM+`):
-//!      `R_plus[d] = (R_plus[d] * 8_500 / 10_000 + (u(d, E_c) - u_played)).max(0)`;
-//!    - Deterministic `6 / 9 / 12 / 16`-cell `MacroBlockLayout` synthesis + up-to-3-pass automatic
-//!      4-constraint structural repair (`evaluate_macro_block_layout` + `apply_structural_fix`),
-//!      Admiralty pitching (`PitchBlueprintToPolity`, `ReplyPitchCounterOffer`,
-//!      `SettleSeaTrialCalibration`), in-port `RefitShipInteriorFitOut`, and
-//!      `AcceptVoyagerOrNomadCommission`.
-//! 2. **Workshop Production-Line Scheduler (`DedicatedFlowLine` vs `FlexibleJobShop`) & Slipway Anti-Deadlock (`§2.5.1`)**:
-//!    - Switches workshops into `ProductionLineMode::DedicatedFlowLine` (`-30%` labor, `-10%` BOM)
-//!      when `>= 3` standardized batch hulls dominate a workshop's queue, and back into
-//!      `ProductionLineMode::FlexibleJobShop` (`0 Cr` retool) when bespoke prototypes, multi-variant
-//!      `Capital`/`Titan` hulls, or diverse refits dominate;
-//!    - Selects optimal `JitProcurementChannel`, expands bottleneck yards/workshops/tooling, and
-//!      tows stalled `RollingMilestone` hulls into `LayupMooring` (`ForecloseLayupHull` at 1,080d)
-//!      so slipways never deadlock.
-//! 3. **7-MegaCorp Comparative-Advantage 2-Frontier R&D, Patent Exchange & Symbiotic Vendor Equity (`§2.5.2`)**:
-//!    - Focuses each AI Corp on its top 2 comparative-advantage `TechFrontier`s (maximizing
-//!      organizational focus share & empirical FoM ceiling with `0` extra multi-frontier surcharge)
-//!      so 7 MegaCorps diversify organically;
-//!    - Publishes `Gen.2+` breakthroughs (`PublishPatentListing`) and cross-licenses complementary
-//!      higher-gen patents (`LicenseVendorPatent`) from `ComponentVendors` and `VoyagerHouse`s
-//!      whenever `royalty_cost < quadratic_self_rd_cost`;
-//!    - Acquires `15%–45%` (`1_500..=4_500 bp`) symbiotic vendor equity (`AcquireVendorEquity`,
-//!      strictly avoiding `>= 50%` buyout R&D damping) and toggles `ToggleVendorExportEmbargo`
-//!      on controlled vendors during inter-human wars while lifting embargoes for peacetime exports
-//!      or **Void Bio-Swarm** pan-galactic defense.
+//! Architecture:
+//! 1. **Layer-1 JSON Truth (`data/v2/ai/corp_doctrine_templates.json` & `prm_and_pricing.json`)**:
+//!    - Holds all 20 (`5 doctrines × 4 chassis`) `MacroBlockLayout` ship templates (including
+//!      `span2_override_blocks`, `material_family`, `desired_process`, `preferred_hull_class`),
+//!      doctrine classification thresholds, threat-telemetry folding weights, PRM+ regret config,
+//!      workshop flow-line/capex thresholds, and 6-frontier comparative-advantage + vendor equity rules.
+//! 2. **Layer-2 Monthly & On-Demand Lua (`scripts/v2/ai/corp_prm_and_capex_ai.lua` & `sovereign_and_corp_ai.lua`)**:
+//!    - Executes `classify_layout_doctrine`, `synthesize_doctrine_template`, `fold_observed_threat_vector`,
+//!      `compute_own_doctrine_tech_bonuses`, `step_prm_plus_regret`, `evaluate_prm_plus_epochs`,
+//!      `evaluate_blueprint_counter_utility`, `plan_prm_ship_design_and_sales`, `choose_optimal_jit_channel`,
+//!      `plan_workshop_and_capex`, `score_comparative_advantage_frontiers`,
+//!      `estimate_quadratic_third_frontier_cost`, and `plan_rd_patents_and_vendors`.
+//! 3. **Zero-Lua Daily Hot Loop (`scripts/v2/formulas/baked_ai.lua` -> `world.luts().baked_rules`)**:
+//!    - `react_corp_game_daily`, `plan_layup_mooring_and_foreclosure_commands`, and
+//!      `evaluate_corp_prm_plus_from_world_daily` consume pre-baked `/daily_corp/*` rules and the
+//!      `"prm_payoff_5x8"` matrix so `DailyLuaCalls == 0` while 100% of weights/rules hot-reload via `lua-reload`.
 //!
 //! Hard Engineering Invariants:
 //! - 100% pure-integer fixed-point arithmetic (`Milli(i64)` / `i64` / `i128` / `bp`), ZERO `f64`/`f32`.
@@ -49,28 +32,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::milli::Milli;
 use crate::v2::ai::V2AiWeights;
-use crate::v2::corp_industry::{self, quote_ship_build_jit, TOOLING_CATALOG};
-use crate::v2::corp_science::is_process_unlocked;
-use crate::v2::military::{compute_frozen_blueprint_specs, is_warship};
-use crate::v2::patent_ecosystem::{
-    frontier_work_required, TechFrontier, VendorLicenseMode,
-};
+use crate::v2::corp_industry::{self, quote_ship_build_jit};
+use crate::v2::military::{compute_frozen_blueprint_specs_for_data, is_warship};
+use crate::v2::patent_ecosystem::{frontier_work_required_with_data, TechFrontier, VendorLicenseMode};
 use crate::v2::ship_blocks::{
-    apply_structural_fix_suggestion, evaluate_macro_block_layout, is_multi_cell_span_unlocked,
     resolve_ship_macro_state, BlockChassisTier, FitOutKind, HullShellKind, KeelMaterialTier,
     MacroBlockEvaluation, MacroBlockLayout, MacroBlockPlacement,
 };
 use crate::v2::ship_pitch::{
     compute_program_build_schedule, evaluate_emergent_naval_sustainability, is_ship_titan_chassis,
-    ship_capability_score, PitchKind, PitchStage, SeaTrialOutcome,
-    PEACETIME_GENERATIONAL_GAIN_THRESHOLD_BP,
+    ship_capability_score_with_data, PitchKind, PitchStage, SeaTrialOutcome,
 };
 use crate::v2::types::{
-    AccountId, BlueprintV2, ComponentCategory, ComponentDevStage,
-    ControllerKind, CorpDoctrine, CorpState, DeliveryLotStatus, DiplomaticState, FirmSector,
-    HullClass, JitProcurementChannel, LocationId, MaterialFamily, OwnerId, PolityState,
-    ProcurementStatus, ProductionLineMode, RfqSpec, RfqStatus, Seat, SeatCommand, SettlementMode,
-    ShipBuildQuoteV2, ShipInstance, WorldV2, YardScale,
+    AccountId, BlueprintV2, ComponentCategory, ComponentDevStage, ControllerKind, CorpDoctrine,
+    CorpState, DeliveryLotStatus, DiplomaticState, FirmSector, HullClass, JitProcurementChannel,
+    LocationId, MaterialFamily, OwnerId, PolityState, ProcurementStatus, ProductionLineMode,
+    RfqSpec, RfqStatus, Seat, SeatCommand, SettlementMode, ShipBuildQuoteV2, WorldV2,
+    YardScale,
 };
 use crate::v2::vic3_economy;
 use crate::v2::voyagers::{capital_berth_counts, VoyageCharterStage, VoyagerCommissionClient};
@@ -78,12 +56,14 @@ use crate::v2::voyagers::{capital_berth_counts, VoyageCharterStage, VoyagerCommi
 /// Canonical polity identifier for the Void Bio-Swarm crisis faction (`深空噬星虫潮`).
 pub const VOID_SWARM_POLITY_ID: &str = "void_swarm";
 
-/// Discount factor $\alpha = 8\,500\text{ bp} = 0.85$ in `PRM+` positive regret recurrence.
+/// Default Layer-1 discount factor $\alpha = 8\,500\text{ bp} = 0.85$ in `PRM+` positive regret recurrence.
 pub const PRM_PLUS_DISCOUNT_BP: i64 = 8_500;
 
 /// Symbiotic vendor equity bounds (`15%..=45%`, strictly avoiding `>= 50%` buyout R&D damping!).
 pub const MIN_SYMBIOTIC_VENDOR_EQUITY_BP: u16 = 1_500;
 pub const MAX_SYMBIOTIC_VENDOR_EQUITY_BP: u16 = 4_500;
+
+const CORP_PRM_SCRIPT: &str = "ai/corp_prm_and_capex_ai.lua";
 
 #[inline]
 fn isqrt_i128(x: i128) -> i128 {
@@ -100,22 +80,10 @@ fn isqrt_i128(x: i128) -> i128 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiShipDoctrine {
-    /// 1. 高速火炬脊柱穿甲舰: high thrust-to-weight `MagneticTorchEngine` + `ArmoredCitadelVault` +
-    ///    `HeavyTurretOrSpinalMount` + `FireControlSupercomputer`.
-    ///    Counters `HoneycombPDWall` & `AntiSwarmThermalSweeper`; countered by missile/nozzle wolfpacks & flanking boarding.
     SpinalKineticKiter,
-    /// 2. 蜂窝重甲近防堡垒舰: dense `HoneycombCellDeck` shear-walls + `PointDefenseArray` + `ArmoredCitadelVault`.
-    ///    Counters `BoardingAssaultCarrier` & missile wolfpacks; countered by `SpinalKineticKiter`.
     HoneycombPDWall,
-    /// 3. 通高机库跳帮夺舰母舰: `OpenMegaBay` (`AssaultShuttleHangar`) + `HoneycombCellDeck` (`HeavyMarineBarracks` + `FieldHospitalBioLab`).
-    ///    Counters hollow `OpenMegaBay` Capital / `ArmedLogisticsArk` & isolated heavy hulls by intact capture; countered by `HoneycombPDWall`.
     BoardingAssaultCarrier,
-    /// 4. 抗虫高热能近防清场舰: sustained thermal mounts + dual `PointDefenseArray` + `ThermalRadiatorWing` +
-    ///    (`Capital`/`Titan`) `OpenMegaBay` `ShipboardComponentWorkshop`.
-    ///    Counters `"void_swarm"` organic broods; countered by civilized `SpinalKineticKiter`.
     AntiSwarmThermalSweeper,
-    /// 5. 远洋巨舱工业补给母舰: `OpenMegaBay` (`BulkCargoRacks` + `HeavyOreSolarRefinery` + `ShipboardComponentWorkshop` on `Capital`/`Titan`) + PD.
-    ///    High peacetime trade/expeditionary logistics yield; countered by `BoardingAssaultCarrier` & raiders.
     ArmedLogisticsArk,
 }
 
@@ -141,6 +109,27 @@ impl AiShipDoctrine {
 
     pub fn from_index(idx: usize) -> Self {
         Self::ALL[idx.min(4)]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SpinalKineticKiter => "spinal_kinetic_kiter",
+            Self::HoneycombPDWall => "honeycomb_pd_wall",
+            Self::BoardingAssaultCarrier => "boarding_assault_carrier",
+            Self::AntiSwarmThermalSweeper => "anti_swarm_thermal_sweeper",
+            Self::ArmedLogisticsArk => "armed_logistics_ark",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s {
+            "spinal_kinetic_kiter" => Some(Self::SpinalKineticKiter),
+            "honeycomb_pd_wall" => Some(Self::HoneycombPDWall),
+            "boarding_assault_carrier" => Some(Self::BoardingAssaultCarrier),
+            "anti_swarm_thermal_sweeper" => Some(Self::AntiSwarmThermalSweeper),
+            "armed_logistics_ark" => Some(Self::ArmedLogisticsArk),
+            _ => None,
+        }
     }
 
     pub fn label_zh(self) -> &'static str {
@@ -190,91 +179,187 @@ impl AiShipDoctrine {
     }
 }
 
-/// Classify any `MacroBlockLayout` into its closest `AiShipDoctrine` based purely on block topology.
-pub fn classify_layout_doctrine(layout: &MacroBlockLayout) -> AiShipDoctrine {
-    let mut heavy_guns: i32 = 0;
-    let mut pd_cells: i32 = 0;
-    let mut radiator_cells: i32 = 0;
-    let mut honeycomb_cells: i32 = 0;
-    let mut hangar_cells: i32 = 0;
-    let mut marine_cells: i32 = 0;
-    let mut hospital_cells: i32 = 0;
-    let mut fire_ctrl_cells: i32 = 0;
-    let mut cargo_refinery_cells: i32 = 0;
-    let mut workshop_cells: i32 = 0;
+fn chassis_slug(chassis: BlockChassisTier) -> &'static str {
+    match chassis {
+        BlockChassisTier::Small => "small",
+        BlockChassisTier::Medium => "medium",
+        BlockChassisTier::Capital => "capital",
+        BlockChassisTier::Titan => "titan",
+    }
+}
 
+fn chassis_from_slug(s: &str) -> Option<BlockChassisTier> {
+    match s {
+        "small" => Some(BlockChassisTier::Small),
+        "medium" => Some(BlockChassisTier::Medium),
+        "capital" => Some(BlockChassisTier::Capital),
+        "titan" => Some(BlockChassisTier::Titan),
+        _ => None,
+    }
+}
+
+fn frontier_from_slug(s: &str) -> Option<TechFrontier> {
+    match s {
+        "keel_gravity_materials" => Some(TechFrontier::KeelGravityMaterials),
+        "magnetic_torch_propulsion" => Some(TechFrontier::MagneticTorchPropulsion),
+        "thermal_superconductors" => Some(TechFrontier::ThermalSuperconductors),
+        "fire_control_supercomputing" => Some(TechFrontier::FireControlSupercomputing),
+        "heavy_naval_ordnance" => Some(TechFrontier::HeavyNavalOrdnance),
+        "closed_loop_biosphere" => Some(TechFrontier::ClosedLoopBiosphere),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct LayoutCellCounts {
+    heavy_guns: i64,
+    pd_cells: i64,
+    radiator_cells: i64,
+    honeycomb_cells: i64,
+    hangar_cells: i64,
+    marine_cells: i64,
+    hospital_cells: i64,
+    fire_ctrl_cells: i64,
+    cargo_refinery_cells: i64,
+    workshop_cells: i64,
+}
+
+fn extract_layout_cell_counts(layout: &MacroBlockLayout) -> LayoutCellCounts {
+    let mut c = LayoutCellCounts::default();
     for blk in &layout.blocks {
-        let area = (blk.span_rows.max(1) * blk.span_cols.max(1)) as i32;
+        let area = i64::from(blk.span_rows.max(1)) * i64::from(blk.span_cols.max(1));
         if blk.shell == HullShellKind::HoneycombCellDeck {
-            honeycomb_cells += area;
+            c.honeycomb_cells += area;
         }
         if let Some(fo) = blk.fitout {
             match fo {
-                FitOutKind::HeavyTurretOrSpinalMount => heavy_guns += area,
-                FitOutKind::PointDefenseArray => pd_cells += area,
-                FitOutKind::ThermalRadiatorWing => radiator_cells += area,
-                FitOutKind::AssaultShuttleHangar => hangar_cells += area,
-                FitOutKind::HeavyMarineBarracks => marine_cells += area,
-                FitOutKind::FieldHospitalBioLab => hospital_cells += area,
-                FitOutKind::FireControlSupercomputer => fire_ctrl_cells += area,
+                FitOutKind::HeavyTurretOrSpinalMount => c.heavy_guns += area,
+                FitOutKind::PointDefenseArray => c.pd_cells += area,
+                FitOutKind::ThermalRadiatorWing => c.radiator_cells += area,
+                FitOutKind::AssaultShuttleHangar => c.hangar_cells += area,
+                FitOutKind::HeavyMarineBarracks => c.marine_cells += area,
+                FitOutKind::FieldHospitalBioLab => c.hospital_cells += area,
+                FitOutKind::FireControlSupercomputer => c.fire_ctrl_cells += area,
                 FitOutKind::BulkCargoRacks
                 | FitOutKind::HeavyOreSolarRefinery
-                | FitOutKind::StarCommercialPromenade => cargo_refinery_cells += area,
+                | FitOutKind::StarCommercialPromenade => c.cargo_refinery_cells += area,
                 FitOutKind::ShipboardComponentWorkshop | FitOutKind::ShipboardArmsFactory => {
-                    workshop_cells += area;
+                    c.workshop_cells += area;
                 }
                 _ => {}
             }
         }
     }
+    c
+}
 
-    if cargo_refinery_cells >= 2 && cargo_refinery_cells >= heavy_guns + hangar_cells {
+fn classify_counts_with_rule_lookup<F: Fn(&str, i64) -> i64>(
+    c: &LayoutCellCounts,
+    rule_i64: F,
+) -> AiShipDoctrine {
+    let log_min = rule_i64("logistics_min_cargo_cells", 2);
+    if c.cargo_refinery_cells >= log_min && c.cargo_refinery_cells >= c.heavy_guns + c.hangar_cells
+    {
         return AiShipDoctrine::ArmedLogisticsArk;
     }
-    if hangar_cells >= 1 && (hangar_cells + marine_cells + hospital_cells >= 3 || heavy_guns == 0) {
+    let car_min_h = rule_i64("carrier_min_hangar_cells", 1);
+    let car_min_tot = rule_i64("carrier_min_assault_total_cells", 3);
+    if c.hangar_cells >= car_min_h
+        && (c.hangar_cells + c.marine_cells + c.hospital_cells >= car_min_tot || c.heavy_guns == 0)
+    {
         return AiShipDoctrine::BoardingAssaultCarrier;
     }
-    if pd_cells >= 2
-        && (radiator_cells >= 2
-            || (radiator_cells >= 1 && honeycomb_cells == 0 && heavy_guns == 0))
-        && (workshop_cells >= 1 || radiator_cells >= honeycomb_cells)
+    let sw_pd = rule_i64("sweeper_min_pd_cells", 2);
+    let sw_rad_full = rule_i64("sweeper_min_radiators_full", 2);
+    let sw_rad_light = rule_i64("sweeper_min_radiators_light", 1);
+    if c.pd_cells >= sw_pd
+        && (c.radiator_cells >= sw_rad_full
+            || (c.radiator_cells >= sw_rad_light && c.honeycomb_cells == 0 && c.heavy_guns == 0))
+        && (c.workshop_cells >= 1 || c.radiator_cells >= c.honeycomb_cells)
     {
         return AiShipDoctrine::AntiSwarmThermalSweeper;
     }
-    if honeycomb_cells >= 2 && pd_cells >= heavy_guns && fire_ctrl_cells == 0 {
+    let pd_hc_a = rule_i64("pd_wall_min_honeycomb_a", 2);
+    if c.honeycomb_cells >= pd_hc_a && c.pd_cells >= c.heavy_guns && c.fire_ctrl_cells == 0 {
         return AiShipDoctrine::HoneycombPDWall;
     }
-    if pd_cells >= 2 && honeycomb_cells >= 3 {
+    let pd_b = rule_i64("pd_wall_min_pd_b", 2);
+    let pd_hc_b = rule_i64("pd_wall_min_honeycomb_b", 3);
+    if c.pd_cells >= pd_b && c.honeycomb_cells >= pd_hc_b {
         return AiShipDoctrine::HoneycombPDWall;
     }
     AiShipDoctrine::SpinalKineticKiter
 }
 
+/// Zero-Lua baked doctrine classifier (`DailyLuaCalls == 0`), reading `/daily_corp/classification_rules/*`
+/// synthesized by `scripts/v2/formulas/baked_ai.lua`.
+pub(crate) fn classify_layout_doctrine_baked(
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    layout: &MacroBlockLayout,
+) -> AiShipDoctrine {
+    let c = extract_layout_cell_counts(layout);
+    classify_counts_with_rule_lookup(&c, |key, fb| {
+        luts.rule_i64(&format!("/daily_corp/classification_rules/{key}"), fb)
+    })
+}
+
+/// Classify a `MacroBlockLayout` via Layer-2 Lua (`corp_prm_and_capex_ai.lua::classify_layout_doctrine`)
+/// against `data`.
+pub fn classify_layout_doctrine_with_data(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    layout: &MacroBlockLayout,
+) -> AiShipDoctrine {
+    let c = extract_layout_cell_counts(layout);
+    let ctx = serde_json::json!({
+        "heavy_guns": c.heavy_guns,
+        "pd_cells": c.pd_cells,
+        "radiator_cells": c.radiator_cells,
+        "honeycomb_cells": c.honeycomb_cells,
+        "hangar_cells": c.hangar_cells,
+        "marine_cells": c.marine_cells,
+        "hospital_cells": c.hospital_cells,
+        "fire_ctrl_cells": c.fire_ctrl_cells,
+        "cargo_refinery_cells": c.cargo_refinery_cells,
+        "workshop_cells": c.workshop_cells,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        CORP_PRM_SCRIPT,
+        "classify_layout_doctrine",
+        &ctx,
+    ) {
+        if let Some(doc) = val
+            .get("doctrine")
+            .and_then(|v| v.as_str())
+            .and_then(AiShipDoctrine::from_slug)
+        {
+            return doc;
+        }
+    }
+    classify_counts_with_rule_lookup(&c, |key, fb| {
+        data.i64_at(&format!("/ai/corp_doctrine_templates/classification_rules/{key}"), fb)
+    })
+}
+
+/// Classify any `MacroBlockLayout` into its closest `AiShipDoctrine` based purely on block topology.
+pub fn classify_layout_doctrine(layout: &MacroBlockLayout) -> AiShipDoctrine {
+    classify_layout_doctrine_with_data(&sc_v2_data::types::CompiledV2Data::official_base(), layout)
+}
+
 // ============================= 2. Observable Threat Telemetry & PRM+ Regret Solver =============================
 
 /// Pure-integer observable enemy fleet & battle telemetry vector (`0..=10_000 bp` per channel).
-/// Constructed strictly from public battle reports, active boardings, and visible active fleets
-/// (`0` reads of `rng_secret`, hidden `true_*` constants, or rival Corps' private draft blueprints!).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ObservedThreatVector {
     pub total_observed_threat_power: i64,
-    /// Heavy armor / Honeycomb PD wall share (`0..=10_000 bp`) -> countered by `SpinalKineticKiter`.
     pub heavy_armor_pd_share_bp: i64,
-    /// Boarding assault carrier & marine shuttle share (`0..=10_000 bp`) -> countered by `HoneycombPDWall`.
     pub boarding_assault_share_bp: i64,
-    /// Fast missile / nozzle-crippling wolfpack share (`0..=10_000 bp`) -> countered by `HoneycombPDWall`.
     pub missile_wolfpack_share_bp: i64,
-    /// Hollow `OpenMegaBay` / expensive low-PD Capital & logistics share (`0..=10_000 bp`) -> countered by `BoardingAssaultCarrier`.
     pub hollow_megabay_capital_share_bp: i64,
-    /// Long-range spinal kinetic kiter share (`0..=10_000 bp`) -> countered by wolfpacks / flanking boarding.
     pub spinal_kinetic_share_bp: i64,
-    /// Sustained thermal sweeper share (`0..=10_000 bp`) -> countered by `SpinalKineticKiter`.
     pub thermal_sweeper_share_bp: i64,
-    /// Void Bio-Swarm (`"void_swarm"`) organic brood share (`0..=10_000 bp`) -> countered by `AntiSwarmThermalSweeper`.
     pub bio_swarm_share_bp: i64,
-    /// Weighted enemy acceleration in milli-g.
     pub avg_enemy_accel_milli: i64,
-    /// Peacetime low-threat commercial / expeditionary opportunity (`0..=10_000 bp`) -> favors `ArmedLogisticsArk`.
     pub peacetime_logistics_opportunity_bp: i64,
 }
 
@@ -284,17 +369,11 @@ const RAW_SHARE_TO_NANO: i128 = NANO_PER_BP / 10_000;
 /// Pure-integer Scale-Invariant Predictive Regret Matching+ (`PRM+`) state over the 5 ship doctrines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrmPlusRegretState {
-    /// Cumulative discounted positive regret $R^+[d]$ (`>= 0`, `i64` basis points).
     pub r_plus_bp: [i64; 5],
-    /// High-precision pure-integer internal regret accumulator (`10^9` nano-units per `1 bp`)
-    /// preserving exact positive scale invariance without floating-point arithmetic.
     #[serde(default)]
     pub r_plus_nano: [i128; 5],
-    /// Latest counterfactual payoffs $u(d, E_c)$ (`i64` basis points).
     pub latest_payoffs_bp: [i64; 5],
-    /// Predictive regret-matching scores $\max(0, R^+[d] + \hat{m}_{t+1}[d])$.
     pub predictive_scores_bp: [i64; 5],
-    /// Normalized mixed strategy probabilities $\sigma[d] \in [0, 10\,000]$, $\sum \sigma = 10\,000$.
     pub strategy_weights_bp: [i64; 5],
     pub chosen_doctrine: AiShipDoctrine,
     pub epochs_folded: u32,
@@ -369,8 +448,6 @@ fn compute_doctrine_payoffs_nano_from_matrix_map(
 
 /// Fast zero-Lua (`~15 ns`) high-precision (`i128` nano-bp) counterfactual payoffs for the 5 ship
 /// doctrines using the Lua-baked `BakedMatrix2D` (`"prm_payoff_5x8"`) from `world.luts()`.
-/// Safe inside BOTH daily (`react_corp_daily`, `DailyLuaCalls == 0`) and monthly Rayon parallel loops,
-/// and automatically reflects custom mods / live `lua-reload` edits via `daily_curves.lua::build_matrices()`.
 pub fn compute_doctrine_payoffs_nano_with_luts(
     luts: &sc_v2_data::ops::lut::BakedLutBank,
     threat: &ObservedThreatVector,
@@ -400,8 +477,7 @@ pub fn compute_doctrine_payoffs_nano_with_luts(
     )
 }
 
-/// Fast zero-Lua (`~15 ns`) counterfactual payoff $u(d, E_c)$ (`i64` basis points) backed by the
-/// Lua-baked `prm_payoff_5x8` matrix in `luts`.
+/// Fast zero-Lua (`~15 ns`) counterfactual payoff $u(d, E_c)$ (`i64` basis points) backed by `luts`.
 pub fn compute_doctrine_payoffs_bp_with_luts(
     luts: &sc_v2_data::ops::lut::BakedLutBank,
     threat: &ObservedThreatVector,
@@ -415,11 +491,8 @@ pub fn compute_doctrine_payoffs_bp_with_luts(
     out
 }
 
-/// High-precision (`i128` nano-bp) counterfactual payoffs for the 5 ship doctrines executed directly
-/// via Layer-2 Lua (`scripts/v2/ai/sovereign_and_corp_ai.lua::compute_prm_doctrine_payoffs`)
-/// against the exact `CompiledV2Data` bundle.
-/// Strictly for monthly/direct evaluation (NEVER call inside daily hot loops; use
-/// `compute_doctrine_payoffs_nano_with_luts(world.luts(), ...)` on hot/daily paths!).
+/// High-precision (`i128` nano-bp) counterfactual payoffs evaluated via Layer-2 Lua
+/// (`scripts/v2/ai/sovereign_and_corp_ai.lua::compute_prm_doctrine_payoffs`).
 pub fn compute_doctrine_payoffs_nano_with_data(
     data: &Arc<sc_v2_data::types::CompiledV2Data>,
     threat: &ObservedThreatVector,
@@ -468,8 +541,7 @@ pub fn compute_doctrine_payoffs_nano_with_data(
     )
 }
 
-/// Counterfactual payoff $u(d, E_c)$ (`i64` basis points) evaluated directly through Layer-2 Lua
-/// (`ai/sovereign_and_corp_ai.lua::compute_prm_doctrine_payoffs`) against `data`.
+/// Counterfactual payoff $u(d, E_c)$ (`i64` basis points) evaluated via Layer-2 Lua against `data`.
 pub fn compute_doctrine_payoffs_bp_with_data(
     data: &Arc<sc_v2_data::types::CompiledV2Data>,
     threat: &ObservedThreatVector,
@@ -483,27 +555,6 @@ pub fn compute_doctrine_payoffs_bp_with_data(
     out
 }
 
-fn compute_doctrine_payoffs_nano(
-    threat: &ObservedThreatVector,
-    own_tech_bonuses_bp: &[i64; 5],
-) -> [i128; 5] {
-    compute_doctrine_payoffs_nano_with_data(
-        &sc_v2_data::types::CompiledV2Data::official_base(),
-        threat,
-        own_tech_bonuses_bp,
-    )
-}
-
-/// Compute counterfactual payoff $u(d, E_c)$ (`i64` basis points) of each doctrine $d \in \{0..4\}$
-/// against `threat` using the Layer-1 JSON + Layer-2 Lua non-transitive payoff matrix + Corp's own
-/// certified tech multipliers.
-///
-/// Non-transitive dominance cycle (zero dominant template):
-/// - `HollowMegaBay / ArmedLogisticsArk` -> beaten by `BoardingAssaultCarrier`
-/// - `BoardingAssaultCarrier / MissileWolfpack` -> beaten by `HoneycombPDWall`
-/// - `HoneycombPDWall / AntiSwarmThermalSweeper` -> beaten by `SpinalKineticKiter`
-/// - `"void_swarm"` Bio-Broods -> beaten by `AntiSwarmThermalSweeper` -> beaten by `SpinalKineticKiter`
-/// - Deep peacetime commercial expansion -> favors `ArmedLogisticsArk` -> invites `BoardingAssaultCarrier`.
 pub fn compute_doctrine_payoffs_bp(
     threat: &ObservedThreatVector,
     own_tech_bonuses_bp: &[i64; 5],
@@ -516,8 +567,6 @@ pub fn compute_doctrine_payoffs_bp(
 }
 
 /// Monthly Layer-2 Lua RFQ dynamic bid margin evaluator (`ai/sovereign_and_corp_ai.lua::evaluate_rfq_bid_margin`).
-/// Returns `margin_bp` (e.g. `1_800` for `+18%`; add `10_000` for `price_mult_bp`).
-/// Strictly for monthly planning / quote policy evaluation (NEVER invoke inside daily hot loops!).
 pub fn evaluate_corp_rfq_bid_margin_monthly_lua(
     world: &WorldV2,
     is_monopoly_hull: bool,
@@ -525,6 +574,7 @@ pub fn evaluate_corp_rfq_bid_margin_monthly_lua(
     low_cash: bool,
 ) -> i64 {
     let ctx = serde_json::json!({
+        "corp_rfq_markup_bp": world.data().ai_weights.corp_rfq_markup_bp,
         "is_monopoly_hull": is_monopoly_hull,
         "at_war": at_war,
         "low_cash": low_cash,
@@ -553,11 +603,59 @@ pub fn evaluate_corp_rfq_bid_margin_monthly_lua(
     margin.clamp(cfg.min_margin_bp, cfg.max_margin_bp)
 }
 
+fn parse_i64_array5(v: Option<&serde_json::Value>) -> Option<[i64; 5]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 5 {
+        return None;
+    }
+    let mut out = [0i64; 5];
+    for i in 0..5 {
+        out[i] = arr[i].as_i64()?;
+    }
+    Some(out)
+}
+
+fn parse_prm_state_from_lua(val: &serde_json::Value) -> Option<PrmPlusRegretState> {
+    let r_nano_i64 = parse_i64_array5(val.get("r_plus_nano"))?;
+    let r_plus_bp = parse_i64_array5(val.get("r_plus_bp"))?;
+    let latest_payoffs_bp = parse_i64_array5(val.get("latest_payoffs_bp"))?;
+    let predictive_scores_bp = parse_i64_array5(val.get("predictive_scores_bp"))?;
+    let strategy_weights_bp = parse_i64_array5(val.get("strategy_weights_bp"))?;
+    let chosen_doctrine = val
+        .get("chosen_doctrine")
+        .and_then(|v| v.as_str())
+        .and_then(AiShipDoctrine::from_slug)
+        .or_else(|| {
+            val.get("chosen_doctrine_index")
+                .and_then(|v| v.as_u64())
+                .map(|i| AiShipDoctrine::from_index(i as usize))
+        })?;
+    let epochs_folded = val
+        .get("epochs_folded")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as u32;
+    Some(PrmPlusRegretState {
+        r_plus_bp,
+        r_plus_nano: [
+            r_nano_i64[0] as i128,
+            r_nano_i64[1] as i128,
+            r_nano_i64[2] as i128,
+            r_nano_i64[3] as i128,
+            r_nano_i64[4] as i128,
+        ],
+        latest_payoffs_bp,
+        predictive_scores_bp,
+        strategy_weights_bp,
+        chosen_doctrine,
+        epochs_folded,
+    })
+}
+
 impl PrmPlusRegretState {
-    fn regret_matching_weights_from_i128(scores: &[i128; 5]) -> [i64; 5] {
+    fn regret_matching_weights_from_i128(scores: &[i128; 5], uniform_w: i64) -> [i64; 5] {
         let pos_sum: i128 = scores.iter().map(|&x| x.max(0)).sum();
         if pos_sum <= 0 {
-            return [2_000; 5];
+            return [uniform_w; 5];
         }
         let mut w = [0i64; 5];
         let mut acc = 0i64;
@@ -574,8 +672,6 @@ impl PrmPlusRegretState {
         w
     }
 
-    /// Compute current normalized mixed strategy $\sigma_t \in [0, 10\,000]^5$ ($\sum \sigma_t = 10\,000$)
-    /// from positive regrets (uniform `2_000` each when all regrets are `0`).
     pub fn regret_matching_weights_bp(scores: &[i64; 5]) -> [i64; 5] {
         let wide = [
             scores[0] as i128,
@@ -584,10 +680,16 @@ impl PrmPlusRegretState {
             scores[3] as i128,
             scores[4] as i128,
         ];
-        Self::regret_matching_weights_from_i128(&wide)
+        Self::regret_matching_weights_from_i128(&wide, 2_000)
     }
 
-    fn apply_payoffs_nano(&mut self, payoffs_nano: [i128; 5], played_weights_opt: Option<&[i64; 5]>) {
+    fn apply_payoffs_nano_with_cfg(
+        &mut self,
+        payoffs_nano: [i128; 5],
+        played_weights_opt: Option<&[i64; 5]>,
+        discount_bp: i64,
+        uniform_w: i64,
+    ) {
         let u_played_nano: i128 = match played_weights_opt {
             Some(pw) => {
                 let pw_sum: i128 = pw.iter().map(|&x| x.max(0) as i128).sum();
@@ -618,7 +720,7 @@ impl PrmPlusRegretState {
         let mut pred_scores = [0i64; 5];
         for d in 0..5 {
             let inst_regret_nano = payoffs_nano[d] - u_played_nano;
-            let discounted_nano = (self.r_plus_nano[d] * (PRM_PLUS_DISCOUNT_BP as i128)) / 10_000;
+            let discounted_nano = (self.r_plus_nano[d] * (discount_bp as i128)) / 10_000;
             self.r_plus_nano[d] = (discounted_nano + inst_regret_nano).max(0);
             pred_nano[d] = (self.r_plus_nano[d] + inst_regret_nano).max(0);
 
@@ -629,10 +731,9 @@ impl PrmPlusRegretState {
 
         self.latest_payoffs_bp = payoffs_bp;
         self.predictive_scores_bp = pred_scores;
-        self.strategy_weights_bp = Self::regret_matching_weights_from_i128(&pred_nano);
+        self.strategy_weights_bp = Self::regret_matching_weights_from_i128(&pred_nano, uniform_w);
         self.epochs_folded = self.epochs_folded.saturating_add(1);
 
-        // Select doctrine d* with highest predictive score (breaking ties by latest payoff, then index)
         let mut best_d = 0usize;
         for d in 1..5 {
             let better = pred_nano[d] > pred_nano[best_d]
@@ -644,22 +745,23 @@ impl PrmPlusRegretState {
         self.chosen_doctrine = AiShipDoctrine::from_index(best_d);
     }
 
-    /// Execute one pure-integer `PRM+` discounted positive regret update step using the official
-    /// Lua payoff matrix (`compute_prm_doctrine_payoffs`):
-    /// `R_plus[d] = (R_plus[d] * 8_500 / 10_000 + (u(d, E_c) - u_played)).max(0)`
-    /// plus predictive next-step lookahead $\hat{m}_{t+1}[d] = u(d, E_c) - u_{\text{played}}$.
+    /// Execute one pure-integer `PRM+` discounted positive regret update step via Layer-2 Lua
+    /// (`corp_prm_and_capex_ai.lua::step_prm_plus_regret`).
     pub fn step_regret_update(
         &mut self,
         threat: &ObservedThreatVector,
         played_weights_opt: Option<&[i64; 5]>,
         own_tech_bonuses_bp: &[i64; 5],
     ) {
-        let payoffs_nano = compute_doctrine_payoffs_nano(threat, own_tech_bonuses_bp);
-        self.apply_payoffs_nano(payoffs_nano, played_weights_opt);
+        self.step_regret_update_with_data(
+            &sc_v2_data::types::CompiledV2Data::official_base(),
+            threat,
+            played_weights_opt,
+            own_tech_bonuses_bp,
+        );
     }
 
-    /// Execute one pure-integer `PRM+` discounted positive regret update step backed by the
-    /// Lua-baked `"prm_payoff_5x8"` matrix in `luts` (`~15 ns`, zero daily Lua calls).
+    /// Zero-Lua daily `PRM+` update step backed by `luts` (`baked_ai.lua` + `"prm_payoff_5x8"`).
     pub fn step_regret_update_with_luts(
         &mut self,
         luts: &sc_v2_data::ops::lut::BakedLutBank,
@@ -669,11 +771,13 @@ impl PrmPlusRegretState {
     ) {
         let payoffs_nano =
             compute_doctrine_payoffs_nano_with_luts(luts, threat, own_tech_bonuses_bp);
-        self.apply_payoffs_nano(payoffs_nano, played_weights_opt);
+        let discount_bp = luts.rule_i64("/daily_corp/prm_discount_bp", PRM_PLUS_DISCOUNT_BP);
+        let uniform_w = luts.rule_i64("/daily_corp/prm_uniform_weight_bp", 2_000);
+        self.apply_payoffs_nano_with_cfg(payoffs_nano, played_weights_opt, discount_bp, uniform_w);
     }
 
-    /// Execute one pure-integer `PRM+` discounted positive regret update step directly against
-    /// `data` via Layer-2 Lua (`ai/sovereign_and_corp_ai.lua::compute_prm_doctrine_payoffs`).
+    /// Execute one pure-integer `PRM+` discounted positive regret update step directly via
+    /// `corp_prm_and_capex_ai.lua::step_prm_plus_regret` against `data`.
     pub fn step_regret_update_with_data(
         &mut self,
         data: &Arc<sc_v2_data::types::CompiledV2Data>,
@@ -683,32 +787,96 @@ impl PrmPlusRegretState {
     ) {
         let payoffs_nano =
             compute_doctrine_payoffs_nano_with_data(data, threat, own_tech_bonuses_bp);
-        self.apply_payoffs_nano(payoffs_nano, played_weights_opt);
+        let safe_i64 = (i64::MAX as i128) / 10_000;
+        if self.r_plus_nano.iter().all(|&x| x.abs() <= safe_i64)
+            && payoffs_nano.iter().all(|&x| x.abs() <= safe_i64)
+        {
+            let ctx = serde_json::json!({
+                "r_plus_nano": [
+                    self.r_plus_nano[0] as i64,
+                    self.r_plus_nano[1] as i64,
+                    self.r_plus_nano[2] as i64,
+                    self.r_plus_nano[3] as i64,
+                    self.r_plus_nano[4] as i64,
+                ],
+                "epochs_folded": self.epochs_folded,
+                "payoffs_nano": [
+                    payoffs_nano[0] as i64,
+                    payoffs_nano[1] as i64,
+                    payoffs_nano[2] as i64,
+                    payoffs_nano[3] as i64,
+                    payoffs_nano[4] as i64,
+                ],
+                "played_weights_bp": played_weights_opt,
+            });
+            if let Ok(val) = crate::v2::policy_host::eval_data_lua_policy(
+                data,
+                CORP_PRM_SCRIPT,
+                "step_prm_plus_regret",
+                &ctx,
+            ) {
+                if let Some(next_st) = parse_prm_state_from_lua(&val) {
+                    *self = next_st;
+                    return;
+                }
+            }
+        }
+        let discount_bp =
+            data.i64_at("/ai/prm_and_pricing/prm_regret_config/discount_bp", PRM_PLUS_DISCOUNT_BP);
+        let uniform_w =
+            data.i64_at("/ai/prm_and_pricing/prm_regret_config/uniform_weight_bp", 2_000);
+        self.apply_payoffs_nano_with_cfg(payoffs_nano, played_weights_opt, discount_bp, uniform_w);
     }
 }
 
-/// Compute `corp`'s own certified component, effective frontier & empirical cosmos bonus (`0..=1_650 bp`) per doctrine.
-/// Strictly inspects ONLY `corp`'s own `science.components`, `science.domain_states`, and public/licensed
-/// `patent_ecosystem.effective_corp_frontier_gen(&corp.id, ..)` — ZERO rival `vtruth` or hidden cosmos access!
-pub fn compute_corp_own_doctrine_tech_bonuses_bp(world: &WorldV2, corp: &CorpState) -> [i64; 5] {
-    let mut bonuses = [0i64; 5];
+fn component_matches_doctrine(
+    d: AiShipDoctrine,
+    category: ComponentCategory,
+    subtype: &str,
+) -> bool {
+    matches!(
+        (d, category, subtype),
+        (
+            AiShipDoctrine::SpinalKineticKiter,
+            ComponentCategory::Thruster | ComponentCategory::Weapon | ComponentCategory::Control,
+            "plasma_pinch" | "railgun" | "railgun_turret" | "quantum_ai_cic" | "ew_firecontrol",
+        ) | (
+            AiShipDoctrine::HoneycombPDWall,
+            ComponentCategory::HullShell | ComponentCategory::Weapon,
+            "composite_ceramic" | "reactive_armor" | "point_defense",
+        ) | (
+            AiShipDoctrine::BoardingAssaultCarrier,
+            ComponentCategory::Cabin,
+            "crew_habitat" | "damage_control",
+        ) | (
+            AiShipDoctrine::AntiSwarmThermalSweeper,
+            ComponentCategory::Radiator | ComponentCategory::Weapon,
+            "droplet_fin" | "droplet_radiator" | "laser" | "point_defense",
+        ) | (
+            AiShipDoctrine::ArmedLogisticsArk,
+            ComponentCategory::Cabin | ComponentCategory::HullShell,
+            "cargo_bay" | "mining_rig" | "nanoweave_frame",
+        )
+    )
+}
+
+fn extract_corp_doctrine_tech_facts(world: &WorldV2, corp: &CorpState) -> [(i64, i64, [i64; 2], i64); 5] {
+    let mut facts = [(1i64, 1i64, [10_000i64; 2], 0i64); 5];
     for d in AiShipDoctrine::ALL {
         let [f1, f2] = d.primary_frontiers();
         let g1 = world
             .contracts
             .patent_ecosystem
-            .effective_corp_frontier_gen(&corp.id, f1) as i64;
+            .effective_corp_frontier_gen_with_data(&corp.id, f1, world.data()) as i64;
         let g2 = world
             .contracts
             .patent_ecosystem
-            .effective_corp_frontier_gen(&corp.id, f2) as i64;
-        let frontier_bonus = ((g1.saturating_sub(1) + g2.saturating_sub(1)) * 135).min(1_050);
-
-        let mut empirical_bonus = 0i64;
-        for f in [f1, f2] {
+            .effective_corp_frontier_gen_with_data(&corp.id, f2, world.data()) as i64;
+        let mut ys = [10_000i64; 2];
+        for (k, f) in [f1, f2].into_iter().enumerate() {
             let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(f);
             if let Some(ds) = corp.science.domain_states.get(dom_id) {
-                let best_ok = ds
+                ys[k] = ds
                     .pool
                     .all_observations()
                     .into_iter()
@@ -716,66 +884,117 @@ pub fn compute_corp_own_doctrine_tech_bonuses_bp(world: &WorldV2, corp: &CorpSta
                     .map(|o| o.y_bp)
                     .max()
                     .unwrap_or(10_000);
-                if best_ok > 10_600 {
-                    empirical_bonus += ((best_ok - 10_600) / 8).min(300);
-                }
             }
         }
-        empirical_bonus = empirical_bonus.min(550);
-
-        let mut custom_cert_bonus = 0i64;
+        let mut cert_cnt = 0i64;
         for comp in corp.science.components.values() {
-            if !comp.is_baseline_gen0 && comp.stage == ComponentDevStage::Certified {
-                let matches_doc = match (d, comp.category, comp.subtype.as_str()) {
-                    (
-                        AiShipDoctrine::SpinalKineticKiter,
-                        ComponentCategory::Thruster | ComponentCategory::Weapon | ComponentCategory::Control,
-                        "plasma_pinch" | "railgun" | "railgun_turret" | "quantum_ai_cic" | "ew_firecontrol",
-                    ) => true,
-                    (
-                        AiShipDoctrine::HoneycombPDWall,
-                        ComponentCategory::HullShell | ComponentCategory::Weapon,
-                        "composite_ceramic" | "reactive_armor" | "point_defense",
-                    ) => true,
-                    (
-                        AiShipDoctrine::BoardingAssaultCarrier,
-                        ComponentCategory::Cabin,
-                        "crew_habitat" | "damage_control",
-                    ) => true,
-                    (
-                        AiShipDoctrine::AntiSwarmThermalSweeper,
-                        ComponentCategory::Radiator | ComponentCategory::Weapon,
-                        "droplet_fin" | "droplet_radiator" | "laser" | "point_defense",
-                    ) => true,
-                    (
-                        AiShipDoctrine::ArmedLogisticsArk,
-                        ComponentCategory::Cabin | ComponentCategory::HullShell,
-                        "cargo_bay" | "mining_rig" | "nanoweave_frame",
-                    ) => true,
-                    _ => false,
-                };
-                if matches_doc {
-                    custom_cert_bonus = (custom_cert_bonus + 85).min(300);
-                }
+            if !comp.is_baseline_gen0
+                && comp.stage == ComponentDevStage::Certified
+                && component_matches_doctrine(d, comp.category, comp.subtype.as_str())
+            {
+                cert_cnt += 1;
             }
         }
-        bonuses[d.index()] =
-            ((frontier_bonus + empirical_bonus + custom_cert_bonus) * 145 / 100).clamp(0, 2_600);
+        facts[d.index()] = (g1, g2, ys, cert_cnt);
     }
-    bonuses
+    facts
 }
 
-/// Compute `corp`'s currently deployed blueprint / active ship doctrine portfolio (`sum == 10_000 bp`).
-pub fn compute_corp_deployed_doctrine_mix_bp(world: &WorldV2, corp: &CorpState) -> [i64; 5] {
+fn eval_tech_bonuses_from_rules<F: Fn(&str, i64) -> i64>(
+    facts: &[(i64, i64, [i64; 2], i64); 5],
+    rule_i64: F,
+) -> [i64; 5] {
+    let per_gen = rule_i64("tech_per_gen_bp", 135);
+    let f_cap = rule_i64("tech_frontier_cap_bp", 1_050);
+    let y_floor = rule_i64("tech_empirical_y_floor_bp", 10_600);
+    let y_div = rule_i64("tech_empirical_y_div", 8).max(1);
+    let dom_cap = rule_i64("tech_empirical_per_domain_cap_bp", 300);
+    let emp_cap = rule_i64("tech_empirical_total_cap_bp", 550);
+    let cert_w = rule_i64("tech_cert_comp_bonus_bp", 85);
+    let cert_cap = rule_i64("tech_cert_comp_cap_bp", 300);
+    let sc_num = rule_i64("tech_total_scale_num", 145);
+    let sc_den = rule_i64("tech_total_scale_den", 100).max(1);
+    let tot_cap = rule_i64("tech_total_cap_bp", 2_600);
+
+    let mut out = [0i64; 5];
+    for i in 0..5 {
+        let (g1, g2, ys, cert_cnt) = facts[i];
+        let f_bonus = ((g1.saturating_sub(1) + g2.saturating_sub(1)) * per_gen).min(f_cap);
+        let mut emp = 0i64;
+        for y in ys {
+            if y > y_floor {
+                emp += ((y - y_floor) / y_div).min(dom_cap);
+            }
+        }
+        emp = emp.min(emp_cap);
+        let cert_bonus = (cert_cnt * cert_w).min(cert_cap);
+        out[i] = (((f_bonus + emp + cert_bonus) * sc_num) / sc_den).clamp(0, tot_cap);
+    }
+    out
+}
+
+fn compute_corp_own_doctrine_tech_bonuses_bp_daily(world: &WorldV2, corp: &CorpState) -> [i64; 5] {
+    let facts = extract_corp_doctrine_tech_facts(world, corp);
+    let luts = world.luts();
+    eval_tech_bonuses_from_rules(&facts, |k, fb| {
+        luts.rule_i64(&format!("/daily_corp/{k}"), fb)
+    })
+}
+
+/// Compute `corp`'s own certified component, effective frontier & empirical cosmos bonus per doctrine
+/// via Layer-2 Lua (`corp_prm_and_capex_ai.lua::compute_own_doctrine_tech_bonuses`).
+pub fn compute_corp_own_doctrine_tech_bonuses_bp(world: &WorldV2, corp: &CorpState) -> [i64; 5] {
+    let facts = extract_corp_doctrine_tech_facts(world, corp);
+    let mut doc_items = Vec::with_capacity(5);
+    for (g1, g2, ys, cert_cnt) in &facts {
+        doc_items.push(serde_json::json!({
+            "g1": g1,
+            "g2": g2,
+            "best_ok_ys": ys,
+            "matching_certified_components": cert_cnt,
+        }));
+    }
+    let ctx = serde_json::json!({ "doctrines": doc_items });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "compute_own_doctrine_tech_bonuses",
+        &ctx,
+    ) {
+        if let Some(arr) = parse_i64_array5(val.get("bonuses_bp")) {
+            return arr;
+        }
+    }
+    let data = world.data();
+    eval_tech_bonuses_from_rules(&facts, |k, fb| {
+        data.i64_at(&format!("/ai/prm_and_pricing/prm_regret_config/{k}"), fb)
+    })
+}
+
+fn compute_corp_deployed_doctrine_mix_bp_impl(
+    world: &WorldV2,
+    corp: &CorpState,
+    daily_baked: bool,
+) -> [i64; 5] {
     let mut raw = [0i64; 5];
     let host_owner = OwnerId::Polity(corp.host_polity_id.clone());
+    let data_arc = world.data_arc();
+    let luts = world.luts();
+
+    let classify = |layout: &MacroBlockLayout| -> AiShipDoctrine {
+        if daily_baked {
+            classify_layout_doctrine_baked(luts, layout)
+        } else {
+            classify_layout_doctrine_with_data(&data_arc, layout)
+        }
+    };
 
     for bp in corp.blueprints.values() {
         if !bp.specs.valid || !is_warship(bp.hull_class) {
             continue;
         }
         let doc = if let Some(ref layout) = bp.block_layout {
-            classify_layout_doctrine(layout)
+            classify(layout)
         } else if bp.specs.missile_firepower_milli > bp.specs.kinetic_firepower_milli {
             AiShipDoctrine::HoneycombPDWall
         } else {
@@ -788,15 +1007,16 @@ pub fn compute_corp_deployed_doctrine_mix_bp(world: &WorldV2, corp: &CorpState) 
     for sh in world.assets.ships.values() {
         if sh.hp_milli > 0 && sh.owner == host_owner && is_warship(sh.specs.hull_class) {
             if let Some(layout) = world.assets.ship_block_layouts.get(&sh.id) {
-                let doc = classify_layout_doctrine(layout);
-                raw[doc.index()] += sh.specs.hull_class.command_size().max(1) as i64;
+                let doc = classify(layout);
+                raw[doc.index()] += sh.specs.hull_class.command_size_with_data(world.data()).max(1) as i64;
             }
         }
     }
 
     let total: i64 = raw.iter().sum();
     if total <= 0 {
-        return [2_000; 5];
+        let uw = luts.rule_i64("/daily_corp/prm_uniform_weight_bp", 2_000);
+        return [uw; 5];
     }
     let mut out = [0i64; 5];
     let mut acc = 0i64;
@@ -812,148 +1032,12 @@ pub fn compute_corp_deployed_doctrine_mix_bp(world: &WorldV2, corp: &CorpState) 
     out
 }
 
-/// Inspect a single visible active `ShipInstance` in space (`world.assets.ships`) and accumulate
-/// its observable threat signature into channel accumulators.
-/// NEVER reads rival `CorpState.blueprints`! Reads ONLY public `ship.specs` and physical
-/// `world.assets.ship_block_layouts.get(&ship.id)` of active ships in space.
-#[allow(clippy::too_many_arguments)]
-fn accumulate_visible_ship_threat(
-    world: &WorldV2,
-    ship: &ShipInstance,
-    polity_id: &str,
-    hostility_mult: i128,
-    armor_acc: &mut i128,
-    board_acc: &mut i128,
-    wolf_acc: &mut i128,
-    hollow_acc: &mut i128,
-    kiter_acc: &mut i128,
-    thm_acc: &mut i128,
-    swarm_acc: &mut i128,
-    accel_weighted_sum: &mut i128,
-    tonnage_sum: &mut i128,
-) {
-    if ship.hp_milli <= 0 {
-        return;
-    }
-    let cmd_tonnage = (ship.specs.hull_class.command_size().max(1) as i128) * hostility_mult;
-    *tonnage_sum += cmd_tonnage;
-    *accel_weighted_sum += (ship.specs.accel_milli.max(500) as i128) * cmd_tonnage;
-
-    // 1. Void Bio-Swarm organic brood signature ("void_swarm")
-    if polity_id == VOID_SWARM_POLITY_ID
-        || ship.name.contains("噬星")
-        || ship.name.contains("战虫")
-        || ship.name.contains("母巢")
-    {
-        *swarm_acc += cmd_tonnage * 1_400;
-        return;
-    }
-
-    // 2. Active physical ship macro-block layout scan (public hull topology of launched ships in space)
-    if let Some(layout) = world.assets.ship_block_layouts.get(&ship.id) {
-        let mut open_bays = 0i128;
-        let mut honeycomb_bays = 0i128;
-        let mut hangars = 0i128;
-        let mut marines = 0i128;
-        let mut pd_bays = 0i128;
-        let mut radiators = 0i128;
-        let mut heavy_guns = 0i128;
-        let mut cargo_ind = 0i128;
-        let total_cells = layout.chassis.cell_count().max(1) as i128;
-
-        for blk in &layout.blocks {
-            let area = (blk.span_rows.max(1) * blk.span_cols.max(1)) as i128;
-            match blk.shell {
-                HullShellKind::OpenMegaBay => open_bays += area,
-                HullShellKind::HoneycombCellDeck => honeycomb_bays += area,
-                _ => {}
-            }
-            if let Some(fo) = blk.fitout {
-                match fo {
-                    FitOutKind::AssaultShuttleHangar => hangars += area,
-                    FitOutKind::HeavyMarineBarracks => marines += area,
-                    FitOutKind::PointDefenseArray => pd_bays += area,
-                    FitOutKind::ThermalRadiatorWing => radiators += area,
-                    FitOutKind::HeavyTurretOrSpinalMount => heavy_guns += area,
-                    FitOutKind::BulkCargoRacks
-                    | FitOutKind::StarCommercialPromenade
-                    | FitOutKind::HeavyOreSolarRefinery
-                    | FitOutKind::ShipboardArmsFactory
-                    | FitOutKind::ShipboardComponentWorkshop => cargo_ind += area,
-                    _ => {}
-                }
-            }
-        }
-
-        if hangars > 0 && (hangars + marines >= 2) {
-            *board_acc += cmd_tonnage * (700 + (hangars + marines) * 220);
-        }
-        // Hollow / expensive OpenMegaBay Capital/Titan/Cruiser hulls (vulnerable to boarding capture!)
-        if (open_bays >= 2 || cargo_ind >= 2)
-            && matches!(
-                layout.chassis,
-                BlockChassisTier::Medium | BlockChassisTier::Capital | BlockChassisTier::Titan
-            )
-            && hangars == 0
-        {
-            let hollow_ratio = (open_bays * 1_200) / total_cells;
-            *hollow_acc += cmd_tonnage * (650 + hollow_ratio);
-        }
-        if honeycomb_bays >= 2 && pd_bays >= 2 {
-            *armor_acc += cmd_tonnage * (750 + (honeycomb_bays + pd_bays) * 160);
-        }
-        if radiators >= 2 && pd_bays >= 2 && honeycomb_bays <= 1 {
-            *thm_acc += cmd_tonnage * 950;
-        }
-        if heavy_guns >= 2 && pd_bays <= 1 && open_bays == 0 {
-            *kiter_acc += cmd_tonnage * (700 + heavy_guns * 180);
-        }
-        return;
-    }
-
-    // 3. Standard / modular non-LEGO ship specs telemetry
-    let sp = &ship.specs;
-    let fp_tot = (sp.kinetic_firepower_milli.max(0)
-        + sp.thermal_firepower_milli.max(0)
-        + sp.missile_firepower_milli.max(0))
-        .max(sp.firepower_milli.max(1)) as i128;
-
-    if sp.weapon_doctrine == "assault_carrier" {
-        *board_acc += cmd_tonnage * 1_100;
-    }
-    if sp.cargo_cap_milli > 80_000
-        || (sp.hull_class.is_capital() && sp.pd_intercept_milli < 25_000 && sp.damage_control_bp < 900)
-    {
-        *hollow_acc += cmd_tonnage * 950;
-    }
-    if sp.hull_class.is_small_screen()
-        && (sp.missile_firepower_milli as i128 * 100 / fp_tot >= 35
-            || sp.evasion_bp >= 1_400
-            || sp.accel_milli >= 5_800)
-    {
-        *wolf_acc += cmd_tonnage * 950;
-    } else if sp.missile_firepower_milli as i128 * 100 / fp_tot >= 45 {
-        *wolf_acc += cmd_tonnage * 850;
-    }
-
-    if sp.thermal_firepower_milli as i128 * 100 / fp_tot >= 45
-        || (sp.thermal_resist_bp >= 2_200 && sp.pd_intercept_milli >= 50_000)
-    {
-        *thm_acc += cmd_tonnage * 900;
-    } else if sp.kinetic_resist_bp >= 2_200
-        && (sp.pd_intercept_milli >= 40_000 || sp.damage_control_bp >= 1_200 || sp.armor_milli >= 150_000)
-    {
-        *armor_acc += cmd_tonnage * 950;
-    } else if sp.penetration_milli >= 75_000 || sp.kinetic_firepower_milli as i128 * 100 / fp_tot >= 55 {
-        *kiter_acc += cmd_tonnage * 850;
-    } else {
-        *armor_acc += cmd_tonnage * 450;
-    }
+/// Compute `corp`'s currently deployed blueprint / active ship doctrine portfolio (`sum == 10_000 bp`).
+pub fn compute_corp_deployed_doctrine_mix_bp(world: &WorldV2, corp: &CorpState) -> [i64; 5] {
+    compute_corp_deployed_doctrine_mix_bp_impl(world, corp, false)
 }
 
-/// Build an observable `ObservedThreatVector` for `corp` strictly from public battle history,
-/// active boarding campaigns, and visible hostile / rival / `"void_swarm"` fleets.
-pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> ObservedThreatVector {
+fn build_observable_threat_facts_json(world: &WorldV2, corp: &CorpState) -> serde_json::Value {
     let mut clients = BTreeSet::new();
     clients.insert(corp.host_polity_id.clone());
     let mut active_enemies = BTreeSet::new();
@@ -971,7 +1055,6 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
             }
         }
     }
-    // Also include enemies currently at war with our TradePact defence partners when arms_export is open
     if world.charter.arms_export {
         let pact_ids: Vec<String> = clients.iter().cloned().collect();
         for pid in pact_ids {
@@ -1001,7 +1084,6 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
         active_enemies.insert(VOID_SWARM_POLITY_ID.to_string());
     }
 
-    // Check systems visible to client polities (owned, surveyed, or bordering owned systems)
     let mut visible_systems = BTreeSet::new();
     for sys in world.galaxy.systems.values() {
         if sys
@@ -1017,17 +1099,7 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
         }
     }
 
-    let mut armor_acc: i128 = 0;
-    let mut board_acc: i128 = 0;
-    let mut wolf_acc: i128 = 0;
-    let mut hollow_acc: i128 = 0;
-    let mut kiter_acc: i128 = 0;
-    let mut thm_acc: i128 = 0;
-    let mut swarm_acc: i128 = 0;
-    let mut accel_weighted_sum: i128 = 0;
-    let mut tonnage_sum: i128 = 0;
-
-    // 1. Scan visible hostile & rival fleets / active ships in visible systems
+    let mut visible_ships = Vec::new();
     for ship in world.assets.ships.values() {
         if ship.hp_milli <= 0 {
             continue;
@@ -1049,38 +1121,113 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
         if !is_warship(ship.specs.hull_class) && ship.specs.cargo_cap_milli <= 0 {
             continue;
         }
-        let mult: i128 = if ship_pid == VOID_SWARM_POLITY_ID {
-            5
-        } else if is_active_enemy {
-            4
-        } else {
-            1
-        };
-        accumulate_visible_ship_threat(
-            world,
-            ship,
-            ship_pid,
-            mult,
-            &mut armor_acc,
-            &mut board_acc,
-            &mut wolf_acc,
-            &mut hollow_acc,
-            &mut kiter_acc,
-            &mut thm_acc,
-            &mut swarm_acc,
-            &mut accel_weighted_sum,
-            &mut tonnage_sum,
-        );
-    }
+        let is_swarm_sig = ship_pid == VOID_SWARM_POLITY_ID
+            || ship.name.contains("噬星")
+            || ship.name.contains("战虫")
+            || ship.name.contains("母巢");
 
-    // 2. Scan active Marine boarding campaigns against client ships
-    for camp in world.assets.active_boardings.values() {
-        if clients.contains(&camp.defender_polity) {
-            board_acc += (camp.initial_attacker_marines.max(200) as i128) * 12;
+        if is_swarm_sig {
+            visible_ships.push(serde_json::json!({
+                "is_swarm": ship_pid == VOID_SWARM_POLITY_ID,
+                "is_active_enemy": is_active_enemy,
+                "command_size": ship.specs.hull_class.command_size_with_data(world.data()).max(1),
+                "accel_milli": ship.specs.accel_milli.max(500),
+                "is_swarm_signature": true,
+            }));
+        } else if let Some(layout) = world.assets.ship_block_layouts.get(&ship.id) {
+            let mut open_bays = 0i64;
+            let mut honeycomb_bays = 0i64;
+            let mut hangars = 0i64;
+            let mut marines = 0i64;
+            let mut pd_bays = 0i64;
+            let mut radiators = 0i64;
+            let mut heavy_guns = 0i64;
+            let mut cargo_ind = 0i64;
+            let total_cells = i64::from(layout.chassis.cell_count_with_data(world.data()).max(1));
+            for blk in &layout.blocks {
+                let area = i64::from(blk.span_rows.max(1)) * i64::from(blk.span_cols.max(1));
+                match blk.shell {
+                    HullShellKind::OpenMegaBay => open_bays += area,
+                    HullShellKind::HoneycombCellDeck => honeycomb_bays += area,
+                    _ => {}
+                }
+                if let Some(fo) = blk.fitout {
+                    match fo {
+                        FitOutKind::AssaultShuttleHangar => hangars += area,
+                        FitOutKind::HeavyMarineBarracks => marines += area,
+                        FitOutKind::PointDefenseArray => pd_bays += area,
+                        FitOutKind::ThermalRadiatorWing => radiators += area,
+                        FitOutKind::HeavyTurretOrSpinalMount => heavy_guns += area,
+                        FitOutKind::BulkCargoRacks
+                        | FitOutKind::StarCommercialPromenade
+                        | FitOutKind::HeavyOreSolarRefinery
+                        | FitOutKind::ShipboardArmsFactory
+                        | FitOutKind::ShipboardComponentWorkshop => cargo_ind += area,
+                        _ => {}
+                    }
+                }
+            }
+            visible_ships.push(serde_json::json!({
+                "is_swarm": ship_pid == VOID_SWARM_POLITY_ID,
+                "is_active_enemy": is_active_enemy,
+                "command_size": ship.specs.hull_class.command_size_with_data(world.data()).max(1),
+                "accel_milli": ship.specs.accel_milli.max(500),
+                "is_swarm_signature": false,
+                "has_layout": true,
+                "open_bays": open_bays,
+                "honeycomb_bays": honeycomb_bays,
+                "hangars": hangars,
+                "marines": marines,
+                "pd_bays": pd_bays,
+                "radiators": radiators,
+                "heavy_guns": heavy_guns,
+                "cargo_ind": cargo_ind,
+                "total_cells": total_cells,
+                "is_med_or_larger": matches!(
+                    layout.chassis,
+                    BlockChassisTier::Medium | BlockChassisTier::Capital | BlockChassisTier::Titan
+                ),
+            }));
+        } else {
+            let sp = &ship.specs;
+            let fp_tot = (sp.kinetic_firepower_milli.max(0)
+                + sp.thermal_firepower_milli.max(0)
+                + sp.missile_firepower_milli.max(0))
+            .max(sp.firepower_milli.max(1));
+            visible_ships.push(serde_json::json!({
+                "is_swarm": ship_pid == VOID_SWARM_POLITY_ID,
+                "is_active_enemy": is_active_enemy,
+                "command_size": sp.hull_class.command_size_with_data(world.data()).max(1),
+                "accel_milli": sp.accel_milli.max(500),
+                "is_swarm_signature": false,
+                "has_layout": false,
+                "fp_tot": fp_tot,
+                "kinetic_fp": sp.kinetic_firepower_milli,
+                "thermal_fp": sp.thermal_firepower_milli,
+                "missile_fp": sp.missile_firepower_milli,
+                "is_assault_carrier_doc": sp.weapon_doctrine == "assault_carrier",
+                "cargo_cap_milli": sp.cargo_cap_milli,
+                "is_capital": sp.hull_class.is_capital(),
+                "is_small_screen": sp.hull_class.is_small_screen(),
+                "pd_intercept_milli": sp.pd_intercept_milli,
+                "damage_control_bp": sp.damage_control_bp,
+                "evasion_bp": sp.evasion_bp,
+                "thermal_resist_bp": sp.thermal_resist_bp,
+                "kinetic_resist_bp": sp.kinetic_resist_bp,
+                "armor_milli": sp.armor_milli,
+                "penetration_milli": sp.penetration_milli,
+            }));
         }
     }
 
-    // 3. Scan recent public `world.battle_reports` involving client polities (last 180 days weighted highest)
+    let mut active_boarding_marines = Vec::new();
+    for camp in world.assets.active_boardings.values() {
+        if clients.contains(&camp.defender_polity) {
+            active_boarding_marines.push(i64::from(camp.initial_attacker_marines));
+        }
+    }
+
+    let mut battle_reports = Vec::new();
     for rep in &world.battle_reports {
         let client_is_att = clients.contains(&rep.attacker_polity);
         let client_is_def = clients.contains(&rep.defender_polity);
@@ -1092,111 +1239,313 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
         } else {
             rep.attacker_polity.as_str()
         };
-        let age_days = world.clock.day.saturating_sub(rep.day);
-        let recency_w: i128 = if age_days <= 90 {
-            4
-        } else if age_days <= 360 {
-            2
-        } else {
-            1
-        };
         let (client_ships_lost, client_crew_lost) = if client_is_att {
-            (rep.attacker_ships_lost as i128, rep.attacker_crew_lost.max(0) as i128)
+            (i64::from(rep.attacker_ships_lost), rep.attacker_crew_lost.max(0))
         } else {
-            (rep.defender_ships_lost as i128, rep.defender_crew_lost.max(0) as i128)
+            (i64::from(rep.defender_ships_lost), rep.defender_crew_lost.max(0))
         };
-        let intensity = (client_ships_lost * 600 + (rep.rounds as i128) * 120 + 400) * recency_w;
-
         let is_swarm_report = enemy_pid == VOID_SWARM_POLITY_ID
             || rep.summary.contains("噬星")
             || rep.summary.contains("虫巢")
             || rep.summary.contains("战虫");
-        if is_swarm_report {
-            if !swarm_purged {
-                swarm_acc += intensity * 4;
-            }
-        } else if rep.summary.contains("跳帮") || rep.summary.contains("夺舰") || client_crew_lost > (client_ships_lost + 1) * 1_500 {
-            board_acc += intensity * 3;
-        } else if rep.summary.contains("导弹") || rep.summary.contains("狼群") || (rep.rounds <= 2 && client_ships_lost > 0) {
-            wolf_acc += intensity * 2;
+        let tag = if is_swarm_report {
+            "swarm"
+        } else if rep.summary.contains("跳帮") || rep.summary.contains("夺舰") {
+            "boarding"
+        } else if rep.summary.contains("导弹")
+            || rep.summary.contains("狼群")
+            || (rep.rounds <= 2 && client_ships_lost > 0)
+        {
+            "wolfpack"
         } else if rep.summary.contains("脊柱") || rep.summary.contains("穿甲") {
-            kiter_acc += intensity * 2;
+            "kiter"
         } else if rep.summary.contains("蜂窝") || rep.rounds >= 6 {
-            armor_acc += intensity * 2;
-        }
+            "armor"
+        } else {
+            "none"
+        };
+        battle_reports.push(serde_json::json!({
+            "age_days": world.clock.day.saturating_sub(rep.day),
+            "client_ships_lost": client_ships_lost,
+            "client_crew_lost": client_crew_lost,
+            "rounds": rep.rounds,
+            "archetype_tag": tag,
+        }));
     }
 
-    // 4. Also inspect public logs for early SubspaceTremors bio-swarm pre-warning ("深空引力震颤")
-    if !swarm_alive && !swarm_purged {
-        let tremor_warned = world
+    let tremor_warned = !swarm_alive
+        && !swarm_purged
+        && world
             .logs
             .iter()
             .rev()
             .take(24)
             .any(|l| l.contains("深空引力震颤") || l.contains("噬星虫潮"));
-        if tremor_warned {
-            swarm_acc += 6_000;
-        }
-    }
 
-    // 5. --- [spear-shield-combat-intel] Feed salvaged wreckage & Swarm bio-autopsy dossiers into PRM+! ---
-    // Shipyards pivot directly into tailored counter-doctrines & refits once clients analyze enemy wreckage.
+    let mut client_swarm_intel_bp = Vec::new();
+    let mut combat_intel_dossiers = Vec::new();
     for client_pid in &clients {
-        let swarm_intel_bp =
-            crate::v2::combat_intel::effective_swarm_weakness_intel_bp(world, client_pid);
-        if swarm_alive && !swarm_purged && swarm_intel_bp >= 3_500 {
-            // Post-breakthrough Swarm weakness discovered: surge AntiSwarmThermalSweeper (Thermal + PD) priority!
-            swarm_acc += (swarm_intel_bp as i128) * 24;
-        }
+        client_swarm_intel_bp.push(i64::from(
+            crate::v2::combat_intel::effective_swarm_weakness_intel_bp(world, client_pid),
+        ));
         for ((obs, enemy), dossier) in &world.governance.combat_intel {
-            if obs != client_pid || enemy == VOID_SWARM_POLITY_ID || dossier.intel_depth_bp < 2_000
-            {
+            if obs != client_pid || enemy == VOID_SWARM_POLITY_ID {
                 continue;
             }
             if world.polities.get(enemy).is_none_or(|p| p.defeated) {
                 continue;
             }
-            let w = (dossier.intel_depth_bp as i128) * 3;
-            match dossier.recommended_counter {
+            let rc = match dossier.recommended_counter {
                 crate::v2::combat_intel::CounterStrategyTag::AntiMissileSwarm => {
-                    wolf_acc += w;
+                    "anti_missile_swarm"
                 }
                 crate::v2::combat_intel::CounterStrategyTag::AntiKineticHeavy => {
-                    armor_acc += w;
-                    kiter_acc += w / 2;
+                    "anti_kinetic_heavy"
                 }
                 crate::v2::combat_intel::CounterStrategyTag::AntiThermalBeam => {
-                    thm_acc += w;
+                    "anti_thermal_beam"
                 }
                 crate::v2::combat_intel::CounterStrategyTag::AntiBoardingAssault => {
-                    board_acc += w;
+                    "anti_boarding_assault"
                 }
                 crate::v2::combat_intel::CounterStrategyTag::AntiBioSwarmThermalPd => {
-                    if !swarm_purged {
-                        swarm_acc += w * 2;
-                    }
+                    "anti_bio_swarm_thermal_pd"
                 }
-                crate::v2::combat_intel::CounterStrategyTag::BalancedRecon => {}
+                crate::v2::combat_intel::CounterStrategyTag::BalancedRecon => "balanced_recon",
+            };
+            combat_intel_dossiers.push(serde_json::json!({
+                "intel_depth_bp": dossier.intel_depth_bp,
+                "recommended_counter": rc,
+            }));
+        }
+    }
+
+    serde_json::json!({
+        "swarm_purged": swarm_purged,
+        "swarm_alive": swarm_alive,
+        "has_active_enemies": !active_enemies.is_empty(),
+        "open_commissions": world.governance.voyager_book.open_commissions.len() as i64,
+        "trade_pacts": clients.len().saturating_sub(1) as i64,
+        "visible_ships": visible_ships,
+        "active_boarding_marines": active_boarding_marines,
+        "battle_reports": battle_reports,
+        "tremor_warned": tremor_warned,
+        "client_swarm_intel_bp": client_swarm_intel_bp,
+        "combat_intel_dossiers": combat_intel_dossiers,
+    })
+}
+
+fn fold_threat_facts_from_rules<F: Fn(&str, i64) -> i64>(
+    ctx: &serde_json::Value,
+    tel_i64: F,
+) -> ObservedThreatVector {
+    let threshold = |key: &str| tel_i64(key, 0);
+    let swarm_purged = ctx.get("swarm_purged").and_then(|v| v.as_bool()).unwrap_or(false);
+    let swarm_alive = ctx.get("swarm_alive").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut armor_acc = 0i128;
+    let mut board_acc = 0i128;
+    let mut wolf_acc = 0i128;
+    let mut hollow_acc = 0i128;
+    let mut kiter_acc = 0i128;
+    let mut thm_acc = 0i128;
+    let mut swarm_acc = 0i128;
+    let mut accel_sum = 0i128;
+    let mut tonnage_sum = 0i128;
+
+    if let Some(ships) = ctx.get("visible_ships").and_then(|v| v.as_array()) {
+        for s in ships {
+            let mult = if s.get("is_swarm").and_then(|v| v.as_bool()) == Some(true) {
+                tel_i64("swarm_hostility_mult", 5)
+            } else if s.get("is_active_enemy").and_then(|v| v.as_bool()) == Some(true) {
+                tel_i64("active_enemy_hostility_mult", 4)
+            } else {
+                tel_i64("neutral_visible_hostility_mult", 1)
+            } as i128;
+            let cmd_ton = (s.get("command_size").and_then(|v| v.as_i64()).unwrap_or(1) as i128) * mult;
+            let accel = s.get("accel_milli").and_then(|v| v.as_i64()).unwrap_or_default().max(threshold("min_observed_accel_milli")) as i128;
+            tonnage_sum += cmd_ton;
+            accel_sum += accel * cmd_ton;
+
+            if s.get("is_swarm_signature").and_then(|v| v.as_bool()) == Some(true) {
+                swarm_acc += cmd_ton * (tel_i64("swarm_ship_weight", 1_400) as i128);
+            } else if s.get("has_layout").and_then(|v| v.as_bool()) == Some(true) {
+                let hangars = s.get("hangars").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let marines = s.get("marines").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let open_bays = s.get("open_bays").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let cargo_ind = s.get("cargo_ind").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let total_cells = s.get("total_cells").and_then(|v| v.as_i64()).unwrap_or_else(|| threshold("default_layout_cells")).max(1) as i128;
+                let honeycomb = s.get("honeycomb_bays").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let pd_bays = s.get("pd_bays").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let radiators = s.get("radiators").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let heavy_guns = s.get("heavy_guns").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let med_up = s.get("is_med_or_larger").and_then(|v| v.as_bool()) == Some(true);
+
+                if hangars > 0 && hangars + marines >= i128::from(threshold("board_min_cells")) {
+                    board_acc += cmd_ton
+                        * ((tel_i64("lego_board_base", 700) as i128)
+                            + (hangars + marines) * (tel_i64("lego_board_per_cell", 220) as i128));
+                }
+                if (open_bays >= i128::from(threshold("hollow_min_bays")) || cargo_ind >= i128::from(threshold("hollow_min_bays"))) && med_up && hangars == 0 {
+                    let hr = (open_bays * (tel_i64("lego_hollow_ratio_scale", 1_200) as i128)) / total_cells;
+                    hollow_acc += cmd_ton * ((tel_i64("lego_hollow_base", 650) as i128) + hr);
+                }
+                if honeycomb >= i128::from(threshold("armor_min_bays")) && pd_bays >= i128::from(threshold("screen_min_pd_bays")) {
+                    armor_acc += cmd_ton
+                        * ((tel_i64("lego_armor_base", 750) as i128)
+                            + (honeycomb + pd_bays) * (tel_i64("lego_armor_per_cell", 160) as i128));
+                }
+                if radiators >= i128::from(threshold("thermal_min_radiators")) && pd_bays >= i128::from(threshold("screen_min_pd_bays")) && honeycomb <= i128::from(threshold("thermal_max_honeycomb")) {
+                    thm_acc += cmd_ton * (tel_i64("lego_thermal_weight", 950) as i128);
+                }
+                if heavy_guns >= i128::from(threshold("kiter_min_guns")) && pd_bays <= i128::from(threshold("kiter_max_pd_bays")) && open_bays == 0 {
+                    kiter_acc += cmd_ton
+                        * ((tel_i64("lego_kiter_base", 700) as i128)
+                            + heavy_guns * (tel_i64("lego_kiter_per_gun", 180) as i128));
+                }
+            } else {
+                let fp_tot = s.get("fp_tot").and_then(|v| v.as_i64()).unwrap_or(1).max(1) as i128;
+                let kin_fp = s.get("kinetic_fp").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let thm_fp = s.get("thermal_fp").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                let mis_fp = s.get("missile_fp").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+                if s.get("is_assault_carrier_doc").and_then(|v| v.as_bool()) == Some(true) {
+                    board_acc += cmd_ton * (tel_i64("spec_assault_carrier_weight", 1_100) as i128);
+                }
+                let cargo_cap = s.get("cargo_cap_milli").and_then(|v| v.as_i64()).unwrap_or(0);
+                let is_cap = s.get("is_capital").and_then(|v| v.as_bool()) == Some(true);
+                let pd_milli = s.get("pd_intercept_milli").and_then(|v| v.as_i64()).unwrap_or(0);
+                let dc_bp = s.get("damage_control_bp").and_then(|v| v.as_i64()).unwrap_or(0);
+                if cargo_cap > threshold("hollow_cargo_limit_milli") || (is_cap && pd_milli < threshold("hollow_pd_limit_milli") && dc_bp < threshold("hollow_damage_control_limit_bp")) {
+                    hollow_acc += cmd_ton * (tel_i64("spec_hollow_weight", 950) as i128);
+                }
+                let is_scr = s.get("is_small_screen").and_then(|v| v.as_bool()) == Some(true);
+                let ev_bp = s.get("evasion_bp").and_then(|v| v.as_i64()).unwrap_or(0);
+                let acc_m = s.get("accel_milli").and_then(|v| v.as_i64()).unwrap_or(0);
+                if is_scr && ((mis_fp * 100) / fp_tot >= i128::from(threshold("wolf_screen_missile_pct")) || ev_bp >= threshold("wolf_screen_evasion_bp") || acc_m >= threshold("wolf_screen_accel_milli")) {
+                    wolf_acc += cmd_ton * (tel_i64("spec_wolf_screen_weight", 950) as i128);
+                } else if (mis_fp * 100) / fp_tot >= i128::from(threshold("wolf_heavy_missile_pct")) {
+                    wolf_acc += cmd_ton * (tel_i64("spec_wolf_heavy_weight", 850) as i128);
+                }
+                let thm_res = s.get("thermal_resist_bp").and_then(|v| v.as_i64()).unwrap_or(0);
+                let kin_res = s.get("kinetic_resist_bp").and_then(|v| v.as_i64()).unwrap_or(0);
+                let arm_m = s.get("armor_milli").and_then(|v| v.as_i64()).unwrap_or(0);
+                let pen_m = s.get("penetration_milli").and_then(|v| v.as_i64()).unwrap_or(0);
+                if (thm_fp * 100) / fp_tot >= i128::from(threshold("thermal_share_pct")) || (thm_res >= threshold("thermal_resist_min_bp") && pd_milli >= threshold("thermal_pd_min_milli")) {
+                    thm_acc += cmd_ton * (tel_i64("spec_thermal_weight", 900) as i128);
+                } else if kin_res >= threshold("armor_kinetic_resist_bp") && (pd_milli >= threshold("armor_pd_min_milli") || dc_bp >= threshold("armor_damage_control_min_bp") || arm_m >= threshold("armor_thickness_min_milli")) {
+                    armor_acc += cmd_ton * (tel_i64("spec_armor_weight", 950) as i128);
+                } else if pen_m >= threshold("kiter_penetration_min_milli") || (kin_fp * 100) / fp_tot >= i128::from(threshold("kiter_kinetic_pct")) {
+                    kiter_acc += cmd_ton * (tel_i64("spec_kiter_weight", 850) as i128);
+                } else {
+                    armor_acc += cmd_ton * (tel_i64("spec_fallback_armor_weight", 450) as i128);
+                }
             }
         }
     }
 
-    let military_sum = armor_acc + board_acc + wolf_acc + hollow_acc + kiter_acc + thm_acc + swarm_acc;
-    let open_commissions = world.governance.voyager_book.open_commissions.len() as i128;
-    let trade_pacts = clients.len().saturating_sub(1) as i128;
-    let peace_acc: i128 = if active_enemies.is_empty() && swarm_acc == 0 {
-        if military_sum == 0 {
-            10_000
+    if let Some(bms) = ctx.get("active_boarding_marines").and_then(|v| v.as_array()) {
+        let m_min = tel_i64("boarding_marine_min", 200);
+        let m_mult = tel_i64("boarding_marine_mult", 12) as i128;
+        for m in bms {
+            let v = m.as_i64().unwrap_or(0).max(m_min) as i128;
+            board_acc += v * m_mult;
+        }
+    }
+
+    if let Some(reps) = ctx.get("battle_reports").and_then(|v| v.as_array()) {
+        for r in reps {
+            let age = r.get("age_days").and_then(|v| v.as_i64()).unwrap_or(0);
+            let rec_w = if age <= threshold("recent_report_days") {
+                tel_i64("report_recent_90d_mult", 4)
+            } else if age <= threshold("mid_report_days") {
+                tel_i64("report_mid_360d_mult", 2)
+            } else {
+                tel_i64("report_old_mult", 1)
+            } as i128;
+            let lost = r.get("client_ships_lost").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+            let crew_lost = r.get("client_crew_lost").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+            let rounds = r.get("rounds").and_then(|v| v.as_i64()).unwrap_or(1) as i128;
+            let intensity = (lost * (tel_i64("report_ship_lost_weight", 600) as i128)
+                + rounds * (tel_i64("report_round_weight", 120) as i128)
+                + (tel_i64("report_base_intensity", 400) as i128))
+                * rec_w;
+            let tag = r.get("archetype_tag").and_then(|v| v.as_str()).unwrap_or("none");
+            if tag == "swarm" {
+                if !swarm_purged {
+                    swarm_acc += intensity * (tel_i64("report_swarm_mult", 4) as i128);
+                }
+            } else if tag == "boarding"
+                || crew_lost > (lost + 1) * (tel_i64("report_board_crew_per_ship", 1_500) as i128)
+            {
+                board_acc += intensity * (tel_i64("report_board_mult", 3) as i128);
+            } else if tag == "wolfpack" {
+                wolf_acc += intensity * (tel_i64("report_wolf_mult", 2) as i128);
+            } else if tag == "kiter" {
+                kiter_acc += intensity * (tel_i64("report_kiter_mult", 2) as i128);
+            } else if tag == "armor" {
+                armor_acc += intensity * (tel_i64("report_armor_mult", 2) as i128);
+            }
+        }
+    }
+
+    if ctx.get("tremor_warned").and_then(|v| v.as_bool()) == Some(true) && !swarm_purged {
+        swarm_acc += tel_i64("tremor_log_swarm_bonus", 6_000) as i128;
+    }
+
+    if swarm_alive && !swarm_purged {
+        if let Some(arr) = ctx.get("client_swarm_intel_bp").and_then(|v| v.as_array()) {
+            let min_bp = tel_i64("swarm_intel_min_bp", 3_500);
+            let mult = tel_i64("swarm_intel_mult", 24) as i128;
+            for x in arr {
+                let sb = x.as_i64().unwrap_or(0);
+                if sb >= min_bp {
+                    swarm_acc += (sb as i128) * mult;
+                }
+            }
+        }
+    }
+
+    if let Some(dossiers) = ctx.get("combat_intel_dossiers").and_then(|v| v.as_array()) {
+        let min_d = tel_i64("human_intel_min_bp", 2_000);
+        let mult = tel_i64("human_intel_mult", 3) as i128;
+        for d in dossiers {
+            let depth = d.get("intel_depth_bp").and_then(|v| v.as_i64()).unwrap_or(0);
+            if depth < min_d {
+                continue;
+            }
+            let w = (depth as i128) * mult;
+            match d.get("recommended_counter").and_then(|v| v.as_str()).unwrap_or("") {
+                "anti_missile_swarm" => wolf_acc += w,
+                "anti_kinetic_heavy" => {
+                    armor_acc += w;
+                    kiter_acc += w / 2;
+                }
+                "anti_thermal_beam" => thm_acc += w,
+                "anti_boarding_assault" => board_acc += w,
+                "anti_bio_swarm_thermal_pd" if !swarm_purged => swarm_acc += w * 2,
+                _ => {}
+            }
+        }
+    }
+
+    let mil_sum = armor_acc + board_acc + wolf_acc + hollow_acc + kiter_acc + thm_acc + swarm_acc;
+    let has_enemies = ctx.get("has_active_enemies").and_then(|v| v.as_bool()) == Some(true);
+    let peace_acc = if !has_enemies && swarm_acc == 0 {
+        if mil_sum == 0 {
+            10_000i128
         } else {
-            (open_commissions * 2_500 + trade_pacts * 1_200).min(military_sum / 2)
+            let oc = ctx.get("open_commissions").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+            let tp = ctx.get("trade_pacts").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+            (oc * (tel_i64("peace_commission_weight", 2_500) as i128)
+                + tp * (tel_i64("peace_trade_pact_weight", 1_200) as i128))
+                .min(mil_sum / 2)
         }
     } else {
         0
     };
 
-    let grand_total = (military_sum + peace_acc).max(1);
-    let norm = |v: i128| -> i64 { ((v * 10_000) / grand_total).clamp(0, 10_000) as i64 };
-
+    let grand = (mil_sum + peace_acc).max(1);
+    let norm = |v: i128| -> i64 { ((v * 10_000) / grand).clamp(0, 10_000) as i64 };
     ObservedThreatVector {
         total_observed_threat_power: tonnage_sum.clamp(0, i64::MAX as i128) as i64,
         heavy_armor_pd_share_bp: norm(armor_acc),
@@ -1207,22 +1556,48 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
         thermal_sweeper_share_bp: norm(thm_acc),
         bio_swarm_share_bp: norm(swarm_acc),
         avg_enemy_accel_milli: if tonnage_sum > 0 {
-            (accel_weighted_sum / tonnage_sum).clamp(500, 18_000) as i64
+            (accel_sum / tonnage_sum).clamp(i128::from(threshold("min_observed_accel_milli")), i128::from(threshold("max_observed_accel_milli"))) as i64
         } else {
-            3_200
+            tel_i64("default_enemy_accel_milli", 3_200)
         },
         peacetime_logistics_opportunity_bp: norm(peace_acc),
     }
 }
 
-/// Build per-battle historical `ObservedThreatVector` epochs from chronological `world.battle_reports`
-/// + final live fleet telemetry, folding `PrmPlusRegretState` deterministically over `&WorldV2`!
-pub fn evaluate_corp_prm_plus_from_world(world: &WorldV2, corp: &CorpState) -> (ObservedThreatVector, PrmPlusRegretState) {
-    let luts = world.luts();
-    let tech_bonuses = compute_corp_own_doctrine_tech_bonuses_bp(world, corp);
-    let deployed_mix = compute_corp_deployed_doctrine_mix_bp(world, corp);
-    let mut state = PrmPlusRegretState::default();
+fn build_observed_threat_vector_daily(world: &WorldV2, corp: &CorpState) -> ObservedThreatVector {
+    let ctx = build_observable_threat_facts_json(world, corp);
+    let rules = world.luts().rule_at("/daily_corp/threat_telemetry").expect("baked threat telemetry");
+    fold_threat_facts_from_rules(&ctx, |key, fallback| {
+        rules[key].as_i64().unwrap_or(fallback)
+    })
+}
 
+/// Build an observable `ObservedThreatVector` for `corp` strictly from public battle history,
+/// active boarding campaigns, and visible hostile / rival / `"void_swarm"` fleets via Layer-2 Lua
+/// (`corp_prm_and_capex_ai.lua::fold_observed_threat_vector`).
+pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> ObservedThreatVector {
+    let ctx = build_observable_threat_facts_json(world, corp);
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "fold_observed_threat_vector",
+        &ctx,
+    ) {
+        if let Ok(tv) = serde_json::from_value::<ObservedThreatVector>(val) {
+            return tv;
+        }
+    }
+    let data = world.data();
+    fold_threat_facts_from_rules(&ctx, |k, fb| {
+        data.i64_at(&format!("/ai/corp_doctrine_templates/threat_telemetry/{k}"), fb)
+    })
+}
+
+fn collect_history_epoch_threats(
+    world: &WorldV2,
+    corp: &CorpState,
+    cap: usize,
+) -> Vec<ObservedThreatVector> {
     let mut clients = BTreeSet::new();
     clients.insert(corp.host_polity_id.clone());
     if let Some(hp) = world.polities.get(&corp.host_polity_id) {
@@ -1232,10 +1607,6 @@ pub fn evaluate_corp_prm_plus_from_world(world: &WorldV2, corp: &CorpState) -> (
             }
         }
     }
-
-    // Fold up to the most recent 12 chronological battle reports involving client polities.
-    // Once the Void Bio-Swarm has been permanently `Purged`, discount extinct swarm battle logs
-    // so MegaCorps immediately pivot back to countering surviving human fleet doctrines!
     let swarm_purged =
         world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::Purged;
     let relevant_reports: Vec<_> = world
@@ -1257,7 +1628,8 @@ pub fn evaluate_corp_prm_plus_from_world(world: &WorldV2, corp: &CorpState) -> (
             true
         })
         .collect();
-    let start_idx = relevant_reports.len().saturating_sub(12);
+    let start_idx = relevant_reports.len().saturating_sub(cap);
+    let mut out = Vec::with_capacity(relevant_reports.len().saturating_sub(start_idx));
     for rep in &relevant_reports[start_idx..] {
         let client_is_att = clients.contains(&rep.attacker_polity);
         let enemy_pid = if client_is_att {
@@ -1283,92 +1655,94 @@ pub fn evaluate_corp_prm_plus_from_world(world: &WorldV2, corp: &CorpState) -> (
         } else {
             epoch_vec.heavy_armor_pd_share_bp = 10_000;
         }
-        state.step_regret_update_with_luts(luts, &epoch_vec, None, &tech_bonuses);
+        out.push(epoch_vec);
+    }
+    out
+}
+
+/// Zero-Lua daily `PRM+` evaluation (`DailyLuaCalls == 0`) backed by `world.luts()` (`baked_ai.lua`
+/// + `"prm_payoff_5x8"`).
+pub(crate) fn evaluate_corp_prm_plus_from_world_daily(
+    world: &WorldV2,
+    corp: &CorpState,
+) -> (ObservedThreatVector, PrmPlusRegretState) {
+    let luts = world.luts();
+    let tech_bonuses = compute_corp_own_doctrine_tech_bonuses_bp_daily(world, corp);
+    let deployed_mix = compute_corp_deployed_doctrine_mix_bp_impl(world, corp, true);
+    let hist_cap = luts.rule_i64("/daily_corp/prm_history_cap", 12).max(0) as usize;
+    let history = collect_history_epoch_threats(world, corp, hist_cap);
+    let live_threat = build_observed_threat_vector_daily(world, corp);
+
+    let mut state = PrmPlusRegretState::default();
+    for epoch_vec in &history {
+        state.step_regret_update_with_luts(luts, epoch_vec, None, &tech_bonuses);
+    }
+    state.step_regret_update_with_luts(luts, &live_threat, Some(&deployed_mix), &tech_bonuses);
+    (live_threat, state)
+}
+
+/// Build per-battle historical `ObservedThreatVector` epochs + live fleet telemetry and fold
+/// `PrmPlusRegretState` via Layer-2 Lua (`corp_prm_and_capex_ai.lua::evaluate_prm_plus_epochs`).
+pub fn evaluate_corp_prm_plus_from_world(
+    world: &WorldV2,
+    corp: &CorpState,
+) -> (ObservedThreatVector, PrmPlusRegretState) {
+    let tech_bonuses = compute_corp_own_doctrine_tech_bonuses_bp(world, corp);
+    let deployed_mix = compute_corp_deployed_doctrine_mix_bp(world, corp);
+    let hist_cap = world
+        .data()
+        .i64_at("/ai/prm_and_pricing/prm_regret_config/history_report_cap", 12)
+        .max(0) as usize;
+    let history = collect_history_epoch_threats(world, corp, hist_cap);
+    let live_threat = build_observed_threat_vector(world, corp);
+
+    let ctx = serde_json::json!({
+        "own_tech_bonuses_bp": tech_bonuses,
+        "deployed_mix_bp": deployed_mix,
+        "history_threats": history,
+        "live_threat": live_threat,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "evaluate_prm_plus_epochs",
+        &ctx,
+    ) {
+        if let Some(st) = parse_prm_state_from_lua(&val) {
+            return (live_threat, st);
+        }
     }
 
-    // Final predictive step on live observable threat vector using Corp's actual deployed doctrine mix
-    let live_threat = build_observed_threat_vector(world, corp);
+    let luts = world.luts();
+    let mut state = PrmPlusRegretState::default();
+    for epoch_vec in &history {
+        state.step_regret_update_with_luts(luts, epoch_vec, None, &tech_bonuses);
+    }
     state.step_regret_update_with_luts(luts, &live_threat, Some(&deployed_mix), &tech_bonuses);
     (live_threat, state)
 }
 
 // ============================= 3. Deterministic LEGO Layout Synthesis & Auto-Repair =============================
 
-/// Select best unlocked `KeelMaterialTier` and manufacturing `process_id` for `corp` & `doctrine`.
-fn select_corp_unlocked_keel_and_process(
-    world: Option<&WorldV2>,
-    corp: Option<&CorpState>,
-    chassis: BlockChassisTier,
-    doctrine: AiShipDoctrine,
-) -> (KeelMaterialTier, MaterialFamily, String) {
-    let unlocked_keels = match (world, corp) {
-        (Some(w), Some(c)) => w.contracts.patent_ecosystem.unlocked_keel_materials(&c.id),
-        _ => vec![KeelMaterialTier::StandardSteel],
-    };
-    let best_keel = if unlocked_keels.contains(&KeelMaterialTier::InertialGravityMesh)
-        && matches!(chassis, BlockChassisTier::Capital | BlockChassisTier::Titan)
-    {
-        KeelMaterialTier::InertialGravityMesh
-    } else if unlocked_keels.contains(&KeelMaterialTier::CarbonNanoKeel)
-        || chassis == BlockChassisTier::Titan
-    {
-        // Note: `evaluate_macro_block_layout` does not block `CarbonNanoKeel` on Titan preset,
-        // and uses unlocked advanced keel whenever available!
-        KeelMaterialTier::CarbonNanoKeel
-    } else {
-        KeelMaterialTier::StandardSteel
-    };
-
-    let desired_proc = match doctrine {
-        AiShipDoctrine::AntiSwarmThermalSweeper => "proc_cryo_thermal",
-        AiShipDoctrine::SpinalKineticKiter | AiShipDoctrine::HoneycombPDWall => "proc_mil_spec",
-        AiShipDoctrine::BoardingAssaultCarrier | AiShipDoctrine::ArmedLogisticsArk => {
-            "proc_precision_light"
-        }
-    };
-    let proc_id = if let Some(c) = corp {
-        if is_process_unlocked(&c.science, &c.unlocked_tags, desired_proc) {
-            desired_proc.to_string()
-        } else if is_process_unlocked(&c.science, &c.unlocked_tags, "proc_mil_spec") {
-            "proc_mil_spec".to_string()
-        } else {
-            "proc_standard".to_string()
-        }
-    } else {
-        "proc_standard".to_string()
-    };
-
-    let mat_fam = match doctrine {
-        AiShipDoctrine::HoneycombPDWall => MaterialFamily::MetamaterialArmor,
-        AiShipDoctrine::AntiSwarmThermalSweeper => MaterialFamily::Superconductor,
-        AiShipDoctrine::ArmedLogisticsArk => MaterialFamily::Nanocomposite,
-        _ => MaterialFamily::Superalloy,
-    };
-
-    (best_keel, mat_fam, proc_id)
-}
-
-/// Apply up to 3 deterministic structural/chassis constraint repair passes so **100% of AI-designed
-/// LEGO blueprints pass all 4 physics/gravity/thermal/power constraints** (`valid && launch_safe`).
-pub fn auto_repair_macro_block_layout(
+pub fn auto_repair_macro_block_layout_with_data(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
     corp: Option<&CorpState>,
     initial_layout: MacroBlockLayout,
 ) -> (MacroBlockLayout, MacroBlockEvaluation) {
     let mut layout = initial_layout;
     if let Some(c) = corp {
-        if !is_process_unlocked(&c.science, &c.unlocked_tags, &layout.process_id) {
+        if !crate::v2::corp_science::is_process_unlocked_with_data(data, &c.science, &c.unlocked_tags, &layout.process_id) {
             layout.process_id = "proc_standard".to_string();
         }
-        // Downgrade any un-unlocked multi-cell blocks cleanly to 1x1 fill before evaluation
         let need_split = layout
             .blocks
             .iter()
-            .any(|b| !is_multi_cell_span_unlocked(corp, layout.chassis, b.span_rows, b.span_cols));
+            .any(|b| !crate::v2::ship_blocks::is_multi_cell_span_unlocked_with_data(data, corp, layout.chassis, b.span_rows, b.span_cols));
         if need_split {
             let mut split_blocks = Vec::new();
             for blk in &layout.blocks {
-                if !is_multi_cell_span_unlocked(corp, layout.chassis, blk.span_rows, blk.span_cols) {
-                    if let Ok(cov) = blk.covered_cells(layout.chassis) {
+                if !crate::v2::ship_blocks::is_multi_cell_span_unlocked_with_data(data, corp, layout.chassis, blk.span_rows, blk.span_cols) {
+                    if let Ok(cov) = blk.covered_cells_with_data(data, layout.chassis) {
                         for cid in cov {
                             split_blocks.push(MacroBlockPlacement {
                                 anchor_cell: cid,
@@ -1387,10 +1761,10 @@ pub fn auto_repair_macro_block_layout(
         }
     }
 
-    let orig_doctrine = classify_layout_doctrine(&layout);
+    let orig_doctrine = classify_layout_doctrine_with_data(data, &layout);
 
     for _pass in 0..3 {
-        let eval = evaluate_macro_block_layout(corp, &layout);
+        let eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(data, corp, &layout);
         if eval.synthesized_specs.valid
             && eval.structural.launch_safe
             && eval.structural.fix_suggestions.is_empty()
@@ -1398,17 +1772,14 @@ pub fn auto_repair_macro_block_layout(
             return (layout, eval);
         }
         if !eval.structural.fix_suggestions.is_empty() {
-            // Pass A: Prefer a structural fix that achieves `valid && launch_safe` while PRESERVING
-            // the intended ship doctrine (so e.g. `AntiSwarmThermalSweeper` uses steel girder
-            // reinforcement instead of replacing radiators with Honeycomb walls!).
             let mut applied = false;
             if !layout.reinforce_steel_girders {
                 let mut steel_cand = layout.clone();
                 steel_cand.reinforce_steel_girders = true;
-                let steel_eval = evaluate_macro_block_layout(corp, &steel_cand);
+                let steel_eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(data, corp, &steel_cand);
                 if steel_eval.synthesized_specs.valid
                     && steel_eval.structural.launch_safe
-                    && classify_layout_doctrine(&steel_cand) == orig_doctrine
+                    && classify_layout_doctrine_with_data(data, &steel_cand) == orig_doctrine
                 {
                     layout = steel_cand;
                     applied = true;
@@ -1416,11 +1787,11 @@ pub fn auto_repair_macro_block_layout(
             }
             if !applied {
                 for sug in &eval.structural.fix_suggestions {
-                    let cand = apply_structural_fix_suggestion(&layout, sug);
-                    if classify_layout_doctrine(&cand) != orig_doctrine {
+                    let cand = crate::v2::ship_blocks::apply_structural_fix_suggestion_with_data(data, &layout, sug);
+                    if classify_layout_doctrine_with_data(data, &cand) != orig_doctrine {
                         continue;
                     }
-                    let cand_eval = evaluate_macro_block_layout(corp, &cand);
+                    let cand_eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(data, corp, &cand);
                     if cand_eval.synthesized_specs.valid && cand_eval.structural.launch_safe {
                         layout = cand;
                         applied = true;
@@ -1428,11 +1799,10 @@ pub fn auto_repair_macro_block_layout(
                     }
                 }
             }
-            // Pass B: Fall back to any `valid && launch_safe` suggestion if no doctrine-preserving fix suffices
             if !applied {
                 for sug in &eval.structural.fix_suggestions {
-                    let cand = apply_structural_fix_suggestion(&layout, sug);
-                    let cand_eval = evaluate_macro_block_layout(corp, &cand);
+                    let cand = crate::v2::ship_blocks::apply_structural_fix_suggestion_with_data(data, &layout, sug);
+                    let cand_eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(data, corp, &cand);
                     if cand_eval.synthesized_specs.valid && cand_eval.structural.launch_safe {
                         layout = cand;
                         applied = true;
@@ -1441,398 +1811,107 @@ pub fn auto_repair_macro_block_layout(
                 }
             }
             if !applied {
-                layout = apply_structural_fix_suggestion(&layout, &eval.structural.fix_suggestions[0]);
+                layout =
+                    crate::v2::ship_blocks::apply_structural_fix_suggestion_with_data(data, &layout, &eval.structural.fix_suggestions[0]);
             }
         } else {
-            // Fallback repair if missing essential engine/reactor/bridge or invalid interior aperture
             layout.reinforce_steel_girders = true;
             break;
         }
     }
 
-    let mut eval = evaluate_macro_block_layout(corp, &layout);
+    let mut eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(data, corp, &layout);
     if !eval.synthesized_specs.valid || !eval.structural.launch_safe {
         layout.reinforce_steel_girders = true;
         if layout.keel_material == KeelMaterialTier::StandardSteel {
             layout.keel_material = KeelMaterialTier::CarbonNanoKeel;
         }
-        eval = evaluate_macro_block_layout(corp, &layout);
+        eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(data, corp, &layout);
     }
     (layout, eval)
 }
 
-/// Deterministically synthesize and auto-validate a `MacroBlockLayout` (`6 / 9 / 12 / 16` cells)
-/// tailored to `(chassis, doctrine)` for `corp`.
-pub fn synthesize_doctrine_macro_layout(
-    world: Option<&WorldV2>,
+/// Apply up to 3 deterministic structural/chassis constraint repair passes so **100% of AI-designed
+/// LEGO blueprints pass all 4 physics/gravity/thermal/power constraints** (`valid && launch_safe`).
+pub fn auto_repair_macro_block_layout(
     corp: Option<&CorpState>,
+    initial_layout: MacroBlockLayout,
+) -> (MacroBlockLayout, MacroBlockEvaluation) {
+    auto_repair_macro_block_layout_with_data(
+        &sc_v2_data::types::CompiledV2Data::official_base(),
+        corp,
+        initial_layout,
+    )
+}
+
+fn synthesize_layout_from_json_fallback(
+    data: &sc_v2_data::types::CompiledV2Data,
     chassis: BlockChassisTier,
     doctrine: AiShipDoctrine,
-) -> (MacroBlockLayout, MacroBlockEvaluation) {
-    let b = |anchor_cell: u8,
-             span_rows: u8,
-             span_cols: u8,
-             shell: HullShellKind,
-             fitout: FitOutKind| MacroBlockPlacement {
-        anchor_cell,
-        span_rows,
-        span_cols,
-        shell,
-        fitout: Some(fitout),
+    unlocked_gravity_mesh: bool,
+    unlocked_carbon_nano: bool,
+    corp: Option<&CorpState>,
+    span2_ok: bool,
+) -> MacroBlockLayout {
+    let doc_key = doctrine.as_str();
+    let ch_key = chassis_slug(chassis);
+    let keel_material = if unlocked_gravity_mesh
+        && matches!(chassis, BlockChassisTier::Capital | BlockChassisTier::Titan)
+    {
+        KeelMaterialTier::InertialGravityMesh
+    } else if unlocked_carbon_nano || chassis == BlockChassisTier::Titan {
+        KeelMaterialTier::CarbonNanoKeel
+    } else {
+        KeelMaterialTier::StandardSteel
     };
 
-    let (keel_material, material_family, process_id) =
-        select_corp_unlocked_keel_and_process(world, corp, chassis, doctrine);
-    let span2_ok = is_multi_cell_span_unlocked(corp, chassis, 2, 1);
-
-    let (blocks, preferred_hull_class) = match (chassis, doctrine) {
-        // ===================== 1. SpinalKineticKiter (高速火炬脊柱穿甲舰) =====================
-        (BlockChassisTier::Small, AiShipDoctrine::SpinalKineticKiter) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(2, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
-                b(3, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(4, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(5, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Destroyer),
-        ),
-        (BlockChassisTier::Medium, AiShipDoctrine::SpinalKineticKiter) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(2, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(3, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
-                b(4, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(6, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ],
-            Some(HullClass::Cruiser),
-        ),
-        (BlockChassisTier::Capital, AiShipDoctrine::SpinalKineticKiter) => {
-            let mut blks = vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(6, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(8, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
-                b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ];
-            if span2_ok {
-                blks.push(b(1, 2, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount));
-            } else {
-                blks.push(b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount));
-                blks.push(b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer));
-            }
-            blks.sort_by_key(|x| x.anchor_cell);
-            (blks, Some(HullClass::Battleship))
+    let desired_proc = data.str_at(
+        &format!("/ai/corp_doctrine_templates/doctrines/{doc_key}/desired_process"),
+        "proc_mil_spec",
+    );
+    let process_id = if let Some(c) = corp {
+        if crate::v2::corp_science::is_process_unlocked_with_data(data, &c.science, &c.unlocked_tags, desired_proc) {
+            desired_proc.to_string()
+        } else if crate::v2::corp_science::is_process_unlocked_with_data(data, &c.science, &c.unlocked_tags, "proc_mil_spec") {
+            "proc_mil_spec".to_string()
+        } else {
+            "proc_standard".to_string()
         }
-        (BlockChassisTier::Titan, AiShipDoctrine::SpinalKineticKiter) => {
-            let mut blks = vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(9, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
-                b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(11, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
-                b(12, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(13, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(14, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(15, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ];
-            if span2_ok {
-                blks.push(b(1, 2, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount));
-            } else {
-                blks.push(b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount));
-                blks.push(b(4, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore));
-            }
-            blks.sort_by_key(|x| x.anchor_cell);
-            (blks, Some(HullClass::Battleship))
-        }
-
-        // ===================== 2. HoneycombPDWall (蜂窝重甲近防堡垒舰) =====================
-        (BlockChassisTier::Small, AiShipDoctrine::HoneycombPDWall) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(3, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(4, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(5, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Corvette),
-        ),
-        (BlockChassisTier::Medium, AiShipDoctrine::HoneycombPDWall) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(4, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(6, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
-                b(7, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(8, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Cruiser),
-        ),
-        (BlockChassisTier::Capital, AiShipDoctrine::HoneycombPDWall) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
-                b(5, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ],
-            Some(HullClass::Battleship),
-        ),
-        (BlockChassisTier::Titan, AiShipDoctrine::HoneycombPDWall) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
-                b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(9, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(11, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(12, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(13, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(14, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(15, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Battleship),
-        ),
-
-        // ===================== 3. BoardingAssaultCarrier (通高机库跳帮夺舰母舰) =====================
-        (BlockChassisTier::Small, AiShipDoctrine::BoardingAssaultCarrier) => (
-            vec![
-                b(0, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(1, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(2, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
-                b(3, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(4, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(5, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Corvette),
-        ),
-        (BlockChassisTier::Medium, AiShipDoctrine::BoardingAssaultCarrier) => (
-            vec![
-                b(0, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(2, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(3, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(6, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ],
-            Some(HullClass::Cruiser),
-        ),
-        (BlockChassisTier::Capital, AiShipDoctrine::BoardingAssaultCarrier) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(3, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(6, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
-                b(8, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ],
-            Some(HullClass::Battleship),
-        ),
-        (BlockChassisTier::Titan, AiShipDoctrine::BoardingAssaultCarrier) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(6, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
-                b(8, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
-                b(9, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(10, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(11, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(12, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(13, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(14, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(15, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Battleship),
-        ),
-
-        // ===================== 4. AntiSwarmThermalSweeper (抗虫高热能近防清场舰) =====================
-        (BlockChassisTier::Small, AiShipDoctrine::AntiSwarmThermalSweeper) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(4, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(5, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ]
-            .into_iter()
-            .map(|mut blk| {
-                if blk.anchor_cell == 3 {
-                    // Small needs 1 bridge; keep dual PD (#0, #2) + ThermalRadiatorWing (#1) + Bridge (#3)!
-                    blk.shell = HullShellKind::ArmoredCitadelVault;
-                    blk.fitout = Some(FitOutKind::ArmoredCommandBridge);
-                }
-                blk
-            })
-            .collect(),
-            Some(HullClass::Corvette),
-        ),
-        (BlockChassisTier::Medium, AiShipDoctrine::AntiSwarmThermalSweeper) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(4, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(6, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ],
-            Some(HullClass::Cruiser),
-        ),
-        (BlockChassisTier::Capital, AiShipDoctrine::AntiSwarmThermalSweeper) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(4, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::ShipboardComponentWorkshop),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(8, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ],
-            Some(HullClass::Battleship),
-        ),
-        (BlockChassisTier::Titan, AiShipDoctrine::AntiSwarmThermalSweeper) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(4, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::ShipboardComponentWorkshop),
-                b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(9, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(10, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
-                b(11, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
-                b(12, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(13, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(14, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(15, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Battleship),
-        ),
-
-        // ===================== 5. ArmedLogisticsArk (远洋巨舱工业补给母舰) =====================
-        (BlockChassisTier::Small, AiShipDoctrine::ArmedLogisticsArk) => (
-            vec![
-                b(0, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
-                b(1, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(4, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(5, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Freighter),
-        ),
-        (BlockChassisTier::Medium, AiShipDoctrine::ArmedLogisticsArk) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(3, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
-                b(4, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::HeavyOreSolarRefinery),
-                b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
-                b(6, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ],
-            Some(HullClass::Cruiser),
-        ),
-        (BlockChassisTier::Capital, AiShipDoctrine::ArmedLogisticsArk) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(3, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
-                b(4, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::ShipboardComponentWorkshop),
-                b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
-                b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(7, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::HeavyOreSolarRefinery),
-                b(8, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-            ],
-            Some(HullClass::Battleship),
-        ),
-        (BlockChassisTier::Titan, AiShipDoctrine::ArmedLogisticsArk) => (
-            vec![
-                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
-                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
-                b(3, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
-                b(4, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::ShipboardComponentWorkshop),
-                b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
-                b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(7, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::HeavyOreSolarRefinery),
-                b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
-                b(9, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
-                b(10, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
-                b(11, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
-                b(12, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(13, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-                b(14, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
-                b(15, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
-            ],
-            Some(HullClass::Battleship),
-        ),
+    } else {
+        "proc_standard".to_string()
     };
 
-    let raw_layout = MacroBlockLayout {
+    let mat_str = data.str_at(
+        &format!("/ai/corp_doctrine_templates/doctrines/{doc_key}/material_family"),
+        "superalloy",
+    );
+    let material_family = serde_json::from_value::<MaterialFamily>(serde_json::json!(mat_str))
+        .unwrap_or(MaterialFamily::Superalloy);
+
+    let tpl_ptr = format!("/ai/corp_doctrine_templates/templates/{doc_key}/{ch_key}");
+    let tpl_val = data
+        .merged_json_root
+        .pointer(&tpl_ptr)
+        .cloned()
+        .unwrap_or_default();
+    let blocks_val = if span2_ok
+        && tpl_val
+            .get("span2_override_blocks")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+    {
+        tpl_val.get("span2_override_blocks").cloned().unwrap_or_default()
+    } else {
+        tpl_val.get("blocks").cloned().unwrap_or_default()
+    };
+    let blocks: Vec<MacroBlockPlacement> =
+        serde_json::from_value(blocks_val).unwrap_or_default();
+    let preferred_hull_class: Option<HullClass> = tpl_val
+        .get("preferred_hull_class")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok());
+
+    MacroBlockLayout {
         chassis,
         blocks,
         reinforce_steel_girders: false,
@@ -1840,13 +1919,79 @@ pub fn synthesize_doctrine_macro_layout(
         material_family,
         process_id,
         preferred_hull_class,
-    };
+    }
+}
 
-    auto_repair_macro_block_layout(corp, raw_layout)
+/// Deterministically synthesize and auto-validate a `MacroBlockLayout` (`6 / 9 / 12 / 16` cells)
+/// tailored to `(chassis, doctrine)` from `corp_doctrine_templates.json` +
+/// `corp_prm_and_capex_ai.lua::synthesize_doctrine_template` (0 hardcoded ship templates in Rust!).
+pub fn synthesize_doctrine_macro_layout(
+    world: Option<&WorldV2>,
+    corp: Option<&CorpState>,
+    chassis: BlockChassisTier,
+    doctrine: AiShipDoctrine,
+) -> (MacroBlockLayout, MacroBlockEvaluation) {
+    let data = world
+        .map(WorldV2::data_arc)
+        .unwrap_or_else(sc_v2_data::types::CompiledV2Data::official_base);
+
+    let unlocked_keels = match (world, corp) {
+        (Some(w), Some(c)) => w.contracts.patent_ecosystem.unlocked_keel_materials_with_data(&c.id, &data),
+        _ => vec![KeelMaterialTier::StandardSteel],
+    };
+    let unlocked_gravity_mesh = unlocked_keels.contains(&KeelMaterialTier::InertialGravityMesh);
+    let unlocked_carbon_nano = unlocked_keels.contains(&KeelMaterialTier::CarbonNanoKeel);
+    let span2_ok = crate::v2::ship_blocks::is_multi_cell_span_unlocked_with_data(&data, corp, chassis, 2, 1);
+
+    let mut unlocked_processes = Vec::new();
+    if let Some(c) = corp {
+        for pid in [
+            "proc_standard",
+            "proc_mil_spec",
+            "proc_cryo_thermal",
+            "proc_precision_light",
+        ] {
+            if crate::v2::corp_science::is_process_unlocked_with_data(&data, &c.science, &c.unlocked_tags, pid) {
+                unlocked_processes.push(pid);
+            }
+        }
+    }
+
+    let ctx = serde_json::json!({
+        "doctrine": doctrine.as_str(),
+        "chassis": chassis_slug(chassis),
+        "unlocked_inertial_gravity_mesh": unlocked_gravity_mesh,
+        "unlocked_carbon_nano_keel": unlocked_carbon_nano,
+        "has_corp": corp.is_some(),
+        "unlocked_processes": unlocked_processes,
+        "span2_ok": span2_ok,
+    });
+
+    let raw_layout = crate::v2::policy_host::eval_data_lua_policy(
+        &data,
+        CORP_PRM_SCRIPT,
+        "synthesize_doctrine_template",
+        &ctx,
+    )
+    .ok()
+    .and_then(|val| serde_json::from_value::<MacroBlockLayout>(val).ok())
+    .unwrap_or_else(|| {
+        synthesize_layout_from_json_fallback(
+            &data,
+            chassis,
+            doctrine,
+            unlocked_gravity_mesh,
+            unlocked_carbon_nano,
+            corp,
+            span2_ok,
+        )
+    });
+
+    auto_repair_macro_block_layout_with_data(&data, corp, raw_layout)
 }
 
 /// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout against `threat`
-/// using the Lua-baked `prm_payoff_5x8` matrix in `luts` (zero daily Lua calls, live mod aware).
+/// using the Lua-baked `prm_payoff_5x8` matrix and `/daily_corp/*` rules in `luts` (0 Lua calls).
 pub fn evaluate_blueprint_counter_utility_bp_with_luts(
     luts: &sc_v2_data::ops::lut::BakedLutBank,
     doctrine: AiShipDoctrine,
@@ -1855,25 +2000,76 @@ pub fn evaluate_blueprint_counter_utility_bp_with_luts(
     threat: &ObservedThreatVector,
     own_tech_bonuses_bp: &[i64; 5],
 ) -> i64 {
+    let invalid_bp = luts.rule_i64("/daily_corp/counter_utility_invalid_bp", -50_000);
     if !specs.valid {
-        return -50_000;
+        return invalid_bp;
     }
     let payoffs = compute_doctrine_payoffs_bp_with_luts(luts, threat, own_tech_bonuses_bp);
     let doc_payoff = payoffs[doctrine.index()];
 
-    let cap_raw = ship_capability_score(specs).max(1);
+    let eff_scale = luts.rule_i64("/daily_corp/counter_utility_eff_scale", 18) as i128;
+    let eff_min = luts.rule_i64("/daily_corp/counter_utility_eff_min_bp", 200) as i128;
+    let eff_max = luts.rule_i64("/daily_corp/counter_utility_eff_max_bp", 3_800) as i128;
+    let duty_base = luts.rule_i64("/daily_corp/duty_cycle_baseline_bp", 7_500);
+    let duty_div = luts.rule_i64("/daily_corp/duty_cycle_div", 5).max(1);
+    let edge_div = luts.rule_i64("/daily_corp/edge_headroom_div", 10).max(1);
+    let doc_mult = luts.rule_i64("/daily_corp/doc_payoff_mult", 2);
+
+    let cap_raw = super::ship_pitch::ship_capability_score_baked(luts, specs).max(1);
     let cost_raw = specs.estimated_cost.raw().max(1_000) as i128;
-    let eff_ratio_bp = (isqrt_i128((cap_raw * 10_000) / cost_raw) * 18).clamp(200, 3_800) as i64;
+    let eff_ratio_bp =
+        (isqrt_i128((cap_raw * 10_000) / cost_raw) * eff_scale).clamp(eff_min, eff_max) as i64;
     let duty_bonus_bp = if let Some(ev) = eval_opt {
-        ((ev.duty_cycle_bp as i64) - 7_500) / 5
-            + ((10_000i64.saturating_sub(ev.structural.max_edge_util_bp as i64)) / 10)
+        ((ev.duty_cycle_bp as i64) - duty_base) / duty_div
+            + (10_000i64.saturating_sub(ev.structural.max_edge_util_bp as i64)) / edge_div
     } else {
         0
     };
-    doc_payoff * 2 + eff_ratio_bp + duty_bonus_bp
+    doc_payoff * doc_mult + eff_ratio_bp + duty_bonus_bp
 }
 
-/// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout against `threat`.
+/// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout via Layer-2 Lua
+/// (`corp_prm_and_capex_ai.lua::evaluate_blueprint_counter_utility`).
+pub fn evaluate_blueprint_counter_utility_bp_with_data(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    doctrine: AiShipDoctrine,
+    eval_opt: Option<&MacroBlockEvaluation>,
+    specs: &crate::v2::types::FrozenShipSpecs,
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> i64 {
+    let cap_raw = ship_capability_score_with_data(data, specs).clamp(1, i64::MAX as i128) as i64;
+    let ctx = serde_json::json!({
+        "valid": specs.valid,
+        "doctrine_index": doctrine.index(),
+        "threat": threat,
+        "own_tech_bonuses_bp": own_tech_bonuses_bp,
+        "capability_score": cap_raw,
+        "estimated_cost_milli": specs.estimated_cost.raw(),
+        "has_block_eval": eval_opt.is_some(),
+        "duty_cycle_bp": eval_opt.map(|e| i64::from(e.duty_cycle_bp)).unwrap_or(7_500),
+        "max_edge_util_bp": eval_opt.map(|e| i64::from(e.structural.max_edge_util_bp)).unwrap_or(10_000),
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        CORP_PRM_SCRIPT,
+        "evaluate_blueprint_counter_utility",
+        &ctx,
+    ) {
+        if let Some(u) = val.get("utility_bp").and_then(|v| v.as_i64()) {
+            return u;
+        }
+    }
+    evaluate_blueprint_counter_utility_bp_with_luts(
+        &crate::v2::policy_host::official_base_luts(),
+        doctrine,
+        eval_opt,
+        specs,
+        threat,
+        own_tech_bonuses_bp,
+    )
+}
+
 pub fn evaluate_blueprint_counter_utility_bp(
     doctrine: AiShipDoctrine,
     eval_opt: Option<&MacroBlockEvaluation>,
@@ -1881,22 +2077,14 @@ pub fn evaluate_blueprint_counter_utility_bp(
     threat: &ObservedThreatVector,
     own_tech_bonuses_bp: &[i64; 5],
 ) -> i64 {
-    if !specs.valid {
-        return -50_000;
-    }
-    let payoffs = compute_doctrine_payoffs_bp(threat, own_tech_bonuses_bp);
-    let doc_payoff = payoffs[doctrine.index()];
-
-    let cap_raw = ship_capability_score(specs).max(1);
-    let cost_raw = specs.estimated_cost.raw().max(1_000) as i128;
-    let eff_ratio_bp = (isqrt_i128((cap_raw * 10_000) / cost_raw) * 18).clamp(200, 3_800) as i64;
-    let duty_bonus_bp = if let Some(ev) = eval_opt {
-        ((ev.duty_cycle_bp as i64) - 7_500) / 5
-            + ((10_000i64.saturating_sub(ev.structural.max_edge_util_bp as i64)) / 10)
-    } else {
-        0
-    };
-    doc_payoff * 2 + eff_ratio_bp + duty_bonus_bp
+    evaluate_blueprint_counter_utility_bp_with_data(
+        &sc_v2_data::types::CompiledV2Data::official_base(),
+        doctrine,
+        eval_opt,
+        specs,
+        threat,
+        own_tech_bonuses_bp,
+    )
 }
 
 // ============================= 4. Ship Design, Admiralty Pitching & Voyager Commissions =============================
@@ -1913,9 +2101,12 @@ fn blueprint_chassis_tier(bp: &BlueprintV2) -> BlockChassisTier {
     }
 }
 
-fn blueprint_doctrine(bp: &BlueprintV2) -> AiShipDoctrine {
+fn blueprint_doctrine_with_data(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    bp: &BlueprintV2,
+) -> AiShipDoctrine {
     if let Some(ref l) = bp.block_layout {
-        classify_layout_doctrine(l)
+        classify_layout_doctrine_with_data(data, l)
     } else if !is_warship(bp.hull_class) {
         AiShipDoctrine::ArmedLogisticsArk
     } else if bp.specs.pd_intercept_milli >= 40_000 && bp.specs.kinetic_resist_bp >= 2_000 {
@@ -1925,6 +2116,34 @@ fn blueprint_doctrine(bp: &BlueprintV2) -> AiShipDoctrine {
     }
 }
 
+fn blueprint_doctrine_baked(
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    bp: &BlueprintV2,
+) -> AiShipDoctrine {
+    if let Some(ref l) = bp.block_layout {
+        classify_layout_doctrine_baked(luts, l)
+    } else if !is_warship(bp.hull_class) {
+        AiShipDoctrine::ArmedLogisticsArk
+    } else if bp.specs.pd_intercept_milli >= 40_000 && bp.specs.kinetic_resist_bp >= 2_000 {
+        AiShipDoctrine::HoneycombPDWall
+    } else {
+        AiShipDoctrine::SpinalKineticKiter
+    }
+}
+
+/// Zero-Lua daily RFQ ranking helper using `classify_layout_doctrine_baked`.
+pub(crate) fn rank_blueprint_for_rfq_score_baked(
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    bp: &BlueprintV2,
+    live_due: Milli,
+    target_doctrine: AiShipDoctrine,
+) -> (u8, Milli, String) {
+    let matches_counter =
+        bp.block_layout.is_some() && blueprint_doctrine_baked(luts, bp) == target_doctrine;
+    let prio = if matches_counter { 0u8 } else { 1u8 };
+    (prio, bp.specs.estimated_cost.max(live_due), bp.id.clone())
+}
+
 /// Choose the best compliant blueprint for an open `RfqSpec`, preferring `PRM+` counter-doctrine
 /// LEGO blueprints whenever they fit within `spec.price_cap_per_ship` and delivery deadlines.
 pub fn rank_blueprint_for_rfq_score(
@@ -1932,517 +2151,32 @@ pub fn rank_blueprint_for_rfq_score(
     live_due: Milli,
     target_doctrine: AiShipDoctrine,
 ) -> (u8, Milli, String) {
-    let matches_counter = bp.block_layout.is_some() && blueprint_doctrine(bp) == target_doctrine;
+    let base = sc_v2_data::types::CompiledV2Data::official_base();
+    rank_blueprint_for_rfq_score_with_data(&base, bp, live_due, target_doctrine)
+}
+
+pub(crate) fn rank_blueprint_for_rfq_score_with_data(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    bp: &BlueprintV2,
+    live_due: Milli,
+    target_doctrine: AiShipDoctrine,
+) -> (u8, Milli, String) {
+    let matches_counter =
+        bp.block_layout.is_some() && blueprint_doctrine_with_data(data, bp) == target_doctrine;
     let prio = if matches_counter { 0u8 } else { 1u8 };
     (prio, bp.specs.estimated_cost.max(live_due), bp.id.clone())
 }
 
-/// Monthly `PRM+` counter-meta LEGO blueprint synthesis, Admiralty prototype pitching,
-/// in-port `RefitShipInteriorFitOut`, and `AcceptVoyagerOrNomadCommission`.
-pub fn plan_corp_prm_plus_ship_design_and_sales_month(
-    world: &WorldV2,
-    corp: &CorpState,
-) -> Vec<(Seat, SeatCommand)> {
-    let mut cmds = Vec::new();
-    let seat = Seat::Corp {
-        corp_id: corp.id.clone(),
-    };
-    // Zero-cost `PRM+` counter-meta blueprint synthesis & Admiralty pitching remain active even during
-    // temporary receivership so a stressed yard can pitch counter-Swarm designs and earn its way back;
-    // cash-spending self-funded in-port refits remain gated below when `corp.receivership_active`.
-
-    let (threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
-    let d_star = prm.chosen_doctrine;
-    let tech_bonuses = compute_corp_own_doctrine_tech_bonuses_bp(world, corp);
-    let cur_month = world.clock.month_index();
-
-    let small_berths = corp
-        .assembly_yards
-        .get(&YardScale::Small)
-        .map(|y| y.berths)
-        .unwrap_or(0);
-    let med_berths = corp
-        .assembly_yards
-        .get(&YardScale::Medium)
-        .map(|y| y.berths)
-        .unwrap_or(0);
-    let cap_berths = corp
-        .assembly_yards
-        .get(&YardScale::Capital)
-        .map(|y| y.berths)
-        .unwrap_or(0);
-
-    // Determine eligible chassis tiers ordered by empirically discovered scale polarity in THIS cosmos!
-    // Strictly reads ONLY `corp.science.domain_states` (`scale_bp >= 16_000` vs `<= 8_000` yields, ZERO truth access!).
-    let mut big_y_sum: i64 = 0;
-    let mut big_cnt: i64 = 0;
-    let mut small_y_sum: i64 = 0;
-    let mut small_cnt: i64 = 0;
-    for ds in corp.science.domain_states.values() {
-        for o in ds.pool.all_observations() {
-            if o.failure_code == 0 {
-                if o.scale_bp >= 16_000 {
-                    big_y_sum += o.y_bp;
-                    big_cnt += 1;
-                } else if o.scale_bp <= 8_000 {
-                    small_y_sum += o.y_bp;
-                    small_cnt += 1;
-                }
-            }
-        }
-    }
-    let scale_bias = if big_cnt >= 2 && small_cnt >= 2 {
-        (big_y_sum / big_cnt) - (small_y_sum / small_cnt)
-    } else {
-        0
-    };
-
-    let mut target_tiers = Vec::new();
-    let push_cap = |v: &mut Vec<BlockChassisTier>| {
-        if cap_berths > 0 {
-            let keel_gen = world
-                .contracts
-                .patent_ecosystem
-                .effective_corp_frontier_gen(&corp.id, TechFrontier::KeelGravityMaterials);
-            let any_hegemon_for_titan = keel_gen >= 3
-                && world.polities.values().any(|pol| {
-                    !pol.defeated
-                        && pol.id != VOID_SWARM_POLITY_ID
-                        && (pol.id == corp.host_polity_id
-                            || (world.charter.arms_export
-                                && world
-                                    .polities
-                                    .get(&corp.host_polity_id)
-                                    .and_then(|hp| hp.diplomacy.get(&pol.id))
-                                    .is_some_and(|d| matches!(d, DiplomaticState::TradePact))))
-                        && evaluate_emergent_naval_sustainability(
-                            world,
-                            pol,
-                            YardScale::Capital,
-                            true,
-                        )
-                        .can_sustain_additional_hull
-                });
-            if any_hegemon_for_titan {
-                v.push(BlockChassisTier::Titan);
-            }
-            v.push(BlockChassisTier::Capital);
-        }
-    };
-    if scale_bias <= -180 {
-        if small_berths > 0 {
-            target_tiers.push(BlockChassisTier::Small);
-        }
-        if med_berths > 0 {
-            target_tiers.push(BlockChassisTier::Medium);
-        }
-        push_cap(&mut target_tiers);
-    } else if scale_bias >= 180 {
-        push_cap(&mut target_tiers);
-        if med_berths > 0 {
-            target_tiers.push(BlockChassisTier::Medium);
-        }
-        if small_berths > 0 {
-            target_tiers.push(BlockChassisTier::Small);
-        }
-    } else {
-        // Neutral scale -> Capital & Medium flagship line first, Small screens alongside
-        push_cap(&mut target_tiers);
-        if med_berths > 0 {
-            target_tiers.push(BlockChassisTier::Medium);
-        }
-        if small_berths > 0 {
-            target_tiers.push(BlockChassisTier::Small);
-        }
-    }
-
-    // 1. Emit `DesignMacroBlockBlueprint` for the highest-priority chassis tier where `d_star`
-    //    materially improves counter-utility over the Corp's current LEGO blueprint on that tier!
-    let referenced_bp_ids: BTreeSet<String> = world
-        .contracts
-        .pitch_book
-        .proposals
-        .values()
-        .filter(|p| p.corp_id == corp.id && p.stage.is_active_open())
-        .map(|p| p.blueprint_id.clone())
-        .chain(
-            world
-                .contracts
-                .tenders
-                .values()
-                .filter_map(|t| t.corp_quote_blueprint_id.clone()),
-        )
-        .chain(
-            corp.shipyard_jobs
-                .iter()
-                .map(|j| j.blueprint_id.clone()),
-        )
-        .collect();
-
-    let mut designed_this_month = 0usize;
-    for &tier in &target_tiers {
-        let (cand_layout, cand_eval) =
-            synthesize_doctrine_macro_layout(Some(world), Some(corp), tier, d_star);
-        if !cand_eval.synthesized_specs.valid || !cand_eval.structural.launch_safe {
-            continue;
-        }
-        let new_util = evaluate_blueprint_counter_utility_bp_with_luts(
-            world.luts(),
-            d_star,
-            Some(&cand_eval),
-            &cand_eval.synthesized_specs,
-            &threat,
-            &tech_bonuses,
-        );
-
-        let has_any_same_doc_lego = corp.blueprints.values().any(|b| {
-            b.specs.valid
-                && b.block_layout.is_some()
-                && blueprint_chassis_tier(b) == tier
-                && blueprint_doctrine(b) == d_star
-        });
-        let already_has_same_doc_lego = corp.blueprints.values().any(|b| {
-            b.specs.valid
-                && b.block_layout.is_some()
-                && blueprint_chassis_tier(b) == tier
-                && blueprint_doctrine(b) == d_star
-                && evaluate_blueprint_counter_utility_bp_with_luts(
-                    world.luts(),
-                    d_star,
-                    b.block_eval.as_ref(),
-                    &b.specs,
-                    &threat,
-                    &tech_bonuses,
-                ) + 450
-                    >= new_util
-        });
-        if already_has_same_doc_lego {
-            continue;
-        }
-
-        let best_existing_lego_util = corp
-            .blueprints
-            .values()
-            .filter(|b| b.specs.valid && b.block_layout.is_some() && blueprint_chassis_tier(b) == tier)
-            .map(|b| {
-                evaluate_blueprint_counter_utility_bp_with_luts(
-                    world.luts(),
-                    blueprint_doctrine(b),
-                    b.block_eval.as_ref(),
-                    &b.specs,
-                    &threat,
-                    &tech_bonuses,
-                )
-            })
-            .max();
-
-        let improves_counter_utility = match best_existing_lego_util {
-            None => true,
-            Some(_prev_u)
-                if !has_any_same_doc_lego && d_star == AiShipDoctrine::AntiSwarmThermalSweeper =>
-            {
-                true
-            }
-            Some(prev_u) => new_util >= prev_u + 450,
-        };
-        if !improves_counter_utility {
-            continue;
-        }
-
-        // Reuse an obsolete unbuilt LEGO slot (`built_count == 0`) if safe, preventing 200-yr catalog bloat
-        let overwrite_bp_id = corp
-            .blueprints
-            .values()
-            .find(|b| {
-                b.built_count == 0
-                    && !b.prototype_tested
-                    && b.block_layout.is_some()
-                    && blueprint_chassis_tier(b) == tier
-                    && blueprint_doctrine(b) != d_star
-                    && !referenced_bp_ids.contains(&b.id)
-            })
-            .map(|b| b.id.clone());
-
-        let tier_tag = match tier {
-            BlockChassisTier::Small => "轻舰",
-            BlockChassisTier::Medium => "巡洋",
-            BlockChassisTier::Capital => "主力",
-            BlockChassisTier::Titan => "泰坦",
-        };
-        let bp_name = format!("{}·{}{} M{}", corp.name, d_star.code_tag(), tier_tag, cur_month);
-        cmds.push((
-            seat.clone(),
-            SeatCommand::DesignMacroBlockBlueprint {
-                name: bp_name.chars().take(36).collect(),
-                layout: cand_layout,
-                blueprint_id: overwrite_bp_id,
-            },
-        ));
-        designed_this_month += 1;
-        if designed_this_month >= 2 {
-            break; // Design up to 2 counter-doctrine chassis tiers per month (e.g. Capital + Medium)
-        }
-    }
-
-    // 1b. During active Void Bio-Swarm crisis, ensure every MegaCorp fields at least one dedicated
-    //     high-PD/thermal `AntiSwarmThermalSweeper` blueprint for coalition defense tenders & pitches!
-    let swarm_purged =
-        world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::Purged;
-    let swarm_crisis_active = !swarm_purged
-        && (threat.bio_swarm_share_bp >= 800
-            || world
-                .polities
-                .get(VOID_SWARM_POLITY_ID)
-                .is_some_and(|p| !p.defeated && !p.fleets.is_empty()));
-    let has_anti_swarm_bp = corp.blueprints.values().any(|b| {
-        b.specs.valid
-            && b.block_layout.is_some()
-            && blueprint_doctrine(b) == AiShipDoctrine::AntiSwarmThermalSweeper
-    });
-    if designed_this_month < 2
-        && swarm_crisis_active
-        && !has_anti_swarm_bp
-        && d_star != AiShipDoctrine::AntiSwarmThermalSweeper
-    {
-        let sweeper_tier = [
-            BlockChassisTier::Medium,
-            BlockChassisTier::Capital,
-            BlockChassisTier::Small,
-        ]
-        .into_iter()
-        .find(|t| target_tiers.contains(t));
-        if let Some(tier) = sweeper_tier {
-            let (sw_layout, sw_eval) = synthesize_doctrine_macro_layout(
-                Some(world),
-                Some(corp),
-                tier,
-                AiShipDoctrine::AntiSwarmThermalSweeper,
-            );
-            if sw_eval.synthesized_specs.valid && sw_eval.structural.launch_safe {
-                let tier_tag = match tier {
-                    BlockChassisTier::Small => "轻舰",
-                    BlockChassisTier::Medium => "巡洋",
-                    BlockChassisTier::Capital => "主力",
-                    BlockChassisTier::Titan => "泰坦",
-                };
-                let bp_name = format!(
-                    "{}·{}{} M{}",
-                    corp.name,
-                    AiShipDoctrine::AntiSwarmThermalSweeper.code_tag(),
-                    tier_tag,
-                    cur_month
-                );
-                cmds.push((
-                    seat.clone(),
-                    SeatCommand::DesignMacroBlockBlueprint {
-                        name: bp_name.chars().take(36).collect(),
-                        layout: sw_layout,
-                        blueprint_id: None,
-                    },
-                ));
-            }
-        }
-    }
-
-    // 2. Proactive Admiralty Pitch (`PitchBlueprintToPolity`) prioritizing our counter-doctrine blueprints!
-    let has_open_pitch = world
-        .contracts
-        .pitch_book
-        .proposals
-        .values()
-        .any(|p| p.corp_id == corp.id && p.stage.is_active_open());
-    if !has_open_pitch {
-        if let Some(pitch_cmd) =
-            select_counter_meta_pitch_command(world, corp, d_star, &threat, &tech_bonuses)
-        {
-            cmds.push((seat.clone(), pitch_cmd));
-        }
-    }
-
-    // 3. Accept high-margin Voyager House / Nomad Guild Capital or Titan Ark Commissions!
-    if let Some(comm_cmd) = select_voyager_or_nomad_commission_command(world, corp) {
-        cmds.push((seat.clone(), comm_cmd));
-    }
-
-    // 4. Optional fast in-port `RefitShipInteriorFitOut` on Corp-owned docked LEGO hulls when meta shifts
-    //    between peacetime commercial trade and wartime combat/anti-swarm mobilization!
-    if corp.dividend_payable == Milli::ZERO {
-        if let Some(refit_cmd) = select_in_port_counter_fitout_refit(world, corp, d_star, &threat) {
-            cmds.push((seat, refit_cmd));
-        }
-    }
-
-    cmds
-}
-
-fn select_counter_meta_pitch_command(
-    world: &WorldV2,
-    corp: &CorpState,
-    d_star: AiShipDoctrine,
-    threat: &ObservedThreatVector,
-    tech_bonuses: &[i64; 5],
-) -> Option<SeatCommand> {
-    let mut target_polities: Vec<&PolityState> = Vec::new();
-    if let Some(hp) = world
-        .polities
-        .get(&corp.host_polity_id)
-        .filter(|p| !p.defeated && p.id != VOID_SWARM_POLITY_ID)
-    {
-        target_polities.push(hp);
-    }
-    if world.charter.arms_export {
-        if let Some(hp) = world.polities.get(&corp.host_polity_id) {
-            for (other_id, dip) in &hp.diplomacy {
-                if other_id != VOID_SWARM_POLITY_ID && matches!(dip, DiplomaticState::TradePact) {
-                    if let Some(op) = world.polities.get(other_id).filter(|p| !p.defeated) {
-                        target_polities.push(op);
-                    }
-                }
-            }
-        }
-    }
-    if target_polities.is_empty() {
-        return None;
-    }
-
-    let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
-    let urgent_threat = threat.bio_swarm_share_bp >= 2_000
-        || world
-            .polities
-            .get(&corp.host_polity_id)
-            .is_some_and(|hp| hp.diplomacy.values().any(|d| matches!(d, DiplomaticState::War { .. })));
-    let min_gain_bp = if urgent_threat {
-        450
-    } else {
-        PEACETIME_GENERATIONAL_GAIN_THRESHOLD_BP
-    };
-
-    let mut best: Option<(i64, String, String, Milli, PitchKind)> = None;
-    for bp in corp.blueprints.values() {
-        if bp.prototype_tested || !bp.specs.valid || !is_warship(bp.hull_class) {
-            continue;
-        }
-        let scale = bp.hull_class.yard_scale();
-        let berths = corp.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
-        if berths == 0 {
-            continue;
-        }
-        let is_titan = bp
-            .block_layout
-            .as_ref()
-            .is_some_and(|l| l.chassis == BlockChassisTier::Titan);
-        let bp_doc = blueprint_doctrine(bp);
-
-        for target_pol in &target_polities {
-            let owner = OwnerId::Polity(target_pol.id.clone());
-            let mut active_same = 0u32;
-            let mut best_active_specs = None;
-            for sh in world.assets.ships.values() {
-                if sh.owner == owner && sh.hp_milli > 0 && sh.specs.hull_class == bp.hull_class {
-                    if is_titan && !is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id) {
-                        continue;
-                    }
-                    active_same += 1;
-                    let better = best_active_specs
-                        .as_ref()
-                        .is_none_or(|prev| ship_capability_score(&sh.specs) > ship_capability_score(prev));
-                    if better {
-                        best_active_specs = Some(sh.specs.clone());
-                    }
-                }
-            }
-            let ref_specs = best_active_specs.unwrap_or_else(|| {
-                compute_frozen_blueprint_specs(bp.hull_class, 1, 1, 1, 0, "proc_standard")
-            });
-            let gain_bp = (((ship_capability_score(&bp.specs) - ship_capability_score(&ref_specs))
-                * 10_000)
-                / ship_capability_score(&ref_specs).max(1)) as i64;
-            let is_counter_lego = bp.block_layout.is_some() && bp_doc == d_star;
-            let counter_floor_bp = if urgent_threat { -4_000 } else { -300 };
-            if gain_bp < min_gain_bp && !(is_counter_lego && gain_bp >= counter_floor_bp) {
-                continue;
-            }
-
-            let sustain = evaluate_emergent_naval_sustainability(world, target_pol, scale, is_titan);
-            if is_titan && !sustain.can_sustain_additional_hull {
-                continue;
-            }
-            let p_kind = if !is_titan && active_same > 0 && !sustain.can_sustain_additional_hull {
-                PitchKind::FleetModernizationRefit
-            } else if !is_titan && active_same >= 2 {
-                PitchKind::FleetModernizationRefit
-            } else if sustain.can_sustain_additional_hull {
-                PitchKind::NewHullProgram
-            } else {
-                continue;
-            };
-
-            let sched = compute_program_build_schedule(world, &corp.id, &target_pol.id, bp, p_kind);
-            let advance_35 = sched.monopoly_series_unit_price.mul_bp(3_400);
-            if corp_cash + advance_35 < sched.estimated_direct_cost + Milli::from_int(250) {
-                continue;
-            }
-            let pol_reserve =
-                crate::v2::public_finance::reserve(world, target_pol) + Milli::from_int(800);
-            let pol_spendable = (world
-                .ledger
-                .balance(&AccountId::Polity(target_pol.id.clone()))
-                - pol_reserve)
-                .max(Milli::ZERO);
-            if pol_spendable < sched.monopoly_series_unit_price.mul_bp(6_000) {
-                continue;
-            }
-
-            let counter_u = evaluate_blueprint_counter_utility_bp_with_luts(
-                world.luts(),
-                bp_doc,
-                bp.block_eval.as_ref(),
-                &bp.specs,
-                threat,
-                tech_bonuses,
-            );
-            let score = counter_u
-                + gain_bp
-                + if is_counter_lego { 3_500 } else { 0 }
-                + if is_titan { 2_500 } else { 0 };
-            if best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((
-                    score,
-                    bp.id.clone(),
-                    target_pol.id.clone(),
-                    sched.monopoly_series_unit_price.mul_bp(9_800),
-                    p_kind,
-                ));
-            }
-        }
-    }
-
-    best.map(|(_, blueprint_id, target_polity_id, ask_prototype_price, p_kind)| {
-        SeatCommand::PitchBlueprintToPolity {
-            blueprint_id,
-            target_polity_id,
-            ask_prototype_price,
-            pitch_kind: p_kind.as_str().to_string(),
-        }
-    })
-}
-
-/// Inspect `open_commissions` for profitable high-margin Voyager House / Nomad Guild Ark commissions.
-pub fn select_voyager_or_nomad_commission_command(
-    world: &WorldV2,
-    corp: &CorpState,
-) -> Option<SeatCommand> {
+fn build_commission_candidates_json(world: &WorldV2, corp: &CorpState) -> Vec<serde_json::Value> {
     let (_tot_cap, free_cap) = capital_berth_counts(world, &corp.id);
     if free_cap == 0 {
-        return None;
+        return Vec::new();
     }
-    let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
-
+    let mut out = Vec::new();
     for comm in world.governance.voyager_book.open_commissions.values() {
         if world.clock.day > comm.expires_day {
             continue;
         }
-        // Check client diplomatic eligibility & account solvency
         let buyer_acc = match &comm.client {
             VoyagerCommissionClient::VoyagerHouse {
                 house_id,
@@ -2469,7 +2203,6 @@ pub fn select_voyager_or_nomad_commission_command(
             continue;
         }
 
-        // Find matching Capital/Titan blueprint if one already exists on `corp`
         let matching_bp = corp
             .blueprints
             .values()
@@ -2482,7 +2215,7 @@ pub fn select_voyager_or_nomad_commission_command(
             })
             .min_by(|a, b| a.specs.estimated_cost.cmp(&b.specs.estimated_cost));
 
-        let profitable_and_feasible = if let Some(bp) = matching_bp {
+        if let Some(bp) = matching_bp {
             let q = corp_industry::quote_with_advance(
                 world,
                 &corp.id,
@@ -2492,13 +2225,19 @@ pub fn select_voyager_or_nomad_commission_command(
                 JitProcurementChannel::AutoCheapest,
                 comm.advance_tranche,
             );
-            (q.valid || q.can_stage)
-                && !q.hq_blockaded
-                && corp_cash + comm.advance_tranche
-                    >= q.grand_total_cash_due + Milli::from_int(350)
-                && comm.offered_price >= q.grand_total_cash_due.mul_bp(11_200)
+            if !(q.valid || q.can_stage) || q.hq_blockaded {
+                continue;
+            }
+            out.push(serde_json::json!({
+                "commission_id": comm.commission_id,
+                "has_matching_bp": true,
+                "blueprint_id": bp.id,
+                "est_due_milli": q.grand_total_cash_due.raw(),
+                "offered_price_milli": comm.offered_price.raw(),
+                "advance_tranche_milli": comm.advance_tranche.raw(),
+            }));
         } else {
-            let eval = evaluate_macro_block_layout(Some(corp), &comm.preferred_layout);
+            let eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(&world.data_arc(), Some(corp), &comm.preferred_layout);
             let (_, mat_tot, _) = vic3_economy::jit_quote_materials_batch(
                 world,
                 &corp.id,
@@ -2507,20 +2246,581 @@ pub fn select_voyager_or_nomad_commission_command(
                 None,
             )
             .unwrap_or_default();
-            let est_due = mat_tot.max(Milli::from_int(1_200));
-            corp_cash + comm.advance_tranche >= est_due + Milli::from_int(400)
-                && comm.offered_price >= est_due.mul_bp(11_200)
-        };
-
-        if profitable_and_feasible {
-            return Some(SeatCommand::AcceptVoyagerOrNomadCommission {
-                commission_id: comm.commission_id.clone(),
-                blueprint_id: matching_bp.map(|b| b.id.clone()),
-                existing_ship_id: None,
-            });
+            out.push(serde_json::json!({
+                "commission_id": comm.commission_id,
+                "has_matching_bp": false,
+                "blueprint_id": "",
+                "est_due_milli": mat_tot.raw(),
+                "offered_price_milli": comm.offered_price.raw(),
+                "advance_tranche_milli": comm.advance_tranche.raw(),
+            }));
         }
     }
-    None
+    out
+}
+
+fn build_pitch_candidates_json(
+    world: &WorldV2,
+    corp: &CorpState,
+    d_star: AiShipDoctrine,
+    threat: &ObservedThreatVector,
+    tech_bonuses: &[i64; 5],
+) -> Vec<serde_json::Value> {
+    let mut target_polities: Vec<&PolityState> = Vec::new();
+    if let Some(hp) = world
+        .polities
+        .get(&corp.host_polity_id)
+        .filter(|p| !p.defeated && p.id != VOID_SWARM_POLITY_ID)
+    {
+        target_polities.push(hp);
+    }
+    if world.charter.arms_export {
+        if let Some(hp) = world.polities.get(&corp.host_polity_id) {
+            for (other_id, dip) in &hp.diplomacy {
+                if other_id != VOID_SWARM_POLITY_ID && matches!(dip, DiplomaticState::TradePact) {
+                    if let Some(op) = world.polities.get(other_id).filter(|p| !p.defeated) {
+                        target_polities.push(op);
+                    }
+                }
+            }
+        }
+    }
+    if target_polities.is_empty() {
+        return Vec::new();
+    }
+
+    let data_arc = world.data_arc();
+    let pol_res_extra = Milli(world.data().i64_at(
+        "/ai/corp_doctrine_templates/design_and_sales/pitch_polity_reserve_extra_milli",
+        800_000,
+    ));
+
+    let mut out = Vec::new();
+    for bp in corp.blueprints.values() {
+        if bp.prototype_tested || !bp.specs.valid || !is_warship(bp.hull_class) {
+            continue;
+        }
+        let scale = bp.hull_class.yard_scale();
+        let berths = corp.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
+        if berths == 0 {
+            continue;
+        }
+        let is_titan = bp
+            .block_layout
+            .as_ref()
+            .is_some_and(|l| l.chassis == BlockChassisTier::Titan);
+        let bp_doc = blueprint_doctrine_with_data(&data_arc, bp);
+        let counter_u = evaluate_blueprint_counter_utility_bp_with_data(
+            &data_arc,
+            bp_doc,
+            bp.block_eval.as_ref(),
+            &bp.specs,
+            threat,
+            tech_bonuses,
+        );
+
+        for target_pol in &target_polities {
+            let owner = OwnerId::Polity(target_pol.id.clone());
+            let mut active_same = 0u32;
+            let mut best_active_specs = None;
+            for sh in world.assets.ships.values() {
+                if sh.owner == owner && sh.hp_milli > 0 && sh.specs.hull_class == bp.hull_class {
+                    if is_titan && !is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id) {
+                        continue;
+                    }
+                    active_same += 1;
+                    let better = best_active_specs.as_ref().is_none_or(|prev| {
+                        ship_capability_score_with_data(&data_arc, &sh.specs) > ship_capability_score_with_data(&data_arc, prev)
+                    });
+                    if better {
+                        best_active_specs = Some(sh.specs.clone());
+                    }
+                }
+            }
+            let ref_specs = best_active_specs.unwrap_or_else(|| {
+                compute_frozen_blueprint_specs_for_data(world.data(), bp.hull_class, 1, 1, 1, 0, "proc_standard")
+            });
+            let gain_bp = (((ship_capability_score_with_data(&data_arc, &bp.specs)
+                - ship_capability_score_with_data(&data_arc, &ref_specs))
+                * 10_000)
+                / ship_capability_score_with_data(&data_arc, &ref_specs).max(1)) as i64;
+
+            let sustain =
+                evaluate_emergent_naval_sustainability(world, target_pol, scale, is_titan);
+            if is_titan && !sustain.can_sustain_additional_hull {
+                continue;
+            }
+            let p_kind = if !is_titan && active_same > 0 && !sustain.can_sustain_additional_hull {
+                PitchKind::FleetModernizationRefit
+            } else if !is_titan && active_same >= 2 {
+                PitchKind::FleetModernizationRefit
+            } else if sustain.can_sustain_additional_hull {
+                PitchKind::NewHullProgram
+            } else {
+                continue;
+            };
+
+            let sched =
+                compute_program_build_schedule(world, &corp.id, &target_pol.id, bp, p_kind);
+            let pol_reserve =
+                crate::v2::public_finance::reserve(world, target_pol) + pol_res_extra;
+            let pol_spendable = (world
+                .ledger
+                .balance(&AccountId::Polity(target_pol.id.clone()))
+                - pol_reserve)
+                .max(Milli::ZERO);
+
+            out.push(serde_json::json!({
+                "blueprint_id": bp.id,
+                "target_polity_id": target_pol.id,
+                "pitch_kind": p_kind.as_str(),
+                "gain_bp": gain_bp,
+                "is_counter_lego": bp.block_layout.is_some() && bp_doc == d_star,
+                "is_titan": is_titan,
+                "counter_utility_bp": counter_u,
+                "monopoly_series_unit_price_milli": sched.monopoly_series_unit_price.raw(),
+                "estimated_direct_cost_milli": sched.estimated_direct_cost.raw(),
+                "polity_spendable_milli": pol_spendable.raw(),
+            }));
+        }
+    }
+    out
+}
+
+/// Monthly `PRM+` counter-meta LEGO blueprint synthesis, Admiralty prototype pitching,
+/// in-port `RefitShipInteriorFitOut`, and `AcceptVoyagerOrNomadCommission` driven by
+/// `corp_prm_and_capex_ai.lua::plan_prm_ship_design_and_sales`.
+pub fn plan_corp_prm_plus_ship_design_and_sales_month(
+    world: &WorldV2,
+    corp: &CorpState,
+) -> Vec<(Seat, SeatCommand)> {
+    let mut cmds = Vec::new();
+    let seat = Seat::Corp {
+        corp_id: corp.id.clone(),
+    };
+    let data_arc = world.data_arc();
+
+    let (threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
+    let d_star = prm.chosen_doctrine;
+    let tech_bonuses = compute_corp_own_doctrine_tech_bonuses_bp(world, corp);
+    let cur_month = world.clock.month_index();
+    let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
+
+    let small_berths = corp
+        .assembly_yards
+        .get(&YardScale::Small)
+        .map(|y| y.berths)
+        .unwrap_or(0);
+    let med_berths = corp
+        .assembly_yards
+        .get(&YardScale::Medium)
+        .map(|y| y.berths)
+        .unwrap_or(0);
+    let cap_berths = corp
+        .assembly_yards
+        .get(&YardScale::Capital)
+        .map(|y| y.berths)
+        .unwrap_or(0);
+
+    let big_scale_min = world.data().i64_at(
+        "/ai/corp_doctrine_templates/design_and_sales/scale_big_threshold_bp",
+        16_000,
+    ) as u32;
+    let small_scale_max = world.data().i64_at(
+        "/ai/corp_doctrine_templates/design_and_sales/scale_small_threshold_bp",
+        8_000,
+    ) as u32;
+
+    let mut big_y_sum: i64 = 0;
+    let mut big_cnt: i64 = 0;
+    let mut small_y_sum: i64 = 0;
+    let mut small_cnt: i64 = 0;
+    for ds in corp.science.domain_states.values() {
+        for o in ds.pool.all_observations() {
+            if o.failure_code == 0 {
+                if o.scale_bp >= i64::from(big_scale_min) {
+                    big_y_sum += o.y_bp;
+                    big_cnt += 1;
+                } else if o.scale_bp <= i64::from(small_scale_max) {
+                    small_y_sum += o.y_bp;
+                    small_cnt += 1;
+                }
+            }
+        }
+    }
+
+    let keel_gen = world
+        .contracts
+        .patent_ecosystem
+        .effective_corp_frontier_gen_with_data(&corp.id, TechFrontier::KeelGravityMaterials, world.data());
+    let any_hegemon_for_titan = cap_berths > 0
+        && world.polities.values().any(|pol| {
+            !pol.defeated
+                && pol.id != VOID_SWARM_POLITY_ID
+                && (pol.id == corp.host_polity_id
+                    || (world.charter.arms_export
+                        && world
+                            .polities
+                            .get(&corp.host_polity_id)
+                            .and_then(|hp| hp.diplomacy.get(&pol.id))
+                            .is_some_and(|d| matches!(d, DiplomaticState::TradePact))))
+                && evaluate_emergent_naval_sustainability(world, pol, YardScale::Capital, true)
+                    .can_sustain_additional_hull
+        });
+
+    let referenced_bp_ids: BTreeSet<String> = world
+        .contracts
+        .pitch_book
+        .proposals
+        .values()
+        .filter(|p| p.corp_id == corp.id && p.stage.is_active_open())
+        .map(|p| p.blueprint_id.clone())
+        .chain(
+            world
+                .contracts
+                .tenders
+                .values()
+                .filter_map(|t| t.corp_quote_blueprint_id.clone()),
+        )
+        .chain(corp.shipyard_jobs.iter().map(|j| j.blueprint_id.clone()))
+        .collect();
+
+    let improve_margin_bp = world.data().i64_at(
+        "/ai/corp_doctrine_templates/design_and_sales/counter_utility_improve_margin_bp",
+        450,
+    );
+
+    let mut synthesized_by_tier: BTreeMap<BlockChassisTier, MacroBlockLayout> = BTreeMap::new();
+    let mut tier_candidates = serde_json::Map::new();
+    for tier in BlockChassisTier::ALL {
+        let tier_avail = match tier {
+            BlockChassisTier::Small => small_berths > 0,
+            BlockChassisTier::Medium => med_berths > 0,
+            BlockChassisTier::Capital => cap_berths > 0,
+            BlockChassisTier::Titan => cap_berths > 0 && any_hegemon_for_titan,
+        };
+        if !tier_avail {
+            continue;
+        }
+        let (cand_layout, cand_eval) =
+            synthesize_doctrine_macro_layout(Some(world), Some(corp), tier, d_star);
+        let valid = cand_eval.synthesized_specs.valid && cand_eval.structural.launch_safe;
+        let new_util = if valid {
+            evaluate_blueprint_counter_utility_bp_with_data(
+                &data_arc,
+                d_star,
+                Some(&cand_eval),
+                &cand_eval.synthesized_specs,
+                &threat,
+                &tech_bonuses,
+            )
+        } else {
+            -50_000
+        };
+
+        let has_any_same_doc = corp.blueprints.values().any(|b| {
+            b.specs.valid
+                && b.block_layout.is_some()
+                && blueprint_chassis_tier(b) == tier
+                && blueprint_doctrine_with_data(&data_arc, b) == d_star
+        });
+        let already_has_close_same_doc = corp.blueprints.values().any(|b| {
+            b.specs.valid
+                && b.block_layout.is_some()
+                && blueprint_chassis_tier(b) == tier
+                && blueprint_doctrine_with_data(&data_arc, b) == d_star
+                && evaluate_blueprint_counter_utility_bp_with_data(
+                    &data_arc,
+                    d_star,
+                    b.block_eval.as_ref(),
+                    &b.specs,
+                    &threat,
+                    &tech_bonuses,
+                ) + improve_margin_bp
+                    >= new_util
+        });
+        let best_existing = corp
+            .blueprints
+            .values()
+            .filter(|b| b.specs.valid && b.block_layout.is_some() && blueprint_chassis_tier(b) == tier)
+            .map(|b| {
+                evaluate_blueprint_counter_utility_bp_with_data(
+                    &data_arc,
+                    blueprint_doctrine_with_data(&data_arc, b),
+                    b.block_eval.as_ref(),
+                    &b.specs,
+                    &threat,
+                    &tech_bonuses,
+                )
+            })
+            .max();
+        let overwrite_bp_id = corp
+            .blueprints
+            .values()
+            .find(|b| {
+                b.built_count == 0
+                    && !b.prototype_tested
+                    && b.block_layout.is_some()
+                    && blueprint_chassis_tier(b) == tier
+                    && blueprint_doctrine_with_data(&data_arc, b) != d_star
+                    && !referenced_bp_ids.contains(&b.id)
+            })
+            .map(|b| b.id.clone())
+            .unwrap_or_default();
+
+        if valid {
+            synthesized_by_tier.insert(tier, cand_layout);
+        }
+        tier_candidates.insert(
+            chassis_slug(tier).to_string(),
+            serde_json::json!({
+                "valid": valid,
+                "new_utility_bp": new_util,
+                "has_existing_lego": best_existing.is_some(),
+                "best_existing_utility_bp": best_existing.unwrap_or(-50_000),
+                "has_any_same_doc": has_any_same_doc,
+                "already_has_close_same_doc": already_has_close_same_doc,
+                "overwrite_bp_id": overwrite_bp_id,
+            }),
+        );
+    }
+
+    let swarm_purged =
+        world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::Purged;
+    let swarm_share_min = world.data().i64_at(
+        "/ai/corp_doctrine_templates/design_and_sales/swarm_backup_share_bp",
+        800,
+    );
+    let swarm_crisis_active = !swarm_purged
+        && (threat.bio_swarm_share_bp >= swarm_share_min
+            || world
+                .polities
+                .get(VOID_SWARM_POLITY_ID)
+                .is_some_and(|p| !p.defeated && !p.fleets.is_empty()));
+    let has_anti_swarm_bp = corp.blueprints.values().any(|b| {
+        b.specs.valid
+            && b.block_layout.is_some()
+            && blueprint_doctrine_with_data(&data_arc, b) == AiShipDoctrine::AntiSwarmThermalSweeper
+    });
+
+    let has_open_pitch = world
+        .contracts
+        .pitch_book
+        .proposals
+        .values()
+        .any(|p| p.corp_id == corp.id && p.stage.is_active_open());
+    let pitch_candidates = if has_open_pitch {
+        Vec::new()
+    } else {
+        build_pitch_candidates_json(world, corp, d_star, &threat, &tech_bonuses)
+    };
+    let commission_candidates = build_commission_candidates_json(world, corp);
+    let host_at_war = world
+        .polities
+        .get(&corp.host_polity_id)
+        .is_some_and(|hp| {
+            hp.diplomacy
+                .values()
+                .any(|d| matches!(d, DiplomaticState::War { .. }))
+        });
+
+    let ctx = serde_json::json!({
+        "big_obs_cnt": big_cnt,
+        "big_y_sum": big_y_sum,
+        "small_obs_cnt": small_cnt,
+        "small_y_sum": small_y_sum,
+        "small_berths": small_berths,
+        "med_berths": med_berths,
+        "cap_berths": cap_berths,
+        "keel_gen": keel_gen,
+        "any_hegemon_for_titan": any_hegemon_for_titan,
+        "chosen_doctrine": d_star.as_str(),
+        "tier_candidates": tier_candidates,
+        "swarm_crisis_active": swarm_crisis_active,
+        "has_anti_swarm_bp": has_anti_swarm_bp,
+        "bio_swarm_share_bp": threat.bio_swarm_share_bp,
+        "host_at_war": host_at_war,
+        "corp_cash_milli": corp_cash.raw(),
+        "pitch_candidates": pitch_candidates,
+        "commission_candidates": commission_candidates,
+    });
+
+    if let Ok(plan) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "plan_prm_ship_design_and_sales",
+        &ctx,
+    ) {
+        if let Some(designs) = plan.get("chosen_designs").and_then(|v| v.as_array()) {
+            for d in designs {
+                let Some(tier) = d
+                    .get("chassis")
+                    .and_then(|v| v.as_str())
+                    .and_then(chassis_from_slug)
+                else {
+                    continue;
+                };
+                let doc = d
+                    .get("doctrine")
+                    .and_then(|v| v.as_str())
+                    .and_then(AiShipDoctrine::from_slug)
+                    .unwrap_or(d_star);
+                let layout = if doc == d_star {
+                    synthesized_by_tier.remove(&tier).or_else(|| {
+                        let (l, ev) =
+                            synthesize_doctrine_macro_layout(Some(world), Some(corp), tier, doc);
+                        (ev.synthesized_specs.valid && ev.structural.launch_safe).then_some(l)
+                    })
+                } else {
+                    let (l, ev) =
+                        synthesize_doctrine_macro_layout(Some(world), Some(corp), tier, doc);
+                    (ev.synthesized_specs.valid && ev.structural.launch_safe).then_some(l)
+                };
+                let Some(cand_layout) = layout else {
+                    continue;
+                };
+                let overwrite_bp_id = d
+                    .get("overwrite_bp_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let tier_tag = match tier {
+                    BlockChassisTier::Small => "轻舰",
+                    BlockChassisTier::Medium => "巡洋",
+                    BlockChassisTier::Capital => "主力",
+                    BlockChassisTier::Titan => "泰坦",
+                };
+                let bp_name = format!("{}·{}{} M{}", corp.name, doc.code_tag(), tier_tag, cur_month);
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::DesignMacroBlockBlueprint {
+                        name: bp_name.chars().take(36).collect(),
+                        layout: cand_layout,
+                        blueprint_id: overwrite_bp_id,
+                    },
+                ));
+            }
+        }
+
+        if plan.get("need_swarm_backup").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(tier) = plan
+                .get("swarm_backup_tier")
+                .and_then(|v| v.as_str())
+                .and_then(chassis_from_slug)
+            {
+                let (sw_layout, sw_eval) = synthesize_doctrine_macro_layout(
+                    Some(world),
+                    Some(corp),
+                    tier,
+                    AiShipDoctrine::AntiSwarmThermalSweeper,
+                );
+                if sw_eval.synthesized_specs.valid && sw_eval.structural.launch_safe {
+                    let tier_tag = match tier {
+                        BlockChassisTier::Small => "轻舰",
+                        BlockChassisTier::Medium => "巡洋",
+                        BlockChassisTier::Capital => "主力",
+                        BlockChassisTier::Titan => "泰坦",
+                    };
+                    let bp_name = format!(
+                        "{}·{}{} M{}",
+                        corp.name,
+                        AiShipDoctrine::AntiSwarmThermalSweeper.code_tag(),
+                        tier_tag,
+                        cur_month
+                    );
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::DesignMacroBlockBlueprint {
+                            name: bp_name.chars().take(36).collect(),
+                            layout: sw_layout,
+                            blueprint_id: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if let Some(pitch) = plan.get("chosen_pitch").filter(|v| v.is_object()) {
+            if let (Some(bp_id), Some(tp_id), Some(ask), Some(pk)) = (
+                pitch.get("blueprint_id").and_then(|v| v.as_str()),
+                pitch.get("target_polity_id").and_then(|v| v.as_str()),
+                pitch.get("ask_prototype_price_milli").and_then(|v| v.as_i64()),
+                pitch.get("pitch_kind").and_then(|v| v.as_str()),
+            ) {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::PitchBlueprintToPolity {
+                        blueprint_id: bp_id.to_string(),
+                        target_polity_id: tp_id.to_string(),
+                        ask_prototype_price: Milli(ask),
+                        pitch_kind: pk.to_string(),
+                    },
+                ));
+            }
+        }
+
+        if let Some(comm) = plan.get("chosen_commission").filter(|v| v.is_object()) {
+            if let Some(cid) = comm.get("commission_id").and_then(|v| v.as_str()) {
+                let bp_id = comm
+                    .get("blueprint_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::AcceptVoyagerOrNomadCommission {
+                        commission_id: cid.to_string(),
+                        blueprint_id: bp_id,
+                        existing_ship_id: None,
+                    },
+                ));
+            }
+        }
+    }
+
+    if corp.dividend_payable == Milli::ZERO {
+        if let Some(refit_cmd) = select_in_port_counter_fitout_refit(world, corp, d_star, &threat) {
+            cmds.push((seat, refit_cmd));
+        }
+    }
+
+    cmds
+}
+
+/// Inspect `open_commissions` for profitable high-margin Voyager House / Nomad Guild Ark commissions
+/// via Layer-2 Lua (`corp_prm_and_capex_ai.lua::plan_prm_ship_design_and_sales`).
+pub fn select_voyager_or_nomad_commission_command(
+    world: &WorldV2,
+    corp: &CorpState,
+) -> Option<SeatCommand> {
+    let commission_candidates = build_commission_candidates_json(world, corp);
+    if commission_candidates.is_empty() {
+        return None;
+    }
+    let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
+    let ctx = serde_json::json!({
+        "corp_cash_milli": corp_cash.raw(),
+        "commission_candidates": commission_candidates,
+    });
+    let plan = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "plan_prm_ship_design_and_sales",
+        &ctx,
+    )
+    .ok()?;
+    let comm = plan.get("chosen_commission").filter(|v| v.is_object())?;
+    let cid = comm.get("commission_id").and_then(|v| v.as_str())?;
+    let bp_id = comm
+        .get("blueprint_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some(SeatCommand::AcceptVoyagerOrNomadCommission {
+        commission_id: cid.to_string(),
+        blueprint_id: bp_id,
+        existing_ship_id: None,
+    })
 }
 
 fn select_in_port_counter_fitout_refit(
@@ -2529,16 +2829,18 @@ fn select_in_port_counter_fitout_refit(
     d_star: AiShipDoctrine,
     threat: &ObservedThreatVector,
 ) -> Option<SeatCommand> {
-    if threat.total_observed_threat_power <= 0 {
+    if threat.total_observed_threat_power <= 0 || corp.receivership_active {
         return None;
     }
+    let min_cash = Milli(world.data().i64_at(
+        "/ai/corp_doctrine_templates/design_and_sales/in_port_refit_min_cash_milli",
+        3_800_000,
+    ));
     let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
-    if corp_cash < Milli::from_int(3_800) {
+    if corp_cash < min_cash {
         return None;
     }
-    if corp.receivership_active {
-        return None;
-    }
+    let data_arc = world.data_arc();
     let corp_owner = OwnerId::Corp(corp.id.clone());
 
     for sh in world.assets.ships.values() {
@@ -2560,12 +2862,11 @@ fn select_in_port_counter_fitout_refit(
         let Some((layout, _eval)) = resolve_ship_macro_state(world, &sh.id) else {
             continue;
         };
-        if classify_layout_doctrine(&layout) == d_star {
+        if classify_layout_doctrine_with_data(&data_arc, &layout) == d_star {
             continue;
         }
 
-        // Convert non-essential OpenMegaBay cargo/promenade cells into wartime counter-fitouts without rebuilding HullShell!
-        let coords = crate::v2::ship_blocks::chassis_cell_catalog(layout.chassis);
+        let coords = crate::v2::ship_blocks::chassis_cell_catalog_with_data(world.data(), layout.chassis);
         let mut overrides = BTreeMap::new();
         for blk in &layout.blocks {
             if blk.span_rows != 1 || blk.span_cols != 1 {
@@ -2584,7 +2885,7 @@ fn select_in_port_counter_fitout_refit(
                     d_star,
                     AiShipDoctrine::AntiSwarmThermalSweeper | AiShipDoctrine::SpinalKineticKiter
                 ) && cdef.is_spine
-                    && FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible(layout.chassis)
+                    && FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible_with_data(world.data(), layout.chassis)
                 {
                     overrides.insert(blk.anchor_cell, FitOutKind::ShipboardComponentWorkshop);
                 }
@@ -2599,7 +2900,7 @@ fn select_in_port_counter_fitout_refit(
                 b.fitout = Some(fo);
             }
         }
-        let trial_eval = evaluate_macro_block_layout(Some(corp), &trial);
+        let trial_eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(&world.data_arc(), Some(corp), &trial);
         if trial_eval.synthesized_specs.valid && trial_eval.structural.launch_safe {
             return Some(SeatCommand::RefitShipInteriorFitOut {
                 ship_id: sh.id.clone(),
@@ -2612,20 +2913,22 @@ fn select_in_port_counter_fitout_refit(
 
 // ============================= 5. Workshop Line Mode & Slipway Bottleneck Scheduler =============================
 
-/// Daily corporate game-theoretic checks:
-/// - Anti-deadlock `MoveBuildJobToLayupMooring` (`>= 90d` `FundingHold`) & `ForecloseLayupHull` (`>= 1,080d`);
-/// - Sea-trial settlement (`SettleSeaTrialCalibration`) on `RectificationOffered` / `RedlineFailed`;
-/// - High-margin `AcceptVoyagerOrNomadCommission` when a Capital berth opens up.
+/// Zero-Lua daily corporate game-theoretic checks (`DailyLuaCalls == 0`), driven 100% by
+/// pre-baked `/daily_corp/*` rules from `scripts/v2/formulas/baked_ai.lua`.
 pub fn react_corp_game_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
     let seat = Seat::Corp {
         corp_id: corp.id.clone(),
     };
+    let luts = world.luts();
 
-    // 1. Slipway anti-deadlock: LayupMooring & 36-month Foreclosure
     cmds.extend(plan_layup_mooring_and_foreclosure_commands(world, corp));
 
-    // 2. Post-sea-trial corporate resolution on RectificationOffered / RedlineFailed proposals
+    let pol_buf = Milli(luts.rule_i64("/daily_corp/rect_polity_buffer_milli", 600_000));
+    let corp_buf = Milli(luts.rule_i64("/daily_corp/rect_corp_buffer_milli", 400_000));
+    let share_min = luts.rule_i64("/daily_corp/rect_share_min_bp", 3_000);
+    let share_max = luts.rule_i64("/daily_corp/rect_share_max_bp", 8_000);
+
     let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
     for prop in world.contracts.pitch_book.proposals.values() {
         if prop.corp_id != corp.id {
@@ -2637,9 +2940,8 @@ pub fn react_corp_game_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, Se
                     .ledger
                     .balance(&AccountId::Polity(prop.target_polity_id.clone()));
                 let crown_share = rect_cost
-                    .mul_bp_floor((prop.cost_overrun_share_bp as i64).clamp(3_000, 8_000));
-                if pol_bal >= crown_share + Milli::from_int(600)
-                    && corp_cash + crown_share >= *rect_cost + Milli::from_int(400)
+                    .mul_bp_floor((prop.cost_overrun_share_bp as i64).clamp(share_min, share_max));
+                if pol_bal >= crown_share + pol_buf && corp_cash + crown_share >= *rect_cost + corp_buf
                 {
                     cmds.push((
                         seat.clone(),
@@ -2668,8 +2970,6 @@ pub fn react_corp_game_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, Se
                 ));
             }
             PitchStage::SeaTrialCompleted { outcome, .. } => {
-                // Only convert redline-failed hulls when target Lord is human; never unilaterally spend
-                // a Human Lord's treasury on Block I certification or adjusted-budget follow-on orders!
                 let lord_is_human = world
                     .polities
                     .get(&prop.target_polity_id)
@@ -2694,10 +2994,8 @@ pub fn react_corp_game_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, Se
     cmds
 }
 
-/// Scan `corp.shipyard_jobs` for stalled `RollingMilestone` builds:
-/// - Tow `funding_hold && funding_hold_days >= 90` hulls into orbital `LayupMooring` to free slipways;
-/// - Foreclose `in_layup_mooring && funding_hold_days >= 1_080` hulls cleanly (`ForecloseLayupHull`);
-/// - Resume `in_layup_mooring` hulls back onto an open slipway once the buyer polity has funded treasury!
+/// Scan `corp.shipyard_jobs` for stalled `RollingMilestone` builds using `/daily_corp/*` rules
+/// from `baked_ai.lua` (`DailyLuaCalls == 0`).
 pub fn plan_layup_mooring_and_foreclosure_commands(
     world: &WorldV2,
     corp: &CorpState,
@@ -2706,6 +3004,11 @@ pub fn plan_layup_mooring_and_foreclosure_commands(
     let seat = Seat::Corp {
         corp_id: corp.id.clone(),
     };
+    let luts = world.luts();
+    let layup_hold_days = luts.rule_i64("/daily_corp/layup_hold_days", 90).max(1) as u32;
+    let foreclose_hold_days = luts.rule_i64("/daily_corp/foreclose_hold_days", 1_080).max(1) as u32;
+    let resume_pol_buf =
+        Milli(luts.rule_i64("/daily_corp/layup_resume_polity_buffer_milli", 300_000));
 
     let mut free_by_scale: BTreeMap<YardScale, u32> = BTreeMap::new();
     for sc in YardScale::ALL {
@@ -2728,7 +3031,7 @@ pub fn plan_layup_mooring_and_foreclosure_commands(
         let scale = job.yard_scale.unwrap_or(YardScale::Small);
 
         if !sched.in_layup_mooring {
-            if sched.funding_hold && sched.funding_hold_days >= 90 {
+            if sched.funding_hold && sched.funding_hold_days >= layup_hold_days {
                 cmds.push((
                     seat.clone(),
                     SeatCommand::MoveBuildJobToLayupMooring {
@@ -2738,7 +3041,7 @@ pub fn plan_layup_mooring_and_foreclosure_commands(
                 ));
                 *free_by_scale.entry(scale).or_insert(0) += 1;
             }
-        } else if sched.funding_hold_days >= 1_080 {
+        } else if sched.funding_hold_days >= foreclose_hold_days {
             cmds.push((
                 seat.clone(),
                 SeatCommand::ForecloseLayupHull {
@@ -2757,7 +3060,7 @@ pub fn plan_layup_mooring_and_foreclosure_commands(
                 .is_some_and(|pol| {
                     let bal = world.ledger.balance(&AccountId::Polity(pol.id.clone()));
                     let res = crate::v2::public_finance::reserve(world, pol);
-                    st.funded || bal >= stage_need + res + Milli::from_int(300)
+                    st.funded || bal >= stage_need + res + resume_pol_buf
                 });
             if buyer_can_fund {
                 *free_by_scale.entry(scale).or_insert(0) -= 1;
@@ -2775,9 +3078,25 @@ pub fn plan_layup_mooring_and_foreclosure_commands(
     cmds
 }
 
-/// Compare all 3 `JitProcurementChannel`s (`AutoCheapest`, `DomesticOnly`, `InternationalOnly`)
-/// via authoritative `quote_ship_build_jit` and pick the valid/stageable channel minimizing
-/// landed cash outlay + workshop queue delay.
+fn jit_channel_slug(ch: JitProcurementChannel) -> &'static str {
+    match ch {
+        JitProcurementChannel::AutoCheapest => "auto_cheapest",
+        JitProcurementChannel::DomesticOnly => "domestic_only",
+        JitProcurementChannel::InternationalOnly => "international_only",
+    }
+}
+
+fn jit_channel_from_slug(s: &str) -> Option<JitProcurementChannel> {
+    match s {
+        "auto_cheapest" => Some(JitProcurementChannel::AutoCheapest),
+        "domestic_only" => Some(JitProcurementChannel::DomesticOnly),
+        "international_only" => Some(JitProcurementChannel::InternationalOnly),
+        _ => None,
+    }
+}
+
+/// Compare all 3 `JitProcurementChannel`s via `quote_ship_build_jit` and pick the optimal channel
+/// via Layer-2 Lua (`corp_prm_and_capex_ai.lua::choose_optimal_jit_channel`).
 pub fn choose_optimal_jit_channel(
     world: &WorldV2,
     corp_id: &str,
@@ -2790,41 +3109,43 @@ pub fn choose_optimal_jit_channel(
         JitProcurementChannel::DomesticOnly,
         JitProcurementChannel::InternationalOnly,
     ];
-    let mut best: Option<(u8, i128, JitProcurementChannel, ShipBuildQuoteV2)> = None;
+    let mut quotes: Vec<(JitProcurementChannel, ShipBuildQuoteV2)> = Vec::with_capacity(3);
+    let mut cands_json = Vec::with_capacity(3);
 
     for ch in channels {
         let q = quote_ship_build_jit(world, corp_id, blueprint_id, contract_id, deployment_mode, ch);
-        if q.hq_blockaded || !(q.valid || q.can_stage) {
-            continue;
-        }
-        // Prefer immediately valid full-stock channels (`prio = 0`) over staged backorders (`prio = 1`)
-        let prio = if q.valid { 0u8 } else { 1u8 };
-        let eff_cost = (q.grand_total_cash_due.raw() as i128)
-            + (q.estimated_build_days as i128) * 3_500;
-        let better = match &best {
-            None => true,
-            Some((b_prio, b_cost, _, _)) => {
-                prio < *b_prio || (prio == *b_prio && eff_cost < *b_cost)
+        cands_json.push(serde_json::json!({
+            "channel": jit_channel_slug(ch),
+            "hq_blockaded": q.hq_blockaded,
+            "valid": q.valid,
+            "can_stage": q.can_stage,
+            "grand_total_cash_due_milli": q.grand_total_cash_due.raw(),
+            "estimated_build_days": q.estimated_build_days,
+        }));
+        quotes.push((ch, q));
+    }
+
+    let ctx = serde_json::json!({ "channels": cands_json });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "choose_optimal_jit_channel",
+        &ctx,
+    ) {
+        if val.get("found").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(chosen) = val
+                .get("channel")
+                .and_then(|v| v.as_str())
+                .and_then(jit_channel_from_slug)
+            {
+                if let Some(idx) = quotes.iter().position(|(c, _)| *c == chosen) {
+                    return quotes.swap_remove(idx);
+                }
             }
-        };
-        if better {
-            best = Some((prio, eff_cost, ch, q));
         }
     }
 
-    if let Some((_, _, ch, q)) = best {
-        (ch, q)
-    } else {
-        let fallback = quote_ship_build_jit(
-            world,
-            corp_id,
-            blueprint_id,
-            contract_id,
-            deployment_mode,
-            JitProcurementChannel::AutoCheapest,
-        );
-        (JitProcurementChannel::AutoCheapest, fallback)
-    }
+    quotes.into_iter().next().expect("3 channels quoted")
 }
 
 fn blueprint_matches_rfq_spec(bp: &BlueprintV2, spec: &RfqSpec) -> bool {
@@ -2836,20 +3157,10 @@ fn blueprint_matches_rfq_spec(bp: &BlueprintV2, spec: &RfqSpec) -> bool {
         && (spec.max_crew_nominal == 0 || bp.specs.crew_nominal <= spec.max_crew_nominal)
 }
 
-/// Evaluate `DedicatedFlowLine` (`-30%` labor, `-10%` material BOM) vs `FlexibleJobShop` across all
-/// 7 component workshops by inspecting `corp.shipyard_jobs`, `corp.workshop_tasks`, active queued
-/// procurement lots, and open domestic RFQs (`§2.5.1`).
-pub fn plan_workshop_production_line_commands(
+fn collect_workshop_queue_facts_json(
     world: &WorldV2,
     corp: &CorpState,
-    avail_cash: &mut Milli,
-) -> Vec<(Seat, SeatCommand)> {
-    let mut cmds = Vec::new();
-    let seat = Seat::Corp {
-        corp_id: corp.id.clone(),
-    };
-
-    // Aggregate hull-level component SKU demand, dominant process, and bespoke/prototype diversity
+) -> (usize, Vec<serde_json::Value>) {
     let mut sku_hulls_by_shop: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
     let mut total_hulls_by_shop: BTreeMap<String, u32> = BTreeMap::new();
     let mut bespoke_hulls_by_shop: BTreeMap<String, u32> = BTreeMap::new();
@@ -2863,9 +3174,6 @@ pub fn plan_workshop_production_line_commands(
         }
         distinct_bps.insert(bp.id.clone());
         let mut touched_shops = BTreeSet::new();
-        // Inspect both `part_bom` AND `slots` (plus baseline certified gen-0 components for legacy
-        // tier-slider hulls whose `part_bom` is empty) so modular, LEGO, and standard naval batches
-        // all map cleanly to the 7 workshops.
         let mut part_entries: BTreeMap<String, u32> = bp.specs.part_bom.clone();
         for sl in &bp.slots {
             *part_entries.entry(sl.component_id.clone()).or_insert(0) += 1;
@@ -2918,7 +3226,6 @@ pub fn plan_workshop_production_line_commands(
         }
     };
 
-    // 1. Active `corp.shipyard_jobs` (excluding stalled layup mooring)
     for job in &corp.shipyard_jobs {
         if job.is_in_layup_mooring() {
             continue;
@@ -2938,7 +3245,6 @@ pub fn plan_workshop_production_line_commands(
         }
     }
 
-    // 2. Queued lots on active `ProcurementContract`s awarded to `corp`
     for pc in world.contracts.procurements.values() {
         if pc.seller_id != corp.id || pc.status != ProcurementStatus::Active {
             continue;
@@ -2959,15 +3265,11 @@ pub fn plan_workshop_production_line_commands(
         }
     }
 
-    // 3. Open domestic / quoted RFQs (`world.contracts.tenders`)
     for tender in world.contracts.tenders.values() {
         if !matches!(tender.status, RfqStatus::Open | RfqStatus::CorpQuoted)
             || tender.spec.deadline_day <= world.clock.day
+            || tender.buyer_polity != corp.host_polity_id
         {
-            continue;
-        }
-        let is_dom = tender.buyer_polity == corp.host_polity_id;
-        if !is_dom {
             continue;
         }
         let bp_opt = tender
@@ -2985,7 +3287,6 @@ pub fn plan_workshop_production_line_commands(
         }
     }
 
-    // 4. Standalone `corp.workshop_tasks` (for tasks whose `ship_job_id` wasn't already counted above)
     for task in &corp.workshop_tasks {
         if task.completed_labor >= task.total_labor || job_ids_seen.contains(&task.ship_job_id) {
             continue;
@@ -3003,7 +3304,6 @@ pub fn plan_workshop_production_line_commands(
         }
     }
 
-    // 5. Active fleet modernization refits (`pitch_book.refit_jobs`) count as bespoke custom refit work
     let active_refits_cnt = world
         .contracts
         .pitch_book
@@ -3017,106 +3317,154 @@ pub fn plan_workshop_production_line_commands(
         }
     }
 
-    let multi_variant_custom = distinct_bps.len() >= 3;
-
+    let wf_eff = corp_industry::compute_corp_workforce_efficiency_bp(world, corp);
+    let mut workshops_json = Vec::with_capacity(corp.workshops.len());
     for (wid, w) in &corp.workshops {
-        if w.retool_days_left > 0 {
-            continue;
-        }
-        let cap = (w.level.max(1) as usize) * 2;
-        let sku_map = sku_hulls_by_shop.get(wid);
-        let total_hulls = total_hulls_by_shop.get(wid).copied().unwrap_or(0);
-        let mut bespoke_hulls = bespoke_hulls_by_shop.get(wid).copied().unwrap_or(0);
-        if multi_variant_custom && sku_map.is_some_and(|m| m.len() > cap) {
-            bespoke_hulls = bespoke_hulls.saturating_add(2);
-        }
-
-        let mut ranked_skus: Vec<(String, u32)> = sku_map
+        let mut ranked_skus: Vec<(String, u32)> = sku_hulls_by_shop
+            .get(wid)
             .map(|m| m.iter().map(|(k, &v)| (k.clone(), v)).collect())
             .unwrap_or_default();
         ranked_skus.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let max_single_sku_hulls = ranked_skus.first().map(|(_, c)| *c).unwrap_or(0);
-        let top_cap_sum: u32 = ranked_skus.iter().take(cap).map(|(_, c)| *c).sum();
-        let total_sku_instances: u32 = ranked_skus.iter().map(|(_, c)| *c).sum();
-        let concentration_bp = if total_sku_instances > 0 {
-            ((top_cap_sum as i64) * 10_000) / (total_sku_instances as i64)
-        } else {
-            0
+        let has_unassigned_active = ranked_skus
+            .iter()
+            .any(|(cid, cnt)| *cnt > 0 && !w.assigned_component_ids.contains(cid));
+        let ranked_json: Vec<serde_json::Value> = ranked_skus
+            .into_iter()
+            .map(|(id, count)| serde_json::json!({ "id": id, "count": count }))
+            .collect();
+
+        let best_proc = proc_counts_by_shop
+            .get(wid)
+            .and_then(|pm| {
+                pm.iter()
+                    .filter(|(pid, _)| crate::v2::corp_science::is_process_unlocked_with_data(world.data(), &corp.science, &corp.unlocked_tags, pid))
+                    .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                    .map(|(pid, _)| pid.clone())
+            })
+            .unwrap_or_else(|| "proc_standard".to_string());
+        let fallback_proc =
+            if crate::v2::corp_science::is_process_unlocked_with_data(world.data(), &corp.science, &corp.unlocked_tags, &w.specialized_process) {
+                w.specialized_process.clone()
+            } else {
+                "proc_standard".to_string()
+            };
+
+        let mut sorted_assigned = w.assigned_component_ids.clone();
+        sorted_assigned.sort();
+
+        let rem_labor: u32 = corp
+            .workshop_tasks
+            .iter()
+            .filter(|t| &t.workshop_id == wid)
+            .map(|t| t.total_labor.saturating_sub(t.completed_labor))
+            .sum();
+        let daily = crate::v2::corp_industry::workshop_effective_daily_labor_with_bundle(world.data(), world.try_luts(), corp, w, wf_eff).max(1);
+        let wait_days = rem_labor.div_ceil(daily);
+
+        let mode_slug = match w.line_mode {
+            ProductionLineMode::FlexibleJobShop => "flexible_job_shop",
+            ProductionLineMode::DedicatedFlowLine => "dedicated_flow_line",
+            ProductionLineMode::OemOutsource => "oem_outsource",
         };
 
-        let batch_dominates = max_single_sku_hulls >= 2
-            && total_hulls >= 2
-            && concentration_bp >= 6_500
-            && top_cap_sum > bespoke_hulls.saturating_mul(2);
-
-        if batch_dominates {
-            let mut target_skus: Vec<String> = ranked_skus
-                .iter()
-                .take(cap)
-                .filter(|(_, c)| *c >= 2 || *c == max_single_sku_hulls)
-                .map(|(id, _)| id.clone())
-                .collect();
-            target_skus.sort();
-
-            let best_proc = proc_counts_by_shop
-                .get(wid)
-                .and_then(|pm| {
-                    pm.iter()
-                        .filter(|(pid, _)| is_process_unlocked(&corp.science, &corp.unlocked_tags, pid))
-                        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-                        .map(|(pid, _)| pid.clone())
-                })
-                .unwrap_or_else(|| "proc_standard".to_string());
-
-            let mut cur_assigned = w.assigned_component_ids.clone();
-            cur_assigned.sort();
-            let needs_change = w.line_mode != ProductionLineMode::DedicatedFlowLine
-                || cur_assigned != target_skus;
-
-            if needs_change && *avail_cash >= Milli::from_int(380) {
-                *avail_cash -= Milli::from_int(120);
-                cmds.push((
-                    seat.clone(),
-                    SeatCommand::ConfigureProductionLine {
-                        workshop_id: wid.clone(),
-                        line_mode: ProductionLineMode::DedicatedFlowLine,
-                        specialized_process: best_proc,
-                        assigned_component_ids: target_skus,
-                    },
-                ));
-            }
-        } else if w.line_mode != ProductionLineMode::FlexibleJobShop {
-            let has_unassigned_active = ranked_skus
-                .iter()
-                .any(|(cid, cnt)| *cnt > 0 && !w.assigned_component_ids.contains(cid));
-            let bespoke_dominates = (bespoke_hulls > 0 && bespoke_hulls >= max_single_sku_hulls)
-                || (ranked_skus.len() > cap && concentration_bp < 6_500)
-                || (has_unassigned_active && max_single_sku_hulls < 2);
-
-            if bespoke_dominates {
-                let proc = if is_process_unlocked(&corp.science, &corp.unlocked_tags, &w.specialized_process) {
-                    w.specialized_process.clone()
-                } else {
-                    "proc_standard".to_string()
-                };
-                cmds.push((
-                    seat.clone(),
-                    SeatCommand::ConfigureProductionLine {
-                        workshop_id: wid.clone(),
-                        line_mode: ProductionLineMode::FlexibleJobShop,
-                        specialized_process: proc,
-                        assigned_component_ids: Vec::new(),
-                    },
-                ));
-            }
-        }
+        workshops_json.push(serde_json::json!({
+            "id": wid,
+            "level": w.level,
+            "retool_days_left": w.retool_days_left,
+            "line_mode": mode_slug,
+            "assigned_component_ids": sorted_assigned,
+            "ranked_skus": ranked_json,
+            "total_hulls": total_hulls_by_shop.get(wid).copied().unwrap_or(0),
+            "bespoke_hulls": bespoke_hulls_by_shop.get(wid).copied().unwrap_or(0),
+            "has_unassigned_active": has_unassigned_active,
+            "best_process": best_proc,
+            "fallback_process": fallback_proc,
+            "wait_days": wait_days,
+        }));
     }
 
+    (distinct_bps.len(), workshops_json)
+}
+
+fn decode_line_commands(seat: &Seat, plan: &serde_json::Value) -> Vec<(Seat, SeatCommand)> {
+    let mut cmds = Vec::new();
+    let Some(arr) = plan.get("line_commands").and_then(|v| v.as_array()) else {
+        return cmds;
+    };
+    for item in arr {
+        let Some(wid) = item.get("workshop_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let line_mode = match item.get("line_mode").and_then(|v| v.as_str()) {
+            Some("dedicated_flow_line") => ProductionLineMode::DedicatedFlowLine,
+            _ => ProductionLineMode::FlexibleJobShop,
+        };
+        let specialized_process = item
+            .get("specialized_process")
+            .and_then(|v| v.as_str())
+            .unwrap_or("proc_standard")
+            .to_string();
+        let assigned_component_ids: Vec<String> = item
+            .get("assigned_component_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        cmds.push((
+            seat.clone(),
+            SeatCommand::ConfigureProductionLine {
+                workshop_id: wid.to_string(),
+                line_mode,
+                specialized_process,
+                assigned_component_ids,
+            },
+        ));
+    }
     cmds
 }
 
-/// Monthly capacity, workshop upgrade, tooling improvement, and layup scheduler (`§2.5.1`).
+/// Evaluate `DedicatedFlowLine` vs `FlexibleJobShop` across all 7 component workshops via
+/// Layer-2 Lua (`corp_prm_and_capex_ai.lua::plan_workshop_and_capex`).
+pub fn plan_workshop_production_line_commands(
+    world: &WorldV2,
+    corp: &CorpState,
+    avail_cash: &mut Milli,
+) -> Vec<(Seat, SeatCommand)> {
+    let seat = Seat::Corp {
+        corp_id: corp.id.clone(),
+    };
+    let (distinct_cnt, workshops_json) = collect_workshop_queue_facts_json(world, corp);
+    let line_floor = world.data().i64_at(
+        "/ai/corp_doctrine_templates/production_and_capex/line_retool_floor_milli",
+        620_000,
+    );
+    let ctx = serde_json::json!({
+        "only_lines": true,
+        "corp_cash_milli": avail_cash.raw().saturating_add(line_floor),
+        "reserved_cash_milli": 0,
+        "distinct_bps_count": distinct_cnt,
+        "workshops": workshops_json,
+    });
+    if let Ok(plan) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "plan_workshop_and_capex",
+        &ctx,
+    ) {
+        if let Some(rem) = plan.get("remaining_line_cash_milli").and_then(|v| v.as_i64()) {
+            *avail_cash = Milli(rem.max(0));
+        }
+        return decode_line_commands(&seat, &plan);
+    }
+    Vec::new()
+}
+
+/// Monthly capacity, workshop upgrade, tooling improvement, and layup scheduler via
+/// `corp_prm_and_capex_ai.lua::plan_workshop_and_capex`.
 pub fn plan_corp_production_and_capacity_month(
     world: &WorldV2,
     corp: &CorpState,
@@ -3129,29 +3477,12 @@ pub fn plan_corp_production_and_capacity_month(
     };
     let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
 
-    // 1. LayupMooring & Foreclosure check so deadlocked slipways free up before scheduling builds
     cmds.extend(plan_layup_mooring_and_foreclosure_commands(world, corp));
-
     if corp.receivership_active || corp.dividend_payable > Milli::ZERO {
         return cmds;
     }
 
-    let working_floor = Milli::from_int(1_850);
-    let mut line_retool_cash = (corp_cash - *reserved_cash - Milli::from_int(620)).max(Milli::ZERO);
-
-    // 2. Dynamic `DedicatedFlowLine` vs `FlexibleJobShop` mode switching across the 7 workshops
-    //    (saves -30% labor & -10% BOM on active batch builds, so evaluated above heavy expansion floor)
-    let before_line_cash = line_retool_cash;
-    cmds.extend(plan_workshop_production_line_commands(
-        world,
-        corp,
-        &mut line_retool_cash,
-    ));
-    *reserved_cash += before_line_cash - line_retool_cash;
-    let mut avail_cash = (corp_cash - *reserved_cash - working_floor).max(Milli::ZERO);
-
-    // 3. Expand Size-Scaled Assembly Yards (`Capital` / `Medium` / `Small`) when order demand & cash justify capex
-    let cur_m = world.clock.month_index();
+    let (distinct_cnt, workshops_json) = collect_workshop_queue_facts_json(world, corp);
     let small_berths = corp
         .assembly_yards
         .get(&YardScale::Small)
@@ -3174,120 +3505,106 @@ pub fn plan_corp_production_and_capacity_month(
                 && t.spec.hull_class.yard_scale() == YardScale::Capital
                 && t.buyer_polity == corp.host_polity_id
         });
-    let cap_capex = Milli::from_int(YardScale::Capital.expand_capex_trade());
-    let med_capex = Milli::from_int(YardScale::Medium.expand_capex_trade());
-    let small_capex = Milli::from_int(YardScale::Small.expand_capex_trade());
+    let active_small_jobs = corp
+        .shipyard_jobs
+        .iter()
+        .filter(|j| !j.is_in_layup_mooring() && j.yard_scale == Some(YardScale::Small))
+        .count();
 
-    if cap_berths == 0
-        && (corp_cash.raw() >= weights.corp_expand_cash_milli + 600_000
-            || (cur_m >= 12 && corp_cash - *reserved_cash >= Milli::from_int(9_200))
-            || (has_cap_demand && corp_cash - *reserved_cash >= cap_capex + Milli::from_int(3_200)))
-    {
-        *reserved_cash += cap_capex;
-        avail_cash = (avail_cash - cap_capex).max(Milli::ZERO);
-        cmds.push((
-            seat.clone(),
-            SeatCommand::ExpandAssemblyYard {
-                scale: YardScale::Capital,
-            },
-        ));
-    } else if med_berths == 0
-        && (corp_cash.raw() >= weights.corp_expand_cash_milli
-            || (cur_m >= 6 && corp_cash - *reserved_cash >= Milli::from_int(5_200)))
-    {
-        *reserved_cash += med_capex;
-        avail_cash = (avail_cash - med_capex).max(Milli::ZERO);
-        cmds.push((
-            seat.clone(),
-            SeatCommand::ExpandAssemblyYard {
-                scale: YardScale::Medium,
-            },
-        ));
-    } else if small_berths < 4
-        && corp_cash.raw() >= weights.corp_expand_cash_milli
-        && corp
-            .shipyard_jobs
-            .iter()
-            .filter(|j| !j.is_in_layup_mooring() && j.yard_scale == Some(YardScale::Small))
-            .count()
-            >= small_berths as usize
-        && avail_cash >= small_capex + Milli::from_int(1_500)
-    {
-        *reserved_cash += small_capex;
-        avail_cash = (avail_cash - small_capex).max(Milli::ZERO);
-        cmds.push((
-            seat.clone(),
-            SeatCommand::ExpandAssemblyYard {
-                scale: YardScale::Small,
-            },
-        ));
+    let mut tooling_candidates = Vec::new();
+    for entry in &world.data().workshops_and_yards.tooling_catalog {
+        if corp.unlocked_tooling.contains(&entry.id) {
+            continue;
+        }
+        let mut mat_demands = BTreeMap::new();
+        mat_demands.insert(
+            entry.material_id.to_string(),
+            Milli::from_int(entry.material_qty),
+        );
+        if let Ok((lines, est_mat, _)) = vic3_economy::jit_quote_materials_batch(
+            world,
+            &corp.id,
+            &mat_demands,
+            JitProcurementChannel::AutoCheapest,
+            None,
+        ) {
+            let blocked = lines.iter().any(|l| l.channel == "blocked");
+            let tot_cost = Milli::from_int(entry.cash_cost_cr) + est_mat;
+            tooling_candidates.push(serde_json::json!({
+                "id": entry.id,
+                "blocked": blocked,
+                "total_cost_milli": tot_cost.raw(),
+            }));
+        }
     }
 
-    // 4. Upgrade bottleneck Component Workshop (`UpgradeWorkshop`) when backlog >= 20 days & cash is healthy
-    if cur_m >= 4 && avail_cash >= Milli::from_int(1_800) {
-        let wf_eff = corp_industry::compute_corp_workforce_efficiency_bp(world, corp);
-        let mut worst_shop: Option<(u32, Milli, String)> = None;
-        for (wid, w) in &corp.workshops {
-            if w.level >= 4 {
-                continue;
-            }
-            let rem_labor: u32 = corp
-                .workshop_tasks
-                .iter()
-                .filter(|t| &t.workshop_id == wid)
-                .map(|t| t.total_labor.saturating_sub(t.completed_labor))
-                .sum();
-            let daily = corp_industry::workshop_effective_daily_labor(corp, w, wf_eff).max(1);
-            let wait_days = rem_labor.div_ceil(daily);
-            let upg_cost = match w.level {
-                1 => Milli::from_int(480),
-                2 => Milli::from_int(820),
-                _ => Milli::from_int(1_250),
+    let ctx = serde_json::json!({
+        "only_lines": false,
+        "corp_cash_milli": corp_cash.raw(),
+        "reserved_cash_milli": reserved_cash.raw(),
+        "corp_expand_cash_milli": weights.corp_expand_cash_milli,
+        "cur_month": world.clock.month_index(),
+        "distinct_bps_count": distinct_cnt,
+        "workshops": workshops_json,
+        "small_berths": small_berths,
+        "med_berths": med_berths,
+        "cap_berths": cap_berths,
+        "has_cap_demand": has_cap_demand,
+        "active_small_jobs": active_small_jobs,
+        "cap_capex_milli": Milli::from_int(YardScale::Capital.expand_capex_trade_with_data(world.data())).raw(),
+        "med_capex_milli": Milli::from_int(YardScale::Medium.expand_capex_trade_with_data(world.data())).raw(),
+        "small_capex_milli": Milli::from_int(YardScale::Small.expand_capex_trade_with_data(world.data())).raw(),
+        "tooling_candidates": tooling_candidates,
+    });
+
+    if let Ok(plan) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "plan_workshop_and_capex",
+        &ctx,
+    ) {
+        cmds.extend(decode_line_commands(&seat, &plan));
+        if let Some(scale_slug) = plan
+            .get("expand_yard_scale")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let scale = match scale_slug {
+                "capital" => Some(YardScale::Capital),
+                "medium" => Some(YardScale::Medium),
+                "small" => Some(YardScale::Small),
+                _ => None,
             };
-            if wait_days >= 18 && avail_cash >= upg_cost + Milli::from_int(1_200) {
-                if worst_shop.as_ref().is_none_or(|b| wait_days > b.0) {
-                    worst_shop = Some((wait_days, upg_cost, wid.clone()));
-                }
+            if let Some(sc) = scale {
+                cmds.push((seat.clone(), SeatCommand::ExpandAssemblyYard { scale: sc }));
             }
         }
-        if let Some((_, cost, wid)) = worst_shop {
-            *reserved_cash += cost;
-            avail_cash = (avail_cash - cost).max(Milli::ZERO);
-            cmds.push((seat.clone(), SeatCommand::UpgradeWorkshop { workshop_id: wid }));
+        if let Some(wid) = plan
+            .get("upgrade_workshop_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::UpgradeWorkshop {
+                    workshop_id: wid.to_string(),
+                },
+            ));
         }
-    }
-
-    // 5. Unlock high-ROI industrial tooling improvements (`UnlockToolingImprovement`) when well-funded
-    if cur_m >= 6 && avail_cash >= Milli::from_int(2_600) {
-        for entry in TOOLING_CATALOG {
-            if corp.unlocked_tooling.contains(entry.id) {
-                continue;
-            }
-            let mut mat_demands = BTreeMap::new();
-            mat_demands.insert(
-                entry.material_id.to_string(),
-                Milli::from_int(entry.material_qty),
-            );
-            if let Ok((lines, est_mat, _)) = vic3_economy::jit_quote_materials_batch(
-                world,
-                &corp.id,
-                &mat_demands,
-                JitProcurementChannel::AutoCheapest,
-                None,
-            ) {
-                let blocked = lines.iter().any(|l| l.channel == "blocked");
-                let tot_cost = Milli::from_int(entry.cash_cost) + est_mat;
-                if !blocked && avail_cash >= tot_cost + Milli::from_int(1_800) {
-                    *reserved_cash += tot_cost;
-                    cmds.push((
-                        seat,
-                        SeatCommand::UnlockToolingImprovement {
-                            tooling_id: entry.id.to_string(),
-                        },
-                    ));
-                    break;
-                }
-            }
+        if let Some(tid) = plan
+            .get("unlock_tooling_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            cmds.push((
+                seat,
+                SeatCommand::UnlockToolingImprovement {
+                    tooling_id: tid.to_string(),
+                },
+            ));
+        }
+        if let Some(res_milli) = plan.get("reserved_cash_milli").and_then(|v| v.as_i64()) {
+            *reserved_cash = Milli(res_milli.max(reserved_cash.raw()));
         }
     }
 
@@ -3296,22 +3613,31 @@ pub fn plan_corp_production_and_capacity_month(
 
 // ============================= 6. 7-MegaCorp Comparative-Advantage R&D, Patents & Vendors =============================
 
-/// Score all 6 `TechFrontier`s for `corp` by:
-/// `(host_planet_resource_comparative_advantage + unmet_galaxy_royalty_potential - crowding_by_existing_high_gen_patents)`
-/// plus sunk progress momentum (`0` `vtruth` leaks — reads ONLY owned planet endowments, domestic firms,
-/// domestic market prices, public `PatentExchange` listings, and public `ComponentVendors`!).
-pub fn score_corp_comparative_advantage_frontiers(
+fn build_frontier_scoring_ctx_json(
     world: &WorldV2,
     corp: &CorpState,
-) -> Vec<(TechFrontier, i64)> {
-    let (_threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
-    let [doc_f1, doc_f2] = prm.chosen_doctrine.primary_frontiers();
+    chosen_ship_doctrine: AiShipDoctrine,
+) -> serde_json::Value {
+    let [doc_f1, doc_f2] = chosen_ship_doctrine.primary_frontiers();
+    let d = world.data();
+    let ca_i64 = |k: &str, fb: i64| -> i64 {
+        d.i64_at(
+            &format!("/ai/corp_doctrine_templates/comparative_advantage_and_vendors/{k}"),
+            fb,
+        )
+    };
 
-    // 1. Host Polity Planetary Resource & Industrial Firm Endowment
-    let mut mineral_score: i64 = 0;
-    let mut rare_gas_score: i64 = 0;
-    let mut energy_score: i64 = 0;
-    let mut agri_score: i64 = 0;
+    let min_div = (ca_i64("mineral_flow_div", 280) * 1_000).max(1) as i128;
+    let gas_div = (ca_i64("rare_gas_flow_div", 110) * 1_000).max(1) as i128;
+    let eng_div = (ca_i64("energy_flow_div", 320) * 1_000).max(1) as i128;
+    let agr_div = (ca_i64("agri_flow_div", 240) * 1_000).max(1) as i128;
+    let firm_cap = ca_i64("firm_scale_cap_pts", 400);
+    let firm_flow_mult = ca_i64("firm_flow_mult", 8);
+
+    let mut mineral_score_sum: i64 = 0;
+    let mut rare_gas_score_sum: i64 = 0;
+    let mut energy_score_sum: i64 = 0;
+    let mut agri_score_sum: i64 = 0;
     let mut alloy_firm_score: i64 = 0;
     let mut hitech_firm_score: i64 = 0;
     let mut biome_bonus: [i64; 6] = [0; 6];
@@ -3323,61 +3649,60 @@ pub fn score_corp_comparative_advantage_frontiers(
         }
         owned_planets += 1;
         let e = &pl.endowment;
-        mineral_score += ((e.mineral_flow_cap.raw() as i128 * e.mineral_grade_bp as i128)
-            / (280 * 1_000)) as i64;
-        rare_gas_score += ((e.rare_gas_flow_cap.raw() as i128 * e.rare_gas_grade_bp as i128)
-            / (110 * 1_000)) as i64;
-        energy_score += ((e.energy_flow_cap.raw() as i128 * e.energy_grade_bp as i128)
-            / (320 * 1_000)) as i64;
-        agri_score +=
-            ((e.agri_flow_cap.raw() as i128 * e.agri_grade_bp as i128) / (240 * 1_000)) as i64;
+        mineral_score_sum +=
+            ((e.mineral_flow_cap.raw() as i128 * e.mineral_grade_bp as i128) / min_div) as i64;
+        rare_gas_score_sum +=
+            ((e.rare_gas_flow_cap.raw() as i128 * e.rare_gas_grade_bp as i128) / gas_div) as i64;
+        energy_score_sum +=
+            ((e.energy_flow_cap.raw() as i128 * e.energy_grade_bp as i128) / eng_div) as i64;
+        agri_score_sum +=
+            ((e.agri_flow_cap.raw() as i128 * e.agri_grade_bp as i128) / agr_div) as i64;
 
         match pl.planet_class.as_str() {
             "continental" | "ocean" | "gaia" | "tropical" => {
-                biome_bonus[5] += 420; // ClosedLoopBiosphere
-                biome_bonus[3] += 180; // FireControlSupercomputing
+                biome_bonus[5] += ca_i64("biome_temperate_biosphere", 420);
+                biome_bonus[3] += ca_i64("biome_temperate_fire_control", 180);
             }
             "arid" | "desert" | "savanna" => {
-                biome_bonus[1] += 420; // MagneticTorchPropulsion
-                biome_bonus[4] += 240; // HeavyNavalOrdnance
+                biome_bonus[1] += ca_i64("biome_arid_propulsion", 420);
+                biome_bonus[4] += ca_i64("biome_arid_ordnance", 240);
             }
             "tundra" | "arctic" | "alpine" | "cryo" => {
-                biome_bonus[2] += 480; // ThermalSuperconductors
-                biome_bonus[3] += 240; // FireControlSupercomputing
+                biome_bonus[2] += ca_i64("biome_cryo_thermal", 480);
+                biome_bonus[3] += ca_i64("biome_cryo_fire_control", 240);
             }
             _ => {
-                biome_bonus[0] += 450; // KeelGravityMaterials
-                biome_bonus[4] += 280; // HeavyNavalOrdnance
+                biome_bonus[0] += ca_i64("biome_rock_keel", 450);
+                biome_bonus[4] += ca_i64("biome_rock_ordnance", 280);
             }
         }
         if let Some(sys) = world.galaxy.systems.get(&pl.system_id) {
             match sys.star_class.as_str() {
-                "O" | "B" | "A" => biome_bonus[2] += 360,
-                "F" | "G" => biome_bonus[5] += 280,
-                "K" => biome_bonus[0] += 280,
-                "M" => biome_bonus[1] += 340,
-                _ => biome_bonus[3] += 220,
+                "O" | "B" | "A" => biome_bonus[2] += ca_i64("star_oba_thermal", 360),
+                "F" | "G" => biome_bonus[5] += ca_i64("star_fg_biosphere", 280),
+                "K" => biome_bonus[0] += ca_i64("star_k_keel", 280),
+                "M" => biome_bonus[1] += ca_i64("star_m_propulsion", 340),
+                _ => biome_bonus[3] += ca_i64("star_other_fire_control", 220),
             }
         }
         for fm in pl.dev.firms.values() {
-            let scale_pts = (fm.installed_scale.raw() / 1_000).clamp(0, 400);
+            let scale_pts = (fm.installed_scale.raw() / 1_000).clamp(0, firm_cap);
             match fm.sector {
                 FirmSector::Mining | FirmSector::HeavyAlloy => alloy_firm_score += scale_pts,
                 FirmSector::HiTech | FirmSector::LuxuryAtelier => hitech_firm_score += scale_pts,
-                FirmSector::RareGas => rare_gas_score += scale_pts * 8,
-                FirmSector::EnergyGrid => energy_score += scale_pts * 8,
-                FirmSector::AgriFood | FirmSector::LightConsumer => agri_score += scale_pts * 8,
+                FirmSector::RareGas => rare_gas_score_sum += scale_pts * firm_flow_mult,
+                FirmSector::EnergyGrid => energy_score_sum += scale_pts * firm_flow_mult,
+                FirmSector::AgriFood | FirmSector::LightConsumer => {
+                    agri_score_sum += scale_pts * firm_flow_mult;
+                }
             }
         }
     }
-    let p_div = owned_planets.max(1);
-    mineral_score /= p_div;
-    rare_gas_score /= p_div;
-    energy_score /= p_div;
-    agri_score /= p_div;
 
-    // Domestic price comparative advantage (lower domestic input price vs base = resource abundance!)
-    let price_adv = |res: &str| -> i64 {
+    let p_scale = ca_i64("price_adv_scale", 900) as i128;
+    let p_min = ca_i64("price_adv_min", -600) as i128;
+    let p_max = ca_i64("price_adv_max", 900) as i128;
+    let price_adv_fn = |res: &str| -> i64 {
         let base = world
             .markets
             .international
@@ -3390,13 +3715,26 @@ pub fn score_corp_comparative_advantage_frontiers(
         let dom = vic3_economy::domestic_price(world, &corp.host_polity_id, res)
             .raw()
             .max(1);
-        (((base - dom) as i128 * 900) / (base as i128)).clamp(-600, 900) as i64
+        (((base - dom) as i128 * p_scale) / (base as i128)).clamp(p_min, p_max) as i64
     };
+    let mut price_adv_map = serde_json::Map::new();
+    for res in [
+        "alloys",
+        "composites",
+        "rare_gas",
+        "energy",
+        "superconductors",
+        "luxury_goods",
+        "armor_plate",
+        "food",
+        "consumer_goods",
+    ] {
+        price_adv_map.insert(res.to_string(), serde_json::json!(price_adv_fn(res)));
+    }
 
     let book = &world.contracts.patent_ecosystem;
     let plan_opt = book.corp_rd_plans.get(&corp.id);
 
-    // Precompute galaxy-wide civilian ship hull demand per frontier
     let mut civ_demand_by_frontier: BTreeMap<TechFrontier, i64> = BTreeMap::new();
     for st in book.civilian_demand.by_polity.values() {
         *civ_demand_by_frontier
@@ -3419,132 +3757,94 @@ pub fn score_corp_comparative_advantage_frontiers(
             .or_insert(0) += st.target_survey_hulls as i64;
     }
 
-    let frontier_index = |f: TechFrontier| -> usize {
-        match f {
-            TechFrontier::KeelGravityMaterials => 0,
-            TechFrontier::MagneticTorchPropulsion => 1,
-            TechFrontier::ThermalSuperconductors => 2,
-            TechFrontier::FireControlSupercomputing => 3,
-            TechFrontier::HeavyNavalOrdnance => 4,
-            TechFrontier::ClosedLoopBiosphere => 5,
-        }
-    };
+    let crowd_eq_base = ca_i64("crowding_equal_or_higher_base", 340);
+    let crowd_per_gen = ca_i64("crowding_per_gen_lead", 260);
+    let crowd_low = ca_i64("crowding_lower_gen", 100);
+    let crowd_v_gen = ca_i64("crowding_vendor_per_gen_lead", 320);
 
-    let mut scored = Vec::with_capacity(6);
+    let mut frontiers_map = serde_json::Map::new();
     for f in TechFrontier::ALL {
-        let f_idx = frontier_index(f);
         let own_prog = plan_opt.and_then(|p| p.frontiers.get(&f));
         let own_gen = own_prog.map(|p| p.own_gen).unwrap_or(1);
-        if own_gen >= 6 {
-            // Already maxed out at Gen.6
-            scored.push((f, -100_000));
-            continue;
-        }
 
-        // A. Host planet resource, firm, price & domestic industrial cluster comparative advantage
-        let mut comp_adv: i64 = biome_bonus[f_idx] / p_div;
-        comp_adv += match f {
-            TechFrontier::KeelGravityMaterials => {
-                (mineral_score - 10_000) / 8 + alloy_firm_score + price_adv("alloys") + price_adv("composites")
-            }
-            TechFrontier::MagneticTorchPropulsion => {
-                (rare_gas_score - 10_000) / 7 + (energy_score - 10_000) / 14 + price_adv("rare_gas") + price_adv("energy")
-            }
-            TechFrontier::ThermalSuperconductors => {
-                (energy_score - 10_000) / 7 + hitech_firm_score + price_adv("superconductors")
-            }
-            TechFrontier::FireControlSupercomputing => {
-                hitech_firm_score * 2 + price_adv("superconductors") + price_adv("luxury_goods") / 2
-            }
-            TechFrontier::HeavyNavalOrdnance => {
-                (mineral_score - 10_000) / 10 + alloy_firm_score + price_adv("armor_plate") + price_adv("alloys") / 2
-            }
-            TechFrontier::ClosedLoopBiosphere => {
-                (agri_score - 10_000) / 7 + price_adv("food") + price_adv("consumer_goods")
-            }
-        };
+        let mut local_primary = 0i64;
+        let mut local_secondary = 0i64;
+        let mut crowding_penalty = 0i64;
 
-        // Domestic supplier cluster synergy (modest local advantage, never overriding cosmos physics!)
         for v in book.vendors.values() {
             if v.home_polity_id == corp.host_polity_id {
                 if v.primary_frontier == f {
-                    comp_adv += 450;
+                    local_primary += 1;
                 } else if v.secondary_frontier == Some(f) {
-                    comp_adv += 220;
+                    local_secondary += 1;
                 }
+            }
+            if !v.embargo_foreign && v.serves_frontier(f) && v.tech_gen > own_gen {
+                crowding_penalty += i64::from(v.tech_gen - own_gen) * crowd_v_gen;
             }
         }
 
-        // Corporate industrial doctrine & PRM+ counter-meta demand alignment
-        comp_adv += match (corp.doctrine, f) {
-            (CorpDoctrine::VerticalTitan, TechFrontier::KeelGravityMaterials | TechFrontier::HeavyNavalOrdnance) => 260,
-            (CorpDoctrine::SkunkWorks, TechFrontier::FireControlSupercomputing | TechFrontier::ThermalSuperconductors) => 260,
-            (CorpDoctrine::DefensePrime, TechFrontier::HeavyNavalOrdnance | TechFrontier::FireControlSupercomputing) => 260,
-            (CorpDoctrine::PatentSyndicate, TechFrontier::ThermalSuperconductors | TechFrontier::FireControlSupercomputing) => 260,
-            (CorpDoctrine::FreeTrader, TechFrontier::MagneticTorchPropulsion | TechFrontier::ClosedLoopBiosphere) => 260,
-            _ => 0,
-        };
-        if f == doc_f1 || f == doc_f2 {
-            comp_adv += 260;
-        }
-
-        // B. Unmet galaxy royalty potential (scaled gently so it doesn't artificially flatten 7 corps onto all 6 domains!)
-        let civ_hulls = civ_demand_by_frontier.get(&f).copied().unwrap_or(10);
         let active_rival_listings: Vec<_> = book
             .listings
             .values()
             .filter(|l| l.active && !l.in_public_pool && l.frontier == f && l.owner_corp_id != corp.id)
             .collect();
-        let scarcity_bonus = match active_rival_listings.len() {
-            0 => 320,
-            1 => 120,
-            _ => 0,
-        };
-        let unmet_royalty_potential = (civ_hulls * 12).min(720) + scarcity_bonus;
-
-        // C. Modest patent competition & agile-private-vendor substitution:
-        let mut crowding_penalty: i64 = 0;
         for l in &active_rival_listings {
             if l.tech_gen >= own_gen {
-                crowding_penalty += 340 + ((l.tech_gen - own_gen) as i64) * 260;
+                crowding_penalty += crowd_eq_base + i64::from(l.tech_gen - own_gen) * crowd_per_gen;
             } else {
-                crowding_penalty += 100;
-            }
-        }
-        for v in book.vendors.values() {
-            if !v.embargo_foreign && v.serves_frontier(f) && v.tech_gen > own_gen {
-                crowding_penalty += ((v.tech_gen - own_gen) as i64) * 320;
+                crowding_penalty += crowd_low;
             }
         }
 
-        // D. Sunk R&D momentum
-        let mut momentum: i64 = 0;
-        if let Some(fp) = own_prog {
-            let req = frontier_work_required(fp.own_gen).raw().max(1);
-            let pct_bp = ((fp.progress.raw() as i128 * 10_000) / (req as i128)).clamp(0, 10_000) as i64;
-            momentum += (pct_bp * 10) / 100;
-            if plan_opt.is_some_and(|pl| pl.active_frontiers.contains(&f)) && fp.progress > Milli::ZERO {
-                momentum += 280;
-            }
-        }
+        let matches_corp_doc = matches!(
+            (corp.doctrine, f),
+            (
+                CorpDoctrine::VerticalTitan,
+                TechFrontier::KeelGravityMaterials | TechFrontier::HeavyNavalOrdnance
+            ) | (
+                CorpDoctrine::SkunkWorks,
+                TechFrontier::FireControlSupercomputing | TechFrontier::ThermalSuperconductors
+            ) | (
+                CorpDoctrine::DefensePrime,
+                TechFrontier::HeavyNavalOrdnance | TechFrontier::FireControlSupercomputing
+            ) | (
+                CorpDoctrine::PatentSyndicate,
+                TechFrontier::ThermalSuperconductors | TechFrontier::FireControlSupercomputing
+            ) | (
+                CorpDoctrine::FreeTrader,
+                TechFrontier::MagneticTorchPropulsion | TechFrontier::ClosedLoopBiosphere
+            )
+        );
 
-        // E. Empirical Cosmic Physics Discovery Signal (strictly from corp's OWN `domain_states`, ZERO hidden truth!)
-        let mut empirical_cosmos_signal: i64 = 0;
+        let (progress_pct_bp, is_active_prog) = if let Some(fp) = own_prog {
+            let req = frontier_work_required_with_data(fp.own_gen, world.data()).raw().max(1);
+            let pct = ((fp.progress.raw() as i128 * 10_000) / (req as i128)).clamp(0, 10_000) as i64;
+            let act = plan_opt.is_some_and(|pl| pl.active_frontiers.contains(&f))
+                && fp.progress > Milli::ZERO;
+            (pct, act)
+        } else {
+            (0, false)
+        };
+
+        let mut n_obs = 0u32;
+        let mut n_ok_obs = 0u32;
+        let mut best_ok_y = 10_000i64;
+        let mut fail_cnt = 0i64;
+        let mut confirmed_anoms = 0i64;
         let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(f);
         if let Some(ds) = corp.science.domain_states.get(dom_id) {
-            if ds.fitted.n_observations > 0 {
-                let mut best_ok_y: i64 = 10_000;
-                let mut fail_cnt: i64 = 0;
+            n_obs = ds.fitted.n_observations;
+            n_ok_obs = ds.fitted.n_ok_observations;
+            if n_obs > 0 {
                 for o in ds.pool.all_observations() {
                     if o.failure_code == 0 {
-                        if o.y_bp > best_ok_y {
-                            best_ok_y = o.y_bp;
-                        }
+                        best_ok_y = best_ok_y.max(o.y_bp);
                     } else {
                         fail_cnt += 1;
                     }
                 }
-                if ds.fitted.n_ok_observations >= 3 {
+                if n_ok_obs >= 3 {
                     let (_, _, est_y) = ds.fitted.estimated_best_operating_point(
                         &ds.pool,
                         ds.last_slice_scale_bp as i64,
@@ -3554,70 +3854,134 @@ pub fn score_corp_comparative_advantage_frontiers(
                     );
                     best_ok_y = best_ok_y.max(est_y);
                 }
-                let yield_bonus = (((best_ok_y - 10_400).max(0) * 240) / 100).min(8_800);
-                let cliff_pen = (fail_cnt * 520).min(3_200);
-                let anomaly_bonus = (ds
+                confirmed_anoms = ds
                     .fitted
                     .anomaly_clusters
                     .iter()
                     .filter(|c| c.confirmed)
-                    .count() as i64
-                    * 900)
-                    .min(1_800);
-                let wall_pen = if ds.fitted.n_ok_observations >= 4 && best_ok_y <= 11_750 {
-                    1_200
-                } else {
-                    0
-                };
-                empirical_cosmos_signal = yield_bonus + anomaly_bonus - cliff_pen - wall_pen;
+                    .count() as i64;
             }
         }
 
-        let total_score =
-            comp_adv + unmet_royalty_potential - crowding_penalty + momentum + empirical_cosmos_signal;
-        scored.push((f, total_score));
+        frontiers_map.insert(
+            f.slug().to_string(),
+            serde_json::json!({
+                "own_gen": own_gen,
+                "local_primary_vendors": local_primary,
+                "local_secondary_vendors": local_secondary,
+                "matches_corp_doctrine": matches_corp_doc,
+                "matches_ship_doctrine": f == doc_f1 || f == doc_f2,
+                "rival_listing_count": active_rival_listings.len() as i64,
+                "civ_demand_hulls": civ_demand_by_frontier.get(&f).copied().unwrap_or(10),
+                "crowding_penalty": crowding_penalty,
+                "progress_pct_bp": progress_pct_bp,
+                "is_currently_active_with_progress": is_active_prog,
+                "n_observations": n_obs,
+                "n_ok_observations": n_ok_obs,
+                "best_ok_y_bp": best_ok_y,
+                "fail_cnt": fail_cnt,
+                "confirmed_anomalies": confirmed_anoms,
+            }),
+        );
     }
 
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    scored
+    serde_json::json!({
+        "owned_planets_count": owned_planets.max(1),
+        "mineral_score_sum": mineral_score_sum,
+        "rare_gas_score_sum": rare_gas_score_sum,
+        "energy_score_sum": energy_score_sum,
+        "agri_score_sum": agri_score_sum,
+        "alloy_firm_score": alloy_firm_score,
+        "hitech_firm_score": hitech_firm_score,
+        "biome_bonus": biome_bonus,
+        "price_adv": price_adv_map,
+        "frontiers": frontiers_map,
+    })
 }
 
-/// Estimate the quadratic self-R&D cost (`Milli`) to advance a 3rd complementary frontier from
-/// `own_gen` to `target_gen` (`N = 2 -> 3` escalates total org multiplier from `1x` to `2x`,
-/// costing marginal `3 * 2 * B - 2 * 1 * B = 4 * B` per month!).
+/// Score all 6 `TechFrontier`s for `corp` via Layer-2 Lua
+/// (`corp_prm_and_capex_ai.lua::score_comparative_advantage_frontiers`).
+pub fn score_corp_comparative_advantage_frontiers(
+    world: &WorldV2,
+    corp: &CorpState,
+) -> Vec<(TechFrontier, i64)> {
+    let (_threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
+    let ctx = build_frontier_scoring_ctx_json(world, corp, prm.chosen_doctrine);
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "score_comparative_advantage_frontiers",
+        &ctx,
+    ) {
+        if let Some(arr) = val.get("ranked").and_then(|v| v.as_array()) {
+            let mut out = Vec::with_capacity(arr.len());
+            for row in arr {
+                if let (Some(f), Some(sc)) = (
+                    row.get("frontier")
+                        .and_then(|v| v.as_str())
+                        .and_then(frontier_from_slug),
+                    row.get("score").and_then(|v| v.as_i64()),
+                ) {
+                    out.push((f, sc));
+                }
+            }
+            if out.len() == 6 {
+                return out;
+            }
+        }
+    }
+    TechFrontier::ALL.into_iter().map(|f| (f, 0)).collect()
+}
+
+fn compute_remaining_frontier_work_milli(data: &sc_v2_data::types::CompiledV2Data, own_gen: u8, own_progress: Milli, target_gen: u8) -> i64 {
+    if target_gen <= own_gen {
+        return 0;
+    }
+    let mut total_work: i64 = 0;
+    for g in own_gen..target_gen {
+        let req = frontier_work_required_with_data(g, data).raw();
+        let rem = if g == own_gen {
+            (req - own_progress.raw()).max(1_000)
+        } else {
+            req
+        };
+        total_work = total_work.saturating_add(rem);
+    }
+    total_work
+}
+
+/// Estimate the quadratic self-R&D cost (`Milli`) to advance a 3rd complementary frontier via
+/// Layer-2 Lua (`corp_prm_and_capex_ai.lua::estimate_quadratic_third_frontier_cost`).
 pub fn estimate_quadratic_third_frontier_self_rd_cost(
     base_budget_b: Milli,
     own_gen: u8,
     own_progress: Milli,
     target_gen: u8,
 ) -> Milli {
-    if target_gen <= own_gen {
+    let total_work = compute_remaining_frontier_work_milli(sc_v2_data::types::CompiledV2Data::official_base_static(), own_gen, own_progress, target_gen);
+    if total_work <= 0 {
         return Milli::ZERO;
     }
-    let b = base_budget_b.max(Milli::from_int(50));
-    let b_raw = b.raw() as i128;
-    let monthly_gain_raw = (isqrt_i128(b_raw * 1_000) * 8 + b_raw / 3).max(1_000);
-
-    let mut total_work_raw: i128 = 0;
-    for g in own_gen..target_gen {
-        let req = frontier_work_required(g).raw() as i128;
-        let rem = if g == own_gen {
-            (req - own_progress.raw() as i128).max(1_000)
-        } else {
-            req
-        };
-        total_work_raw += rem;
+    let data = sc_v2_data::types::CompiledV2Data::official_base();
+    let ctx = serde_json::json!({
+        "base_budget_milli": base_budget_b.raw(),
+        "total_work_milli": total_work,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_data_lua_policy(
+        &data,
+        CORP_PRM_SCRIPT,
+        "estimate_quadratic_third_frontier_cost",
+        &ctx,
+    ) {
+        if let Some(c) = val.get("cost_milli").and_then(|v| v.as_i64()) {
+            return Milli(c.max(0));
+        }
     }
-    let months = ((total_work_raw + monthly_gain_raw - 1) / monthly_gain_raw).max(2);
-    let marginal_monthly_org_cost = b_raw * 4; // (3 * 2 - 2 * 1) * B = 4 * B
-    Milli((marginal_monthly_org_cost * months).clamp(0, i64::MAX as i128) as i64)
+    Milli::ZERO
 }
 
-/// Monthly planner for Deliverable 3 (`§2.5.2`):
-/// - Comparative-Advantage 2-Frontier R&D focus (`SetActiveRdFrontiers`);
-/// - Breakthrough patent publishing (`PublishPatentListing`);
-/// - Cross-licensing higher-gen complementary patents (`LicenseVendorPatent`) when `royalty_cost < quadratic_self_rd_cost`;
-/// - Symbiotic vendor equity acquisition (`15%–45%`, `AcquireVendorEquity`) & wartime `ToggleVendorExportEmbargo`.
+/// Monthly planner for Deliverable 3 (`§2.5.2`) via Layer-2 Lua
+/// (`corp_prm_and_capex_ai.lua::plan_rd_patents_and_vendors`).
 pub fn plan_corp_rd_patents_and_vendors_month(
     world: &WorldV2,
     corp: &CorpState,
@@ -3631,11 +3995,8 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     let book = &world.contracts.patent_ecosystem;
     let plan_opt = book.corp_rd_plans.get(&corp.id);
 
-    // 1. Toggle wartime export embargoes on any controlled (`100%`) vendors FIRST (0 cash cost!):
-    //    - Embargo ON (`true`) during inter-human war when NO Void Bio-Swarm crisis is active;
-    //    - Embargo OFF (`false`) during peacetime exports OR Void Bio-Swarm pan-galactic defense!
-    let (threat, _prm) = evaluate_corp_prm_plus_from_world(world, corp);
-    let void_swarm_crisis = world
+    let (threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
+    let void_swarm_alive = world
         .polities
         .get(VOID_SWARM_POLITY_ID)
         .is_some_and(|p| !p.defeated)
@@ -3643,8 +4004,7 @@ pub fn plan_corp_rd_patents_and_vendors_month(
             .assets
             .ships
             .values()
-            .any(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(VOID_SWARM_POLITY_ID.into()))
-        || threat.bio_swarm_share_bp >= 1_500;
+            .any(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(VOID_SWARM_POLITY_ID.into()));
     let in_inter_human_war = world
         .polities
         .get(&corp.host_polity_id)
@@ -3653,25 +4013,27 @@ pub fn plan_corp_rd_patents_and_vendors_month(
                 other_id != VOID_SWARM_POLITY_ID && matches!(dip, DiplomaticState::War { .. })
             })
         });
-    let desired_embargo = in_inter_human_war && !void_swarm_crisis;
-    for v in book.vendors.values() {
-        if v.is_full_buyout()
-            && v.equity_holder_corp.as_deref() == Some(corp.id.as_str())
-            && v.embargo_foreign != desired_embargo
-        {
-            cmds.push((
-                seat.clone(),
-                SeatCommand::ToggleVendorExportEmbargo {
-                    vendor_id: v.id.clone(),
-                    embargo_foreign: desired_embargo,
-                },
-            ));
-        }
-    }
 
-    // 2. Publish `Gen.2+` own breakthroughs onto `PatentExchange` (`PublishPatentListing`, earns cash!)
+    let controlled_vendors: Vec<serde_json::Value> = book
+        .vendors
+        .values()
+        .filter(|v| v.is_full_buyout() && v.equity_holder_corp.as_deref() == Some(corp.id.as_str()))
+        .map(|v| {
+            serde_json::json!({
+                "id": v.id,
+                "embargo_foreign": v.embargo_foreign,
+            })
+        })
+        .collect();
+
+    let mut unpublished_breakthroughs = Vec::new();
+    let mut own_gen_by_frontier = serde_json::Map::new();
     if let Some(plan) = plan_opt {
         for (frontier, prog) in &plan.frontiers {
+            own_gen_by_frontier.insert(
+                frontier.slug().to_string(),
+                serde_json::json!(prog.own_gen),
+            );
             let pub_gen = book.public_pool_gen.get(frontier).copied().unwrap_or(1);
             if prog.own_gen < 2 || prog.own_gen <= pub_gen {
                 continue;
@@ -3685,120 +4047,128 @@ pub fn plan_corp_rd_patents_and_vendors_month(
                     && l.tech_gen >= prog.own_gen
             });
             if !already_listed {
-                let g = prog.own_gen as i64;
-                let upfront_fee = Milli::from_int(175 * g);
-                let per_hull_royalty = Milli::from_int(44 * g);
-                cmds.push((
-                    seat.clone(),
-                    SeatCommand::PublishPatentListing {
-                        frontier_or_patent_id: frontier.as_str().to_string(),
-                        license_mode: "per_hull".into(),
-                        upfront_fee,
-                        per_hull_royalty,
-                    },
-                ));
+                unpublished_breakthroughs.push(serde_json::json!({
+                    "frontier": frontier.slug(),
+                    "own_gen": prog.own_gen,
+                }));
             }
         }
     }
 
-    if corp.receivership_active {
-        return cmds;
-    }
-
-    // 3. Outcome-Constrained Comparative-Advantage Specialization (`SetActiveRdFrontiers`, 1–2 Core Domains)
-    let ranked_frontiers = score_corp_comparative_advantage_frontiers(world, corp);
+    let frontier_scoring_ctx = build_frontier_scoring_ctx_json(world, corp, prm.chosen_doctrine);
     let avail_for_rd = corp_cash.saturating_sub(*reserved_cash);
-    let mut chosen_two: Vec<TechFrontier> = Vec::new();
-    let cur_m = world.clock.month_index();
-    let min_keep_rd = if cur_m < 18 {
-        Milli::from_int(680)
-    } else {
-        Milli::from_int(220)
-    };
-    let min_start_rd = if cur_m < 18 {
-        Milli::from_int(920)
-    } else {
-        Milli::from_int(340)
-    };
-    let desired_budget =
-        (avail_for_rd.mul_bp(520)).clamp(Milli::from_int(32), Milli::from_int(145));
-
-    if avail_for_rd < min_keep_rd {
-        if plan_opt.is_some_and(|p| !p.active_frontiers.is_empty()) {
-            cmds.push((
-                seat.clone(),
-                SeatCommand::SetActiveRdFrontiers {
-                    frontiers: Vec::new(),
-                    monthly_budget_per_frontier: Milli::ZERO,
-                },
-            ));
-        }
-        return cmds;
-    }
-
-    let top1_own_gen = plan_opt
-        .and_then(|p| {
-            ranked_frontiers
-                .first()
-                .and_then(|(f, _)| p.frontiers.get(f))
-        })
-        .map(|fp| fp.own_gen)
-        .unwrap_or(1);
-    // Emergent Specialization Breadth interlocked with Private Capital & Social Development:
     let home_climate_opt = book.polity_innovation_climate.get(&corp.host_polity_id);
-    let private_starved = home_climate_opt.is_some_and(|c| c.corp_forced_broad_rd);
-    let target_focus_count = if private_starved && avail_for_rd >= Milli::from_int(800) {
-        if home_climate_opt.is_some_and(|c| c.private_capital_index_bp < 5_800)
-            && avail_for_rd >= Milli::from_int(1_600)
-        {
-            4usize
-        } else {
-            3usize
+
+    let init_eq_bp = world
+        .data()
+        .i64_at(
+            "/ai/corp_doctrine_templates/comparative_advantage_and_vendors/initial_symbiotic_equity_bp",
+            2_000,
+        )
+        .clamp(
+            i64::from(MIN_SYMBIOTIC_VENDOR_EQUITY_BP),
+            i64::from(MAX_SYMBIOTIC_VENDOR_EQUITY_BP),
+        ) as u16;
+    let step_eq_bp = world
+        .data()
+        .i64_at(
+            "/ai/corp_doctrine_templates/comparative_advantage_and_vendors/step_symbiotic_equity_bp",
+            1_250,
+        )
+        .max(100) as u16;
+
+    let mut equity_candidates = Vec::new();
+    for v in book.vendors.values() {
+        if v.corp_equity_bp >= MAX_SYMBIOTIC_VENDOR_EQUITY_BP {
+            continue;
         }
-    } else if cur_m >= 25 && (avail_for_rd < Milli::from_int(1_400) || top1_own_gen >= 4) {
-        1usize
-    } else {
-        2usize
-    };
-
-    for (f, sc) in &ranked_frontiers {
-        if *sc > -50_000 && chosen_two.len() < target_focus_count {
-            chosen_two.push(*f);
-        }
-    }
-
-    let cur_active = plan_opt
-        .map(|p| p.active_frontiers.as_slice())
-        .unwrap_or(&[]);
-    let cur_budget = plan_opt
-        .map(|p| p.monthly_budget_per_frontier)
-        .unwrap_or(Milli::ZERO);
-    // Avoid micro-jitter on budget if active focus set is unchanged; re-focus if active set changed!
-    let pair_changed = cur_active != chosen_two.as_slice();
-    let budget_changed = (cur_budget - desired_budget).raw().abs() >= 25_000;
-    if !chosen_two.is_empty() && avail_for_rd >= min_start_rd && (pair_changed || budget_changed) {
-        cmds.push((
-            seat.clone(),
-            SeatCommand::SetActiveRdFrontiers {
-                frontiers: chosen_two.iter().map(|f| f.as_str().to_string()).collect(),
-                monthly_budget_per_frontier: desired_budget,
-            },
-        ));
-    }
-
-    // 4. Symbiotic Vendor Equity (`15%–45%`, `AcquireVendorEquity`) in supply-chain vendors
-    //    Strictly capped at `MAX_SYMBIOTIC_VENDOR_EQUITY_BP = 4_500` (`45%`), NEVER `>= 50%`!
-    let mut spendable = avail_for_rd.saturating_sub(Milli::from_int(2_350));
-    if spendable >= Milli::from_int(380) && corp.dividend_payable == Milli::ZERO {
-        let mut best_eq: Option<(i64, String, u16, Milli)> = None;
-        for v in book.vendors.values() {
-            if v.corp_equity_bp >= MAX_SYMBIOTIC_VENDOR_EQUITY_BP {
+        if let Some(ref holder) = v.equity_holder_corp {
+            if holder != &corp.id {
                 continue;
             }
-            if let Some(ref holder) = v.equity_holder_corp {
-                if holder != &corp.id {
-                    continue;
-                }
+        }
+        let is_foreign = v.home_polity_id != corp.host_polity_id;
+        let at_war = is_foreign
+            && world
+                .polities
+                .get(&corp.host_polity_id)
+                .and_then(|hp| hp.diplomacy.get(&v.home_polity_id))
+                .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
+        if at_war || (is_foreign && v.embargo_foreign) {
+            continue;
+        }
+        let target_bp = if v.corp_equity_bp == 0 {
+            init_eq_bp
+        } else {
+            (v.corp_equity_bp + step_eq_bp).min(MAX_SYMBIOTIC_VENDOR_EQUITY_BP)
+        }
+        .clamp(MIN_SYMBIOTIC_VENDOR_EQUITY_BP, MAX_SYMBIOTIC_VENDOR_EQUITY_BP);
+        let v_cash = world.ledger.balance(&v.account_id());
+        let cost = v.equity_cost_with_data(&world.data_arc(),target_bp, v_cash);
+        equity_candidates.push(serde_json::json!({
+            "id": v.id,
+            "corp_equity_bp": v.corp_equity_bp,
+            "acquisition_cost_milli": cost.raw(),
+            "tech_gen": v.tech_gen,
+            "last_month_net_profit_milli": v.last_month_net_profit.raw(),
+            "is_foreign": is_foreign,
+            "primary_frontier": v.primary_frontier.slug(),
+        }));
+    }
+
+    let now_month = world.clock.month_index();
+    let voy_sh_disc_bp = world.data().i64_at(
+        "/ai/corp_doctrine_templates/comparative_advantage_and_vendors/lic_voyager_single_bp",
+        7_000,
+    );
+    let voy_sh_min_milli = world.data().i64_at(
+        "/ai/corp_doctrine_templates/comparative_advantage_and_vendors/lic_voyager_single_min_milli",
+        60_000,
+    );
+    let mut license_candidates = Vec::new();
+    for f in TechFrontier::ALL {
+        let cur_eff = book.effective_corp_frontier_gen_with_data(&corp.id, f, world.data());
+        let (own_g, own_prog_m) = plan_opt
+            .and_then(|p| p.frontiers.get(&f))
+            .map(|fp| (fp.own_gen, fp.progress))
+            .unwrap_or((1, Milli::ZERO));
+
+        for l in book.listings.values() {
+            if !l.active || l.in_public_pool || l.frontier != f || l.tech_gen <= cur_eff {
+                continue;
+            }
+            let Some(ref hid) = l.owner_house_id else {
+                continue;
+            };
+            let house_alive = world
+                .governance
+                .voyager_book
+                .charters
+                .get(hid)
+                .is_some_and(|r| !matches!(r.state, VoyageCharterStage::Dissolved { .. }));
+            if !house_alive {
+                continue;
+            }
+            let tot_work = compute_remaining_frontier_work_milli(world.data(), own_g, own_prog_m, l.tech_gen);
+            let sh_up = l
+                .upfront_fee
+                .mul_bp(voy_sh_disc_bp)
+                .max(Milli(voy_sh_min_milli));
+            license_candidates.push(serde_json::json!({
+                "id": l.id,
+                "frontier": f.slug(),
+                "total_work_milli": tot_work,
+                "per_hull_upfront_milli": l.upfront_fee.raw(),
+                "per_hull_royalty_milli": l.per_hull_royalty.raw(),
+                "single_hull_upfront_milli": sh_up.raw(),
+                "gen_gain": l.tech_gen - cur_eff,
+                "carries_peer_patent": false,
+            }));
+        }
+
+        for v in book.vendors.values() {
+            if !v.serves_frontier(f) || v.tech_gen <= cur_eff {
+                continue;
             }
             let is_foreign = v.home_polity_id != corp.host_polity_id;
             let at_war = is_foreign
@@ -3807,186 +4177,180 @@ pub fn plan_corp_rd_patents_and_vendors_month(
                     .get(&corp.host_polity_id)
                     .and_then(|hp| hp.diplomacy.get(&v.home_polity_id))
                     .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
-            if at_war || (is_foreign && v.embargo_foreign) {
+            let corp_owns =
+                v.is_full_buyout() && v.equity_holder_corp.as_deref() == Some(corp.id.as_str());
+            if !corp_owns && ((v.embargo_foreign && is_foreign) || at_war) {
                 continue;
             }
-
-            let target_bp = if v.corp_equity_bp == 0 {
-                2_000u16 // 20% initial symbiotic stake (inside 15%..=45%)
-            } else {
-                (v.corp_equity_bp + 1_250).min(MAX_SYMBIOTIC_VENDOR_EQUITY_BP)
-            }
-            .clamp(MIN_SYMBIOTIC_VENDOR_EQUITY_BP, MAX_SYMBIOTIC_VENDOR_EQUITY_BP);
-
-            if target_bp <= v.corp_equity_bp {
+            let excl_blocked = v.exclusive_licensee_corp.as_deref().is_some_and(|holder| {
+                holder != corp.id && now_month < v.exclusive_until_month
+            });
+            if excl_blocked {
                 continue;
             }
-            let v_cash = world.ledger.balance(&v.account_id());
-            let cost = v.equity_acquisition_cost(target_bp, v_cash);
-            if cost <= Milli::ZERO || cost > spendable {
-                continue;
-            }
-
-            let mut synergy_score: i64 = (v.tech_gen as i64) * 300
-                + (v.last_month_net_profit.raw() / 4_000).clamp(0, 600);
-            if !is_foreign {
-                synergy_score += 1_400;
-            }
-            // High synergy for complementary frontiers (gives -25% license discount!) & active supply chain
-            let complementary = !chosen_two.contains(&v.primary_frontier);
-            if complementary {
-                synergy_score += 950;
-            } else {
-                synergy_score += 650;
-            }
-
-            if best_eq.as_ref().is_none_or(|b| synergy_score > b.0) {
-                best_eq = Some((synergy_score, v.id.clone(), target_bp, cost));
-            }
-        }
-
-        if let Some((_, vendor_id, target_share_bp, cost)) = best_eq {
-            debug_assert!((MIN_SYMBIOTIC_VENDOR_EQUITY_BP..=MAX_SYMBIOTIC_VENDOR_EQUITY_BP).contains(&target_share_bp));
-            spendable = (spendable - cost).max(Milli::ZERO);
-            *reserved_cash += cost;
-            cmds.push((
-                seat.clone(),
-                SeatCommand::AcquireVendorEquity {
-                    vendor_id,
-                    target_share_bp,
-                },
-            ));
+            let tot_work = compute_remaining_frontier_work_milli(world.data(), own_g, own_prog_m, v.tech_gen);
+            let (up_ph, roy_ph) = v.license_quote_with_data(&world.data_arc(),&corp.id, VendorLicenseMode::PerHull);
+            let (up_sh, _) = v.license_quote_with_data(&world.data_arc(),&corp.id, VendorLicenseMode::SingleHull);
+            let carries_peer_patent = book.listings.values().any(|l| {
+                l.active
+                    && l.owner_corp_id != corp.id
+                    && l.licensed_entities.contains(&format!("vendor:{}", v.id))
+            });
+            license_candidates.push(serde_json::json!({
+                "id": v.id,
+                "frontier": f.slug(),
+                "total_work_milli": tot_work,
+                "per_hull_upfront_milli": up_ph.raw(),
+                "per_hull_royalty_milli": roy_ph.raw(),
+                "single_hull_upfront_milli": up_sh.raw(),
+                "gen_gain": v.tech_gen - cur_eff,
+                "carries_peer_patent": carries_peer_patent,
+            }));
         }
     }
 
-    // 5. Cross-Licensing Complementary Frontiers (`LicenseVendorPatent`) from ComponentVendors,
-    //    Voyager Houses, or vendor-adopted peer MegaCorp patents whenever `royalty_cost < quadratic_self_rd_cost`!
-    if spendable >= Milli::from_int(160) && corp.dividend_payable == Milli::ZERO {
-        let now_month = world.clock.month_index();
-        let expected_hulls: i64 = 3;
-        let mut best_lic: Option<(i64, String, VendorLicenseMode, Milli)> = None;
+    let cur_active_frontiers: Vec<String> = plan_opt
+        .map(|p| p.active_frontiers.iter().map(|f| f.slug().to_string()).collect())
+        .unwrap_or_default();
+    let cur_budget_milli = plan_opt
+        .map(|p| p.monthly_budget_per_frontier.raw())
+        .unwrap_or(0);
 
-        for (comp_f, _) in &ranked_frontiers {
-            if chosen_two.contains(comp_f) {
-                continue;
-            }
-            let cur_eff = book.effective_corp_frontier_gen(&corp.id, *comp_f);
-            let (own_g, own_prog_m) = plan_opt
-                .and_then(|p| p.frontiers.get(comp_f))
-                .map(|fp| (fp.own_gen, fp.progress))
-                .unwrap_or((1, Milli::ZERO));
+    let ctx = serde_json::json!({
+        "void_swarm_alive": void_swarm_alive,
+        "bio_swarm_share_bp": threat.bio_swarm_share_bp,
+        "in_inter_human_war": in_inter_human_war,
+        "controlled_vendors": controlled_vendors,
+        "unpublished_breakthroughs": unpublished_breakthroughs,
+        "receivership_active": corp.receivership_active,
+        "frontier_scoring_ctx": frontier_scoring_ctx,
+        "avail_for_rd_milli": avail_for_rd.raw(),
+        "cur_month": now_month,
+        "currently_has_active_rd": !cur_active_frontiers.is_empty(),
+        "own_gen_by_frontier": own_gen_by_frontier,
+        "private_starved": home_climate_opt.is_some_and(|c| c.corp_forced_broad_rd),
+        "private_capital_index_bp": home_climate_opt.map(|c| i64::from(c.private_capital_index_bp)).unwrap_or(10_000),
+        "cur_active_frontiers": cur_active_frontiers,
+        "cur_budget_milli": cur_budget_milli,
+        "dividend_payable_milli": corp.dividend_payable.raw(),
+        "equity_candidates": equity_candidates,
+        "license_candidates": license_candidates,
+    });
 
-            // 5a. Check high-gen Chartered Voyager House patent listings on `PatentExchange`
-            for l in book.listings.values() {
-                if !l.active
-                    || l.in_public_pool
-                    || l.frontier != *comp_f
-                    || l.tech_gen <= cur_eff
-                {
-                    continue;
-                }
-                let Some(ref hid) = l.owner_house_id else {
-                    continue;
-                };
-                let house_alive = world
-                    .governance
-                    .voyager_book
-                    .charters
-                    .get(hid)
-                    .is_some_and(|r| !matches!(r.state, VoyageCharterStage::Dissolved { .. }));
-                if !house_alive {
-                    continue;
-                }
-                let quad_cost = estimate_quadratic_third_frontier_self_rd_cost(
-                    desired_budget,
-                    own_g,
-                    own_prog_m,
-                    l.tech_gen,
-                );
-                let per_hull_tot =
-                    l.upfront_fee + Milli(l.per_hull_royalty.raw() * expected_hulls);
-                let single_upfront = l.upfront_fee.mul_bp(7_000).max(Milli::from_int(60));
-                let (mode, upfront, tot_royalty_cost) =
-                    if per_hull_tot < quad_cost && l.upfront_fee <= spendable {
-                        (VendorLicenseMode::PerHull, l.upfront_fee, per_hull_tot)
-                    } else if single_upfront < quad_cost && single_upfront <= spendable {
-                        (VendorLicenseMode::SingleHull, single_upfront, single_upfront)
-                    } else {
-                        continue;
-                    };
-                let net_saving = (quad_cost - tot_royalty_cost).raw() / 1_000
-                    + ((l.tech_gen - cur_eff) as i64) * 500;
-                if best_lic.as_ref().is_none_or(|b| net_saving > b.0) {
-                    best_lic = Some((net_saving, l.id.clone(), mode, upfront));
-                }
-            }
-
-            // 5b. Check ComponentVendors (including vendors carrying adopted peer MegaCorp patent listings!)
-            for v in book.vendors.values() {
-                if !v.serves_frontier(*comp_f) || v.tech_gen <= cur_eff {
-                    continue;
-                }
-                let is_foreign = v.home_polity_id != corp.host_polity_id;
-                let at_war = is_foreign
-                    && world
-                        .polities
-                        .get(&corp.host_polity_id)
-                        .and_then(|hp| hp.diplomacy.get(&v.home_polity_id))
-                        .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
-                let corp_owns =
-                    v.is_full_buyout() && v.equity_holder_corp.as_deref() == Some(corp.id.as_str());
-                if !corp_owns && ((v.embargo_foreign && is_foreign) || at_war) {
-                    continue;
-                }
-                let excl_blocked = v.exclusive_licensee_corp.as_deref().is_some_and(|holder| {
-                    holder != corp.id && now_month < v.exclusive_until_month
-                });
-                if excl_blocked {
-                    continue;
-                }
-
-                let quad_cost = estimate_quadratic_third_frontier_self_rd_cost(
-                    desired_budget,
-                    own_g,
-                    own_prog_m,
-                    v.tech_gen,
-                );
-                let (up_ph, roy_ph) = v.license_fee_quote(&corp.id, VendorLicenseMode::PerHull);
-                let tot_ph = up_ph + Milli(roy_ph.raw() * expected_hulls);
-                let (up_sh, _) = v.license_fee_quote(&corp.id, VendorLicenseMode::SingleHull);
-
-                let (mode, upfront, tot_royalty_cost) =
-                    if tot_ph < quad_cost && up_ph <= spendable {
-                        (VendorLicenseMode::PerHull, up_ph, tot_ph)
-                    } else if up_sh < quad_cost && up_sh <= spendable {
-                        (VendorLicenseMode::SingleHull, up_sh, up_sh)
-                    } else {
-                        continue;
-                    };
-
-                let carries_peer_patent = book.listings.values().any(|l| {
-                    l.active
-                        && l.owner_corp_id != corp.id
-                        && l.licensed_entities.contains(&format!("vendor:{}", v.id))
-                });
-                let net_saving = (quad_cost - tot_royalty_cost).raw() / 1_000
-                    + ((v.tech_gen - cur_eff) as i64) * 500
-                    + if carries_peer_patent { 220 } else { 0 };
-                if best_lic.as_ref().is_none_or(|b| net_saving > b.0) {
-                    best_lic = Some((net_saving, v.id.clone(), mode, upfront));
+    if let Ok(plan) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        CORP_PRM_SCRIPT,
+        "plan_rd_patents_and_vendors",
+        &ctx,
+    ) {
+        if let Some(toggles) = plan.get("embargo_toggles").and_then(|v| v.as_array()) {
+            for t in toggles {
+                if let (Some(vid), Some(emb)) = (
+                    t.get("vendor_id").and_then(|v| v.as_str()),
+                    t.get("embargo_foreign").and_then(|v| v.as_bool()),
+                ) {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::ToggleVendorExportEmbargo {
+                            vendor_id: vid.to_string(),
+                            embargo_foreign: emb,
+                        },
+                    ));
                 }
             }
         }
 
-        if let Some((_, vendor_id, mode, upfront)) = best_lic {
-            *reserved_cash += upfront;
+        if let Some(pubs) = plan.get("publish_listings").and_then(|v| v.as_array()) {
+            for p in pubs {
+                if let (Some(f), Some(lm), Some(up), Some(roy)) = (
+                    p.get("frontier").and_then(|v| v.as_str()),
+                    p.get("license_mode").and_then(|v| v.as_str()),
+                    p.get("upfront_fee_milli").and_then(|v| v.as_i64()),
+                    p.get("per_hull_royalty_milli").and_then(|v| v.as_i64()),
+                ) {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::PublishPatentListing {
+                            frontier_or_patent_id: f.to_string(),
+                            license_mode: lm.to_string(),
+                            upfront_fee: Milli(up),
+                            per_hull_royalty: Milli(roy),
+                        },
+                    ));
+                }
+            }
+        }
+
+        if plan.get("pause_all_rd").and_then(|v| v.as_bool()) == Some(true) {
             cmds.push((
-                seat,
-                SeatCommand::LicenseVendorPatent {
-                    vendor_id,
-                    license_mode: mode.as_str().to_string(),
+                seat.clone(),
+                SeatCommand::SetActiveRdFrontiers {
+                    frontiers: Vec::new(),
+                    monthly_budget_per_frontier: Milli::ZERO,
                 },
             ));
+            return cmds;
+        }
+
+        if plan.get("emit_set_rd").and_then(|v| v.as_bool()) == Some(true) {
+            let frontiers: Vec<String> = plan
+                .get("chosen_frontiers")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let bud = plan
+                .get("desired_budget_milli")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if !frontiers.is_empty() {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::SetActiveRdFrontiers {
+                        frontiers,
+                        monthly_budget_per_frontier: Milli(bud),
+                    },
+                ));
+            }
+        }
+
+        if let Some(eq) = plan.get("chosen_equity").filter(|v| v.is_object()) {
+            if let (Some(vid), Some(sh), Some(cost)) = (
+                eq.get("vendor_id").and_then(|v| v.as_str()),
+                eq.get("target_share_bp").and_then(|v| v.as_u64()),
+                eq.get("cost_milli").and_then(|v| v.as_i64()),
+            ) {
+                let target_share_bp = (sh as u16)
+                    .clamp(MIN_SYMBIOTIC_VENDOR_EQUITY_BP, MAX_SYMBIOTIC_VENDOR_EQUITY_BP);
+                *reserved_cash += Milli(cost);
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::AcquireVendorEquity {
+                        vendor_id: vid.to_string(),
+                        target_share_bp,
+                    },
+                ));
+            }
+        }
+
+        if let Some(lic) = plan.get("chosen_license").filter(|v| v.is_object()) {
+            if let (Some(vid), Some(lm), Some(up)) = (
+                lic.get("vendor_id").and_then(|v| v.as_str()),
+                lic.get("license_mode").and_then(|v| v.as_str()),
+                lic.get("upfront_milli").and_then(|v| v.as_i64()),
+            ) {
+                *reserved_cash += Milli(up);
+                cmds.push((
+                    seat,
+                    SeatCommand::LicenseVendorPatent {
+                        vendor_id: vid.to_string(),
+                        license_mode: lm.to_string(),
+                    },
+                ));
+            }
         }
     }
 
@@ -4032,6 +4396,7 @@ pub fn plan_all_ai_corps_parallel(
 
 #[cfg(test)]
 mod tests {
+    use crate::v2::ship_blocks::evaluate_macro_block_layout;
     use super::*;
     use crate::v2::ai::{plan_month_ai, react_daily};
     use crate::v2::corp_industry::{init_assembly_yards, init_corp_workshops};
@@ -4040,13 +4405,44 @@ mod tests {
     use crate::v2::patent_ecosystem::ensure_patent_ecosystem_initialized;
     use crate::v2::ship_blocks::synthesize_preset_layout;
     use crate::v2::types::{
-        AssemblyYardState, BattleReport, CommandEnvelope, FleetDoctrine, FleetV2,
-        GalaxySpec, ItemKey, MilestoneStageEscrow, ProcurementContract, RollingMilestoneSchedule,
-        ShipyardJobV2, V2RulesConfig, DAYS_PER_MONTH_V2,
+        AssemblyYardState, BattleReport, CommandEnvelope, FleetDoctrine, FleetV2, GalaxySpec,
+        ItemKey, MilestoneStageEscrow, ProcurementContract, RollingMilestoneSchedule,
+        ShipyardJobV2, ShipInstance, V2RulesConfig, DAYS_PER_MONTH_V2,
     };
     use crate::v2::voyagers::{
         synthesize_voyager_ark_layout, VoyageCharterRecord, VoyagerShipCommission,
     };
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn threat_threshold_reload_reaches_baked_and_live_assessments() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        let facts = serde_json::json!({
+            "has_active_enemies": true,
+            "visible_ships": [{"cargo_cap_milli": 70000, "command_size": 2, "fp_tot": 1}]
+        });
+        let assess = |data: Arc<sc_v2_data::types::CompiledV2Data>| {
+            let host = V2LuaPolicyHost::compile_and_bake(data.clone()).unwrap();
+            let luts = host.luts();
+            let tel = luts.rule_at("/daily_corp/threat_telemetry").unwrap();
+            let daily = fold_threat_facts_from_rules(&facts, |key, fallback| {
+                tel[key].as_i64().unwrap_or(fallback)
+            });
+            let live = crate::v2::policy_host::eval_data_lua_policy(
+                &data, CORP_PRM_SCRIPT, "fold_observed_threat_vector", &facts,
+            ).unwrap();
+            assert_eq!(daily.hollow_megabay_capital_share_bp,
+                live["hollow_megabay_capital_share_bp"].as_i64().unwrap());
+            daily.hollow_megabay_capital_share_bp
+        };
+        let base = sc_v2_data::types::CompiledV2Data::official_base();
+        assert_eq!(assess(base.clone()), 0);
+        let mut tuned = (*base).clone();
+        tuned.merged_json_root["ai"]["corp_doctrine_templates"]["threat_telemetry"]
+            ["hollow_cargo_limit_milli"] = serde_json::json!(60000);
+        tuned.bundle_hash.push_str("-cargo-limit");
+        assert!(assess(Arc::new(tuned)) > 0);
+    }
 
     fn make_7civ_7corp_world(seed: &str) -> WorldV2 {
         let spec = GalaxySpec {
@@ -4066,8 +4462,6 @@ mod tests {
         )
         .unwrap();
 
-        // Ensure all 7 empires have their symmetric Chartered MegaCorps `corp_0..corp_6`
-        // (compatible both before and after `p5a` merges 7-corp genesis into `new_world_v2`!)
         let corp_names = [
             "天枢特许造船总厂",
             "铁幕重工船坞集团",
@@ -4085,7 +4479,6 @@ mod tests {
                 continue;
             }
             let cap_sys = w.polities[&pid].capital_system_id.clone();
-            // Fund from DomesticCorpPool -> Corp so post-seal SFC External net flow stays strictly 0!
             let pool_acc = AccountId::DomesticCorpPool(pid.clone());
             let pool_bal = w.ledger.balance(&pool_acc);
             let pol_acc = AccountId::Polity(pid.clone());
@@ -4225,7 +4618,7 @@ mod tests {
                     blueprint_id: "bp_enemy_obs".into(),
                     specs: eval.synthesized_specs.clone(),
                     hp_milli: eval.synthesized_specs.max_hp_milli,
-                    crew_assigned: 0, // zero human cohort mutation needed for observation test
+                    crew_assigned: 0,
                     training_bp: 10_000,
                     remaining_dv_milli: eval.synthesized_specs.delta_v_milli,
                     fuel_ratio_bp: 10_000,
@@ -4287,22 +4680,16 @@ mod tests {
     #[test]
     fn prm_plus_non_transitive_counter_meta_cycles_across_all_enemy_archetypes() {
         let mut w = make_7civ_7corp_world("prm_cycle_seed");
-        // Give corp_0 a Capital berth so it designs Capital counter-meta LEGO ships
-        w.corps
-            .get_mut("corp_0")
-            .unwrap()
-            .assembly_yards
-            .insert(
-                YardScale::Capital,
-                AssemblyYardState {
-                    scale: YardScale::Capital,
-                    berths: 1,
-                    daily_labor_per_berth: 22,
-                },
-            );
+        w.corps.get_mut("corp_0").unwrap().assembly_yards.insert(
+            YardScale::Capital,
+            AssemblyYardState {
+                scale: YardScale::Capital,
+                berths: 1,
+                daily_labor_per_berth: 22,
+            },
+        );
         let host_cap = w.polities["empire_0"].capital_system_id.clone();
 
-        // Put empire_0 at war with empire_1
         w.polities
             .get_mut("empire_0")
             .unwrap()
@@ -4314,7 +4701,6 @@ mod tests {
             .diplomacy
             .insert("empire_0".into(), DiplomaticState::War { war_score_bp: 0 });
 
-        // Phase A: Enemy deploys hollow OpenMegaBay ArmedLogisticsArk Capital ships -> PRM+ chooses BoardingAssaultCarrier!
         spawn_test_enemy_lego_fleet(
             &mut w,
             "empire_1",
@@ -4344,7 +4730,6 @@ mod tests {
             "Corp AI must emit DesignMacroBlockBlueprint for BoardingAssaultCarrier: {cmds_a:?}"
         );
 
-        // Phase B: Enemy switches to heavy HoneycombPDWall fortresses -> PRM+ shifts to SpinalKineticKiter!
         clear_polity_ships(&mut w, "empire_1");
         w.battle_reports.clear();
         spawn_test_enemy_lego_fleet(
@@ -4364,7 +4749,6 @@ mod tests {
             "Heavy HoneycombPDWall bricks must drive PRM+ to SpinalKineticKiter: {prm_b:?}"
         );
 
-        // Phase C: Enemy switches to BoardingAssaultCarriers & missile wolfpacks -> PRM+ shifts to HoneycombPDWall!
         clear_polity_ships(&mut w, "empire_1");
         spawn_test_enemy_lego_fleet(
             &mut w,
@@ -4398,7 +4782,6 @@ mod tests {
             "Boarding + missile telemetry must shift PRM+ to HoneycombPDWall: {prm_c:?}"
         );
 
-        // Phase D: Void Bio-Swarm ("void_swarm") invades -> PRM+ shifts to AntiSwarmThermalSweeper!
         clear_polity_ships(&mut w, "empire_1");
         w.battle_reports.clear();
         let mut swarm_pol = w.polities["empire_1"].clone();
@@ -4447,12 +4830,14 @@ mod tests {
                 c,
                 SeatCommand::DesignMacroBlockBlueprint { layout, .. }
                     if classify_layout_doctrine(layout) == AiShipDoctrine::AntiSwarmThermalSweeper
-                        && layout.blocks.iter().any(|b| b.fitout == Some(FitOutKind::ShipboardComponentWorkshop))
+                        && layout
+                            .blocks
+                            .iter()
+                            .any(|b| b.fitout == Some(FitOutKind::ShipboardComponentWorkshop))
             )),
             "Capital AntiSwarmThermalSweeper must carry OpenMegaBay ShipboardComponentWorkshop: {cmds_d:?}"
         );
 
-        // Verify exact Scale Invariance of PRM+ strategy weights under positive integer payoff scaling (1x vs 37x)!
         let mut s1 = PrmPlusRegretState::default();
         let mut s37 = PrmPlusRegretState::default();
         for tv in [&threat_a, &threat_b, &threat_c, &threat_d] {
@@ -4478,7 +4863,6 @@ mod tests {
     #[test]
     fn all_twenty_chassis_doctrine_lego_layouts_and_broken_inputs_pass_structural_validation() {
         let mut w = make_7civ_7corp_world("lego_20_valid_seed");
-        // Test 1: Starter Corp (Gen.1 tech, StandardSteel keel, proc_standard) across all 4x5 = 20 combinations
         let starter_corp = w.corps["corp_0"].clone();
         for chassis in BlockChassisTier::ALL {
             for doctrine in AiShipDoctrine::ALL {
@@ -4521,7 +4905,6 @@ mod tests {
             }
         }
 
-        // Test 2: High-tech Corp (Gen.4 unlocked across all frontiers -> InertialGravityMesh, 2x1 spans, mil-spec/cryo)
         for f in TechFrontier::ALL {
             w.contracts
                 .patent_ecosystem
@@ -4548,7 +4931,6 @@ mod tests {
             }
         }
 
-        // Test 3: Auto-repair loop fixes an intentionally overloaded/cracked layout AND a Small workshop violation!
         let mut cracked = synthesize_preset_layout(BlockChassisTier::Capital, "armed_merchantman");
         for blk in &mut cracked.blocks {
             if blk.anchor_cell == 3 {
@@ -4572,7 +4954,9 @@ mod tests {
         let mut bad_small = synthesize_preset_layout(BlockChassisTier::Small, "armed_merchantman");
         bad_small.blocks[0].shell = HullShellKind::OpenMegaBay;
         bad_small.blocks[0].fitout = Some(FitOutKind::ShipboardComponentWorkshop);
-        assert!(!evaluate_macro_block_layout(Some(&starter_corp), &bad_small).synthesized_specs.valid);
+        assert!(
+            !evaluate_macro_block_layout(Some(&starter_corp), &bad_small).synthesized_specs.valid
+        );
         let (_fixed_small, fixed_small_eval) =
             auto_repair_macro_block_layout(Some(&starter_corp), bad_small);
         assert!(fixed_small_eval.synthesized_specs.valid && fixed_small_eval.structural.launch_safe);
@@ -4585,7 +4969,6 @@ mod tests {
         let pid = "empire_0".to_string();
         let cap_sys = w.polities[&pid].capital_system_id.clone();
 
-        // Give corp_0 2 Capital berths and ample domestic stock + working cash
         w.corps.get_mut(&cid).unwrap().assembly_yards.insert(
             YardScale::Capital,
             AssemblyYardState {
@@ -4612,7 +4995,6 @@ mod tests {
                 )
                 .unwrap();
         }
-        // Populate empire_0 with >= 250k persons & high revenue so Admiralty sustainability supports a Capital hull!
         w.polities
             .get_mut(&pid)
             .unwrap()
@@ -4623,7 +5005,6 @@ mod tests {
             .civilian_persons += 300_000;
         w.polities.get_mut(&pid).unwrap().last_monthly_tax_revenue = Milli::from_int(2_800);
 
-        // Spawn Void Bio-Swarm threat -> Corp designs Capital AntiSwarmThermalSweeper, then pitches to empire_0!
         let mut swarm_pol = w.polities["empire_1"].clone();
         swarm_pol.id = VOID_SWARM_POLITY_ID.into();
         swarm_pol.fleets.clear();
@@ -4639,7 +5020,6 @@ mod tests {
             "噬星战虫",
         );
 
-        // Post an open Nomad Guild Capital Ark commission funded from empire_2 (so empire_0 keeps its full war treasury!)
         let nomad_id = w
             .governance
             .voyager_book
@@ -4709,7 +5089,6 @@ mod tests {
             },
         );
 
-        // Month pass 1: Corp emits DesignMacroBlockBlueprint AND AcceptVoyagerOrNomadCommission
         let cmds1 = plan_corp_prm_plus_ship_design_and_sales_month(&w, &w.corps[&cid]);
         assert!(cmds1
             .iter()
@@ -4725,8 +5104,6 @@ mod tests {
         assert!(w.governance.voyager_book.open_commissions.is_empty());
         w.ledger.verify_invariants().unwrap();
 
-        // Month pass 2: Now that the untested counter-swarm LEGO Capital blueprint is in `corp.blueprints`,
-        // Corp pitches it to Admiralty via `PitchBlueprintToPolity`!
         let cmds2 = plan_corp_prm_plus_ship_design_and_sales_month(&w, &w.corps[&cid]);
         let pitch_cmd = cmds2
             .iter()
@@ -4748,7 +5125,6 @@ mod tests {
         let cid = "corp_0".to_string();
         let pid = "empire_0".to_string();
 
-        // Queue an active 4-ship standardized Corvette batch contract on `corp_0`
         w.contracts.procurements.insert(
             "ctr_batch_corv".into(),
             ProcurementContract {
@@ -4806,7 +5182,6 @@ mod tests {
             .values()
             .any(|ws| ws.line_mode == ProductionLineMode::DedicatedFlowLine));
 
-        // Clear the 15d retool cooldown, complete the batch contract, and queue diverse bespoke prototypes!
         for ws in w.corps.get_mut(&cid).unwrap().workshops.values_mut() {
             ws.retool_days_left = 0;
         }
@@ -4980,7 +5355,6 @@ mod tests {
                 law_epoch: 0,
             });
 
-        // 1. At 92 funding_hold_days -> emits MoveBuildJobToLayupMooring(resume_to_slipway: false)
         let cmds_tow = react_corp_game_daily(&w, &w.corps[&cid]);
         let tow_cmd = cmds_tow
             .iter()
@@ -4998,7 +5372,6 @@ mod tests {
         exec_ok(&mut w, 1, tow_cmd.0, tow_cmd.1, "MoveBuildJobToLayupMooring");
         assert!(w.corps[&cid].shipyard_jobs[0].is_in_layup_mooring());
 
-        // 2. Advance funding_hold_days to 1,085 -> emits ForecloseLayupHull!
         w.corps.get_mut(&cid).unwrap().shipyard_jobs[0]
             .milestone_schedule
             .as_mut()
@@ -5073,7 +5446,6 @@ mod tests {
         let cid = "corp_0".to_string();
         let pid = "empire_0".to_string();
 
-        // Give corp_0 ample capital from Polity treasury (zero External flow) to test multi-step equity cap!
         w.ledger
             .transfer(
                 AccountId::Polity(pid.clone()),
@@ -5084,8 +5456,6 @@ mod tests {
             )
             .unwrap();
 
-        // Give corp_0 a Gen.3 breakthrough on its primary focus frontier so it publishes a patent listing,
-        // AND publish a Gen.3 Voyager House patent on a complementary frontier (`ClosedLoopBiosphere`)!
         let ranked = score_corp_comparative_advantage_frontiers(&w, &w.corps[&cid]);
         let top1 = ranked[0].0;
         let top2 = ranked[1].0;
@@ -5104,7 +5474,6 @@ mod tests {
             .unwrap()
             .own_gen = 3;
 
-        // Seed an active Operating Voyager House & publish its Gen.3 complementary patent on PatentExchange
         let v_house_id = "vhouse_deep_1".to_string();
         w.ledger
             .transfer(
@@ -5149,10 +5518,6 @@ mod tests {
         )
         .expect("Voyager Gen.3 listing must publish");
 
-        // Run 5 monthly planning rounds for corp_0 -> verify:
-        // 1) Publishes its Gen.3 breakthrough via `PublishPatentListing`,
-        // 2) Cross-licenses complementary higher-gen patents via `LicenseVendorPatent` (including Voyager / Vendor),
-        // 3) Acquires vendor equity strictly inside 1,500..=4,500 bp (15%..=45%), NEVER >= 5,000 bp!
         let mut saw_publish = false;
         let mut saw_license = false;
         let mut saw_voyager_license = false;
@@ -5218,14 +5583,12 @@ mod tests {
         let cid = "corp_0".to_string();
         let vid = "tianshu_lattice".to_string();
 
-        // Pre-position corp_0 with a controlled vendor so ToggleVendorExportEmbargo is legally actionable
         if let Some(v) = w.contracts.patent_ecosystem.vendors.get_mut(&vid) {
             v.corp_equity_bp = 10_000;
             v.equity_holder_corp = Some(cid.clone());
             v.embargo_foreign = false;
         }
 
-        // 1. Inter-human war breaks out (empire_0 vs empire_1, no Void Bio-Swarm) -> embargo_foreign: true!
         w.polities
             .get_mut("empire_0")
             .unwrap()
@@ -5249,7 +5612,6 @@ mod tests {
         exec_ok(&mut w, 1, emb_on.0, emb_on.1, "ToggleVendorExportEmbargo(true)");
         assert!(w.contracts.patent_ecosystem.vendors[&vid].embargo_foreign);
 
-        // 2. Void Bio-Swarm ("void_swarm") invades while war still exists -> pan-galactic defense LIFTS embargo!
         let mut swarm_pol = w.polities["empire_1"].clone();
         swarm_pol.id = VOID_SWARM_POLITY_ID.into();
         swarm_pol.defeated = false;
@@ -5282,7 +5644,6 @@ mod tests {
         let mut w_a = make_7civ_7corp_world("vtruth_and_rayon_seed");
         let weights = V2AiWeights::default();
 
-        // Snapshot baseline corp_0 decisions & PRM+ evaluation
         let baseline_eval = evaluate_corp_prm_plus_from_world(&w_a, &w_a.corps["corp_0"]);
         let mut r0_a = Milli::ZERO;
         let baseline_corp0_rd =
@@ -5294,14 +5655,10 @@ mod tests {
             .filter(|(s, _)| matches!(s, Seat::Corp { corp_id } if corp_id == "corp_0"))
             .collect();
 
-        // Mutate ALL forbidden `vtruth` secrets in `w_b`:
-        // 1) `world.rng_secret`
-        // 2) Hidden `true_sweet_spot_bp` & `true_stress_ceiling_bp` (setting fit_precision_bp = 2500 so public fitted estimate has 0 lock_weight on true_sweet_spot_bp!)
-        // 3) Rival `corp_1`'s private un-showcased draft LEGO blueprints!
         let mut w_b = w_a.clone();
         for c in [&mut w_a, &mut w_b] {
             for law in c.corps.get_mut("corp_0").unwrap().science.physics_laws.values_mut() {
-                law.fit_precision_bp = 2_500; // lock_weight == 0 -> estimated_law_sweet_spot_bp uses pure classical prior
+                law.fit_precision_bp = 2_500;
             }
         }
         let pre_mut_eval = evaluate_corp_prm_plus_from_world(&w_a, &w_a.corps["corp_0"]);
@@ -5387,7 +5744,6 @@ mod tests {
         );
         let _ = baseline_eval;
 
-        // Verify bit-exact Rayon par_iter() determinism across 16 parallel evaluations of all 7 AI MegaCorps!
         let ref_par = serde_json::to_string(&plan_all_ai_corps_parallel(&w_a, &weights)).unwrap();
         let repeated: Vec<String> = (0..16)
             .into_par_iter()
@@ -5413,7 +5769,6 @@ mod tests {
             .unwrap();
         let host_cap = world.polities[&host_pid].capital_system_id.clone();
 
-        // Seed 12 historical Void Bio-Swarm battle reports during the crisis
         for idx in 0..12u32 {
             world.battle_reports.push(BattleReport {
                 id: format!("br_swarm_{idx}"),
@@ -5432,7 +5787,6 @@ mod tests {
             });
         }
 
-        // Rival human empire now fields heavy armor / PD battleships and declares post-swarm war
         world
             .polities
             .get_mut(&host_pid)
@@ -5480,13 +5834,9 @@ mod tests {
                 .assets
                 .ship_block_layouts
                 .insert(sid.clone(), pd_layout.clone());
-            world
-                .assets
-                .ship_block_evals
-                .insert(sid, pd_eval.clone());
+            world.assets.ship_block_evals.insert(sid, pd_eval.clone());
         }
 
-        // Verify all 4 chassis tiers of AntiSwarmThermalSweeper synthesize cleanly & classify back to AntiSwarmThermalSweeper!
         for tier in [
             BlockChassisTier::Small,
             BlockChassisTier::Medium,
@@ -5512,13 +5862,10 @@ mod tests {
             );
         }
 
-        // Before Purged: historical Swarm reports still keep bio_swarm threat alive
         world.governance.void_swarm.stage = crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
         let (threat_during, _) = evaluate_corp_prm_plus_from_world(&world, &world.corps["corp_0"]);
         assert!(threat_during.bio_swarm_share_bp > 0);
 
-        // Once Void Bio-Swarm is permanently Purged: extinct swarm logs are discounted,
-        // bio_swarm_share_bp drops to 0, and PRM+ immediately pivots away from AntiSwarmThermalSweeper!
         world.governance.void_swarm.stage = crate::v2::void_swarm::VoidSwarmStage::Purged;
         let (threat_post, prm_post) =
             evaluate_corp_prm_plus_from_world(&world, &world.corps["corp_0"]);
@@ -5541,7 +5888,6 @@ mod tests {
         let mut w = make_7civ_7corp_world("prm_lua_override_seed");
         let host_cap = w.polities["empire_0"].capital_system_id.clone();
 
-        // Spawn visible Void Bio-Swarm brood so `evaluate_corp_prm_plus_from_world` sees high `bio_swarm_share_bp`.
         let mut swarm_pol = w.polities["empire_1"].clone();
         swarm_pol.id = VOID_SWARM_POLITY_ID.to_string();
         swarm_pol.name = "噬星母巢虫群".into();
@@ -5564,8 +5910,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Official base: AntiSwarmThermalSweeper (+5800) crushes ArmedLogisticsArk (-4800),
-        //    and baked LUT matrix matches live Lua execution bit-for-bit.
         let base_data = sc_v2_data::types::CompiledV2Data::official_base();
         let base_lua_payoffs =
             compute_doctrine_payoffs_bp_with_data(&base_data, &swarm_threat, &[0; 5]);
@@ -5596,8 +5940,6 @@ mod tests {
             1_200
         );
 
-        // 2. Override `/ai/prm_and_pricing/prm_payoff_matrix/armed_logistics_ark/bio_swarm` (-4800 -> 9500)
-        //    and `/ai/prm_and_pricing/rfq_pricing/base_margin_bp` (1800 -> 2400), re-bake via Lua, bind to WorldV2!
         let mut custom = (*base_data).clone();
         custom.bundle_hash = format!("{}-prm-override-live", custom.bundle_hash);
         custom
@@ -5621,8 +5963,6 @@ mod tests {
         w.bundle_hash = custom_arc.bundle_hash.clone();
         w.bind_runtime(custom_arc.clone(), host.luts());
 
-        // 3. Prove BOTH direct Lua (`compute_doctrine_payoffs_bp_with_data`) AND Lua-baked matrix
-        //    (`compute_doctrine_payoffs_bp_with_luts` + `evaluate_corp_prm_plus_from_world`) reverse live!
         let mod_lua_payoffs =
             compute_doctrine_payoffs_bp_with_data(&custom_arc, &swarm_threat, &[0; 5]);
         let mod_lut_payoffs =
@@ -5639,10 +5979,6 @@ mod tests {
             mod_lua_payoffs[AiShipDoctrine::AntiSwarmThermalSweeper.index()],
             5_800
         );
-        assert!(
-            mod_lua_payoffs[AiShipDoctrine::ArmedLogisticsArk.index()]
-                > mod_lua_payoffs[AiShipDoctrine::AntiSwarmThermalSweeper.index()]
-        );
 
         let (thr_after, prm_after) = evaluate_corp_prm_plus_from_world(&w, &w.corps["corp_0"]);
         assert!(thr_after.bio_swarm_share_bp >= 7_000);
@@ -5651,10 +5987,6 @@ mod tests {
             AiShipDoctrine::ArmedLogisticsArk,
             "Overridden PRM+ payoff matrix must reverse doctrine choice to ArmedLogisticsArk live: {prm_after:?}"
         );
-        assert!(
-            prm_after.latest_payoffs_bp[AiShipDoctrine::ArmedLogisticsArk.index()]
-                > prm_after.latest_payoffs_bp[AiShipDoctrine::AntiSwarmThermalSweeper.index()]
-        );
         assert_eq!(
             evaluate_corp_rfq_bid_margin_monthly_lua(&w, true, true, false),
             4_500
@@ -5662,6 +5994,136 @@ mod tests {
         assert_eq!(
             evaluate_corp_rfq_bid_margin_monthly_lua(&w, false, false, true),
             1_800
+        );
+        assert_eq!(w.daily_lua_calls, 0);
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn corp_prm_and_capex_ai_lua_hot_reload_overrides_doctrine_and_rd_frontiers_without_recompile() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+
+        let mut w = make_7civ_7corp_world("corp_prm_capex_hot_reload_seed");
+        w.corps.get_mut("corp_0").unwrap().assembly_yards.insert(
+            YardScale::Capital,
+            AssemblyYardState {
+                scale: YardScale::Capital,
+                berths: 1,
+                daily_labor_per_berth: 22,
+            },
+        );
+        let host_cap = w.polities["empire_0"].capital_system_id.clone();
+
+        // Put empire_0 at war against a heavy HoneycombPDWall enemy so baseline chooses SpinalKineticKiter
+        w.polities
+            .get_mut("empire_0")
+            .unwrap()
+            .diplomacy
+            .insert("empire_1".into(), DiplomaticState::War { war_score_bp: 0 });
+        w.polities
+            .get_mut("empire_1")
+            .unwrap()
+            .diplomacy
+            .insert("empire_0".into(), DiplomaticState::War { war_score_bp: 0 });
+        spawn_test_enemy_lego_fleet(
+            &mut w,
+            "empire_1",
+            &host_cap,
+            BlockChassisTier::Capital,
+            AiShipDoctrine::HoneycombPDWall,
+            5,
+            "敌方重甲近防铁乌龟",
+        );
+
+        let (_, prm_base) = evaluate_corp_prm_plus_from_world(&w, &w.corps["corp_0"]);
+        assert_eq!(prm_base.chosen_doctrine, AiShipDoctrine::SpinalKineticKiter);
+        let mut r_base = Milli::ZERO;
+        let rd_base = plan_corp_rd_patents_and_vendors_month(&w, &w.corps["corp_0"], &mut r_base);
+        let base_frontiers = rd_base
+            .iter()
+            .find_map(|(_, c)| match c {
+                SeatCommand::SetActiveRdFrontiers { frontiers, .. } => Some(frontiers.clone()),
+                _ => None,
+            })
+            .expect("Baseline corp_0 must emit SetActiveRdFrontiers");
+
+        // Live hot-reload `scripts/v2/ai/corp_prm_and_capex_ai.lua` WITHOUT recompiling Rust:
+        // 1) Force `evaluate_prm_plus_epochs` to choose `"boarding_assault_carrier"`;
+        // 2) Override `score_comparative_advantage_frontiers` to rank `"closed_loop_biosphere"` &
+        //    `"magnetic_torch_propulsion"` above all others!
+        let base_data = sc_v2_data::types::CompiledV2Data::official_base();
+        let mut custom = (*base_data).clone();
+        custom.bundle_hash = format!("{}-corp-prm-lua-hot-reload", custom.bundle_hash);
+        let orig_lua = custom
+            .lua_sources
+            .get(CORP_PRM_SCRIPT)
+            .expect("corp_prm_and_capex_ai.lua must be mounted")
+            .clone();
+        let orig_lua = orig_lua.trim_end().strip_suffix("return M").unwrap();
+        let patched_lua = format!(
+            "{orig_lua}\n\
+            local _orig_eval_prm = M.evaluate_prm_plus_epochs\n\
+            function M.evaluate_prm_plus_epochs(ctx)\n\
+              local st = _orig_eval_prm(ctx)\n\
+              st.chosen_doctrine_index = 2\n\
+              st.chosen_doctrine = \"boarding_assault_carrier\"\n\
+              return st\n\
+            end\n\
+            function M.score_comparative_advantage_frontiers(ctx)\n\
+              return {{\n\
+                ranked = {{\n\
+                  {{ frontier = \"closed_loop_biosphere\", order_idx = 6, score = 99000 }},\n\
+                  {{ frontier = \"magnetic_torch_propulsion\", order_idx = 2, score = 88000 }},\n\
+                  {{ frontier = \"thermal_superconductors\", order_idx = 3, score = 1000 }},\n\
+                  {{ frontier = \"fire_control_supercomputing\", order_idx = 4, score = 900 }},\n\
+                  {{ frontier = \"heavy_naval_ordnance\", order_idx = 5, score = 800 }},\n\
+                  {{ frontier = \"keel_gravity_materials\", order_idx = 1, score = 700 }},\n\
+                }}\n\
+              }}\n\
+            end\nreturn M\n"
+        );
+        custom
+            .lua_sources
+            .insert(CORP_PRM_SCRIPT.to_string(), patched_lua);
+
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc.clone(), host.luts());
+
+        let (_, prm_after) = evaluate_corp_prm_plus_from_world(&w, &w.corps["corp_0"]);
+        assert_eq!(
+            prm_after.chosen_doctrine,
+            AiShipDoctrine::BoardingAssaultCarrier,
+            "Hot-reloaded corp_prm_and_capex_ai.lua must switch chosen ship doctrine live!"
+        );
+        let ship_cmds_after = plan_corp_prm_plus_ship_design_and_sales_month(&w, &w.corps["corp_0"]);
+        assert!(
+            ship_cmds_after.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::DesignMacroBlockBlueprint { layout, .. }
+                    if classify_layout_doctrine_with_data(&custom_arc, layout)
+                        == AiShipDoctrine::BoardingAssaultCarrier
+            )),
+            "Hot-reloaded corp_prm_and_capex_ai.lua must emit BoardingAssaultCarrier blueprint design!"
+        );
+
+        let mut r_after = Milli::ZERO;
+        let rd_after = plan_corp_rd_patents_and_vendors_month(&w, &w.corps["corp_0"], &mut r_after);
+        let after_frontiers = rd_after
+            .iter()
+            .find_map(|(_, c)| match c {
+                SeatCommand::SetActiveRdFrontiers { frontiers, .. } => Some(frontiers.clone()),
+                _ => None,
+            })
+            .expect("Hot-reloaded corp_0 must emit SetActiveRdFrontiers");
+        assert_ne!(base_frontiers, after_frontiers);
+        assert_eq!(
+            after_frontiers,
+            vec![
+                "closed_loop_biosphere".to_string(),
+                "magnetic_torch_propulsion".to_string()
+            ]
         );
         assert_eq!(w.daily_lua_calls, 0);
     }

@@ -2,6 +2,7 @@
   "recurring_enabled": true,
   "recurrence_min_months": 600,
   "recurrence_max_months": 1200,
+  "default_trigger_month": 900,
   "tremor_lead_months": 18,
   "pre_breach_reserve_months": 24,
   "archived_gene_baseline_bp": 1500,
@@ -14,6 +15,60 @@
   "scale_floor_bp": 1200,
   "scale_cap_bp": 3950,
   "power_target_ratio_bp": 5600,
+  "brood_counts": {
+    "rippers_base": 12,
+    "rippers_span": 6,
+    "spitters_base": 4,
+    "spitters_span": 4,
+    "leviathan_two_threshold_bp": 8500,
+    "initial_biomass_bonus": 1100
+  },
+  "replication_pacing": {
+    "base_cooldown_days": 90,
+    "act1_intel_threshold_bp": 4000,
+    "act1_cooldown_pct": 60,
+    "min_cooldown_days": 30,
+    "double_spawn_intel_threshold_bp": 6500
+  },
+  "harvest_and_metabolism": {
+    "stock_daily_take_milli": 15000,
+    "biomass_per_stock_unit": 2,
+    "pop_bite_base": 4,
+    "pop_bite_ships_div": 3,
+    "pop_bite_max": 24,
+    "pop_pct_div": 180,
+    "stability_hit_bp": 150,
+    "biomass_per_pop": 3,
+    "monthly_passive_biomass_per_hive": 120,
+    "feeder_stay_min_pops": 150,
+    "recovered_planet_min_stability_bp": 5000
+  },
+  "threat_model": {
+    "power_weight_bp": 6500,
+    "power_floor_bp": 500,
+    "power_cap_bp": 6000,
+    "pressure_offset_bp": 900,
+    "hop_discount_bp": [2000, 2000, 1300, 700, 200, 200],
+    "tremors_threat_bp": 1500,
+    "invasion_base_bp": 2500,
+    "hop_0_1_bonus_bp": 5500,
+    "hop_2_bonus_bp": 3800,
+    "hop_3_bonus_bp": 2400,
+    "hop_4_bonus_bp": 1200,
+    "hop_far_bonus_bp": 400,
+    "per_hive_pressure_bp": 350,
+    "max_hive_pressure_bp": 2000
+  },
+  "caste_hull_caps": {
+    "max_firepower_milli": 45000000,
+    "max_hp_milli": 140000000,
+    "base_ew_power_bp": 900,
+    "max_ew_power_bp": 2400,
+    "evasion_min_bp": 200,
+    "evasion_max_bp": 5500,
+    "kinetic_resist_max_bp": 6000,
+    "thermal_resist_max_bp": 5000
+  },
   "castes": {
     "ripper": {
       "armor_milli": 38000,

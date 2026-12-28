@@ -17,6 +17,93 @@ pub(in crate::v2) enum RouteState {
     PermanentlySevered,
 }
 
+#[inline]
+fn fmt_milli_3dp(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    format!("{sign}{}.{:03}", abs / 1_000, abs % 1_000)
+}
+
+#[derive(Clone, Copy)]
+struct SupplyDailyCfg {
+    base_lead_days: u64,
+    days_per_hop: u64,
+    legacy_staging_horizon_months: u64,
+    overdue_eta_ext_days: u64,
+    domestic_firm_price_cap_bp: i64,
+    intl_min_base_landed_milli: i64,
+    smuggling_keep_none_bp: i64,
+    smuggling_keep_discreet_bp: i64,
+    smuggling_keep_aggressive_bp: i64,
+}
+
+impl SupplyDailyCfg {
+    fn from_world(w: &WorldV2) -> Self {
+        let d = w.data();
+        let get = |lut_ptr: &str, data_ptr: &str, fb: i64| -> i64 {
+            let data_fb = d.i64_at(data_ptr, fb);
+            match w.try_luts() {
+                Some(luts) => luts.rule_i64(lut_ptr, data_fb),
+                None => data_fb,
+            }
+        };
+        Self {
+            base_lead_days: get(
+                "/supply_daily/base_lead_days",
+                "/economy/finance_contracts_supply/locked_supply/base_lead_days",
+                DAYS_PER_MONTH_V2 as i64,
+            )
+            .max(1) as u64,
+            days_per_hop: get(
+                "/supply_daily/days_per_hop",
+                "/economy/finance_contracts_supply/locked_supply/days_per_hop",
+                8,
+            )
+            .max(1) as u64,
+            legacy_staging_horizon_months: get(
+                "/supply_daily/legacy_staging_horizon_months",
+                "/economy/finance_contracts_supply/locked_supply/legacy_staging_horizon_months",
+                2,
+            )
+            .max(1) as u64,
+            overdue_eta_ext_days: get(
+                "/supply_daily/overdue_eta_ext_days",
+                "/economy/finance_contracts_supply/locked_supply/overdue_eta_ext_days",
+                DAYS_PER_MONTH_V2 as i64,
+            )
+            .max(1) as u64,
+            domestic_firm_price_cap_bp: get(
+                "/supply_daily/domestic_firm_price_cap_bp",
+                "/economy/finance_contracts_supply/locked_supply/domestic_firm_price_cap_bp",
+                13_500,
+            )
+            .max(1),
+            intl_min_base_landed_milli: get(
+                "/supply_daily/intl_min_base_landed_milli",
+                "/economy/finance_contracts_supply/locked_supply/intl_min_base_landed_milli",
+                100,
+            )
+            .max(1),
+            smuggling_keep_none_bp: get(
+                "/supply_daily/smuggling_keep_none_bp",
+                "/economy/finance_contracts_supply/locked_supply/smuggling_keep_bp/none",
+                10_000,
+            ),
+            smuggling_keep_discreet_bp: get(
+                "/supply_daily/smuggling_keep_discreet_bp",
+                "/economy/finance_contracts_supply/locked_supply/smuggling_keep_bp/discreet",
+                6_000,
+            ),
+            smuggling_keep_aggressive_bp: get(
+                "/supply_daily/smuggling_keep_aggressive_bp",
+                "/economy/finance_contracts_supply/locked_supply/smuggling_keep_bp/aggressive",
+                2_500,
+            ),
+        }
+    }
+}
+
 pub(super) fn account(order: &str) -> AccountId {
     AccountId::NpcEco(format!("materials_contract:{order}"))
 }
@@ -46,6 +133,8 @@ pub(super) fn fill(
     qty: Milli,
     cash: Milli,
 ) -> Result<Milli, CoreError> {
+    let rules_data = w.data_arc();
+    let rules_luts = w.runtime_luts.clone();
     if qty <= Milli::ZERO {
         return Ok(Milli::ZERO);
     }
@@ -76,7 +165,7 @@ pub(super) fn fill(
     else {
         return Ok(Milli::ZERO);
     };
-    let Some(sector) = corporate_market::sector_for_commodity(res) else {
+    let Some(sector) = crate::v2::corporate_market::sector_for_commodity_with_bundle(&rules_data, rules_luts.as_deref(), res) else {
         return Ok(Milli::ZERO);
     };
     let prior: Vec<_> = w
@@ -167,6 +256,7 @@ pub(super) fn fill(
 }
 
 pub(super) fn finish(w: &mut WorldV2, cid: &str, order: &str) -> Result<(), CoreError> {
+    let rules_data = w.data_arc();
     let id = &w
         .corps
         .get(cid)
@@ -183,7 +273,7 @@ pub(super) fn finish(w: &mut WorldV2, cid: &str, order: &str) -> Result<(), Core
         .sector_tax_bp
         .get(&sector)
         .copied()
-        .unwrap_or_else(|| sector.default_tax_bp());
+        .unwrap_or_else(|| sector.default_tax_bp_with_data(&rules_data));
     let tax = profit.mul_bp_floor(i64::from(rate));
     // Daily completions use the same accrued tax account as yard jobs.
     w.ledger.transfer(
@@ -314,7 +404,7 @@ fn supplier_route_state(
             {
                 return (RouteState::PermanentlySevered, Some("供应商所在星球失守或停摆"));
             }
-            let Some(sector) = corporate_market::sector_for_commodity(res) else {
+            let Some(sector) = crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res) else {
                 return (RouteState::PermanentlySevered, Some("无对应生产行业"));
             };
             let Some(firm) = pl.dev.firms.get(&sector).filter(|f| f.id == *firm_id) else {
@@ -383,7 +473,7 @@ fn choose_primary_domestic_supplier(
     hq_sys: &str,
     res: &str,
 ) -> (MaterialSupplierKind, u32) {
-    if let Some(sector) = corporate_market::sector_for_commodity(res) {
+    if let Some(sector) = crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res) {
         let mut candidates: Vec<(u32, i64, String, String)> = Vec::new();
         for pl in w.galaxy.planets.values() {
             if pl.owner_polity.as_deref() != Some(host_polity)
@@ -434,6 +524,7 @@ pub(in crate::v2) fn create_purchase_orders_for_job(
     staging_deadline_day: u64,
     q: &ShipBuildQuoteV2,
 ) {
+    let cfg = SupplyDailyCfg::from_world(w);
     let Some(corp) = w.corps.get(cid) else {
         return;
     };
@@ -448,7 +539,7 @@ pub(in crate::v2) fn create_purchase_orders_for_job(
         let (supplier, hops) =
             choose_primary_domestic_supplier(w, &host_polity, &hq_sys, &line.resource_id);
         let supplier_key = supplier.key();
-        let lead_days = DAYS_PER_MONTH_V2 + u64::from(hops) * 8;
+        let lead_days = cfg.base_lead_days + u64::from(hops) * cfg.days_per_hop;
         let original_due_day = now_day + lead_days;
         let unit_price = if line.order_qty.raw() > 0 && line.subtotal.raw() > 0 {
             div_floor_milli(line.subtotal, line.order_qty).max(Milli(1))
@@ -494,6 +585,7 @@ pub(in crate::v2) fn create_purchase_orders_for_job(
 
 /// Lazy migration for legacy saves that have `ShipyardJobV2.materials_due` without PO records.
 pub(in crate::v2) fn ensure_purchase_orders_for_job(w: &mut WorldV2, cid: &str, job_id: &str) {
+    let cfg = SupplyDailyCfg::from_world(w);
     let Some(corp) = w.corps.get(cid) else {
         return;
     };
@@ -508,7 +600,7 @@ pub(in crate::v2) fn ensure_purchase_orders_for_job(w: &mut WorldV2, cid: &str, 
     let staging_deadline_day = if job.staging_deadline_day > 0 {
         job.staging_deadline_day
     } else {
-        job.keel_laid_day + 2 * DAYS_PER_MONTH_V2
+        job.keel_laid_day + cfg.legacy_staging_horizon_months * DAYS_PER_MONTH_V2
     };
     let existing_res: BTreeSet<String> = w
         .ledger
@@ -539,7 +631,8 @@ pub(in crate::v2) fn ensure_purchase_orders_for_job(w: &mut WorldV2, cid: &str, 
         let prepaid_remaining = prorate_prepaid(prepaid_total, due_qty, ordered_qty, unit_price);
         let (supplier, hops) = choose_primary_domestic_supplier(w, &host_polity, &hq_sys, res);
         let supplier_key = supplier.key();
-        let original_due_day = job.keel_laid_day + DAYS_PER_MONTH_V2 + u64::from(hops) * 8;
+        let original_due_day =
+            job.keel_laid_day + cfg.base_lead_days + u64::from(hops) * cfg.days_per_hop;
         let po_id = w.ids.alloc("mpo");
         w.ledger.material_orders.insert(
             po_id.clone(),
@@ -825,11 +918,11 @@ pub(in crate::v2) fn step_in_transit_batches(
             if qty > Milli::ZERO {
                 if let Some(po) = w.ledger.material_orders.get(&po_id) {
                     notes.push(format!(
-                        "在途批次 {} 到港：工单 {} 签收 {} {:.3}",
+                        "在途批次 {} 到港：工单 {} 签收 {} {}",
                         batch_id,
                         po.job_id,
                         po.resource_id,
-                        qty.to_f64()
+                        fmt_milli_3dp(qty)
                     ));
                 }
             }
@@ -853,10 +946,12 @@ fn fill_from_domestic_firm(
     in_phase3: bool,
     record: &mut dyn FnMut(&str, Milli, &corporate_market::FillSummary),
 ) -> Result<(Milli, Milli), CoreError> {
+    let rules_data = w.data_arc();
+    let rules_luts = w.runtime_luts.clone();
     if req_qty <= Milli::ZERO {
         return Ok((Milli::ZERO, Milli::ZERO));
     }
-    let Some(sector) = corporate_market::sector_for_commodity(res) else {
+    let Some(sector) = crate::v2::corporate_market::sector_for_commodity_with_bundle(&rules_data, rules_luts.as_deref(), res) else {
         return Ok((Milli::ZERO, Milli::ZERO));
     };
     let (have, unit_cost, markup_bp, suspended) = match w
@@ -888,8 +983,12 @@ fn fill_from_domestic_firm(
         return Ok((Milli::ZERO, Milli::ZERO));
     }
 
+    let cfg = SupplyDailyCfg::from_world(w);
     let dom_p = market::domestic_price(w, polity_id, res).max(Milli(1));
-    let goods_unit = unit_cost.mul_bp(10_000 + i64::from(markup_bp)).max(Milli(1)).min(dom_p.mul_bp(13_500));
+    let goods_unit = unit_cost
+        .mul_bp(10_000 + i64::from(markup_bp))
+        .max(Milli(1))
+        .min(dom_p.mul_bp(cfg.domestic_firm_price_cap_bp));
     let freight_unit = if hops > 0 {
         market::route_cost(w, polity_id, hops)
     } else {
@@ -1126,6 +1225,7 @@ pub(in crate::v2) fn deliver_priority_queue(
     record: &mut dyn FnMut(&str, Milli, &corporate_market::FillSummary),
     notes: &mut Vec<String>,
 ) -> Result<(), CoreError> {
+    let cfg = SupplyDailyCfg::from_world(w);
     let now_day = w.clock.day;
 
     // 1. Collect active POs linked to live shipyard jobs in this polity.
@@ -1160,7 +1260,7 @@ pub(in crate::v2) fn deliver_priority_queue(
             }
             // Extend latest ETA while preserving original_due_day and NEVER extending ship deadline.
             if po.latest_eta_day < now_day {
-                let next_eta = (now_day + DAYS_PER_MONTH_V2).min(po.staging_deadline_day);
+                let next_eta = (now_day + cfg.overdue_eta_ext_days).min(po.staging_deadline_day);
                 po.latest_eta_day = po.latest_eta_day.max(next_eta);
             }
         }
@@ -1455,6 +1555,7 @@ fn apply_po_shipment(
     unit_price: Milli,
     hops: u32,
 ) -> Result<(), CoreError> {
+    let cfg = SupplyDailyCfg::from_world(w);
     let now_day = w.clock.day;
     let host_polity = w.corps[cid].host_polity_id.clone();
     if hops == 0 {
@@ -1466,7 +1567,7 @@ fn apply_po_shipment(
         }
         credit_received_to_job(w, cid, job_id, res, qty, unit_price, None, None)?;
     } else {
-        let days = u64::from(hops) * 8;
+        let days = u64::from(hops) * cfg.days_per_hop;
         mobilization::reserve(w, &host_polity, qty, days);
         let origin_sys = supplier_origin_system(w, supplier).unwrap_or_else(|| hq_sys.to_string());
         let batch_id = w.ids.alloc("mtb");
@@ -1578,18 +1679,18 @@ pub(in crate::v2) fn cancel_po_pending_and_refund(
 
     if unpaid_receivable > Milli::ZERO {
         notes.push(format!(
-            "原料单 {po_id} 撤销未发 {res} {:.3}（{}）：实退现金 {:.3}，预付账户不足部分记应收 {:.3}",
-            cancel_qty.to_f64(),
+            "原料单 {po_id} 撤销未发 {res} {}（{}）：实退现金 {}，预付账户不足部分记应收 {}",
+            fmt_milli_3dp(cancel_qty),
             reason,
-            paid_cash.to_f64(),
-            unpaid_receivable.to_f64()
+            fmt_milli_3dp(paid_cash),
+            fmt_milli_3dp(unpaid_receivable)
         ));
     } else {
         notes.push(format!(
-            "原料单 {po_id} 撤销未发 {res} {:.3}（{}）：按原单价退回 {:.3}，转自动补购",
-            cancel_qty.to_f64(),
+            "原料单 {po_id} 撤销未发 {res} {}（{}）：按原单价退回 {}，转自动补购",
+            fmt_milli_3dp(cancel_qty),
             reason,
-            paid_cash.to_f64()
+            fmt_milli_3dp(paid_cash)
         ));
     }
     Ok((cancel_qty, paid_cash, unpaid_receivable))
@@ -1727,7 +1828,7 @@ pub(in crate::v2) fn settle_receivables(
                 job.bom_cost_paid -= pay;
             }
         }
-        notes.push(format!("原料单 {po_id} 回收应收退款 {:.3}", pay.to_f64()));
+        notes.push(format!("原料单 {po_id} 回收应收退款 {}", fmt_milli_3dp(pay)));
     }
     Ok(())
 }
@@ -1770,7 +1871,7 @@ fn is_supplier_recovered(
     }
     match supplier {
         MaterialSupplierKind::DomesticFirm { planet_id, firm_id } => {
-            let Some(sector) = corporate_market::sector_for_commodity(res) else {
+            let Some(sector) = crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res) else {
                 return false;
             };
             w.galaxy
@@ -1835,6 +1936,7 @@ fn discover_replacement_candidates(
     subsidy_budget: Milli,
     need_qty: Milli,
 ) -> (Vec<ReplacementCandidate>, Option<&'static str>) {
+    let cfg = SupplyDailyCfg::from_world(w);
     let corp = &w.corps[cid];
     let host_polity = &corp.host_polity_id;
     let hq_sys = &corp.hq_system_id;
@@ -1852,7 +1954,7 @@ fn discover_replacement_candidates(
     // 1. Domestic candidates (allowed unless InternationalOnly)
     let mut sys_route_cache: BTreeMap<String, RouteState> = BTreeMap::new();
     if job.procurement_channel != JitProcurementChannel::InternationalOnly {
-        if let Some(sector) = corporate_market::sector_for_commodity(res) {
+        if let Some(sector) = crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res) {
             let dom_p = market::domestic_price(w, host_polity, res).max(Milli(1));
             for pl in w.galaxy.planets.values() {
                 if pl.owner_polity.as_deref() != Some(host_polity.as_str())
@@ -1916,13 +2018,13 @@ fn discover_replacement_candidates(
                 let goods_unit = unit_cost
                     .mul_bp(10_000 + i64::from(f.markup_bp))
                     .max(Milli(1))
-                    .min(dom_p.mul_bp(13_500));
+                    .min(dom_p.mul_bp(cfg.domestic_firm_price_cap_bp));
                 let freight_unit = if hops > 0 {
                     market::route_cost(w, host_polity, hops)
                 } else {
                     Milli::ZERO
                 };
-                let transit_days = u64::from(hops) * 8;
+                let transit_days = u64::from(hops) * cfg.days_per_hop;
                 let eta_day = now_day + transit_days;
                 cands.push(ReplacementCandidate {
                     supplier,
@@ -1983,7 +2085,7 @@ fn discover_replacement_candidates(
                         } else {
                             Milli::ZERO
                         };
-                        let transit_days = u64::from(hops) * 8;
+                        let transit_days = u64::from(hops) * cfg.days_per_hop;
                         let eta_day = now_day + transit_days;
                         cands.push(ReplacementCandidate {
                             supplier,
@@ -2021,9 +2123,9 @@ fn discover_replacement_candidates(
             .map(|p| p.capital_system_id.clone())
             .unwrap_or_default();
         let smug_keep_bp: i64 = match corp.smuggling_level {
-            SmugglingLevel::None => 10_000,
-            SmugglingLevel::Discreet => 6_000,
-            SmugglingLevel::Aggressive => 2_500,
+            SmugglingLevel::None => cfg.smuggling_keep_none_bp,
+            SmugglingLevel::Discreet => cfg.smuggling_keep_discreet_bp,
+            SmugglingLevel::Aggressive => cfg.smuggling_keep_aggressive_bp,
         };
         let pact_partners: Vec<String> = w
             .polities
@@ -2096,7 +2198,8 @@ fn discover_replacement_candidates(
                 .unwrap_or(w.rules_cfg.tariff_import_bp[1]);
             let raw_tariff_unit = p_partner.mul_bp(import_bp as i64);
             let ship_intl_unit = market::route_cost(w, host_polity, h1.max(1));
-            let base_landed = (p_partner + raw_tariff_unit + ship_intl_unit).max(Milli(100));
+            let base_landed = (p_partner + raw_tariff_unit + ship_intl_unit)
+                .max(Milli(cfg.intl_min_base_landed_milli));
             let goods_unit = (base_landed - ship_intl_unit - raw_tariff_unit).max(Milli(1));
             let local_hop_ship = if h2 > 0 {
                 market::route_cost(w, host_polity, h2)
@@ -2114,7 +2217,7 @@ fn discover_replacement_candidates(
                 Milli::ZERO
             };
             let landed_unit = (goods_unit + freight_unit + eff_tariff_unit).max(Milli(1));
-            let transit_days = u64::from(total_hops) * 8;
+            let transit_days = u64::from(total_hops) * cfg.days_per_hop;
             let eta_day = now_day + transit_days;
             cands.push(ReplacementCandidate {
                 supplier,
@@ -2191,6 +2294,7 @@ pub(in crate::v2) fn auto_replace_missing_materials(
     if job_ids.is_empty() {
         return Ok(());
     }
+    let cfg = SupplyDailyCfg::from_world(w);
     let corp_host_polity = w.corps[cid].host_polity_id.clone();
     let corp_hq_sys = w.corps[cid].hq_system_id.clone();
     let hq_route_open = matches!(
@@ -2212,7 +2316,7 @@ pub(in crate::v2) fn auto_replace_missing_materials(
         let staging_deadline_day = if job.staging_deadline_day > 0 {
             job.staging_deadline_day
         } else {
-            job.keel_laid_day + 2 * DAYS_PER_MONTH_V2
+            job.keel_laid_day + cfg.legacy_staging_horizon_months * DAYS_PER_MONTH_V2
         };
         let resources: Vec<String> = job.materials_due.keys().cloned().collect();
 
@@ -2515,10 +2619,10 @@ pub(in crate::v2) fn auto_replace_missing_materials(
                     }
                 }
                 notes.push(format!(
-                    "工单 {job_id} 自动补购 {res} {:.3}（{} · 实付 {:.3}{}）",
-                    actually_bought.to_f64(),
+                    "工单 {job_id} 自动补购 {res} {}（{} · 实付 {}{}）",
+                    fmt_milli_3dp(actually_bought),
                     cand.supplier.label_zh(),
-                    spent_cash.to_f64(),
+                    fmt_milli_3dp(spent_cash),
                     if cand.hops > 0 {
                         format!(" · 在途 {}d", cand.transit_days)
                     } else {
@@ -2989,7 +3093,10 @@ mod tests {
 
         // Full WorldV2 serialize/deserialize reload + repeated retries must be 100% idempotent!
         let bytes = serde_json::to_vec(&w).unwrap();
-        let mut reloaded: WorldV2 = serde_json::from_slice(&bytes).unwrap();
+        let mut reloaded = serde_json::from_slice::<WorldV2>(&bytes)
+            .unwrap()
+            .into_bound_world(w.data_arc(), w.runtime_luts.clone().unwrap(), false)
+            .unwrap();
         for _ in 0..3 {
             evaluate_po_cancellations(&mut reloaded, &cid, &mut notes).unwrap();
             auto_replace_missing_materials(

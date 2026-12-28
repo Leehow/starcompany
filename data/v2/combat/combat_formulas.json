@@ -88,5 +88,27 @@
     "capture_min_cmd_size": 4,
     "sabotage_accel_threshold_milli": 2800,
     "destroy_magazine_fp_ratio_bp": 13500
+  },
+  "intel_lab_and_sharing": {
+    "obs_primary_domain_threshold_bp": 5500,
+    "obs_em_domain_threshold_bp": 6000,
+    "obs_base_bp": 5500,
+    "obs_domain_bonus_bp": 4500,
+    "obs_min_bp": 4500,
+    "obs_max_bp": 14500,
+    "swarm_lab_passive_base_gain_bp": 70,
+    "swarm_lab_per_sample_gain_bp": 18,
+    "swarm_lab_per_sample_cap_bp": 140,
+    "swarm_lab_monthly_cap_bp": 220,
+    "swarm_act1_milestone_bp": 4000,
+    "swarm_act2_milestone_bp": 7500,
+    "swarm_act3_milestone_bp": 10000,
+    "trade_pact_swarm_share_num": 9,
+    "trade_pact_swarm_share_den": 10,
+    "human_monthly_decay_with_lab_bp": 120,
+    "human_monthly_decay_no_lab_bp": 250,
+    "human_lab_refinement_min_samples": 2,
+    "human_lab_refinement_max_depth_bp": 7500,
+    "human_lab_refinement_gain_bp": 140
   }
 }

@@ -1,0 +1,68 @@
+{
+  "luts_1d": {
+    "econ_wright_learning_vol_1d": {
+      "x_min": 0,
+      "x_max": 100000,
+      "y_min": 0,
+      "y_max": 3500,
+      "max_residual_bp": 15,
+      "max_breakpoints": 0,
+      "params": {
+        "max_vol_bonus_bp": 3500,
+        "half_ratio_bp": 10000
+      }
+    },
+    "econ_rel_price_demand_weight_1d": {
+      "x_min": 10000,
+      "x_max": 35000,
+      "y_min": 1,
+      "y_max": 10000,
+      "max_residual_bp": 15,
+      "max_breakpoints": 0,
+      "params": {
+        "unit_weight_bp": 10000
+      }
+    },
+    "econ_capital_saturation_1d": {
+      "x_min": 0,
+      "x_max": 80000,
+      "y_min": 0,
+      "y_max": 20000,
+      "max_residual_bp": 15,
+      "max_breakpoints": 0,
+      "params": {
+        "asymptote_bp": 20000,
+        "half_ratio_bp": 10000
+      }
+    },
+    "econ_mm_depletion_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 0,
+      "y_max": 10000,
+      "max_residual_bp": 15,
+      "max_breakpoints": 0,
+      "params": {
+        "half_reserve_bp": 3333
+      }
+    },
+    "econ_endogenous_wage_target_1d": {
+      "x_min": 4000,
+      "x_max": 22000,
+      "y_min": 4500,
+      "y_max": 16000,
+      "max_residual_bp": 15,
+      "max_breakpoints": 0,
+      "params": {}
+    },
+    "econ_promenade_rent_elasticity_1d": {
+      "x_min": 0,
+      "x_max": 5000,
+      "y_min": 5500,
+      "y_max": 11200,
+      "max_residual_bp": 15,
+      "max_breakpoints": 0,
+      "params": {}
+    }
+  }
+}

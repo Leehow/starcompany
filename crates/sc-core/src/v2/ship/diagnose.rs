@@ -1,12 +1,19 @@
-//! Deterministic 3-Option Auto-Repair Advisor & Unified Refit Gatekeeper (`validate_refit_delta`, closes M6!).
+//! Deterministic 3-Option Auto-Repair Advisor & Unified Refit Gatekeeper (`validate_refit_delta`).
+//! Candidate repair plan rules live in `data/v2/shipbuilding/modules_3d_catalog.json` (`repair_advisor_3d`)
+//! and `scripts/v2/shipbuilding/multideck_eval.lua::plan_deck_repairs`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-use crate::v2::ship::geometry::{build_deck_geometry, is_face_vacuum_exposed};
-use crate::v2::ship::layout::{CellId, DeckLayout, Dir6, FixedCompartment, SurfaceMountKind};
-use crate::v2::ship::physics::evaluate_deck_layout;
+use crate::v2::ship::geometry::{build_deck_geometry_with_data, is_face_vacuum_exposed};
+use crate::v2::ship::layout::{
+    CellId, DeckLayout, Dir6, FaceId, FixedCompartment, SurfaceMountKind,
+};
+use crate::v2::ship::physics::evaluate_deck_layout_with_data;
 use crate::v2::ship_blocks::{FitOutKind, KeelMaterialTier};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,15 +26,17 @@ pub struct DeckRepairPlan {
     pub patched_layout: DeckLayout,
 }
 
-/// Generate up to 3 verified, feasible, non-duplicate repair plans (`lowest_cost`, `max_survival`, `min_changes`)
-/// whenever a `DeckLayout` has violations or structural stress > 100%. Never fabricates invalid plans.
-pub fn suggest_deck_repairs(layout: &DeckLayout) -> Vec<DeckRepairPlan> {
-    let base_eval = evaluate_deck_layout(layout);
+/// Generate up to 3 verified, feasible, non-duplicate repair plans from `multideck_eval.lua::plan_deck_repairs`.
+pub fn suggest_deck_repairs_with_data(
+    data: &Arc<CompiledV2Data>,
+    layout: &DeckLayout,
+) -> Vec<DeckRepairPlan> {
+    let base_eval = evaluate_deck_layout_with_data(data, layout);
     if base_eval.valid {
         return Vec::new();
     }
 
-    let geo = build_deck_geometry(layout.chassis);
+    let geo = build_deck_geometry_with_data(data, layout.chassis);
     let mut sanitized = layout.clone();
     let mut changes = 0usize;
 
@@ -44,13 +53,24 @@ pub fn suggest_deck_repairs(layout: &DeckLayout) -> Vec<DeckRepairPlan> {
         .retain(|&f, _| is_face_vacuum_exposed(&geo, f));
     changes += before_e.saturating_sub(sanitized.external_mounts.len());
 
-    // Ensure at least 1 EngineRoom on Aft row, 1 EnergyPool, and 1 CitadelBridge
-    let has_engine = sanitized
+    let min_eng = data.hull_topologies.placement_rules.min_engines as usize;
+    let min_en = data.hull_topologies.placement_rules.min_energy_pools as usize;
+    let min_br = data.hull_topologies.placement_rules.min_bridges as usize;
+
+    while sanitized
         .blocks
         .iter()
-        .any(|b| matches!(b.compartment, FixedCompartment::EngineRoom { .. }));
-    if !has_engine {
-        if let Some(aft_cell) = geo.cells.iter().find(|c| c.exposed_dirs.contains(&Dir6::Aft)) {
+        .filter(|b| matches!(b.compartment, FixedCompartment::EngineRoom { .. }))
+        .count()
+        < min_eng
+    {
+        let placed = if let Some(aft_cell) = geo.cells.iter().find(|c| {
+            c.exposed_dirs.contains(&Dir6::Aft)
+                && sanitized
+                    .blocks
+                    .iter()
+                    .any(|b| b.anchor_cell == c.cell_id && !matches!(b.compartment, FixedCompartment::EngineRoom { .. }))
+        }) {
             if let Some(blk) = sanitized
                 .blocks
                 .iter_mut()
@@ -61,20 +81,30 @@ pub fn suggest_deck_repairs(layout: &DeckLayout) -> Vec<DeckRepairPlan> {
                 blk.compartment = FixedCompartment::EngineRoom {
                     is_auxiliary_backup: false,
                 };
-                sanitized.external_mounts.remove(&crate::v2::ship::layout::FaceId {
+                sanitized.external_mounts.remove(&FaceId {
                     cell: aft_cell.cell_id,
                     dir: Dir6::Aft,
                 });
                 changes += 1;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if !placed {
+            break;
         }
     }
 
-    let has_energy = sanitized
+    while sanitized
         .blocks
         .iter()
-        .any(|b| matches!(b.compartment, FixedCompartment::EnergyPool));
-    if !has_energy {
+        .filter(|b| matches!(b.compartment, FixedCompartment::EnergyPool))
+        .count()
+        < min_en
+    {
         if let Some(blk) = sanitized
             .blocks
             .iter_mut()
@@ -84,14 +114,18 @@ pub fn suggest_deck_repairs(layout: &DeckLayout) -> Vec<DeckRepairPlan> {
             blk.span_cols = 1;
             blk.compartment = FixedCompartment::EnergyPool;
             changes += 1;
+        } else {
+            break;
         }
     }
 
-    let has_bridge = sanitized
+    while sanitized
         .blocks
         .iter()
-        .any(|b| matches!(b.compartment, FixedCompartment::CitadelBridge));
-    if !has_bridge {
+        .filter(|b| matches!(b.compartment, FixedCompartment::CitadelBridge))
+        .count()
+        < min_br
+    {
         if let Some(blk) = sanitized
             .blocks
             .iter_mut()
@@ -101,14 +135,13 @@ pub fn suggest_deck_repairs(layout: &DeckLayout) -> Vec<DeckRepairPlan> {
             blk.span_cols = 1;
             blk.compartment = FixedCompartment::CitadelBridge;
             changes += 1;
+        } else {
+            break;
         }
     }
 
-    // If essential power is insufficient, upgrade one SpaceBay to an extra EnergyPool
-    if evaluate_deck_layout(&sanitized).network_eval.power_supply_milli
-        < evaluate_deck_layout(&sanitized)
-            .network_eval
-            .essential_power_demand_milli
+    let san_eval = evaluate_deck_layout_with_data(data, &sanitized);
+    if san_eval.network_eval.power_supply_milli < san_eval.network_eval.essential_power_demand_milli
     {
         if let Some(blk) = sanitized
             .blocks
@@ -122,81 +155,87 @@ pub fn suggest_deck_repairs(layout: &DeckLayout) -> Vec<DeckRepairPlan> {
         }
     }
 
-    let mut candidates: Vec<(&str, &str, String, DeckLayout)> = Vec::new();
-
-    // Candidate 1: Minimal topological fix + reinforced steel girders
-    let mut c_min = sanitized.clone();
-    c_min.reinforce_steel_girders = true;
-    candidates.push((
-        "min_changes",
-        "⚡ 最少改动修复",
-        format!("自动清理 {} 处非法挂点/补全刚需舱并加粗重型钢梁", changes.max(1)),
-        c_min,
-    ));
-
-    // Candidate 2: Max Survival (upgrade keel + coat exposed faces with CompositeKineticArmor)
-    let mut c_surv = sanitized.clone();
-    c_surv.reinforce_steel_girders = true;
-    c_surv.keel_material = KeelMaterialTier::CarbonNanoKeel;
-    for cdef in &geo.cells {
-        if cdef.is_enclosed_core {
-            continue;
-        }
-        for &dir in &cdef.exposed_dirs {
-            let f = crate::v2::ship::layout::FaceId {
-                cell: cdef.cell_id,
-                dir,
-            };
-            c_surv
-                .surface_mounts
-                .entry(f)
-                .or_insert(SurfaceMountKind::CompositeKineticArmor);
-        }
-    }
-    candidates.push((
-        "max_survival",
-        "🛡 最高生存强化",
-        "升级碳纳米龙骨 + 补齐外露面复合动能装甲板，拉满龙骨裕度与抗穿甲深度".to_string(),
-        c_surv,
-    ));
-
-    // Candidate 3: Lowest Cost (strip non-essential heavy armor to bare hull + steel girders)
-    let mut c_cheap = sanitized;
-    c_cheap.reinforce_steel_girders = true;
-    c_cheap.keel_material = KeelMaterialTier::StandardSteel;
-    for skin in c_cheap.surface_mounts.values_mut() {
-        if *skin == SurfaceMountKind::DeflectorShieldEmitter {
-            *skin = SurfaceMountKind::BareReinforcedHull;
-        }
-    }
-    candidates.push((
-        "lowest_cost",
-        "💰 最低造价达标",
-        "采用高强钢梁配平并精简高耗电外皮护盾，以最低造价通过全部物理硬红线".to_string(),
-        c_cheap,
-    ));
+    let lua_plans = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        "shipbuilding/multideck_eval.lua",
+        "plan_deck_repairs",
+        &json!({ "changes_count": changes.max(1) as i64 }),
+    )
+    .ok();
 
     let mut plans = Vec::new();
-    for (pid, lbl, sum, cand) in candidates {
-        let ev = evaluate_deck_layout(&cand);
-        if ev.valid && !plans.iter().any(|p: &DeckRepairPlan| p.patched_layout == cand) {
-            plans.push(DeckRepairPlan {
-                plan_id: pid.to_string(),
-                label_zh: lbl.to_string(),
-                summary_zh: sum,
-                estimated_cost_milli: ev.estimated_cost_milli,
-                max_section_util_bp: ev.max_section_util_bp,
-                patched_layout: cand,
-            });
+    if let Some(arr) = lua_plans
+        .as_ref()
+        .and_then(|v| v.get("plans"))
+        .and_then(Value::as_array)
+    {
+        for p in arr {
+            let pid = p.get("plan_id").and_then(Value::as_str).unwrap_or("fix");
+            let lbl = p.get("label_zh").and_then(Value::as_str).unwrap_or("修复方案");
+            let sum = p.get("summary_zh").and_then(Value::as_str).unwrap_or("");
+            let mut cand = sanitized.clone();
+            if p.get("reinforce_steel_girders")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                cand.reinforce_steel_girders = true;
+            }
+            if let Some(km_str) = p.get("keel_material").and_then(Value::as_str) {
+                if let Some(km) = KeelMaterialTier::from_key(km_str) {
+                    cand.keel_material = km;
+                }
+            }
+            if let Some(armor_str) = p.get("coat_exposed_armor").and_then(Value::as_str) {
+                if let Some(armor_kind) = SurfaceMountKind::from_key(armor_str) {
+                    for cdef in &geo.cells {
+                        if cdef.is_enclosed_core {
+                            continue;
+                        }
+                        for &dir in &cdef.exposed_dirs {
+                            cand.surface_mounts
+                                .entry(FaceId {
+                                    cell: cdef.cell_id,
+                                    dir,
+                                })
+                                .or_insert(armor_kind);
+                        }
+                    }
+                }
+            }
+            if p.get("strip_shields_to_bare")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                for skin in cand.surface_mounts.values_mut() {
+                    if *skin == SurfaceMountKind::DeflectorShieldEmitter {
+                        *skin = SurfaceMountKind::BareReinforcedHull;
+                    }
+                }
+            }
+
+            let ev = evaluate_deck_layout_with_data(data, &cand);
+            if ev.valid && !plans.iter().any(|existing: &DeckRepairPlan| existing.patched_layout == cand) {
+                plans.push(DeckRepairPlan {
+                    plan_id: pid.to_string(),
+                    label_zh: lbl.to_string(),
+                    summary_zh: sum.to_string(),
+                    estimated_cost_milli: ev.estimated_cost_milli,
+                    max_section_util_bp: ev.max_section_util_bp,
+                    patched_layout: cand,
+                });
+            }
         }
     }
     plans
 }
 
-/// Single authoritative refit validator across player, AI, Voyager & cross-gen refits (closes M6!).
-/// Enforces that in-port fast interior refits ONLY modify `FixedCompartment::SpaceBay { fitout, .. }`
-/// and NEVER move fixed engineering compartments, skeletons, or external/surface mounts.
-pub fn validate_deck_interior_refit_delta(
+pub fn suggest_deck_repairs(layout: &DeckLayout) -> Vec<DeckRepairPlan> {
+    suggest_deck_repairs_with_data(&CompiledV2Data::official_base(), layout)
+}
+
+/// Single authoritative refit validator across player, AI, Voyager & cross-gen refits.
+pub fn validate_deck_interior_refit_delta_with_data(
+    data: &Arc<CompiledV2Data>,
     current: &DeckLayout,
     cell_fitouts: &BTreeMap<CellId, FitOutKind>,
 ) -> Result<DeckLayout, Vec<String>> {
@@ -210,16 +249,16 @@ pub fn validate_deck_interior_refit_delta(
         };
         match &mut blk.compartment {
             FixedCompartment::SpaceBay { shell, fitout, .. } => {
-                if !shell.compatible_with_fitout(new_fo) {
+                if !shell.compatible_with_fitout_with_data(data, new_fo) {
                     errs.push(format!(
                         "舱格 #{cid} 骨架为「{}」，不可换装不兼容内饰「{}」",
-                        shell.label_zh(),
-                        new_fo.label_zh()
+                        shell.label_zh_with_data(data),
+                        new_fo.label_zh_with_data(data)
                     ));
-                } else if !new_fo.is_chassis_compatible(current.chassis) {
+                } else if !new_fo.is_chassis_compatible_with_data(data, current.chassis) {
                     errs.push(format!(
                         "内饰「{}」不适用于当前船壳尺度的舱格 #{cid}",
-                        new_fo.label_zh()
+                        new_fo.label_zh_with_data(data)
                     ));
                 } else {
                     *fitout = Some(new_fo);
@@ -228,7 +267,7 @@ pub fn validate_deck_interior_refit_delta(
             fixed => {
                 errs.push(format!(
                     "舱格 #{cid} 为固定重工程舱「{}」，下水后不可通过停港内饰快改变更用途",
-                    fixed.label_zh()
+                    fixed.label_zh_with_data(data)
                 ));
             }
         }
@@ -238,9 +277,20 @@ pub fn validate_deck_interior_refit_delta(
         return Err(errs);
     }
 
-    let ev = evaluate_deck_layout(&next);
+    let ev = evaluate_deck_layout_with_data(data, &next);
     if !ev.valid {
         return Err(ev.violations);
     }
     Ok(next)
+}
+
+pub fn validate_deck_interior_refit_delta(
+    current: &DeckLayout,
+    cell_fitouts: &BTreeMap<CellId, FitOutKind>,
+) -> Result<DeckLayout, Vec<String>> {
+    validate_deck_interior_refit_delta_with_data(
+        &CompiledV2Data::official_base(),
+        current,
+        cell_fitouts,
+    )
 }

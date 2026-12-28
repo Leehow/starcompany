@@ -79,6 +79,44 @@
       "forced_enclosed_core_cells": []
     }
   },
+  "svg_canvas": {
+    "viewbox_w": 600,
+    "viewbox_h": 800,
+    "grid_left": 114,
+    "grid_w": 372,
+    "cell_gap": 10,
+    "grid_top_by_rows": {
+      "2": 220,
+      "3": 165,
+      "4": 126,
+      "default": 104
+    },
+    "grid_h_by_rows": {
+      "2": 360,
+      "3": 470,
+      "4": 548,
+      "default": 592
+    },
+    "col_labels_zh": ["左舷", "中轴", "右舷"],
+    "bow_label_zh": "舰首",
+    "stern_label_zh": "舰尾",
+    "mid_prefix_zh": "中段"
+  },
+  "dir6_labels_zh": {
+    "fore": "舰首",
+    "aft": "舰尾",
+    "port": "左舷",
+    "starboard": "右舷",
+    "dorsal": "背甲顶盖",
+    "ventral": "腹甲底板"
+  },
+  "legacy_titan": {
+    "deep_core_cell_id": 15,
+    "deep_core_row": 2,
+    "deep_core_col": 1,
+    "deep_core_z": -1,
+    "bracing_neighbors": [4, 6, 7, 8, 10]
+  },
   "placement_rules": {
     "max_block_span_rows": 2,
     "max_block_span_cols": 2,
@@ -86,6 +124,11 @@
     "min_energy_pools": 1,
     "min_bridges": 1,
     "forbid_bridge_adjacent_to_magazine": false,
-    "min_titan_service_trunks": 0
+    "min_titan_service_trunks": 0,
+    "require_engine_aft_vacuum": true,
+    "forbid_engine_aft_external_mount": true,
+    "require_spinal_fore_spine": true,
+    "require_spinal_backing_non_small": true,
+    "spin_ring_required_shell": "honeycomb_cell_deck"
   }
 }

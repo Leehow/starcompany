@@ -52,6 +52,17 @@ impl CounterStrategyTag {
             Self::AntiBioSwarmThermalPd => "反噬星虫群方案（高能热能烧灼光束阻断再生 + 密集近防拦截孢子）",
         }
     }
+
+    pub fn from_lua_tag(tag: &str) -> Self {
+        match tag {
+            "anti_kinetic_heavy" => Self::AntiKineticHeavy,
+            "anti_thermal_beam" => Self::AntiThermalBeam,
+            "anti_missile_swarm" => Self::AntiMissileSwarm,
+            "anti_boarding_assault" => Self::AntiBoardingAssault,
+            "anti_bio_swarm_thermal_pd" => Self::AntiBioSwarmThermalPd,
+            _ => Self::BalancedRecon,
+        }
+    }
 }
 
 /// Persistent enemy combat telemetry & salvaged wreckage dossier held by `observer_polity` on `enemy_polity`.
@@ -129,7 +140,7 @@ pub struct ViewEnemyCombatIntel {
 }
 
 /// Compute effective Swarm weakness autopsy progress (`0..=10_000 bp`) available to `polity_id`:
-/// combines own autopsy intel, `TradePact` coalition shared intel (90% efficiency), and global milestone floor.
+/// combines own autopsy intel, `TradePact` coalition shared intel (`trade_pact_swarm_share_num/den` from `combat_formulas.json`), and global milestone floor.
 pub fn effective_swarm_weakness_intel_bp(world: &WorldV2, polity_id: &str) -> u32 {
     let mut best = world.governance.void_swarm.weakness_intel_bp;
     if let Some(own) = world
@@ -139,6 +150,16 @@ pub fn effective_swarm_weakness_intel_bp(world: &WorldV2, polity_id: &str) -> u3
     {
         best = best.max(own.intel_depth_bp);
     }
+    let root = &world.data().merged_json_root;
+    let share_num = root
+        .pointer("/combat/combat_formulas/intel_lab_and_sharing/trade_pact_swarm_share_num")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(9) as u32;
+    let share_den = root
+        .pointer("/combat/combat_formulas/intel_lab_and_sharing/trade_pact_swarm_share_den")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10)
+        .max(1) as u32;
     if let Some(pol) = world.polities.get(polity_id) {
         for (ally_pid, dip) in &pol.diplomacy {
             if matches!(dip, DiplomaticState::TradePact) {
@@ -147,7 +168,7 @@ pub fn effective_swarm_weakness_intel_bp(world: &WorldV2, polity_id: &str) -> u3
                     .combat_intel
                     .get(&(ally_pid.clone(), VOID_SWARM_POLITY_ID.to_string()))
                 {
-                    best = best.max((ally_rec.intel_depth_bp * 9) / 10);
+                    best = best.max(ally_rec.intel_depth_bp.saturating_mul(share_num) / share_den);
                 }
             }
         }
@@ -156,43 +177,40 @@ pub fn effective_swarm_weakness_intel_bp(world: &WorldV2, polity_id: &str) -> u3
 }
 
 /// Commit an extracted Void Bio-Swarm `VisceralSample` into the polity's & galaxy's 3-Act Weakness Autopsy ledger.
-/// Strict 3-way cap (`06_final_design.md §3.2`, closes Codex M2!), driven by Layer-1 `combat_formulas.bio_excision`:
-/// - Raw: `battleship_raw_bp` vs `other_hull_raw_bp`
-/// - Per-polity crisis cap: `polity_crisis_cap_bp`
-/// - Galactic crisis cumulative cap: `galaxy_crisis_cap_bp`
-/// - Act ceiling: `act1_threshold_bp -> act1_ceiling_bp`, `act2_threshold_bp -> act2_ceiling_bp`, Act 3 -> `0`
+/// Driven directly by `scripts/v2/combat/combat_rules.lua::compute_bio_excision_gain`!
 /// Returns `(applied_gain_bp, new_effective_intel_bp)`.
 pub fn record_bio_excision_sample(
     world: &mut WorldV2,
     polity_id: &str,
     hull_class: crate::v2::types::HullClass,
 ) -> (u32, u32) {
-    let cfg = world.data().combat_formulas.bio_excision.clone();
-    let raw: u32 = match hull_class {
-        crate::v2::types::HullClass::Battleship => cfg.battleship_raw_bp,
-        _ => cfg.other_hull_raw_bp,
-    };
-
     let eff_before = effective_swarm_weakness_intel_bp(world, polity_id);
-    let rem_act: u32 = if eff_before < cfg.act1_threshold_bp {
-        cfg.act1_ceiling_bp.saturating_sub(eff_before)
-    } else if eff_before < cfg.act2_threshold_bp {
-        cfg.act2_ceiling_bp.saturating_sub(eff_before)
-    } else {
-        0
-    };
-    let rem_galaxy = cfg
-        .galaxy_crisis_cap_bp
-        .saturating_sub(world.governance.void_swarm.galaxy_bio_excision_bonus_bp);
     let polity_used = world
         .governance
         .combat_intel
         .get(&(polity_id.to_string(), VOID_SWARM_POLITY_ID.to_string()))
         .map(|r| r.bio_excision_bonus_bp)
         .unwrap_or(0);
-    let rem_polity = cfg.polity_crisis_cap_bp.saturating_sub(polity_used);
-
-    let gain = raw.min(rem_polity).min(rem_galaxy).min(rem_act);
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/combat_rules.lua",
+        "compute_bio_excision_gain",
+        &serde_json::json!({
+            "is_battleship": matches!(hull_class, crate::v2::types::HullClass::Battleship),
+            "eff_before_bp": eff_before,
+            "galaxy_used_bp": world.governance.void_swarm.galaxy_bio_excision_bonus_bp,
+            "polity_used_bp": polity_used,
+        }),
+    )
+    .unwrap_or_else(|_| serde_json::json!({ "gain_bp": 0, "global_step_bp": 0 }));
+    let gain = lua_out
+        .get("gain_bp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let global_step = lua_out
+        .get("global_step_bp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     let now_day = world.clock.day;
 
     world.governance.void_swarm.bio_excision_samples_extracted = world
@@ -228,8 +246,6 @@ pub fn record_bio_excision_sample(
         rec.recommended_counter = CounterStrategyTag::AntiBioSwarmThermalPd;
         rec.last_updated_day = now_day;
 
-        // Propagate global floor cleanly so coalition telemetry reflects real autopsy progress
-        let global_step = (gain.saturating_mul(cfg.global_propagation_pct)) / 100;
         world.governance.void_swarm.weakness_intel_bp = world
             .governance
             .void_swarm
@@ -243,36 +259,82 @@ pub fn record_bio_excision_sample(
 }
 
 #[inline]
-fn eval_swarm_incoming_mitigation_fallback(
-    c: &sc_v2_data::types::SwarmAutopsyCurveData,
-    intel: i64,
-) -> i128 {
-    let x = intel.clamp(0, 10_000) as i128;
-    let min_bp = (c.incoming_mitigation_min_bp as i128).min(10_000);
-    (10_000 - (x * (c.incoming_mitigation_span_bp as i128)) / 10_000).clamp(min_bp, 10_000)
+fn interp_baked_101_lut(baked: &serde_json::Value, ptr_prefix: &str, depth_bp: u32) -> Option<i128> {
+    let clamped = depth_bp.clamp(0, 10_000);
+    let idx = (clamped / 100) as usize;
+    let rem = (clamped % 100) as i128;
+    let v0 = baked
+        .pointer(&format!("{ptr_prefix}/{idx}"))
+        .and_then(|v| v.as_i64())? as i128;
+    if rem == 0 || idx >= 100 {
+        return Some(v0);
+    }
+    let v1 = baked
+        .pointer(&format!("{ptr_prefix}/{}", idx + 1))
+        .and_then(|v| v.as_i64())? as i128;
+    Some(v0 + ((v1 - v0) * rem) / 100)
 }
 
-/// Pure-integer spear-vs-shield & 3-Act Void Bio-Swarm volley modifier lookup (read-only, Rayon-safe, 0 daily Lua calls!).
-/// Swarm curves read directly from Lua-baked `world.luts()` (falling back to Layer-1 JSON only when `try_luts()` is absent);
-/// inter-human telemetry multipliers read strictly from `world.data().combat_formulas.human_wreckage_intel`.
+/// Evaluate inter-human spear-vs-shield modifiers directly via live Lua `combat/combat_rules.lua::compute_human_intel_modifiers`
+/// (used on non-daily projection / command / verification paths).
+pub fn eval_human_intel_modifiers_via_lua(
+    world: &WorldV2,
+    rec: &EnemyCombatIntel,
+) -> CombatIntelVolleyModifiers {
+    let Some(ref data_arc) = world.runtime_data else {
+        return CombatIntelVolleyModifiers::default();
+    };
+    let Ok(out) = crate::v2::policy_host::eval_data_lua_policy(
+        data_arc,
+        "combat/combat_rules.lua",
+        "compute_human_intel_modifiers",
+        &serde_json::json!({
+            "intel_depth_bp": rec.intel_depth_bp,
+            "observed_kin_resist_bp": rec.observed_kin_resist_bp,
+            "observed_thm_resist_bp": rec.observed_thm_resist_bp,
+            "observed_pd_ratio_bp": rec.observed_pd_ratio_bp,
+        }),
+    ) else {
+        return CombatIntelVolleyModifiers::default();
+    };
+    CombatIntelVolleyModifiers {
+        kinetic_mult_bp: out
+            .get("kinetic_mult_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10_000) as i128,
+        thermal_mult_bp: out
+            .get("thermal_mult_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10_000) as i128,
+        missile_mult_bp: out
+            .get("missile_mult_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10_000) as i128,
+        incoming_mitigation_bp: out
+            .get("incoming_mitigation_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10_000) as i128,
+    }
+}
+
+/// Pure-integer spear-vs-shield & 3-Act Void Bio-Swarm volley modifier lookup (read-only, Rayon-safe, `DailyLuaCalls == 0`!).
+/// Both Swarm 3-Act curves (`daily_curves.lua`) and inter-human telemetry curves (`baked_combat.lua`)
+/// read directly from Lua-baked `world.luts()`!
 pub fn compute_intel_volley_modifiers(
     world: &WorldV2,
     attacker_polity: &str,
     defender_polity: &str,
 ) -> CombatIntelVolleyModifiers {
+    let luts = world
+        .runtime_luts
+        .clone()
+        .unwrap_or_else(crate::v2::policy_host::official_base_luts);
+
     if attacker_polity == VOID_SWARM_POLITY_ID {
-        // Swarm bio-weapons adapt slightly only if human fleet has NOT deciphered their acid/spore spectrum.
         let def_intel = effective_swarm_weakness_intel_bp(world, defender_polity) as i64;
-        let def_mitigation = world
-            .try_luts()
-            .and_then(|l| l.eval_1d("swarm_incoming_mitigation_1d", def_intel))
-            .map(|v| v as i128)
-            .unwrap_or_else(|| {
-                eval_swarm_incoming_mitigation_fallback(
-                    &world.data().combat_formulas.swarm_autopsy_curve,
-                    def_intel,
-                )
-            });
+        let def_mitigation = luts
+            .eval_1d("swarm_incoming_mitigation_1d", def_intel)
+            .unwrap_or(10_000) as i128;
         return CombatIntelVolleyModifiers {
             kinetic_mult_bp: 10_000,
             thermal_mult_bp: 10_000,
@@ -282,46 +344,19 @@ pub fn compute_intel_volley_modifiers(
     }
 
     if defender_polity == VOID_SWARM_POLITY_ID {
-        // ==================== 3-Act Void Bio-Swarm Weakness Exploitation Curve ====================
-        // Read directly from Lua-baked `BakedLutBank` (`scripts/v2/formulas/daily_curves.lua`, 0 daily Lua calls!).
         let intel = effective_swarm_weakness_intel_bp(world, attacker_polity) as i64;
-        let c = &world.data().combat_formulas.swarm_autopsy_curve;
-        let luts = world.try_luts();
         let kinetic_mult_bp = luts
-            .and_then(|l| l.eval_1d("swarm_kinetic_autopsy_1d", intel))
-            .map(|v| v as i128)
-            .unwrap_or_else(|| {
-                let x = intel.clamp(0, 10_000) as i128;
-                ((c.kinetic_base_bp as i128) + (x * (c.kinetic_span_bp as i128)) / 10_000)
-                    .clamp(c.kinetic_min_bp as i128, (c.kinetic_max_bp as i128).max(c.kinetic_min_bp as i128))
-            });
+            .eval_1d("swarm_kinetic_autopsy_1d", intel)
+            .unwrap_or(10_000) as i128;
         let missile_mult_bp = luts
-            .and_then(|l| l.eval_1d("swarm_missile_autopsy_1d", intel))
-            .map(|v| v as i128)
-            .unwrap_or_else(|| {
-                let x = intel.clamp(0, 10_000) as i128;
-                ((c.missile_base_bp as i128) + (x * (c.missile_span_bp as i128)) / 10_000)
-                    .clamp(c.missile_min_bp as i128, (c.missile_max_bp as i128).max(c.missile_min_bp as i128))
-            });
+            .eval_1d("swarm_missile_autopsy_1d", intel)
+            .unwrap_or(10_000) as i128;
         let thermal_mult_bp = luts
-            .and_then(|l| l.eval_1d("swarm_thermal_autopsy_1d", intel))
-            .map(|v| v as i128)
-            .unwrap_or_else(|| {
-                let x = intel.clamp(0, 10_000) as i128;
-                let knee = (c.thermal_knee_intel_bp as i128).max(1);
-                let hi_span_x = (10_000 - knee).max(1);
-                let raw = if x < knee {
-                    (c.thermal_low_base_bp as i128) + (x * (c.thermal_low_span_bp as i128)) / knee
-                } else {
-                    (c.thermal_high_base_bp as i128)
-                        + ((x - knee) * (c.thermal_high_span_bp as i128)) / hi_span_x
-                };
-                raw.clamp(c.thermal_min_bp as i128, (c.thermal_max_bp as i128).max(c.thermal_min_bp as i128))
-            });
+            .eval_1d("swarm_thermal_autopsy_1d", intel)
+            .unwrap_or(10_000) as i128;
         let incoming_mitigation_bp = luts
-            .and_then(|l| l.eval_1d("swarm_incoming_mitigation_1d", intel))
-            .map(|v| v as i128)
-            .unwrap_or_else(|| eval_swarm_incoming_mitigation_fallback(c, intel));
+            .eval_1d("swarm_incoming_mitigation_1d", intel)
+            .unwrap_or(10_000) as i128;
         return CombatIntelVolleyModifiers {
             kinetic_mult_bp,
             thermal_mult_bp,
@@ -331,7 +366,6 @@ pub fn compute_intel_volley_modifiers(
     }
 
     // ==================== Inter-Human Spear-vs-Shield Wreckage Telemetry Bonus ====================
-    let cfg = &world.data().combat_formulas.human_wreckage_intel;
     let Some(rec) = world
         .governance
         .combat_intel
@@ -339,45 +373,55 @@ pub fn compute_intel_volley_modifiers(
     else {
         return CombatIntelVolleyModifiers::default();
     };
-    let depth = (rec.intel_depth_bp as i128).clamp(0, 10_000);
-    if depth < cfg.min_active_depth_bp as i128 {
+    let baked = &luts.baked_rules;
+    let min_active = baked
+        .pointer("/intel_mob/human_intel/min_active_depth_bp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(500) as u32;
+    let depth_u32 = rec.intel_depth_bp.clamp(0, 10_000);
+    if depth_u32 < min_active {
         return CombatIntelVolleyModifiers::default();
     }
+
+    let asym_thr = baked
+        .pointer("/intel_mob/human_intel/resist_asymmetry_threshold_bp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(600) as u32;
+    let thin_pd_thr = baked
+        .pointer("/intel_mob/human_intel/thin_pd_threshold_bp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1_500) as u32;
+    let max_mult = baked
+        .pointer("/intel_mob/human_intel/max_volley_mult_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(12_800)
+        .max(10_000) as i128;
 
     let mut kin_m: i128 = 10_000;
     let mut thm_m: i128 = 10_000;
     let mut mis_m: i128 = 10_000;
 
-    // Exploit the enemy's analyzed weakest shield channel!
-    if rec.observed_kin_resist_bp
-        >= rec
-            .observed_thm_resist_bp
-            .saturating_add(cfg.resist_asymmetry_threshold_bp)
-    {
-        // Enemy stacked heavy kinetic armor -> Thermal beams & Missiles exploit lower thermal/saturation defense!
-        thm_m += (depth * (cfg.asymmetry_primary_bonus_bp as i128)) / 10_000;
-        mis_m += (depth * (cfg.asymmetry_missile_bonus_bp as i128)) / 10_000;
-    } else if rec.observed_thm_resist_bp
-        >= rec
-            .observed_kin_resist_bp
-            .saturating_add(cfg.resist_asymmetry_threshold_bp)
-    {
-        // Enemy stacked mirror thermal armor -> Kinetic railguns punch cleanly through!
-        kin_m += (depth * (cfg.asymmetry_primary_bonus_bp as i128)) / 10_000;
+    if rec.observed_kin_resist_bp >= rec.observed_thm_resist_bp.saturating_add(asym_thr) {
+        thm_m += interp_baked_101_lut(baked, "/intel_mob/human_intel/asym_primary_add_lut", depth_u32)
+            .unwrap_or(0);
+        mis_m += interp_baked_101_lut(baked, "/intel_mob/human_intel/asym_missile_add_lut", depth_u32)
+            .unwrap_or(0);
+    } else if rec.observed_thm_resist_bp >= rec.observed_kin_resist_bp.saturating_add(asym_thr) {
+        kin_m += interp_baked_101_lut(baked, "/intel_mob/human_intel/asym_primary_add_lut", depth_u32)
+            .unwrap_or(0);
     } else {
-        // General tactical fire-control calibration from observed enemy maneuvering
-        kin_m += (depth * (cfg.balanced_calibration_bonus_bp as i128)) / 10_000;
-        thm_m += (depth * (cfg.balanced_calibration_bonus_bp as i128)) / 10_000;
+        let cal = interp_baked_101_lut(baked, "/intel_mob/human_intel/balanced_cal_add_lut", depth_u32)
+            .unwrap_or(0);
+        kin_m += cal;
+        thm_m += cal;
     }
-    if rec.observed_pd_ratio_bp < cfg.thin_pd_threshold_bp {
-        // Enemy runs thin Point-Defense screens -> Missile saturation bonus!
-        mis_m += (depth * (cfg.thin_pd_missile_bonus_bp as i128)) / 10_000;
+    if rec.observed_pd_ratio_bp < thin_pd_thr {
+        mis_m += interp_baked_101_lut(baked, "/intel_mob/human_intel/thin_pd_mis_add_lut", depth_u32)
+            .unwrap_or(0);
     }
-    let mit_min = (cfg.incoming_mitigation_min_bp as i128).min(10_000);
     let incoming_mitigation_bp =
-        (10_000 - (depth * (cfg.incoming_mitigation_span_bp as i128)) / 10_000)
-            .clamp(mit_min, 10_000);
-    let max_mult = (cfg.max_volley_mult_bp as i128).max(10_000);
+        interp_baked_101_lut(baked, "/intel_mob/human_intel/incoming_mit_lut", depth_u32)
+            .unwrap_or(10_000);
 
     CombatIntelVolleyModifiers {
         kinetic_mult_bp: kin_m.clamp(10_000, max_mult),
@@ -397,28 +441,6 @@ pub struct ObservedFleetProfile {
     pub thm_resist_bp: u32,
     pub pd_ratio_bp: u32,
     pub heavy_armor_bp: u32,
-}
-
-fn classify_counter_strategy(
-    enemy_polity: &str,
-    rec: &EnemyCombatIntel,
-    cfg: &sc_v2_data::types::HumanWreckageIntelData,
-) -> CounterStrategyTag {
-    if enemy_polity == VOID_SWARM_POLITY_ID {
-        return CounterStrategyTag::AntiBioSwarmThermalPd;
-    }
-    if rec.intel_depth_bp < cfg.classify_min_depth_bp {
-        return CounterStrategyTag::BalancedRecon;
-    }
-    if rec.observed_missile_bp >= 3_200 {
-        CounterStrategyTag::AntiMissileSwarm
-    } else if rec.observed_thermal_bp >= 3_500 {
-        CounterStrategyTag::AntiThermalBeam
-    } else if rec.observed_kinetic_bp >= 4_500 || rec.observed_heavy_armor_bp >= 4_000 {
-        CounterStrategyTag::AntiKineticHeavy
-    } else {
-        CounterStrategyTag::AntiBoardingAssault
-    }
 }
 
 #[inline]
@@ -441,8 +463,9 @@ fn smooth_u32(
 }
 
 /// Record live combat telemetry & salvaged hull wreckage after a fleet battle round.
-/// Updates BOTH opposing polities' intelligence dossiers, propagates Swarm bio-autopsy progress
-/// across the galactic coalition, and returns milestone alert strings!
+/// Evaluates `combat/combat_rules.lua::compute_wreckage_depth_gain` and `classify_counter_strategy`
+/// on the post-battle commit path, propagates Swarm bio-autopsy progress across the galactic coalition,
+/// and returns milestone alert strings!
 pub fn record_battle_round_wreckage_intel(
     world: &mut WorldV2,
     observer_polity: &str,
@@ -456,106 +479,155 @@ pub fn record_battle_round_wreckage_intel(
     {
         return Vec::new();
     }
-    let cfg = world.data().combat_formulas.human_wreckage_intel.clone();
     let mut notes = Vec::new();
     let now_day = world.clock.day;
     let is_swarm = enemy_polity == VOID_SWARM_POLITY_ID;
 
-    // Salvaged wreckage & combat telemetry gain:
-    // - Destroying enemy ships yields rich wreckage autopsies;
-    // - Even taking losses yields critical battle-damage forensic data (especially in Act 1 Swarm shock!).
-    let samples_added = 1 + enemy_hulls_destroyed.saturating_mul(2) + own_hulls_lost.min(2);
-    let depth_gain: u32 = if is_swarm {
-        // Multi-year dramatic galactic autopsy arc (~40-65 bloody combat rounds + lab ships to crack 100%)
-        cfg.swarm_round_base_depth_gain
-            .saturating_add(
-                enemy_hulls_destroyed.saturating_mul(cfg.swarm_round_kill_depth_gain),
-            )
-            .saturating_add(own_hulls_lost.saturating_mul(cfg.swarm_round_loss_depth_gain))
-            .min(cfg.swarm_round_depth_cap)
-    } else {
-        cfg.human_round_base_depth_gain
-            .saturating_add(
-                enemy_hulls_destroyed.saturating_mul(cfg.human_round_kill_depth_gain),
-            )
-            .saturating_add(own_hulls_lost.saturating_mul(cfg.human_round_loss_depth_gain))
-            .min(cfg.human_round_depth_cap)
+    let gain_out = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/combat_rules.lua",
+        "compute_wreckage_depth_gain",
+        &serde_json::json!({
+            "is_void_swarm": is_swarm,
+            "enemy_hulls_destroyed": enemy_hulls_destroyed,
+            "own_hulls_lost": own_hulls_lost,
+            "obs_mult_bp": 10_000,
+        }),
+    )
+    .unwrap_or_else(|_| {
+        serde_json::json!({
+            "samples_added": 1,
+            "depth_gain_bp": 45,
+            "global_gain_bp": 25,
+            "smooth_old_pct": 65,
+            "smooth_new_pct": 35,
+        })
+    });
+    let samples_added = gain_out
+        .get("samples_added")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as u32;
+    let depth_gain = gain_out
+        .get("depth_gain_bp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(45) as u32;
+    let global_gain = gain_out
+        .get("global_gain_bp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let old_w = gain_out
+        .get("smooth_old_pct")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(65) as u32;
+    let new_w = gain_out
+        .get("smooth_new_pct")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(35) as u32;
+
+    let key = (observer_polity.to_string(), enemy_polity.to_string());
+    let classify_ctx = {
+        let rec = world
+            .governance
+            .combat_intel
+            .entry(key.clone())
+            .or_insert_with(|| EnemyCombatIntel {
+                observer_polity: observer_polity.to_string(),
+                enemy_polity: enemy_polity.to_string(),
+                ..Default::default()
+            });
+        rec.battles_analyzed = rec.battles_analyzed.saturating_add(1);
+        rec.wreckage_samples = rec.wreckage_samples.saturating_add(samples_added);
+        rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(depth_gain).min(10_000);
+        rec.observed_kinetic_bp = smooth_u32(
+            rec.observed_kinetic_bp,
+            enemy_profile.kin_bp,
+            rec.battles_analyzed,
+            old_w,
+            new_w,
+        );
+        rec.observed_thermal_bp = smooth_u32(
+            rec.observed_thermal_bp,
+            enemy_profile.thm_bp,
+            rec.battles_analyzed,
+            old_w,
+            new_w,
+        );
+        rec.observed_missile_bp = smooth_u32(
+            rec.observed_missile_bp,
+            enemy_profile.mis_bp,
+            rec.battles_analyzed,
+            old_w,
+            new_w,
+        );
+        rec.observed_kin_resist_bp = smooth_u32(
+            rec.observed_kin_resist_bp,
+            enemy_profile.kin_resist_bp,
+            rec.battles_analyzed,
+            old_w,
+            new_w,
+        );
+        rec.observed_thm_resist_bp = smooth_u32(
+            rec.observed_thm_resist_bp,
+            enemy_profile.thm_resist_bp,
+            rec.battles_analyzed,
+            old_w,
+            new_w,
+        );
+        rec.observed_pd_ratio_bp = smooth_u32(
+            rec.observed_pd_ratio_bp,
+            enemy_profile.pd_ratio_bp,
+            rec.battles_analyzed,
+            old_w,
+            new_w,
+        );
+        rec.observed_heavy_armor_bp = smooth_u32(
+            rec.observed_heavy_armor_bp,
+            enemy_profile.heavy_armor_bp,
+            rec.battles_analyzed,
+            old_w,
+            new_w,
+        );
+        rec.last_updated_day = now_day;
+        serde_json::json!({
+            "is_void_swarm": is_swarm,
+            "intel_depth_bp": rec.intel_depth_bp,
+            "observed_kinetic_bp": rec.observed_kinetic_bp,
+            "observed_thermal_bp": rec.observed_thermal_bp,
+            "observed_missile_bp": rec.observed_missile_bp,
+            "observed_heavy_armor_bp": rec.observed_heavy_armor_bp,
+        })
     };
 
-    let old_w = cfg.smooth_old_weight_pct;
-    let new_w = cfg.smooth_new_weight_pct;
-    let key = (observer_polity.to_string(), enemy_polity.to_string());
-    let rec = world
-        .governance
-        .combat_intel
-        .entry(key)
-        .or_insert_with(|| EnemyCombatIntel {
-            observer_polity: observer_polity.to_string(),
-            enemy_polity: enemy_polity.to_string(),
-            ..Default::default()
-        });
-    rec.battles_analyzed = rec.battles_analyzed.saturating_add(1);
-    rec.wreckage_samples = rec.wreckage_samples.saturating_add(samples_added);
-    rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(depth_gain).min(10_000);
-    rec.observed_kinetic_bp = smooth_u32(
-        rec.observed_kinetic_bp,
-        enemy_profile.kin_bp,
-        rec.battles_analyzed,
-        old_w,
-        new_w,
-    );
-    rec.observed_thermal_bp = smooth_u32(
-        rec.observed_thermal_bp,
-        enemy_profile.thm_bp,
-        rec.battles_analyzed,
-        old_w,
-        new_w,
-    );
-    rec.observed_missile_bp = smooth_u32(
-        rec.observed_missile_bp,
-        enemy_profile.mis_bp,
-        rec.battles_analyzed,
-        old_w,
-        new_w,
-    );
-    rec.observed_kin_resist_bp = smooth_u32(
-        rec.observed_kin_resist_bp,
-        enemy_profile.kin_resist_bp,
-        rec.battles_analyzed,
-        old_w,
-        new_w,
-    );
-    rec.observed_thm_resist_bp = smooth_u32(
-        rec.observed_thm_resist_bp,
-        enemy_profile.thm_resist_bp,
-        rec.battles_analyzed,
-        old_w,
-        new_w,
-    );
-    rec.observed_pd_ratio_bp = smooth_u32(
-        rec.observed_pd_ratio_bp,
-        enemy_profile.pd_ratio_bp,
-        rec.battles_analyzed,
-        old_w,
-        new_w,
-    );
-    rec.observed_heavy_armor_bp = smooth_u32(
-        rec.observed_heavy_armor_bp,
-        enemy_profile.heavy_armor_bp,
-        rec.battles_analyzed,
-        old_w,
-        new_w,
-    );
-    rec.recommended_counter = classify_counter_strategy(enemy_polity, rec, &cfg);
-    rec.last_updated_day = now_day;
+    let tag_str = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/combat_rules.lua",
+        "classify_counter_strategy",
+        &classify_ctx,
+    )
+    .ok()
+    .and_then(|v| v.get("tag").and_then(|t| t.as_str()).map(str::to_string))
+    .unwrap_or_else(|| "balanced_recon".to_string());
+    if let Some(rec) = world.governance.combat_intel.get_mut(&key) {
+        rec.recommended_counter = CounterStrategyTag::from_lua_tag(&tag_str);
+    }
 
     if is_swarm {
-        // Galactic coalition shares Swarm bio-autopsy data across allied scientists!
+        let root = &world.data().merged_json_root;
+        let m1 = root
+            .pointer("/combat/combat_formulas/intel_lab_and_sharing/swarm_act1_milestone_bp")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4_000) as u32;
+        let m2 = root
+            .pointer("/combat/combat_formulas/intel_lab_and_sharing/swarm_act2_milestone_bp")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(7_500) as u32;
+        let m3 = root
+            .pointer("/combat/combat_formulas/intel_lab_and_sharing/swarm_act3_milestone_bp")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10_000) as u32;
+
         let prev_global = world.governance.void_swarm.weakness_intel_bp;
-        let global_gain = (depth_gain.saturating_mul(cfg.swarm_global_share_pct)) / 100;
-        let next_global = prev_global
-            .saturating_add(global_gain.max(cfg.swarm_global_min_gain))
-            .min(10_000);
+        let next_global = prev_global.saturating_add(global_gain).min(10_000);
         world.governance.void_swarm.weakness_intel_bp = next_global;
         world.governance.void_swarm.wreckage_samples_collected = world
             .governance
@@ -563,11 +635,11 @@ pub fn record_battle_round_wreckage_intel(
             .wreckage_samples_collected
             .saturating_add(samples_added);
 
-        if prev_global < 4_000 && next_global >= 4_000 {
+        if prev_global < m1 && next_global >= m1 {
             notes.push("【虫群尸检突破 40%】联军分析战场生物残骸，初步锁定噬星甲壳再生腺体的高能热能烧灼弱点，各大巨企已启动抗虫热能改型研发！".into());
-        } else if prev_global < 7_500 && next_global >= 7_500 {
+        } else if prev_global < m2 && next_global >= m2 {
             notes.push("【虫群弱点破译 75%】全银河科研网络破译母巢突触频段！换装高热能烧灼光束与密集近防的抗虫战舰已可对虫群造成超额致命杀伤！".into());
-        } else if prev_global < 10_000 && next_global >= 10_000 {
+        } else if prev_global < m3 && next_global >= m3 {
             notes.push("【虫群弱点 100% 全面破译】生物再生甲壳与强酸孢子机制彻底暴露（热能抗虫战舰杀伤率跃升至 2.00×，酸蚀损伤减免 -30%），全人类联军吹响反攻号角！".into());
         }
     }
@@ -634,6 +706,17 @@ pub fn advance_lab_and_allied_combat_intel_month(
         world.governance.void_swarm.stage,
         crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
     );
+    let _lab_policy = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/combat_rules.lua",
+        "evaluate_intel_lab_month",
+        &serde_json::json!({
+            "swarm_active": is_swarm_active,
+            "wreckage_samples_collected": world.governance.void_swarm.wreckage_samples_collected,
+            "max_lab_obs_bp": 10_000,
+        }),
+    )
+    .ok();
     if is_swarm_active {
         let swarm_share_pct = world
             .data()
@@ -687,7 +770,11 @@ pub fn project_combat_intel_for_polity(
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| enemy.clone())
         };
-        let mods = compute_intel_volley_modifiers(world, viewer_polity_id, enemy);
+        let mods = if enemy == VOID_SWARM_POLITY_ID {
+            compute_intel_volley_modifiers(world, viewer_polity_id, enemy)
+        } else {
+            eval_human_intel_modifiers_via_lua(world, rec)
+        };
         let eff_depth = if enemy == VOID_SWARM_POLITY_ID {
             effective_swarm_weakness_intel_bp(world, viewer_polity_id)
         } else {
@@ -831,7 +918,7 @@ mod tests {
             "intel_lut_override_room".into(),
             &GalaxySpec {
                 map_seed: "intel_lut_override_seed".into(),
-                system_count: 16,
+                system_count: 32,
                 empire_count: 2,
                 use_static_test_map: false,
             },
@@ -904,6 +991,48 @@ mod tests {
         assert_eq!(
             mod_human.thermal_mult_bp, 12_600,
             "Inter-human modifiers must reflect overridden human_wreckage_intel.asymmetry_primary_bonus_bp"
+        );
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn combat_rules_lua_hot_reload_drives_bio_excision_and_counter_classification() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let mut w = new_world_v2(
+            "intel_lua_override_room".into(),
+            &GalaxySpec {
+                map_seed: "intel_lua_override_seed".into(),
+                system_count: 32,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "星穹皇室".into(),
+            "天枢巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-combat-rules-lua-override", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/combat_formulas/bio_excision/battleship_raw_bp")
+            .expect("battleship_raw_bp pointer must exist") = serde_json::json!(1_750);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let (gain_bp, _) =
+            record_bio_excision_sample(&mut w, &pid, crate::v2::types::HullClass::Battleship);
+        assert_eq!(
+            gain_bp, 1_750,
+            "record_bio_excision_sample must evaluate combat_rules.lua::compute_bio_excision_gain"
         );
     }
 }

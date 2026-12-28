@@ -1,6 +1,6 @@
 //! Fief investment acquires a fraction of the residual local shareholder pool.
 //! Corporate/parent stakes have already been taken out before any split here.
-use super::{corporate_market::compute_firm_valuation, types::*};
+use super::{corporate_market::MarketBakedConfig, types::*};
 use crate::{hooks::CoreError, milli::Milli};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -50,7 +50,7 @@ fn free(f: &DomesticFirm) -> i64 {
         .saturating_sub(f.ownership.parent_firm_bp) as i64
 }
 fn price(w: &WorldV2, f: &DomesticFirm) -> Milli {
-    compute_firm_valuation(f, w.ledger.balance(&AccountId::DomesticFirm(f.id.clone())))
+    MarketBakedConfig::from_world(w).eval_firm_valuation(f, w.ledger.balance(&AccountId::DomesticFirm(f.id.clone())))
 }
 fn current<'a>(w: &'a WorldV2, fid: &str, pos: &Position) -> Option<&'a DomesticFirm> {
     if landed(w, &pos.planet)?.id != pos.house {
@@ -73,24 +73,25 @@ pub fn invest(w: &mut WorldV2) -> Result<(), CoreError> {
     let mut positions = std::mem::take(&mut w.ledger.holdings.by_firm);
     positions.retain(|fid, pos| current(w, fid, pos).is_some());
     w.ledger.holdings.by_firm = positions;
-    for h in w.governance.houses.values() {
-        if landed(w, &h.planet_id).map(|x| &x.id) != Some(&h.id) {
-            continue;
-        }
-        let from = AccountId::NobleHouse(h.id.clone());
-        let reserve = h
-            .last_monthly_retention
-            .mul_bp_floor(30_000)
-            .max(Milli::from_int(300))
-            + h.tax_arrears;
-        let budget = (w.ledger.balance(&from) - reserve)
-            .max(Milli::ZERO)
-            .mul_bp_floor(2500);
-        if budget.raw() == 0 {
-            continue;
-        }
-        // At most one position increased per month. Favor sustainable earnings yield.
-        let target = w.galaxy.planets[&h.planet_id]
+    let house_ids: Vec<String> = w.governance.houses.keys().cloned().collect();
+    for hid in house_ids {
+        let (planet_id, polity_id, last_ret, tax_arr) = {
+            let Some(h) = w.governance.houses.get(&hid) else {
+                continue;
+            };
+            if landed(w, &h.planet_id).map(|x| &x.id) != Some(&h.id) {
+                continue;
+            }
+            (
+                h.planet_id.clone(),
+                h.polity_id.clone(),
+                h.last_monthly_retention,
+                h.tax_arrears,
+            )
+        };
+        let from = AccountId::NobleHouse(hid.clone());
+        let house_bal = w.ledger.balance(&from);
+        let candidates: Vec<serde_json::Value> = w.galaxy.planets[&planet_id]
             .dev
             .firms
             .values()
@@ -105,46 +106,58 @@ pub fn invest(w: &mut WorldV2) -> Result<(), CoreError> {
                     .get(&f.id)
                     .map_or(0, |p| p.residual_bp);
                 let value = price(w, f);
-                let pool = value.mul_bp_floor(free(f)).raw() as i128;
-                if pool <= 0 {
-                    return None;
-                }
-                let bp = (4000 - owned)
-                    .min(1000)
-                    .min((budget.raw() as i128 * 10000 / pool).min(1000) as i64);
-                if bp <= 0 {
-                    return None;
-                }
-                let cost = Milli(((pool * bp as i128 + 9999) / 10000) as i64);
-                if cost > budget {
-                    return None;
-                }
-                let score = f.last_net_profit.raw() as i128 * 1_000_000 / value.raw() as i128;
-                Some((score, f.id.clone(), f.generation, bp, cost))
+                Some(serde_json::json!({
+                    "id": f.id,
+                    "generation": f.generation,
+                    "net_profit_milli": f.last_net_profit.raw(),
+                    "valuation_milli": value.raw(),
+                    "free_bp": free(f),
+                    "owned_bp": owned,
+                }))
             })
-            .max();
-        if let Some((_, fid, generation, bp, cost)) = target {
-            w.ledger.transfer(
-                from,
-                AccountId::Households(h.polity_id.clone()),
-                cost,
-                format!("封地家族受让居民股权 {fid}"),
-                None,
-            )?;
-            let pos = w
-                .ledger
-                .holdings
-                .by_firm
-                .entry(fid)
-                .or_insert_with(|| Position {
-                    planet: h.planet_id.clone(),
-                    house: h.id.clone(),
-                    generation,
-                    residual_bp: 0,
-                    last_payment: None,
-                    dividend: Milli::ZERO,
-                });
-            pos.residual_bp += bp;
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+            w,
+            "economy/finance_and_contracts.lua",
+            "evaluate_patrimony_investment",
+            &serde_json::json!({
+                "house_balance_milli": house_bal.raw(),
+                "last_retention_milli": last_ret.raw(),
+                "tax_arrears_milli": tax_arr.raw(),
+                "candidates": candidates,
+            }),
+        )?;
+        if lua_out["has_target"].as_bool() == Some(true) {
+            let fid = lua_out["firm_id"].as_str().unwrap_or_default().to_string();
+            let generation = lua_out["generation"].as_u64().unwrap_or(0) as u32;
+            let bp = lua_out["buy_bp"].as_i64().unwrap_or(0);
+            let cost = Milli(lua_out["cost_milli"].as_i64().unwrap_or(0));
+            if !fid.is_empty() && bp > 0 && cost > Milli::ZERO {
+                w.ledger.transfer(
+                    from,
+                    AccountId::Households(polity_id),
+                    cost,
+                    format!("封地家族受让居民股权 {fid}"),
+                    None,
+                )?;
+                let pos = w
+                    .ledger
+                    .holdings
+                    .by_firm
+                    .entry(fid)
+                    .or_insert_with(|| Position {
+                        planet: planet_id,
+                        house: hid,
+                        generation,
+                        residual_bp: 0,
+                        last_payment: None,
+                        dividend: Milli::ZERO,
+                    });
+                pos.residual_bp += bp;
+            }
         }
     }
     w.ledger.holdings.last_invest = Some(month);

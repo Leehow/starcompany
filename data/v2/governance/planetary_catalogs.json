@@ -1,0 +1,389 @@
+{
+  "slot_rules": {
+    "capital_min_max_districts": 16,
+    "colony_min_max_districts": 12,
+    "base_building_slots": 2,
+    "cities_per_building_slot": 2,
+    "max_building_slots": 8,
+    "max_district_queue": 3,
+    "max_civic_queue": 2,
+    "subsidy_min_milli": 50000,
+    "bottleneck_utilization_bp": 8000,
+    "bottleneck_profit_milli": 25000,
+    "subsidy_buff_add_months": 6,
+    "subsidy_buff_max_months": 12,
+    "invest_min_milli": 50000,
+    "invest_fief_loyalty_add_bp": 250,
+    "invest_fief_loyalty_cap_bp": 9500,
+    "invest_direct_gain_per_cr": 2,
+    "invest_direct_raw_min_bp": 150,
+    "invest_direct_raw_max_bp": 1200,
+    "invest_direct_min_gain_bp": 25,
+    "invest_direct_infra_cap_bp": 24000,
+    "industry_tax_min_bp": 500,
+    "industry_tax_max_bp": 3500,
+    "sector_tax_max_bp": 4500,
+    "city_consumption_tax_default_bp": 1000,
+    "city_consumption_tax_max_bp": 2500
+  },
+  "initial_firm": { "markup_bp": 1000, "valuation_cr": 500, "utilization_bp": 8500 },
+  "firm_sectors": {
+    "mining": {
+      "jobs_per_level": 180,
+      "wage_per_level": 18,
+      "expand_cost_credits": 240,
+      "capital_starter_level": 4,
+      "colony_starter_level": 1,
+      "inputs": [["energy", 3]],
+      "outputs": [["minerals", 22]],
+      "expand_materials": [["alloys", 8], ["energy", 6]]
+    },
+    "energy_grid": {
+      "jobs_per_level": 160,
+      "wage_per_level": 16,
+      "expand_cost_credits": 240,
+      "capital_starter_level": 4,
+      "colony_starter_level": 1,
+      "inputs": [["minerals", 2]],
+      "outputs": [["energy", 28]],
+      "expand_materials": [["alloys", 8], ["minerals", 6]]
+    },
+    "agri_food": {
+      "jobs_per_level": 180,
+      "wage_per_level": 15,
+      "expand_cost_credits": 210,
+      "capital_starter_level": 3,
+      "colony_starter_level": 1,
+      "inputs": [["energy", 2]],
+      "outputs": [["food", 24]],
+      "expand_materials": [["minerals", 8], ["energy", 4]]
+    },
+    "rare_gas": {
+      "jobs_per_level": 140,
+      "wage_per_level": 18,
+      "expand_cost_credits": 280,
+      "capital_starter_level": 3,
+      "colony_starter_level": 1,
+      "inputs": [["energy", 4]],
+      "outputs": [["rare_gas", 10]],
+      "expand_materials": [["alloys", 8], ["energy", 6]]
+    },
+    "heavy_alloy": {
+      "jobs_per_level": 220,
+      "wage_per_level": 24,
+      "expand_cost_credits": 360,
+      "capital_starter_level": 3,
+      "colony_starter_level": 1,
+      "inputs": [["minerals", 14], ["energy", 6]],
+      "outputs": [["alloys", 11], ["armor_plate", 3]],
+      "expand_materials": [["alloys", 10], ["minerals", 10]]
+    },
+    "hi_tech": {
+      "jobs_per_level": 200,
+      "wage_per_level": 28,
+      "expand_cost_credits": 420,
+      "capital_starter_level": 2,
+      "colony_starter_level": 1,
+      "inputs": [["alloys", 4], ["rare_gas", 4], ["energy", 6]],
+      "outputs": [["composites", 7], ["superconductors", 5]],
+      "expand_materials": [["alloys", 10], ["rare_gas", 4]]
+    },
+    "light_consumer": {
+      "jobs_per_level": 200,
+      "wage_per_level": 20,
+      "expand_cost_credits": 300,
+      "capital_starter_level": 3,
+      "colony_starter_level": 1,
+      "inputs": [["minerals", 7], ["food", 4], ["energy", 4]],
+      "outputs": [["consumer_goods", 16]],
+      "expand_materials": [["alloys", 6], ["minerals", 8]]
+    },
+    "luxury_atelier": {
+      "jobs_per_level": 160,
+      "wage_per_level": 22,
+      "expand_cost_credits": 380,
+      "capital_starter_level": 2,
+      "colony_starter_level": 1,
+      "inputs": [["rare_gas", 3], ["composites", 3], ["energy", 4]],
+      "outputs": [["luxury_goods", 11]],
+      "expand_materials": [["alloys", 6], ["composites", 4]]
+    }
+  },
+  "districts": {
+    "city": {
+      "cost_trade": 220,
+      "build_months": 2,
+      "jobs_persons": 240,
+      "housing_persons": 120000000,
+      "energy_upkeep": 3,
+      "primary_output_res": "",
+      "primary_output_units": 0,
+      "capital_starter_count": 3,
+      "colony_starter_count": 1
+    },
+    "mining": {
+      "cost_trade": 180,
+      "build_months": 2,
+      "jobs_persons": 200,
+      "housing_persons": 15000000,
+      "energy_upkeep": 2,
+      "primary_output_res": "minerals",
+      "primary_output_units": 18,
+      "capital_starter_count": 2,
+      "colony_starter_count": 1
+    },
+    "energy": {
+      "cost_trade": 180,
+      "build_months": 2,
+      "jobs_persons": 180,
+      "housing_persons": 15000000,
+      "energy_upkeep": 0,
+      "primary_output_res": "energy",
+      "primary_output_units": 22,
+      "capital_starter_count": 2,
+      "colony_starter_count": 1
+    },
+    "agri": {
+      "cost_trade": 160,
+      "build_months": 2,
+      "jobs_persons": 200,
+      "housing_persons": 20000000,
+      "energy_upkeep": 1,
+      "primary_output_res": "food",
+      "primary_output_units": 20,
+      "capital_starter_count": 2,
+      "colony_starter_count": 1
+    }
+  },
+  "buildings": {
+    "alloy_foundry": {
+      "cost_trade": 380,
+      "build_months": 3,
+      "jobs_persons": 260,
+      "inputs": [["minerals", 14], ["energy", 7]],
+      "outputs": [["alloys", 10]]
+    },
+    "consumer_plant": {
+      "cost_trade": 320,
+      "build_months": 2,
+      "jobs_persons": 240,
+      "inputs": [["minerals", 10], ["energy", 5]],
+      "outputs": [["consumer_goods", 13]]
+    },
+    "luxury_atelier": {
+      "cost_trade": 420,
+      "build_months": 3,
+      "jobs_persons": 180,
+      "inputs": [["minerals", 7], ["rare_gas", 4], ["energy", 5]],
+      "outputs": [["luxury_goods", 9]]
+    },
+    "hi_tech_fab": {
+      "cost_trade": 520,
+      "build_months": 4,
+      "jobs_persons": 240,
+      "inputs": [["alloys", 6], ["rare_gas", 4], ["energy", 9]],
+      "outputs": [["composites", 6], ["superconductors", 4], ["armor_plate", 5]]
+    },
+    "gas_harvester": {
+      "cost_trade": 280,
+      "build_months": 2,
+      "jobs_persons": 160,
+      "inputs": [["energy", 5]],
+      "outputs": [["rare_gas", 10]]
+    },
+    "admin_spire": {
+      "cost_trade": 340,
+      "build_months": 3,
+      "jobs_persons": 180,
+      "inputs": [["energy", 4], ["consumer_goods", 2]],
+      "outputs": []
+    },
+    "research_academy": {
+      "cost_trade": 360,
+      "build_months": 3,
+      "jobs_persons": 180,
+      "inputs": [["energy", 5], ["consumer_goods", 4]],
+      "outputs": []
+    },
+    "planetary_fortress": {
+      "cost_trade": 320,
+      "build_months": 3,
+      "jobs_persons": 200,
+      "inputs": [["energy", 4], ["alloys", 2]],
+      "outputs": []
+    }
+  },
+  "capital_starter_buildings": ["alloy_foundry", "consumer_plant"],
+  "civic_projects": {
+    "orbital_trade_hub": {
+      "cost_trade": 320,
+      "build_months": 2,
+      "max_level": 3,
+      "level_cost_step_bp": 3500,
+      "summary": "本星行业公司产能 +12%/级，降低跨国航运附加费 -15%/级",
+      "contractor_materials": [["alloys", 14], ["composites", 6], ["energy", 10]]
+    },
+    "planetary_logistics_grid": {
+      "cost_trade": 280,
+      "build_months": 2,
+      "max_level": 3,
+      "level_cost_step_bp": 3500,
+      "summary": "本星 8 类企业原料与运营成本 -10%/级，放大企业利润与税基",
+      "contractor_materials": [["minerals", 18], ["alloys", 8], ["energy", 10]]
+    },
+    "admin_spire": {
+      "cost_trade": 360,
+      "build_months": 3,
+      "max_level": 2,
+      "level_cost_step_bp": 3500,
+      "summary": "首都首级 +1 直辖领地上限，本星税收征管效率 +10%/级",
+      "contractor_materials": [["alloys", 12], ["consumer_goods", 8], ["energy", 8]]
+    },
+    "imperial_academy": {
+      "cost_trade": 380,
+      "build_months": 3,
+      "max_level": 3,
+      "level_cost_step_bp": 3500,
+      "summary": "重工/高科/奢华企业产出 +8%/级，每月复合提升基建与公司研发",
+      "contractor_materials": [["composites", 8], ["superconductors", 5], ["energy", 10]]
+    },
+    "planetary_fortress": {
+      "cost_trade": 320,
+      "build_months": 2,
+      "max_level": 3,
+      "level_cost_step_bp": 3500,
+      "summary": "征兵效率 +40%/级、治安犯罪 -6%/级、强化本星防御",
+      "contractor_materials": [["alloys", 14], ["armor_plate", 8], ["energy", 8]]
+    }
+  },
+  "empire_wonders": {
+    "imperial_palace": {
+      "cost_trade": 1200,
+      "build_months": 6,
+      "summary": "全境星球稳定 +8%、所有世袭贵族每月忠诚 +1.5%",
+      "contractor_materials": [["alloys", 32], ["luxury_goods", 20], ["composites", 14]]
+    },
+    "grand_exchange": {
+      "cost_trade": 1500,
+      "build_months": 6,
+      "summary": "全境城市消费税效率 +15%、互开市场星际贸易容量 +25%",
+      "contractor_materials": [["alloys", 36], ["superconductors", 16], ["composites", 18]]
+    },
+    "astral_beacon": {
+      "cost_trade": 1100,
+      "build_months": 5,
+      "summary": "深空勘探探测器费用 -40%、提升星海探索与舰队调度效率",
+      "contractor_materials": [["superconductors", 18], ["rare_gas", 18], ["alloys", 24]]
+    },
+    "victory_monument": {
+      "cost_trade": 1400,
+      "build_months": 6,
+      "summary": "皇家舰队月维护费用 -15%、全体战舰士气与抗压提升",
+      "contractor_materials": [["alloys", 40], ["armor_plate", 22], ["rare_gas", 12]]
+    }
+  },
+  "noble_ships": {
+    "fief_fortified_starbase_hp": 2400000,
+    "reclaimed_starbase_max_hp": 1200000,
+    "reclaimed_starbase_hp": 600000,
+    "target_guard_destroyers": 2,
+    "target_guard_corvettes": 2,
+    "max_guard_ships": 4,
+    "guard_training_bp": 10500,
+    "guard_retreat_threshold_bp": 2000,
+    "contraband_training_bp": 9500,
+    "contraband_retreat_threshold_bp": 3000,
+    "guard_destroyer": {
+      "dry_mass_milli": 460000,
+      "wet_mass_milli": 780000,
+      "accel_milli": 4500,
+      "delta_v_milli": 5200,
+      "armor_milli": 72000,
+      "firepower_milli": 88000,
+      "penetration_milli": 48000,
+      "max_hp_milli": 360000,
+      "reliability_bp": 9400,
+      "crew_nominal": 90,
+      "crew_min": 45,
+      "supply_per_day_milli": 1800,
+      "labor_hours": 480,
+      "estimated_cost_cr": 720,
+      "max_structural_mass_milli": 950000,
+      "power_gen_milli": 82000,
+      "power_draw_milli": 64000,
+      "heat_gen_milli": 48000,
+      "heat_diss_milli": 72000,
+      "screen_bonus_bp": 1400,
+      "weapon_doctrine": "railgun",
+      "kinetic_firepower_milli": 58000,
+      "thermal_firepower_milli": 30000,
+      "pd_intercept_milli": 24000,
+      "kinetic_resist_bp": 1800,
+      "thermal_resist_bp": 1200,
+      "evasion_bp": 1200,
+      "ew_resist_bp": 1400,
+      "damage_control_bp": 800,
+      "sustained_duty_bp": 10000
+    },
+    "guard_corvette": {
+      "dry_mass_milli": 200000,
+      "wet_mass_milli": 350000,
+      "accel_milli": 6200,
+      "delta_v_milli": 5400,
+      "armor_milli": 44000,
+      "firepower_milli": 54000,
+      "penetration_milli": 34000,
+      "max_hp_milli": 210000,
+      "reliability_bp": 9400,
+      "crew_nominal": 40,
+      "crew_min": 20,
+      "supply_per_day_milli": 900,
+      "labor_hours": 220,
+      "estimated_cost_cr": 380,
+      "max_structural_mass_milli": 450000,
+      "power_gen_milli": 56000,
+      "power_draw_milli": 42000,
+      "heat_gen_milli": 32000,
+      "heat_diss_milli": 50000,
+      "screen_bonus_bp": 1600,
+      "weapon_doctrine": "railgun",
+      "kinetic_firepower_milli": 38000,
+      "thermal_firepower_milli": 16000,
+      "pd_intercept_milli": 22000,
+      "kinetic_resist_bp": 1400,
+      "thermal_resist_bp": 900,
+      "evasion_bp": 2300,
+      "ew_resist_bp": 1400,
+      "damage_control_bp": 500,
+      "sustained_duty_bp": 10000
+    },
+    "contraband_escort": {
+      "dry_mass_milli": 120000,
+      "wet_mass_milli": 180000,
+      "accel_milli": 1750,
+      "delta_v_milli": 4600,
+      "armor_milli": 32000,
+      "firepower_milli": 44000,
+      "penetration_milli": 30000,
+      "max_hp_milli": 170000,
+      "reliability_bp": 8800,
+      "supply_per_day_milli": 600,
+      "labor_hours": 110,
+      "max_structural_mass_milli": 300000,
+      "power_gen_milli": 48000,
+      "power_draw_milli": 34000,
+      "heat_gen_milli": 26000,
+      "heat_diss_milli": 42000,
+      "weapon_doctrine": "railgun",
+      "kinetic_firepower_milli": 44000,
+      "thermal_firepower_milli": 0,
+      "pd_intercept_milli": 0,
+      "kinetic_resist_bp": 1000,
+      "thermal_resist_bp": 500,
+      "evasion_bp": 1800,
+      "ew_resist_bp": 1200,
+      "damage_control_bp": 0,
+      "sustained_duty_bp": 10000
+    }
+  }
+}
