@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::v2::society::state::{
     ActivePilot, AdoptionEntry, AscensionCrisisStage, AscensionRouteState, CapitalCompactRecord,
-    CeremonialSeatState, ContingencyRule, CouncilCharter, ExecutionChannelTask, NotableArchetype,
+    CeremonialSeatState, ContingencyRule, CouncilChannelRules, CouncilCharter, ExecutionChannelTask, NotableArchetype,
     NotableCharacter, PilotReport, PlanetTelemetryReport, PracticeVersion, StandingShortageCase,
     SteerOrder, StrategicDirective, StratumVector, SurveyRecord,
 };
@@ -29,6 +29,9 @@ pub struct ViewPracticeCatalogItem {
     pub exclusive_group: String,
     pub eligibility: String,
     pub payer: String,
+    pub ascension_tags: Vec<String>,
+    pub demand_goods: Vec<String>,
+    pub effect_chips_zh: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +39,7 @@ pub struct ViewPracticeCatalogItem {
 pub struct ViewAmendmentCatalogItem {
     pub id: String,
     pub label_zh: String,
+    pub summary_zh: String,
     pub payer_override: String,
     pub eligibility_override: String,
 }
@@ -72,6 +76,10 @@ pub struct ViewCeremonialWingsSummary {
 pub struct ViewCouncilSummary {
     pub emergent_regime_zh: String,
     pub charter: CouncilCharter,
+    pub presets: Vec<ViewCharterPreset>,
+    pub total_channels: u8,
+    pub credited_seats: Vec<usize>,
+    pub free_contingency_index: Option<u8>,
     pub crown_channels_total: u8,
     pub minister_channels_total: u8,
     pub silicon_coprocessor_online: bool,
@@ -124,8 +132,142 @@ pub struct ViewSociety {
     pub active_compact: Option<CapitalCompactRecord>,
     pub equity_summary: ViewEquitySummary,
     pub ascension_routes: BTreeMap<String, AscensionRouteState>,
+    pub ascension_targets: BTreeMap<String, [u64; 3]>,
+    pub leading_route_zh: Option<String>,
     pub practice_catalog: Vec<ViewPracticeCatalogItem>,
     pub amendment_catalog: Vec<ViewAmendmentCatalogItem>,
+}
+
+fn effect_chips(p: &serde_json::Value, goods: &[String]) -> Vec<String> {
+    let mut chips = Vec::new();
+    let hooks = &p["behavioral_hooks"];
+    for (field, up, down) in [
+        ("edu_demand_bp", "求学↑", "求学↓"),
+        ("edu_openness_bp", "思想开放", "思想收紧"),
+        ("unrest_tolerance_bp", "稳定↑", "稳定↓"),
+        ("orthodoxy_convergence_bp", "正统收束", "正统松动"),
+        ("savings_bp", "储蓄↑", "储蓄↓"),
+        ("luxury_demand_bp", "奢需↑", "奢需↓"),
+    ] {
+        let n = hooks[field].as_i64().unwrap_or_default();
+        if n != 0 { chips.push(if n > 0 { up } else { down }.to_owned()); }
+    }
+    for axis in p["ideology_axes"].as_array().into_iter().flatten() {
+        let label = match axis.as_str().unwrap_or_default() {
+            "empiricism" => "实证", "technocracy" => "技术治国", "martial" => "尚武",
+            "pluralism" => "多元", "enlightenment" => "启蒙", "faith" => "信仰",
+            "silicon" => "硅基", "noosphere" => "灵觉", "bio" => "生物",
+            "hierarchy" => "尊卑", "commune" => "公社", "ascetic" => "苦修",
+            "mercantile" => "重商", _ => continue,
+        };
+        chips.push(label.to_owned());
+    }
+    for good in goods {
+        let cost = match good.as_str() {
+            "food" => "耗粮食", "energy" => "耗能源", "cultural_media" => "耗典籍",
+            "armaments" => "耗武备", "machinery" => "耗机械", "consumer_goods" => "耗民品",
+            "rare_gas" => "耗稀气", "superconductors" => "耗超导", "luxury_goods" => "耗奢品",
+            _ => "耗物资",
+        };
+        chips.push(cost.to_owned());
+    }
+    let payer = match p["payer"].as_str().unwrap_or_default() {
+        "crown_treasury" => "国库出资", "households" => "住户出资",
+        "worker_wage_loss" => "劳工减薪", "private_capital" => "民资出资",
+        "ecclesiastical_tithe" => "教会出资", "civic_assemblies" => "议会出资",
+        "local_garrison_armaments" => "驻军出资", "local_firms_taxed" => "地方商税",
+        "state_and_firms" => "官商共担", "households_and_state" => "官民共担",
+        "noble_and_rich_households" => "权贵出资", "capital_syndicate" => "财团出资",
+        "patronage_and_media" => "赞助出资", "households_and_firms" | "firms_and_workers" => "劳资共担",
+        _ => return chips,
+    };
+    chips.push(payer.to_owned());
+    chips
+}
+
+fn amendment_summary(a: &serde_json::Value) -> String {
+    let mut notes = Vec::new();
+    for field in ["payer_override", "eligibility_override"] {
+        let label = match a[field].as_str().unwrap_or_default() {
+            "employer_stipend" => "雇主补薪", "crown_treasury" => "国库出资",
+            "guild_dues" => "行会出资", "employed_workers" => "在职劳工",
+            "capital_only" => "仅限首都", "non_fief_or_burgher" => "封地仅市民",
+            "literate_and_above" => "限识字者", "urban_artisans" => "限城镇工匠",
+            _ => continue,
+        };
+        notes.push(label.to_owned());
+    }
+    for (field, label) in [("media_mult_bp", "典籍"), ("capacity_mult_bp", "容量")] {
+        if let Some(n) = a[field].as_i64().filter(|n| *n != 10000) {
+            notes.push(format!("{label}×{}%", n / 100));
+        }
+    }
+    if let Some(n) = a["wage_loss_bp"].as_i64() {
+        notes.push(if n == 0 { "免减薪".to_owned() } else { format!("减薪{}%", n / 100) });
+    }
+    notes.join(" · ")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCharterPreset {
+    pub charter: CouncilCharter,
+    pub channels: u8,
+    pub active: bool,
+}
+
+fn charter_presets(world: &WorldV2, polity_id: &str, current: &CouncilCharter, rules: CouncilChannelRules)
+    -> Vec<ViewCharterPreset> {
+    use super::state::{domain_bits as bits, AuthorityActor, ChamberFranchise, ChamberSpec,
+        ExecutiveSource, MinisterSeat, MinisterSource, SpeakerRole};
+    let crown = CouncilCharter::feudal_autocracy_default();
+    let mut noble = crown.clone();
+    noble.executive_source = ExecutiveSource::Cabinet;
+    let mut houses = world.governance.houses.values().filter(|h| h.polity_id == polity_id);
+    for (key, title, mask) in [
+        ("chancellor", "帝国宰相", bits::LOCAL_CIVIC | bits::FEUDAL_FIEFS),
+        ("treasurer", "财政大臣", bits::TAX_BUDGET),
+        ("marshal", "兵部元帅", bits::WAR_PEACE | bits::SHIPYARD_REGULATION),
+    ] {
+        let house = houses.next();
+        noble.minister_seats.push(MinisterSeat {
+            seat_id: key.into(), title_zh: title.into(), domain_mask: mask,
+            source: MinisterSource::Hereditary, has_discretion: true,
+            holder_id: house.map(|h| format!("noble_house:{}", h.id)),
+            holder_name_zh: house.map(|h| format!("{}·{}", h.name, h.head_name)),
+        });
+    }
+    for rule in &mut noble.authority_rules {
+        if rule.domain_bit != bits::CHARTER_AMEND {
+            rule.propose = AuthorityActor::Cabinet;
+            rule.execute = AuthorityActor::Cabinet;
+            rule.veto = AuthorityActor::Crown;
+            rule.veto_timeout_months = 1;
+        }
+    }
+    let republic = CouncilCharter::parliamentary_republic_default();
+    let mut dual = republic.clone();
+    dual.executive_source = ExecutiveSource::Cabinet;
+    dual.speaker_role = SpeakerRole::Procedural;
+    dual.open_procurement_mandate = false;
+    dual.chambers[1] = ChamberSpec {
+        chamber_id: "upper_nobles".into(), name_zh: "贵族上院".into(),
+        franchise: ChamberFranchise::NobleHouses, domain_mask: bits::ALL_DOMAINS,
+    };
+    for rule in &mut dual.authority_rules { rule.veto = AuthorityActor::Crown; }
+    [crown, noble, dual, republic].into_iter().map(|charter| {
+        // Appointments and revision do not change a constitution's structure.
+        let mut actual = current.clone();
+        actual.revision = charter.revision;
+        for (a, b) in actual.minister_seats.iter_mut().zip(&charter.minister_seats) {
+            a.holder_id.clone_from(&b.holder_id);
+            a.holder_name_zh.clone_from(&b.holder_name_zh);
+        }
+        ViewCharterPreset {
+            active: actual == charter,
+            channels: rules.crown + super::council::minister_channels(&charter, rules, |_| {}),
+            charter,
+        }
+    }).collect()
 }
 
 pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
@@ -192,10 +334,10 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
         Some(c) if c.active => (
             c.monopoly_sectors.clone(),
             format!(
-                "首都特许契约生效中（{} 个专营行业，{} 封地签约，优先池上限 {} bp）",
+                "首都特许契约生效中（{} 个专营行业，{} 封地签约，分红上限 {}%）",
                 c.monopoly_sectors.len(),
                 c.signatory_planets.len(),
-                c.preferred_pool_cap_bp
+                c.preferred_pool_cap_bp / 100
             ),
         ),
         _ => (Vec::new(), "当前无首都特许契约".into()),
@@ -296,7 +438,18 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
         sovereign_grand_title_zh: sovereign_grand_title_zh.clone(),
     };
 
+    let rules = super::council::channel_rules(world, &polity_id);
+    let mut credited_seats = Vec::new();
+    super::council::minister_channels(&ps.charter, rules, |i| credited_seats.push(i));
+    let max_rules = world.try_luts()
+        .and_then(|l| l.rule_at("/society_daily/max_standing_contingency_rules"))
+        .and_then(serde_json::Value::as_u64).unwrap_or(3) as u8;
     let council = ViewCouncilSummary {
+        presets: charter_presets(world, &polity_id, &ps.charter, rules),
+        total_channels: ps.runtime.crown_channels_total.saturating_add(ps.runtime.minister_channels_total),
+        credited_seats,
+        free_contingency_index: (0..max_rules).find(|i| !ps.runtime.contingency_rules.iter()
+            .any(|rule| rule.enabled && rule.rule_index == *i)),
         emergent_regime_zh: emergent_regime_zh.clone(),
         charter: ps.charter.clone(),
         crown_channels_total: ps.runtime.crown_channels_total,
@@ -344,7 +497,13 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
         .and_then(serde_json::Value::as_object)
     {
         for (id, p) in obj {
+            let demand_goods = p["demand_goods"].as_array().into_iter().flatten()
+                .filter_map(|row| row[0].as_str().map(str::to_owned)).collect::<Vec<_>>();
             practice_catalog.push(ViewPracticeCatalogItem {
+                ascension_tags: p["ascension_tags"].as_array().into_iter().flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+                effect_chips_zh: effect_chips(p, &demand_goods),
+                demand_goods,
                 id: p["id"].as_str().unwrap_or(id).to_string(),
                 layer: p["layer"].as_str().unwrap_or_default().to_string(),
                 label_zh: p["label_zh"].as_str().unwrap_or(id).to_string(),
@@ -362,6 +521,7 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
     {
         for (id, a) in obj {
             amendment_catalog.push(ViewAmendmentCatalogItem {
+                summary_zh: amendment_summary(a),
                 id: id.clone(),
                 label_zh: a["label_zh"].as_str().unwrap_or(id).to_string(),
                 payer_override: a["payer_override"].as_str().unwrap_or_default().to_string(),
@@ -372,6 +532,30 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
             });
         }
     }
+
+    let mut ascension_routes = ps.ascension_routes.clone();
+    let mut ascension_targets = BTreeMap::new();
+    if let Some(routes) = world.data().section("/society/compact_and_ascension/ascension_routes")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (id, def) in routes {
+            ascension_targets.insert(id.clone(), [
+                def["min_tag_coverage_bp"].as_u64().unwrap_or(16000),
+                def["min_material_intensity_bp"].as_u64().unwrap_or(4000),
+                def["sustained_months_required"].as_u64().unwrap_or(12),
+            ]);
+            ascension_routes.entry(id.clone()).or_insert_with(|| AscensionRouteState {
+                route_id: id.clone(),
+                label_zh: def["label_zh"].as_str().unwrap_or("未知星途").to_owned(),
+                blockers_zh: vec!["等待首次月报".into()],
+                ..Default::default()
+            });
+        }
+    }
+    let leading_route_zh = ascension_routes.values()
+        .filter(|r| r.tag_coverage_bp > 0)
+        .max_by_key(|r| (r.tag_coverage_bp, r.material_coverage_bp, r.sustained_months))
+        .map(|r| r.label_zh.clone());
 
     ViewSociety {
         is_lord_view: true,
@@ -393,7 +577,9 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
         pilot_reports: ps.pilot_reports.clone(),
         active_compact: ps.active_compact.clone(),
         equity_summary,
-        ascension_routes: ps.ascension_routes.clone(),
+        ascension_routes,
+        ascension_targets,
+        leading_route_zh,
         practice_catalog,
         amendment_catalog,
     }

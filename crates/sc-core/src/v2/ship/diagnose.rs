@@ -239,6 +239,14 @@ pub fn validate_deck_interior_refit_delta_with_data(
     current: &DeckLayout,
     cell_fitouts: &BTreeMap<CellId, FitOutKind>,
 ) -> Result<DeckLayout, Vec<String>> {
+    evaluate_interior_refit(data, current, cell_fitouts).map(|(layout, _)| layout)
+}
+
+pub(crate) fn evaluate_interior_refit(
+    data: &Arc<CompiledV2Data>,
+    current: &DeckLayout,
+    cell_fitouts: &BTreeMap<CellId, FitOutKind>,
+) -> Result<(DeckLayout, super::DeckEvaluation), Vec<String>> {
     let mut next = current.clone();
     let mut errs = Vec::new();
 
@@ -281,7 +289,7 @@ pub fn validate_deck_interior_refit_delta_with_data(
     if !ev.valid {
         return Err(ev.violations);
     }
-    Ok(next)
+    Ok((next, ev))
 }
 
 pub fn validate_deck_interior_refit_delta(

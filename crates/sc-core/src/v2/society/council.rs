@@ -19,10 +19,10 @@ use serde_json::json;
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::daily_pool;
-use crate::v2::policy_host::{eval_data_lua_policy, eval_world_lua_policy};
+use crate::v2::policy_host::eval_data_lua_policy;
 use crate::v2::society::state::{
     domain_bits, AuthorityActor, CeremonialSeatState, CivilStratum, ContingencyRule,
-    CouncilCharter, MinisterSource, NotableArchetype, NotableCharacter, PlanetTelemetryReport,
+    CouncilChannelRules, CouncilCharter, MinisterSource, NotableArchetype, NotableCharacter, PlanetTelemetryReport,
     StandingShortageCase,
 };
 use crate::v2::society::strata;
@@ -30,9 +30,7 @@ use crate::v2::types::{
     AccountId, ColonizationStage, DetRng, DiplomaticState, PlanetGovernance, SeatCommand, WorldV2,
 };
 
-/// Recompute authoritative concurrent execution channel counts for `polity_id`
-/// enforcing anti-shell-cabinet and anti-duplicate-seat invariants!
-pub fn refresh_council_channels(world: &mut WorldV2, polity_id: &str) {
+pub(super) fn channel_rules(world: &WorldV2, polity_id: &str) -> CouncilChannelRules {
     let base_crown = world
         .try_luts()
         .and_then(|l| l.rule_at("/society_daily/autocrat_base_channels"))
@@ -76,7 +74,7 @@ pub fn refresh_council_channels(world: &mut WorldV2, polity_id: &str) {
         .unwrap_or(12_000);
 
     let Some(ps) = world.society.polities.get(polity_id) else {
-        return;
+        return CouncilChannelRules::default();
     };
 
     // Check whether Silicon Coprocessor Grid decree is enacted and physically supplied
@@ -104,10 +102,27 @@ pub fn refresh_council_channels(world: &mut WorldV2, polity_id: &str) {
         false
     };
 
-    let mut distinct_holders: BTreeSet<String> = BTreeSet::new();
+    let crown_total = if silicon_online {
+        base_crown.saturating_add(silicon_bonus)
+    } else {
+        base_crown
+    }
+    .min(max_total);
+    CouncilChannelRules { crown: crown_total, max_crony, max_total, silicon_online }
+}
+
+/// Shared by the live runtime, appointment badges and read-only charter preview.
+pub(super) fn minister_channels(
+    charter: &CouncilCharter,
+    rules: CouncilChannelRules,
+    mut credited: impl FnMut(usize),
+) -> u8 {
+    let limit = rules.max_total.saturating_sub(rules.crown);
+    let mut distinct_holders: BTreeSet<&str> = BTreeSet::new();
     let mut crony_channels = 0u8;
     let mut minister_channels = 0u8;
-    for seat in &ps.charter.minister_seats {
+    for (index, seat) in charter.minister_seats.iter().enumerate() {
+        if minister_channels == limit { break; }
         // Empty shell seat or zero discretion -> +0 channels!
         if !seat.has_discretion {
             continue;
@@ -120,18 +135,19 @@ pub fn refresh_council_channels(world: &mut WorldV2, polity_id: &str) {
             continue;
         }
         // Same living person holding multiple seats shares ONE bandwidth pool!
-        if !distinct_holders.insert(holder.clone()) {
+        if !distinct_holders.insert(holder) {
             continue;
         }
+        let before = minister_channels;
         match seat.source {
             MinisterSource::Court => {
-                if crony_channels < max_crony {
+                if crony_channels < rules.max_crony {
                     crony_channels += 1;
                     minister_channels += 1;
                 }
             }
             MinisterSource::Machine => {
-                if silicon_online {
+                if rules.silicon_online {
                     minister_channels += 1;
                 }
             }
@@ -139,20 +155,17 @@ pub fn refresh_council_channels(world: &mut WorldV2, polity_id: &str) {
                 minister_channels += 1;
             }
         }
+        if minister_channels > before { credited(index); }
     }
+    minister_channels
+}
 
-    let crown_total = if silicon_online {
-        base_crown.saturating_add(silicon_bonus)
-    } else {
-        base_crown
-    }
-    .min(max_total);
-    let min_total = minister_channels.min(max_total.saturating_sub(crown_total));
-
+pub fn refresh_council_channels(world: &mut WorldV2, polity_id: &str) {
+    let rules = channel_rules(world, polity_id);
     if let Some(ps_mut) = world.society.polities.get_mut(polity_id) {
-        ps_mut.runtime.crown_channels_total = crown_total;
-        ps_mut.runtime.minister_channels_total = min_total;
-        ps_mut.runtime.silicon_coprocessor_online = silicon_online;
+        ps_mut.runtime.crown_channels_total = rules.crown;
+        ps_mut.runtime.minister_channels_total = minister_channels(&ps_mut.charter, rules, |_| {});
+        ps_mut.runtime.silicon_coprocessor_online = rules.silicon_online;
     }
 }
 
@@ -213,6 +226,61 @@ pub fn charter_requires_assembly_mandate(
     }
 }
 
+pub(super) fn contract_adoption_bp(world: &WorldV2, polity_id: &str) -> i64 {
+    world
+        .society
+        .polities
+        .get(polity_id)
+        .map(|ps| {
+            let mut acc = 0i64;
+            let mut cnt = 0i64;
+            for adopts in ps.planet_adoptions.values() {
+                if let Some(e) = adopts.get("l3_social_contract") {
+                    acc += i64::from(e.x_bp);
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 { acc / cnt } else { 0 }
+        })
+        .unwrap_or(0)
+}
+
+pub(super) fn amendment_resistance(
+    data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    old_charter: &CouncilCharter,
+    new_charter: &CouncilCharter,
+    force_override: bool,
+    noble_house_count: usize,
+    l3_contract_bp: i64,
+) -> Result<serde_json::Value, CoreError> {
+    let stripped_assembly = !old_charter.chambers.is_empty() && new_charter.chambers.is_empty();
+    let old_noble_seats = old_charter
+        .minister_seats
+        .iter()
+        .filter(|s| s.source == MinisterSource::Hereditary)
+        .count();
+    let new_noble_seats = new_charter
+        .minister_seats
+        .iter()
+        .filter(|s| s.source == MinisterSource::Hereditary)
+        .count();
+    let stripped_nobles = new_noble_seats < old_noble_seats;
+
+    eval_data_lua_policy(
+        data,
+        "society/ecology.lua",
+        "evaluate_charter_amendment_resistance",
+        &json!({
+            "stripped_assembly": stripped_assembly,
+            "stripped_nobles": stripped_nobles,
+            "declared_living_deity": false,
+            "l3_contract_bp": l3_contract_bp,
+            "noble_house_count": noble_house_count,
+            "force_override": force_override,
+        }),
+    )
+}
+
 /// Amend `CouncilCharter` strictly under the OLD charter's rules (`06_final_design.md §3.8`).
 pub fn apply_amend_council_charter(
     world: &mut WorldV2,
@@ -231,24 +299,11 @@ pub fn apply_amend_council_charter(
         .map(|ps| ps.charter.clone())
         .unwrap_or_default();
 
-    let stripped_assembly = !old_charter.chambers.is_empty() && new_charter.chambers.is_empty();
-    let old_noble_seats = old_charter
-        .minister_seats
-        .iter()
-        .filter(|s| s.source == MinisterSource::Hereditary)
-        .count();
-    let new_noble_seats = new_charter
-        .minister_seats
-        .iter()
-        .filter(|s| s.source == MinisterSource::Hereditary)
-        .count();
-    let stripped_nobles = new_noble_seats < old_noble_seats;
-
     // Must be approved under OLD charter unless `force_override == true`!
     if old_charter.domain_requires_assembly_approval(domain_bits::CHARTER_AMEND) && !force_override
     {
         return Err(CoreError::InvalidAction(
-            "【旧宪章约束】现行宪章规定修宪须经商议院批准；如需强行改制，请设置 force_override=true（将引发失权集团强烈反制与叛乱风险）。"
+            "【旧宪章约束】现行宪章规定修宪须经商议院批准；如需强行改制，请勾选强行改制（将引发失权集团强烈反制与叛乱风险）。"
                 .into(),
         ));
     }
@@ -259,35 +314,9 @@ pub fn apply_amend_council_charter(
         .values()
         .filter(|h| h.polity_id == polity_id)
         .count();
-    let l3_contract_bp: i64 = world
-        .society
-        .polities
-        .get(polity_id)
-        .map(|ps| {
-            let mut acc = 0i64;
-            let mut cnt = 0i64;
-            for adopts in ps.planet_adoptions.values() {
-                if let Some(e) = adopts.get("l3_social_contract") {
-                    acc += i64::from(e.x_bp);
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 { acc / cnt } else { 0 }
-        })
-        .unwrap_or(0);
-
-    let eval = eval_world_lua_policy(
-        world,
-        "society/ecology.lua",
-        "evaluate_charter_amendment_resistance",
-        &json!({
-            "stripped_assembly": stripped_assembly,
-            "stripped_nobles": stripped_nobles,
-            "declared_living_deity": false,
-            "l3_contract_bp": l3_contract_bp,
-            "noble_house_count": noble_house_count,
-            "force_override": force_override,
-        }),
+    let eval = amendment_resistance(
+        &world.data_arc(), &old_charter, &new_charter, force_override,
+        noble_house_count, contract_adoption_bp(world, polity_id),
     )?;
     let grievance_delta = eval["grievance_delta_bp"].as_i64().unwrap_or(0) as i32;
     let triggers_crisis = eval["triggers_crisis"].as_bool().unwrap_or(false);
@@ -333,8 +362,8 @@ pub fn apply_amend_council_charter(
     refresh_council_channels(world, polity_id);
 
     Ok(format!(
-        "皇家商议厅宪章改组完成 -> 当前涌现政体：【{emergent_name}】（失权反制烈度 {} bp）",
-        grievance_delta
+        "新宪章生效 · {emergent_name} · 贵族忠诚下降 {}%",
+        grievance_delta / 100
     ))
 }
 
@@ -606,8 +635,8 @@ pub fn apply_set_contingency_rule(
         ps.runtime.contingency_rules.sort_by_key(|r| r.rule_index);
     }
     Ok(format!(
-        "常设应急预案 #{rule_index} 已更新（商品={commodity_id}, 阈值={}bp, 启用={enabled}）",
-        threshold_shortage_bp
+        "自动托底已{} · 短缺阈值 {}%",
+        if enabled { "启用" } else { "停用" }, threshold_shortage_bp.clamp(th_min, th_max) / 100
     ))
 }
 

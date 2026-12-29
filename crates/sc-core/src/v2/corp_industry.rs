@@ -44,6 +44,7 @@ use crate::v2::types::{
     YardScale,
 };
 use crate::v2::vic3_economy;
+use super::{work_orders,types::CorpInfraBuildKind as Infra};
 
 #[inline]
 fn round_div_i128(num: i128, den: i128) -> i128 {
@@ -2339,7 +2340,7 @@ pub fn upgrade_workshop(
     let norm_id = normalize_workshop_id_with_data(world.data(), workshop_id).to_string();
     let rng_secret = world.rng_secret.clone();
     let migration_data = world.data_arc();
-    let (host_pid, cur_lvl, w_name) = {
+    let (cur_lvl, w_name) = {
         let corp = world
             .corps
             .get_mut(corp_id)
@@ -2349,7 +2350,7 @@ pub fn upgrade_workshop(
             .workshops
             .get(&norm_id)
             .ok_or_else(|| CoreError::InvalidAction(format!("未知组件车间: {workshop_id}")))?;
-        (corp.host_polity_id.clone(), w.level, w.name.clone())
+        (w.level, w.name.clone())
     };
 
     let up_ctx = serde_json::json!({ "current_level": i64::from(cur_lvl) });
@@ -2360,12 +2361,17 @@ pub fn upgrade_workshop(
         &up_ctx,
     )?;
     if !up_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let max_lvl = up_res.get("max_level").and_then(|v| v.as_i64()).unwrap_or(4);
+        let max_lvl = up_res
+            .get("max_level")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(4);
         return Err(CoreError::InvalidAction(format!(
             "「{w_name}」已达最高等级 Lv.{max_lvl}"
         )));
     }
-    let next_lvl = up_res["next_level"].as_i64().unwrap_or(i64::from(cur_lvl + 1)) as u8;
+    let next_lvl = up_res["next_level"]
+        .as_i64()
+        .unwrap_or(i64::from(cur_lvl + 1)) as u8;
     let cost = Milli(up_res["cost_milli"].as_i64().unwrap_or(480_000));
     let depr_months = up_res["depreciation_months"].as_i64().unwrap_or(24).max(1) as u32;
     let monthly_depr = Milli(
@@ -2373,24 +2379,19 @@ pub fn upgrade_workshop(
             .as_i64()
             .unwrap_or(cost.raw() / i64::from(depr_months)),
     );
-    let sku_lock_cap = up_res["sku_lock_cap"].as_i64().unwrap_or(i64::from(next_lvl) * 2);
-
-    world.ledger.transfer(
-        AccountId::Corp(corp_id.to_string()),
-        AccountId::Households(host_pid),
+    work_orders::queue(
+        world,
+        corp_id,
+        Infra::WorkshopUpgrade {
+            workshop_id: norm_id,
+            target_level: next_lvl,
+        },
+        format!("{w_name} 扩建至 Lv.{next_lvl}"),
         cost,
-        format!("扩建组件车间 {w_name} -> Lv.{next_lvl}"),
-        None,
-    )?;
-
-    let corp = world.corps.get_mut(corp_id).unwrap();
-    if let Some(w) = corp.workshops.get_mut(&norm_id) {
-        w.level = next_lvl;
-    }
-    corp.capex_depreciation.push((depr_months, monthly_depr));
-    Ok(format!(
-        "「{w_name}」已扩建至 Lv.{next_lvl}（专精流水线可锁 SKU 上限增至 {sku_lock_cap} 款）"
-    ))
+        depr_months,
+        monthly_depr,
+        BTreeMap::new(),
+    )
 }
 
 /// Capitalize and construct 1 new Final Assembly Yard berth of a specific `YardScale` (`Small / Medium / Capital`).
@@ -2401,10 +2402,13 @@ pub fn expand_assembly_yard(
 ) -> Result<String, CoreError> {
     let rng_secret = world.rng_secret.clone();
     let migration_data = world.data_arc();
-    let (expand_capex_cr, base_daily_labor, _, _, max_berths) =
-        yard_scale_spec_with_data(world.data(), scale);
-    let depr_months = world.data().workshops_and_yards.capex_depreciation_months.max(1);
-    let (host_pid, _cur_berths) = {
+    let (expand_capex_cr, _, _, _, max_berths) = yard_scale_spec_with_data(world.data(), scale);
+    let depr_months = world
+        .data()
+        .workshops_and_yards
+        .capex_depreciation_months
+        .max(1);
+    {
         let corp = world
             .corps
             .get_mut(corp_id)
@@ -2421,38 +2425,18 @@ pub fn expand_assembly_yard(
                 scale.label_zh(),
             )));
         }
-        (corp.host_polity_id.clone(), cur)
-    };
-
+    }
     let capex = Milli::from_int(expand_capex_cr);
-    world.ledger.transfer(
-        AccountId::Corp(corp_id.to_string()),
-        AccountId::Households(host_pid),
+    work_orders::queue(
+        world,
+        corp_id,
+        Infra::AssemblyYardExpand { scale },
+        format!("扩建{}泊位", scale.label_zh()),
         capex,
-        format!("扩建 {} 泊位", scale.label_zh()),
-        None,
-    )?;
-
-    let corp = world.corps.get_mut(corp_id).unwrap();
-    let entry = corp
-        .assembly_yards
-        .entry(scale)
-        .or_insert(AssemblyYardState {
-            scale,
-            berths: 0,
-            daily_labor_per_berth: base_daily_labor,
-        });
-    entry.berths += 1;
-    let new_berths = entry.berths;
-    sync_legacy_shipyard_bays(corp);
-    corp.capex_depreciation
-        .push((depr_months, Milli(capex.raw() / i64::from(depr_months))));
-
-    Ok(format!(
-        "「{}」扩建完工：泊位增至 {new_berths}/{max_berths}（资本支出 {}，{depr_months}个月折旧）",
-        scale.label_zh(),
-        fmt_milli(capex)
-    ))
+        depr_months,
+        Milli(capex.raw() / i64::from(depr_months)),
+        BTreeMap::new(),
+    )
 }
 
 /// Unlock an industrial workshop/drydock tooling utility improvement via JIT material ordering (zero hoarding!).
@@ -2469,9 +2453,13 @@ pub fn unlock_tooling_improvement(
         .find(|e| e.id == tooling_id)
         .cloned()
         .ok_or_else(|| CoreError::InvalidAction(format!("未知工装改造项: {tooling_id}")))?;
-    let depr_months = world.data().workshops_and_yards.capex_depreciation_months.max(1);
+    let depr_months = world
+        .data()
+        .workshops_and_yards
+        .capex_depreciation_months
+        .max(1);
 
-    let host_pid = {
+    {
         let corp = world
             .corps
             .get(corp_id)
@@ -2482,11 +2470,12 @@ pub fn unlock_tooling_improvement(
                 entry.name
             )));
         }
-        corp.host_polity_id.clone()
-    };
-
+    }
     let mut mat_demands = BTreeMap::new();
-    mat_demands.insert(entry.material_id.clone(), Milli::from_int(entry.material_qty));
+    mat_demands.insert(
+        entry.material_id.clone(),
+        Milli::from_int(entry.material_qty),
+    );
     let (_, est_mat, _) = vic3_economy::jit_quote_materials_batch(
         world,
         corp_id,
@@ -2505,35 +2494,18 @@ pub fn unlock_tooling_improvement(
         )));
     }
 
-    let (mat_paid, _, _) = vic3_economy::jit_procure_materials(
+    work_orders::queue(
         world,
         corp_id,
-        &mat_demands,
-        JitProcurementChannel::AutoCheapest,
-        None,
-        &format!("工装改造 {}", entry.name),
-    )?;
-    world.ledger.transfer(
-        AccountId::Corp(corp_id.to_string()),
-        AccountId::Households(host_pid),
+        Infra::ToolingInstall {
+            tooling_id: tooling_id.into(),
+        },
+        format!("安装{}", entry.name),
         cash_cost,
-        format!("轨道工装改造: {}", entry.name),
-        None,
-    )?;
-
-    if let Some(corp) = world.corps.get_mut(corp_id) {
-        corp.unlocked_tooling.insert(tooling_id.to_string());
-        corp.monthly_cogs_acc += mat_paid;
-        corp.capex_depreciation
-            .push((depr_months, Milli(cash_cost.raw() / i64::from(depr_months))));
-    }
-
-    Ok(format!(
-        "工装专利改造「{}」已实时采料 ({}) 并投产：{}",
-        entry.name,
-        fmt_milli(mat_paid),
-        entry.summary
-    ))
+        depr_months,
+        Milli(cash_cost.raw() / i64::from(depr_months)),
+        mat_demands,
+    )
 }
 
 /// Clone an existing blueprint into `Block N+1` with optional slot upgrades (enabling bespoke Medium/Capital lineage!).
@@ -4125,8 +4097,11 @@ fn start_ship_build_v2_ex(
     } else {
         (SettlementMode::LegacyPrepaid, None)
     };
-    let (mat_paid,stock_basis,materials_due) = if quote.can_stage {
-        let res = lock_inputs(world,corp_id,contract_id,&job_id,&quote)?;
+    let private = contract_id.is_none()
+        && house_deal_id.is_none()
+        && deployment_mode != Some("pitch_prototype");
+    let (mat_paid, stock_basis, materials_due) = if quote.can_stage {
+        let res = lock_inputs(world, corp_id, contract_id, &job_id, &quote)?;
         super::locked_supply::create_purchase_orders_for_job(
             world,
             corp_id,
@@ -4135,14 +4110,47 @@ fn start_ship_build_v2_ex(
             &quote,
         );
         res
+    } else if private {
+        let (paid, basis) = vic3_economy::reserve_inputs(
+            world,
+            corp_id,
+            &job_id,
+            &adjusted_demands,
+            quote.channel_mode,
+        )?;
+        (paid, basis, BTreeMap::new())
     } else {
-        let (paid,_,_,basis)=vic3_economy::settle_jit(world,corp_id,&adjusted_demands,
-            quote.channel_mode,contract_id,&format!("自动订料 {}",bp.name),vic3_economy::JitUse::Consume)?;
-        (paid,basis,BTreeMap::new())
+        let (paid, _, _, basis) = vic3_economy::settle_jit(
+            world,
+            corp_id,
+            &adjusted_demands,
+            quote.channel_mode,
+            contract_id,
+            &format!("自动订料 {}", bp.name),
+            vic3_economy::JitUse::Consume,
+        )?;
+        (paid, basis, BTreeMap::new())
     };
 
     // 2. Settle OEM / flexible-line setup surcharge (`Corp -> Households`)
-    if quote.components_oem_surcharge.raw() > 0 {
+    if private {
+        let total = u64::from(quote.effective_labor_hours)
+            + quote
+                .component_lines
+                .iter()
+                .map(|cl| u64::from(cl.workshop_labor_hours))
+                .sum::<u64>();
+        work_orders::hold(
+            world,
+            &job_id,
+            AccountId::Corp(corp_id.into()),
+            AccountId::Households(host_polity),
+            quote.components_oem_surcharge,
+            total.max(1),
+            format!("{} 加工费托管", bp.name),
+        )?;
+        world.ledger.work_funds.get_mut(&job_id).unwrap().inputs = adjusted_demands;
+    } else if quote.components_oem_surcharge.raw() > 0 {
         world.ledger.transfer(
             AccountId::Corp(corp_id.to_string()),
             AccountId::Households(host_polity),
@@ -4313,7 +4321,7 @@ fn start_ship_build_v2_ex(
     ))
 }
 
-/// Cancel a private build. Salvage requires available domestic funds.
+/// Cancel a private build without paying scrap value for returned materials.
 pub fn cancel_ship_build(
     world: &mut WorldV2,
     corp_id: &str,
@@ -4331,22 +4339,7 @@ pub fn cancel_ship_build(
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到在建船坞任务: {job_id}")))?
     };
 
-    if !job.materials_due.is_empty()
-        && !job.spot_replacement
-        && (super::locked_supply::job_has_active_locked_pos(world, job_id)
-            || !world
-                .ledger
-                .material_orders
-                .values()
-                .any(|po| po.job_id == job_id))
-    {
-        return Err(CoreError::InvalidAction("订单已锁价，正在自动收货".into()));
-    }
-    if job.deployment_mode == "carrier_prepaid"
-        || job.deployment_mode == "pitch_prototype"
-        || job.contract_id.is_some()
-        || job.house_deal_id.is_some()
-    {
+    if !job.can_cancel() {
         return Err(CoreError::InvalidAction(
             "国家军购合同、原型机托管合同或已付款直单不可自行拆解取消".into(),
         ));
@@ -4355,7 +4348,7 @@ pub fn cancel_ship_build(
     // Cancel any remaining linked material purchase orders & refund unspent prepaid funds
     // (in-transit batches remain tracked and land in Corp HQ stock for full physical conservation).
     let mut po_notes = Vec::new();
-    let hq_loc = LocationId::System(job.system_id.clone());
+    let hq_loc = LocationId::System(world.corps[corp_id].hq_system_id.clone());
     super::locked_supply::cancel_job_orders(
         world,
         corp_id,
@@ -4367,45 +4360,35 @@ pub fn cancel_ship_build(
         &mut po_notes,
     )?;
 
-    // Refresh bom_cost_paid after any prepaid refund before calculating physical scrap salvage.
-    let net_bom_paid = world
-        .corps
-        .get(corp_id)
-        .and_then(|c| c.shipyard_jobs.iter().find(|j| j.id == job_id))
-        .map(|j| j.bom_cost_paid.max(Milli::ZERO))
-        .unwrap_or(job.bom_cost_paid);
-
-    // Recover at most what the recycler can pay for the scrap.
-    let cancel_salvage_bp = ind_rule_i64(
-        world.data(),
-        world.try_luts(),
-        "/industry_daily/private_cancel_salvage_bp",
-        "/shipbuilding/workshops_and_yards/staging_and_salvage/private_cancel_salvage_bp",
-        4_500,
-    );
-    let recycler = AccountId::NpcEco("npc_shipyard_iron".into());
-    let salvage_cash = net_bom_paid
-        .mul_bp_floor(cancel_salvage_bp)
-        .min(world.ledger.balance(&recycler));
-    if salvage_cash.raw() > 0 {
-        world.ledger.transfer(
-            recycler,
-            AccountId::Corp(corp_id.to_string()),
-            salvage_cash,
-            format!("在建舰体拆解废钢残值回收 ({job_id})"),
+    let corp = &world.corps[corp_id];
+    let left = u64::from(job.total_labor.saturating_sub(job.completed_labor))
+        + corp
+            .workshop_tasks
+            .iter()
+            .filter(|t| t.ship_job_id == job_id)
+            .map(|t| u64::from(t.total_labor.saturating_sub(t.completed_labor)))
+            .sum::<u64>();
+    let materials = vic3_economy::return_inputs(world, corp_id, job_id, &job.materials_due)?;
+    let processing = if world.ledger.work_funds.contains_key(job_id) {
+        work_orders::settle(&mut world.ledger, job_id, left)?
+    } else {
+        Milli::ZERO
+    };
+    let corp = world.corps.get_mut(corp_id).unwrap();
+    corp.monthly_cogs_acc -= materials + processing;
+    for (res, qty) in &job.locked_unused_stock {
+        world.assets.add_stock(
+            OwnerId::Corp(corp_id.into()),
+            LocationId::System(corp.hq_system_id.clone()),
+            super::types::ItemKey::resource(res),
             None,
+            *qty,
         )?;
     }
-
-    if let Some(corp) = world.corps.get_mut(corp_id) {
-        corp.monthly_revenue_acc += salvage_cash;
-        corp.shipyard_jobs.retain(|j| j.id != job_id);
-        corp.workshop_tasks.retain(|t| t.ship_job_id != job_id);
-    }
-
+    corp.shipyard_jobs.retain(|j| j.id != job_id);
+    corp.workshop_tasks.retain(|t| t.ship_job_id != job_id);
     Ok(format!(
-        "已拆解取消在建订单 `{job_id}`（回收废钢残值 {} 信用，严禁返还实物囤积）",
-        fmt_milli(salvage_cash)
+        "已取消造船 {job_id}，未结预付款退回，已交付材料归入总部库存"
     ))
 }
 
@@ -4815,6 +4798,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
     let ind_params = IndustryDailyParams::from_world(world);
 
     let mut notes = Vec::new();
+    work_orders::step_infra(world, &mut notes)?;
     let now_day = world.clock.day;
     const PAR_CORP_DAILY_THRESHOLD: usize = 32;
     let needs_corp_migration = if now_day <= 1 || now_day % crate::v2::types::DAYS_PER_MONTH_V2 == 0 {
@@ -4988,6 +4972,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
         // 2. Advance Final Assembly Yard Berths (ONLY for jobs whose component workshops have finished!)
         let mut remaining = Vec::new();
         for mut job in old_jobs {
+            vic3_economy::commit_inputs(&mut world.ledger, &job.id)?;
             // --- [phase0-clock-ledger] ---
             // Orbital LayupMooring jobs occupy ZERO drydock slipways, pause labor, and accrue funding_hold_days.
             if job.is_in_layup_mooring() {
@@ -5196,6 +5181,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
             }
 
             if job.completed_labor >= job.total_labor {
+                work_orders::settle(&mut world.ledger, &job.id, 0)?;
                 let mut was_first_proto = false;
                 let bp_opt = if let Some(corp) = world.corps.get_mut(&cid) {
                     let mut series_built_count = 1u32;
@@ -6001,7 +5987,20 @@ mod staging_tests {
         assert_eq!(job.materials_due["alloys"],need-first);
         assert_eq!(job.completed_labor,0);
         let jid=job.id.clone();
-        assert!(cancel_ship_build(&mut w,&cid,&jid).is_err());
+    let mut partial = w.clone();
+    cancel_ship_build(&mut partial, &cid, &jid).unwrap();
+    assert_eq!(partial.assets.stock(&corp, &loc, &item, None), first);
+    assert!(
+        partial.corps[&cid].shipyard_jobs.is_empty()
+            && partial.corps[&cid].workshop_tasks.is_empty()
+    );
+    assert!(partial
+        .ledger
+        .material_orders
+        .values()
+        .filter(|p| p.job_id == jid)
+        .all(|p| p.pending_qty == Milli::ZERO));
+    partial.ledger.verify_invariants().unwrap();
         w.assets.add_stock(market, loc.clone(), item.clone(), None, withheld).unwrap();
         yard_orders::stage(&mut w,&cid,&mut vec![]).unwrap();
         assert!(w.corps[&cid].shipyard_jobs[0].materials_due.is_empty());
@@ -6011,7 +6010,8 @@ mod staging_tests {
         assert_eq!(w.corps[&cid].shipyard_jobs[0].bom_cost_paid, total);
         let job_id = w.corps[&cid].shipyard_jobs[0].id.clone();
         cancel_ship_build(&mut w, &cid, &job_id).unwrap();
-        assert_eq!(w.ledger.balance(&cash), before - total + total.mul_bp_floor(4_500));
+        assert_eq!(w.assets.stock(&corp,&loc,&item,None),need);
+        assert_eq!(w.ledger.balance(&cash), before - total + first_quote.components_oem_surcharge);
         w.ledger.verify_invariants().unwrap();
     }
 
@@ -6045,6 +6045,8 @@ mod staging_tests {
             .pointer("/shipbuilding/workshops_and_yards")
             .cloned()
             .expect("official_base has /shipbuilding/workshops_and_yards");
+        ws_json["construction"]["days"]["workshop"]["2"] = serde_json::json!(17);
+        ws_json["construction"]["unbuilt_refund_bp"] = serde_json::json!(8000);
         ws_json["flexible_job_shop_markup_bp"] = serde_json::json!(15000);
         ws_json["workshop_upgrade_costs_cr"] = serde_json::json!([111, 222, 333]);
         std::fs::write(
@@ -6094,6 +6096,9 @@ mod staging_tests {
 
         let bal_before = w.ledger.balance(&AccountId::Corp(cid.clone()));
         upgrade_workshop(&mut w, &cid, "propulsion_shop").unwrap();
+        let job=&w.corps[&cid].infra_build_queue[0];
+        assert_eq!(job.total_days,17);
+        assert_eq!(w.ledger.work_funds[&job.id].refund(10), Milli(111_000*10*8/170));
         let bal_after = w.ledger.balance(&AccountId::Corp(cid));
         assert_eq!(
             bal_before - bal_after,

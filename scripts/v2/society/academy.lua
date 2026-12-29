@@ -29,7 +29,7 @@ function M.build_pilot_preview_card(ctx)
   if resist_bp >= resist_high then
     red_zh = "预计遭遇强抵制（" .. tostring(resist_bp // 100) .. "%，主要受损方：" .. resistor .. "），推广可能停滞或引发怨恨"
   elseif resist_bp >= resist_mid then
-    red_zh = "存在局部利益摩擦（" .. tostring(resist_bp // 100) .. "%，相关方：" .. resistor .. "），建议考虑嫁接修订条款"
+    red_zh = "存在局部利益摩擦（" .. tostring(resist_bp // 100) .. "%，相关方：" .. resistor .. "），可尝试附加条款"
   end
 
   local amber_zh = "物质与典籍承载充足，可顺畅试运行"
@@ -37,7 +37,7 @@ function M.build_pilot_preview_card(ctx)
     amber_zh = "资讯典籍/配套供给仅覆盖约 " .. tostring(media_cover_bp // 100) .. "%，试点中后期可能停招或降速"
   end
 
-  local white_zh = "建议采用单星分区对照（20% 特区 vs 80% 基线），免疫跨星价格混杂"
+  local white_zh = "建议采用单星分区对照（20% 特区与 80% 常区），免疫跨星价格混杂"
   local evidence_grade = "within_planet_split"
   if is_war then
     white_zh = "当前处于战时，市场价格与兵员流动可能干扰对照，结论将标注为描述性证据"
@@ -80,7 +80,7 @@ function M.build_compact_preview_card(ctx)
   end
 
   return {
-    headline_zh = "首都核心-边缘特许契约预演（优先分红池 " .. tostring(cap) .. " bp）",
+    headline_zh = "首都核心-边缘特许契约预演（优先分红池 " .. tostring(cap // 100) .. "%）",
     green_zh = "首都特许行业集中高附加值产出与零距离衰减税基，外围保持低工资原料供给",
     red_zh = "外围封地居民购买力与教育转化将长期受压，对邻国启蒙/平等思潮抵抗力脆弱",
     amber_zh = "本次邀约 " .. tostring(invite_count) .. " 位受益人，" .. tostring(inst_m) .. " 期分期安家金总额约 " .. tostring(sweet_total) .. " Cr",

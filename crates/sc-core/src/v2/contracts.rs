@@ -575,6 +575,38 @@ pub(super) fn eligible_yard(w: &WorldV2, t: &RfqTender) -> bool {
         super::vic3_economy::open_market_partners(w, &t.buyer_polity).iter().any(|p|p == id))
 }
 
+pub(super) fn retract_rfq(
+    world: &mut WorldV2,
+    id: &str,
+    buyer: Option<&str>,
+    seller: Option<&str>,
+) -> Result<String, CoreError> {
+    let t = world
+        .contracts
+        .tenders
+        .get_mut(id)
+        .filter(|t| matches!(t.status, RfqStatus::Open | RfqStatus::CorpQuoted))
+        .ok_or_else(|| CoreError::InvalidAction("招标已关闭或不存在".into()))?;
+    if buyer == Some(t.buyer_polity.as_str()) {
+        t.status = RfqStatus::Cancelled;
+    } else if seller.is_some()
+        && seller == t.corp_quote_seller_id.as_deref()
+        && t.status == RfqStatus::CorpQuoted
+    {
+        t.status = RfqStatus::Open;
+    } else {
+        return Err(CoreError::InvalidAction("只能撤回自己的招标或报价".into()));
+    }
+    t.corp_quote_seller_id = None;
+    t.corp_quote_blueprint_id = None;
+    t.corp_quote_unit_price = None;
+    Ok(format!(
+        "已撤回「{}」{}",
+        t.title,
+        if buyer.is_some() { "招标" } else { "报价" }
+    ))
+}
+
 pub fn publish_rfq(
     world: &mut WorldV2,
     polity_id: &str,
@@ -2753,22 +2785,29 @@ pub fn upgrade_concession_infra(
     corp_id: &str,
     concession_id: &str,
 ) -> Result<String, CoreError> {
-    let (polity_id, deposit_id) = {
+    let deposit_id = {
         let conc = world
             .contracts
             .concessions
             .get(concession_id)
-            .ok_or_else(|| CoreError::InvalidAction(format!("找不到特许经营权: {concession_id}")))?;
+            .ok_or_else(|| {
+                CoreError::InvalidAction(format!("找不到特许经营权: {concession_id}"))
+            })?;
         if !conc.holder_is_player_corp || conc.holder_id != corp_id {
-            return Err(CoreError::InvalidAction("无权升级非本公司持有的矿权".into()));
+            return Err(CoreError::InvalidAction(
+                "无权升级非本公司持有的矿权".into(),
+            ));
         }
         if conc.status != ConcessionStatus::Active {
-            return Err(CoreError::InvalidAction("仅激活状态的矿权可升级基础设施".into()));
+            return Err(CoreError::InvalidAction(
+                "仅激活状态的矿权可升级基础设施".into(),
+            ));
         }
-        (conc.polity_id.clone(), conc.deposit_id.clone())
+        conc.deposit_id.clone()
     };
 
-    let max_lvl = world.data()
+    let max_lvl = world
+        .data()
         .u32_at(
             "/economy/finance_contracts_supply/concessions/infra_max_level",
             3,
@@ -2781,7 +2820,9 @@ pub fn upgrade_concession_infra(
         .ok_or_else(|| CoreError::InvalidAction("矿床不存在".into()))?
         .infra_level;
     if cur_lvl >= max_lvl {
-        return Err(CoreError::InvalidAction("矿床设施已达最高等级 (Lv.3)".into()));
+        return Err(CoreError::InvalidAction(
+            "矿床设施已达最高等级 (Lv.3)".into(),
+        ));
     }
     let is_vertical_titan = world
         .corps
@@ -2804,28 +2845,18 @@ pub fn upgrade_concession_infra(
             .unwrap_or(cost.raw() / 24),
     );
 
-    world.ledger.transfer(
-        AccountId::Corp(corp_id.to_string()),
-        AccountId::Households(polity_id),
+    super::work_orders::queue(
+        world,
+        corp_id,
+        super::types::CorpInfraBuildKind::ConcessionInfraUpgrade {
+            concession_id: concession_id.into(),
+        },
+        format!("矿床 {deposit_id} 升级至 Lv.{}", cur_lvl + 1),
         cost,
-        format!("特许矿床 {deposit_id} 基础设施升级至 Lv.{}", cur_lvl + 1),
-        None,
-    )?;
-
-    if let Some(dep) = world.galaxy.deposits.get_mut(&deposit_id) {
-        dep.infra_level = (dep.infra_level + 1).min(max_lvl);
-    }
-    if let Some(corp) = world.corps.get_mut(corp_id) {
-        // Capitalize over `depreciation_months` (anti-tax-zeroing rule CL-B2)
-        corp.capex_depreciation.push((dep_months, dep_monthly));
-    }
-
-    Ok(format!(
-        "矿床 {deposit_id} 已升级至 Lv.{}（资本化投入 {}，按 {} 个月折旧）",
-        cur_lvl + 1,
-        fmt_milli(cost),
-        dep_months
-    ))
+        dep_months,
+        dep_monthly,
+        Default::default(),
+    )
 }
 
 pub(crate) fn close_concession_escrows(
@@ -3940,6 +3971,7 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
+                infra_build_queue: Vec::new(),
                 capex_depreciation: vec![],
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,
@@ -4219,6 +4251,26 @@ mod tests {
         assert!(award_rfq(&mut w, "empire_0", &cid, false).is_err());
 
         submit_rfq_quote(&mut w, "corp_0", &cid, "bp_corv_1", Milli::from_int(1_000)).unwrap();
+    let mut withdrawn = w.clone();
+    assert!(retract_rfq(&mut withdrawn, &cid, None, Some("other")).is_err());
+    retract_rfq(&mut withdrawn, &cid, None, Some("corp_0")).unwrap();
+    assert_eq!(withdrawn.contracts.tenders[&cid].status, RfqStatus::Open);
+    withdrawn.ledger.verify_invariants().unwrap();
+    submit_rfq_quote(
+        &mut withdrawn,
+        "corp_0",
+        &cid,
+        "bp_corv_1",
+        Milli::from_int(1_001),
+    )
+    .unwrap();
+    retract_rfq(&mut withdrawn, &cid, Some("empire_0"), None).unwrap();
+    assert_eq!(
+        withdrawn.contracts.tenders[&cid].status,
+        RfqStatus::Cancelled
+    );
+    assert!(award_rfq(&mut withdrawn, "empire_0", &cid, true).is_err());
+    withdrawn.ledger.verify_invariants().unwrap();
         let buyer = AccountId::Polity("empire_0".into());
         let seller = AccountId::Corp("corp_0".into());
         let before_buyer = w.ledger.balance(&buyer);
@@ -4785,6 +4837,8 @@ mod tests {
             crate::v2::types::YardScale::Capital,
         )
         .unwrap();
+        assert_eq!(w.corps[&cid].assembly_yards[&crate::v2::types::YardScale::Capital].berths, 0);
+        crate::v2::work_orders::finish_test_builds(&mut w);
 
         // Save a Battleship blueprint and capture its original specs.
         let orig_specs =
@@ -4923,6 +4977,8 @@ mod tests {
             crate::v2::types::YardScale::Capital,
         )
         .unwrap();
+        assert_eq!(w.corps[&cid].assembly_yards[&crate::v2::types::YardScale::Capital].berths, 0);
+        crate::v2::work_orders::finish_test_builds(&mut w);
         assert_eq!(
             w.corps[&cid].assembly_yards[&crate::v2::types::YardScale::Capital].berths,
             1

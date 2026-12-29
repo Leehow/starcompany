@@ -1298,24 +1298,21 @@ pub fn draft_and_train_crew(
     }
 
     let cost = Milli(fee_milli);
-    world.ledger.transfer(
-        AccountId::Polity(polity_id.to_string()),
-        AccountId::Households(polity_id.to_string()),
-        cost,
-        format!("海军征兵训练费 ({planet_name}, {actual_persons}人)"),
-        None,
-    )?;
-
     let cohort_id = world.ids.alloc("trn");
+    super::work_orders::hold(world,&cohort_id,AccountId::Polity(polity_id.into()),AccountId::Households(polity_id.into()),
+        cost,train_days.into(),format!("海军征兵训练费 ({planet_name}, {actual_persons}人)"))?;
     let pol = world.polities.get_mut(polity_id).unwrap();
-    let pool = pol
-        .pop_pools
+    pol.pop_pools
         .entry(planet_id.to_string())
         .or_insert_with(|| PlanetPopPool {
             civilian_persons: planet_pop * PERSONS_PER_POP,
             ..Default::default()
         });
 
+    // Reconcile against the pre-draft pool before moving the exact stratum vector.
+    let drafted = super::society::strata::draft_civilian_to_military(world, polity_id, planet_id, actual_persons);
+    world.ledger.work_funds.get_mut(&cohort_id).unwrap().drafted = Some(drafted);
+    let pool = world.polities.get_mut(polity_id).unwrap().pop_pools.get_mut(planet_id).unwrap();
     pool.civilian_persons -= actual_persons;
     pool.training_persons += actual_persons;
     pool.monthly_drafted_persons += actual_persons;
@@ -1326,7 +1323,7 @@ pub fn draft_and_train_crew(
         days_left: train_days,
         target_training_bp: 10_000,
     });
-    super::society::strata::draft_civilian_to_military(world, polity_id, planet_id, actual_persons);
+
 
     Ok(format!(
         "{planet_name} 征召 {actual_persons} 名新兵进入 {train_days} 天训练营（花费 {} 贸易额）",
@@ -4074,6 +4071,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             for c in &mut pool.training_cohorts {
                 c.days_left = c.days_left.saturating_sub(1);
                 if c.days_left == 0 {
+                    super::work_orders::settle(&mut world.ledger,&c.id,0).expect("funded naval training");
                     completed_train += c.persons;
                 }
             }

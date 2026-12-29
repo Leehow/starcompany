@@ -42,7 +42,6 @@ import {
 import {
   handleSpaceCityUiClick,
   handleSpaceCityUiSubmit,
-  renderLordSpaceCityInspectorHtml,
 } from './space_city_ui.js';
 // --- [p3-boarding-cutaway] ---
 import {
@@ -50,6 +49,7 @@ import {
   handleShipCutawayUiClick,
   handleShipCutawayUiSubmit,
   renderLordShipCutawayTabsHtml,
+  selectedLordShipId,
 } from './ship_cutaway_tabs_ui.js';
 // --- [phase2-voyager-nomads] ---
 import {
@@ -90,8 +90,11 @@ import {
 import {
   createSocietyUiState,
   handleLordSocietyUiClick,
-  handleLordSocietyUiSubmit,
-  renderLordSocietyTabHtml,
+  handleLordSocietyInput,
+  renderLordIdeologyTabHtml,
+  renderLordCouncilTabHtml,
+  renderOuterPolicyHtml,
+  syncCouncilPreview,
 } from './lord_society_ui.js';
 import {
   getImperialMetricSpec,
@@ -105,14 +108,12 @@ import {
 
 const LORD_TABS = [
   { id: 'map', label: '星图疆域', title: '御前星图与疆域总览', icon: 'map' },
-  { id: 'planets', label: '税政企业', title: '单星独立企业竞争、自然储量上限、城市消费税与地方产业保护', icon: 'planets' },
-  { id: 'court', label: '宫廷封臣', title: '贵族世袭封臣与流官审计', icon: 'court' },
-  { id: 'society', label: '社科商议', title: '社会科学院、活态四层思潮、皇家商议厅宪章、首都特许契约与飞升征兆', icon: 'society' },
-  { id: 'treasury', label: '财政海关', title: '纯信用币帝国税政、10大行业税率与13种商品精细关税', icon: 'treasury' },
-  { id: 'prices', label: '物价行情', title: '国内与国际 13 种全产业链物资实时价格、涨跌幅、供需与跨文明比价', icon: 'prices' },
-  { id: 'warroom', label: '军务战区', title: '兵员守恒、舰队护屏配员与实时战报', icon: 'warroom' },
-  { id: 'charter', label: '宪章招标', title: '帝国宪章、战舰招标与破产裁决', icon: 'charter' },
-  { id: 'diplomacy', label: '列强外交', title: '星区列强外交、互开市场条约与共同国运监视', icon: 'diplomacy' },
+  { id: 'planets', label: '行星建设', title: '单星区划建设、本地企业竞争与矿脉特许租约', icon: 'planets' },
+  { id: 'council', label: '皇家议事厅', title: '内廷（王座·内阁·议会·圣殿桂冠）与外廷（封臣·总督·首都专营政策·监察）', icon: 'council' },
+  { id: 'ideology', label: '主体思想', title: '四层主体思想设计器、颁布政令、评估试点与文明飞升', icon: 'ideology' },
+  { id: 'warroom', label: '军务战区', title: '皇家舰队与单舰剖面改装、陆军征召与登陆战、军购招标与展厅', icon: 'warroom' },
+  { id: 'diplomacy', label: '列强外交', title: '星区列强外交、互市条约与野生深空势力', icon: 'diplomacy' },
+  { id: 'finance', label: '财政物价', title: '帝国财政收支财报、行业税率与关税、巨企特许宪章与 14 种全产业链物价行情', icon: 'treasury' },
 ];
 
 const SECTOR_ICONS = {
@@ -235,7 +236,8 @@ function lordDockIconSvg(kind) {
     map: '<circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="7" r="1.5"/><circle cx="19" cy="8" r="1.5"/><circle cx="17" cy="18" r="1.6"/><circle cx="6" cy="17" r="1.4"/><path d="M6.4 7.8 10.1 10.6M13.9 10.9 17.6 8.8M13.6 13.7 15.9 16.7M10.2 13.4 7.2 16"/>',
     planets: '<circle cx="12" cy="12" r="6.5"/><ellipse cx="12" cy="12" rx="10.5" ry="3.4" transform="rotate(-18 12 12)"/><path d="M9 14v-3h2v3M13 14v-5h2v5"/>',
     court: '<path d="M3 18h18l-1.5-9-4.5 3.5L12 5l-3 7.5L4.5 9 3 18Z"/><path d="M5 21h14"/>',
-    society: '<path d="M4 19h16M5 16h14M6 16V9M10 16V9M14 16V9M18 16V9M3 9l9-5 9 5H3Z"/>',
+    ideology: '<circle cx="12" cy="12" r="9"/><path d="M12 1v22M2 15l10-11 10 11-10 5Z"/><ellipse cx="12" cy="12" rx="11" ry="4" transform="rotate(-28 12 12)"/>',
+    council: '<path d="M2 21h20M4 18h16M5 18v-6m5 6v-6m4 6v-6m5 6v-6M2 11h20M4 10a8 7 0 0 1 16 0M12 1v2M9 10q3-13 6 0"/>',
     treasury: '<path d="M12 3v18"/><path d="M5 7h14"/><path d="m7 7-3 6h6l-3-6Zm10 0-3 6h6l-3-6Z"/><path d="M8 21h8"/>',
     prices: '<path d="M3 19h18"/><path d="m4 15 5-5 4 3 7-7"/><path d="M16 6h4v4"/>',
     warroom: '<path d="M12 3 4.5 6v5.5c0 4.6 3.1 8.4 7.5 9.5 4.4-1.1 7.5-4.9 7.5-9.5V6L12 3Z"/><path d="m9 9 6 6M15 9l-6 6"/>',
@@ -609,6 +611,32 @@ function normalizeLordView(view) {
 export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOtherRole, onOpenPlanetView, onOpenNobleRoll } = {}) {
   const societyUiState = createSocietyUiState();
   let activeTab = 'map';
+  const sections = {
+    council: [['inner', '🏛 内廷 · 王座与议会'], ['outer', '⚔ 外廷 · 封臣与总督']],
+    warroom: [['fleet', '🚀 皇家舰队'], ['army', '🪖 陆军与登陆'], ['procurement', '📋 军购招标']],
+    finance: [['fiscal', '📊 财政财报与税政'], ['prices', '📈 全产业链物价']],
+  };
+  const subTabs = { council: 'inner', warroom: 'fleet', finance: 'fiscal' };
+  function sectionsHtml() {
+    return `<nav class="imperial-sections" aria-label="分厅" data-morph-key="sections-${activeTab}">${sections[activeTab].map(([id, label]) =>
+      `<button type="button" class="${subTabs[activeTab] === id ? 'is-active' : ''}" aria-pressed="${subTabs[activeTab] === id}" data-lord-subtab="${id}">${label}</button>`).join('')}</nav>`;
+  }
+
+  function setTab(tab, step = '', section = '') {
+    const alias = {
+      court: ['council', 'outer'], compact: ['council', 'outer'], society: ['ideology'],
+      charter: ['warroom', 'procurement'], treasury: ['finance', 'fiscal'], prices: ['finance', 'prices'],
+    }[tab];
+    if (alias) [tab, section] = alias;
+    if (!LORD_TABS.some(t => t.id === tab)) return;
+    section = { court_graduation: 'outer', fiscal_and_concession: 'fiscal', charter_and_rfq: 'procurement',
+      warroom_sortie: 'army' }[step] || section;
+    if (sections[tab]?.some(([id]) => section === id)) subTabs[tab] = section;
+    activeTab = tab;
+    renderCurrentTab(true);
+    window.scrollTo(0, 0);
+  }
+
   let selectedSystemId = null;
   let drawerPlanetId = null;
   let inlinePlanetPanel = null;
@@ -662,13 +690,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
   tutorialOverlay = createLordTutorialOverlay(rootEl, {
     sendCmd,
     getActiveTab: () => activeTab,
-    setTab(tabId) {
-      if (LORD_TABS.some((t) => t.id === tabId)) {
-        if (activeTab === 'map' && tabId !== 'map') destroyMap();
-        activeTab = tabId;
-        renderCurrentTab(true);
-      }
-    },
+    setTab,
     focusSurveyTarget() {
       if (!lastView) return;
       const ctx = normalizeLordView(lastView);
@@ -848,6 +870,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           ${telemetryHtml}
           <div class="v2-survey-active-box">
             <div class="v2-between" style="gap:6px;margin-bottom:5px">
+              <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-cancel-survey="${escapeHtml(sys.id)}">✕ 取消勘探</button>
               <strong style="font-size:12px;color:${queued ? '#fcd34d' : '#e0f2fe'}">${queued ? '⏳ 勘探委托排队中' : '📡 深空勘探作业进行中'}</strong>
               <span class="v2-pill ${queued ? 'v2-pill-warn' : 'v2-pill-cyan'} v2-mono">${pct}%</span>
             </div>
@@ -1056,17 +1079,17 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     const overDom = num(ctx.myPolity?.over_domain, 0);
     const activeTenders = toList(ctx.tenders).filter((t) => t.status === 'open' || t.status === 'corp_quoted').length;
 
-    if (overDom > 0 && activeTab !== 'court') {
+    if (overDom > 0 && !(activeTab === 'council' && subTabs.council === 'outer')) {
       items.push({ tab: 'court', text: `⚠ 直辖领地超出上限 (${overDom}) · 去宫廷分封或派总督 →` });
     }
     if (canSurveyCount > 0 && activeTab !== 'map') {
       items.push({ tab: 'map', text: `🔭 有 ${canSurveyCount} 个相邻未知星系待勘探 →` });
     }
-    if (surveysDone === 0 && activeTab !== 'society') {
-      items.push({ tab: 'society', text: '🔬 社科院尚未派出田野调查团 · 去社科商议 →' });
+    if (surveysDone === 0 && activeTab !== 'ideology') {
+      items.push({ tab: 'ideology', text: '🔬 派调研团 · 去主体思想 →' });
     }
-    if (activeTenders === 0 && toList(ctx.procurements).length === 0 && activeTab !== 'charter') {
-      items.push({ tab: 'charter', text: '📣 尚未发布海军军购招标 · 去宪章招标 →' });
+    if (activeTenders === 0 && toList(ctx.procurements).length === 0 && !(activeTab === 'warroom' && subTabs.warroom === 'procurement')) {
+      items.push({ tab: 'charter', text: '📣 尚未发布海军军购招标 · 去军购招标 →' });
     }
     if (items.length === 0) return '';
     return `
@@ -1094,9 +1117,9 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     const badges = {
       map: countBlindBoxAlerts(ctx.raw),
       planets: ctx.overDomain > 0 ? ctx.overDomain : 0,
-      court: crisisHouses + (ctx.overDomain > 0 ? ctx.overDomain : 0),
-      warroom: activeBattles,
-      charter: openTenders + receivershipFlag + (ctx.charter?.pending_proposal?.proposer?.kind === 'corp' ? 1 : 0),
+      council: crisisHouses + (ctx.overDomain > 0 ? ctx.overDomain : 0),
+      warroom: activeBattles + openTenders,
+      finance: receivershipFlag + (ctx.charter?.pending_proposal?.proposer?.kind === 'corp' ? 1 : 0),
     };
 
     morphHtml(dockEl, LORD_TABS.map((t) => `
@@ -1449,7 +1472,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                 </div>
                 ${isMine ? `
                   <div class="v2-row" style="margin-top:7px;gap:6px">
-                    <button type="button" class="v2-btn v2-btn-sm ${feudalLocked ? 'v2-btn-ghost' : 'v2-btn-primary'}" style="flex:1" data-inspect-planet="${escapeHtml(p.id)}">${feudalLocked ? '👁 查看封地档案（不可干预）' : '🏛 税政企业 / 地方保护'}</button>
+                    <button type="button" class="v2-btn v2-btn-sm ${feudalLocked ? 'v2-btn-ghost' : 'v2-btn-primary'}" style="flex:1" data-inspect-planet="${escapeHtml(p.id)}">${feudalLocked ? '👁 查看封地档案（不可干预）' : '🏛 行星建设 / 地方保护'}</button>
                     ${!feudalLocked && p.id !== ctx.myPolity?.capital_planet_id && (!govInfo || govInfo.mode === 'direct_rule' || govInfo.mode === 'vacancy') ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-jump-enfeoff="${escapeHtml(p.id)}">👑 分封 / 派官</button>` : ''}
                   </div>
                 ` : ''}
@@ -1586,6 +1609,22 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           `,
         })}
 
+        ${p.queue?.length || civicQueue.length ? `
+          <section class="v2-card" data-morph-key="construction-${escapeHtml(p.id)}">
+            <div class="v2-card-title"><span>🏗 行星施工队列</span></div>
+            ${[...toList(p.queue), ...civicQueue].map(j => {
+              const kind = j.project || j.target?.district || j.target?.building;
+              const catalog = j.project ? ctx.civicProjectCatalog : j.target?.district ? ctx.districtCatalog : ctx.buildingCatalog;
+              const refund = p.construction_refunds?.[j.id];
+              return `<div class="v2-between" data-morph-key="${escapeHtml(j.id)}" style="flex-wrap:wrap;gap:8px">
+                <strong>${escapeHtml(catalog.find(x => x.kind === kind)?.name || kind)}${j.target_level ? ` Lv.${j.target_level}` : ''}</strong>
+                <span class="v2-mono">剩 ${j.months_left}/${j.total_months} 月</span>
+                ${canManage && refund != null ? `<span class="v2-row"><small class="v2-muted">可退 ${fmt(refund, 3)} Cr</small>
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-cancel-construction="${escapeHtml(j.id)}" data-planet="${escapeHtml(p.id)}">✕ 取消</button></span>` : escapeHtml(j.funded_by)}
+              </div>`;
+            }).join('')}
+          </section>` : ''}
+
         ${showOverAlert ? `
           <div class="v2-domain-alert">
             <div>
@@ -1636,7 +1675,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
               </div>
               <div class="v2-row" style="gap:7px">
                 ${isFief ? `
-                  <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-jump-tab="court">👑 前往宫廷封臣（武装削藩）</button>
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-jump-tab="court">👑 前往外廷（武装削藩）</button>
                 ` : `
                   <span class="v2-pill">辖区公账 ${fmt(govRec?.local_treasury, 2)} Cr</span>
                   <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-planet="${escapeHtml(p.id)}" data-amount="300" ${canInvest ? '' : 'disabled'}>💰 拨款注资 (300)</button>
@@ -1840,14 +1879,6 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
               <span>🏗 领主纯信用币基建发包（承建商自动在国内市场采购建材施工，拉动企业需求）</span>
               ${civicQueue.length > 0 ? `<span class="v2-pill v2-pill-warn">🏗 在建 ${civicQueue.length}/2</span>` : ''}
             </div>
-            ${civicQueue.length > 0 ? `
-              <div class="v2-row" style="gap:7px;flex-wrap:wrap">
-                ${civicQueue.map((j) => {
-                  const sp = ctx.civicProjectCatalog.find((x) => x.kind === j.project);
-                  return `<span class="v2-pill v2-pill-warn">🏗 施工中：<b>${escapeHtml(sp?.name || j.project)} Lv.${j.target_level}</b> · 剩 ${j.months_left}/${j.total_months} 月（${escapeHtml(j.funded_by)}）</span>`;
-                }).join('')}
-              </div>
-            ` : ''}
             <div class="v2-bldg-grid">
               ${ctx.civicProjectCatalog.map((pr) => {
                 const lv = num(civicMap[pr.kind], 0);
@@ -1893,7 +1924,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                     <div class="v2-muted" style="font-size:11px;line-height:1.35">${escapeHtml(w.summary)}</div>
                     <div class="v2-between" style="margin-top:auto;padding-top:6px">
                       <span class="v2-mono v2-gold" style="font-size:11px">💰 ${w.cost_trade} Cr · ${w.build_months}月</span>
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-start-wonder="${escapeHtml(w.kind)}" ${done || building ? 'disabled' : ''}>${done ? '荣耀永存' : building ? '施工中' : '敕建工程'}</button>
+                      ${building ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-cancel-wonder="${escapeHtml(w.kind)}">✕ 取消奇观施工</button>` : `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-start-wonder="${escapeHtml(w.kind)}" ${done ? 'disabled' : ''}>${done ? '荣耀永存' : '敕建工程'}</button>`}
                     </div>
                   </div>
                 `;
@@ -1904,7 +1935,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           ${deps.length ? `
             <details class="v2-fold" data-fold-key="planet_io_detail" ${openFoldKeys.has('planet_io_detail') ? 'open' : ''}>
               <summary>
-                <div class="v2-row"><strong>⛏ 可选矿脉特许开采租约（将富矿发包给玩家B公司直采）</strong><span class="v2-pill">${deps.length} 处矿脉</span></div>
+                <div class="v2-row"><strong>⛏ 可选矿脉特许开采租约（将富矿发包给特许公司直采）</strong><span class="v2-pill">${deps.length} 处矿脉</span></div>
                 <span class="v2-fold-chevron"></span>
               </summary>
               <div class="v2-fold-body">
@@ -2035,13 +2066,13 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     const enfeoffedIds = new Set(ctx.houses.map((h) => h.id));
     const unlandedNobles = ctx.nobles.filter((n) => !enfeoffedIds.has(n.id));
 
-    morphHtml(stageEl, `
+    morphHtml(stageEl, sectionsHtml() + `
       <div class="v2-chamber-wrap" data-morph-key="tab-court">
         ${imperialChamberStageHtml({
           tabId: 'court',
           art: LORD_ART.court,
           kicker: 'IMPERIAL COURT · FEUDAL VASSALS & CENSORATE',
-          title: '⚜ 帝国宫廷 · 封臣议事厅',
+          title: '⚜ 皇家议事厅 · 外廷',
           note: '近畿直辖集权，2–4 跳边疆宜分封世袭贵族长远耕耘（换代忠诚 0.78× 衰减），远疆委派流官总督或发包矿权，谨防频繁罢官引发贪腐。',
           noteOpen: openHelpTabs.has('court'),
           kpisHtml: `
@@ -2080,6 +2111,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           `,
         })}
 
+        <div class="sc-studio outer-policy">${renderOuterPolicyHtml(ctx.raw, societyUiState)}</div>
         <!-- Center Visual Choice Deck: Vassal Portraits, Governor Medallions & Delegatable Frontier Planets -->
         <div class="v2-choice-deck">
           ${renderLordParliamentAndPactsHtml(ctx.raw)}
@@ -2354,11 +2386,6 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     const empCityTaxBp = num(fiscal.city_consumption_tax_bp, 1000);
     const sectorTaxMap = fiscal.sector_tax_bp || {};
 
-    const statePlanets = ctx.ownedPlanets.filter((p) => {
-      const rec = ctx.govPlanetsMap.get(p.id);
-      return parseGov(rec || p.governance_mode).mode !== 'revolt';
-    });
-
     const secCount = ctx.sectorCatalog.length || 11;
     const commCount = COMMODITY_META.length;
     const commRawCount = COMMODITY_META.filter((c) => c.cat === 'raw').length;
@@ -2373,7 +2400,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       { icon: '⚓', name: '跨国海关关税月入', val: num(fiscal.last_monthly_tariff_revenue, 0), color: '#c084fc' },
     ];
 
-    morphHtml(stageEl, `
+    morphHtml(stageEl, sectionsHtml() + `
       <div class="v2-chamber-wrap" data-morph-key="tab-treasury">
         ${renderLordGuidanceStripHtml(ctx)}
         ${imperialChamberStageHtml({
@@ -2402,10 +2429,15 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           `,
         })}
 
-        <!-- Center Visual Player-Choice Deck: Empire Default City Tax + All-Sector Corporate Tax Matrix -->
+        <section class="v2-card fiscal-ledger">
+          <div><strong>月度收支 · Cr</strong><span>税收 ${fmt(fiscal.last_monthly_tax_revenue,1)} · 账列支出 ${fmt(fiscal.last_monthly_expense,1)}（含临时付款）</span></div>
+          <div><strong>经常性月支出估算 · ${fmt(fiscal.recurring_estimate,1)} Cr</strong>
+            <span>含舰队维保 ${fmt(fiscal.sla_estimate,1)} · 研发补贴 ${fmt(fiscal.rd_monthly_subsidy,1)} · 补给及行政等</span></div>
+          <div><strong>一次性支出 · 工业采购</strong><span>累计 ${mob.procurement_batches} 批 · ${fmt(mob.procurement_spent,1)} Cr</span></div>
+        </section>
         <div class="v2-choice-deck">
           <div class="v2-choice-section-title">
-            <span>🏙 帝国默认城市消费税 &amp; ${secCount} 大行业公司税率（可在「税政企业」按单星单独覆盖）</span>
+            <span>🏙 帝国默认城市消费税 &amp; ${secCount} 大行业公司税率（可在「行星建设」按单星单独覆盖）</span>
             <button type="button" class="v2-btn v2-btn-sm" data-jump-tab="planets">🏛 单星独立税政 →</button>
           </div>
 
@@ -2522,47 +2554,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           </div>
         </div>
 
-        <!-- Collapsible Secondary Drawers: Optional Mining Concessions & War Bonds / Subsidies -->
-        <details class="v2-fold" data-fold-key="treasury_concessions" ${openFoldKeys.has('treasury_concessions') ? 'open' : ''}>
-          <summary>
-            <div class="v2-row"><strong>⛏ 可选矿脉特许租约（发包公司采矿 · 坐收矿税）</strong><span class="v2-pill">${statePlanets.length} 颗星球</span></div>
-            <span class="v2-fold-chevron"></span>
-          </summary>
-          <div class="v2-fold-body">
-            <div class="v2-grid-2">
-              ${statePlanets.map((p) => {
-                const deps = (p.deposit_ids || []).map((did) => ctx.depositsMap.get(did)).filter(Boolean);
-                const pGovRec = ctx.govPlanetsMap.get(p.id);
-                const pGovInfo = parseGov(pGovRec || p.governance_mode);
-                const pCanManage = isPlanetManageable(pGovRec, pGovInfo);
-                const pLockLbl = delegatedLockLabel(pGovInfo);
-                return `
-                  <div class="v2-conscript-card" style="flex-direction:column;align-items:stretch;gap:8px">
-                    <div class="v2-between">
-                      <div class="v2-row" style="gap:9px">
-                        ${planetOrbSvg(p.planet_class, p.id, 30)}
-                        <strong class="v2-serif" style="color:#f6e3b4">${escapeHtml(p.name)}</strong>
-                      </div>
-                      <span class="v2-pill">${deps.length} 处矿脉</span>
-                    </div>
-                    <div class="v2-col" style="gap:5px">
-                      ${deps.map((dep) => {
-                        const isAuctioning = ctx.activeAuctionDepositIds.has(dep.id);
-                        return `
-                          <div class="v2-between" style="font-size:12px;padding:4px 8px;border-radius:6px;background:rgba(212,168,79,0.06)">
-                            <span>⛏ <b>${escapeHtml(resLabel(dep.resource_id))}</b> · <span class="v2-gold">${(num(dep.richness_bp, 10000) / 10000).toFixed(2)}x</span> · ${fmt(dep.base_capacity)}/月</span>
-                            ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">拍卖中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}" ${pCanManage ? '' : 'disabled'}>${pCanManage ? '发包采矿' : escapeHtml(pLockLbl)}</button>`}
-                          </div>
-                        `;
-                      }).join('')}
-                    </div>
-                  </div>
-                `;
-              }).join('')}
-            </div>
-          </div>
-        </details>
-
+        ${charterTerms(ctx)}
         ${(() => {
           const p = fiscal.policy;
           if (!p?.presets?.length) return '';
@@ -2667,41 +2659,22 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     `);
   }
 
-  // ==================== TAB 4: IMPERIAL ADMIRALTY WAR ROOM (VISUAL-FIRST) ====================
-  function renderWarroomTab(ctx) {
-    let totCiv = 0, totTrain = 0, totRes = 0, totDemob = 0, totShip = 0;
-    for (const pool of ctx.popPoolsMap.values()) {
-      totCiv += num(pool.civilian_persons);
-      totTrain += num(pool.training_persons);
-      totRes += num(pool.naval_reserve_persons);
-      totDemob += num(pool.demob_persons);
-      totShip += num(pool.assigned_ship_persons);
-    }
-    const reservedBp = num(ctx.charter?.reserved_labor_bp, 2000);
-    const reservedCorp = Math.floor((totCiv * reservedBp) / 10000);
-    const freeCiv = Math.max(0, totCiv - reservedCorp);
-    const grandPop = Math.max(1, totCiv + totTrain + totRes + totDemob + totShip);
-
+  function renderArmy(ctx) {
     const sortedDraftPlanets = [...ctx.ownedPlanets].sort((a, b) => {
       const colA = parseStage(a.stage).kind === 'operational' ? 0 : 1;
       const colB = parseStage(b.stage).kind === 'operational' ? 0 : 1;
       return colA - colB || num(b.population, 0) - num(a.population, 0);
     });
 
-    morphHtml(stageEl, `
-      <div class="v2-chamber-wrap" data-morph-key="tab-warroom">
+    morphHtml(stageEl, sectionsHtml() + `
+      <div class="v2-chamber-wrap" data-morph-key="army">
         ${imperialChamberStageHtml({
           tabId: 'warroom',
           art: LORD_ART.admiralty,
-          kicker: 'IMPERIAL ADMIRALTY · FLEET COMMAND & CONSCRIPTION',
-          title: '⚔ 枢密军务院 · 皇家舰队',
-          note: '征召新兵经 60 日结业入预备役，复员 30 日回流民口；主力舰需 ≥40% 小型舰护屏；单舰实战效能由后端 Rust 实时结算。',
+          kicker: 'IMPERIAL ARMY · MUSTER & LANDING',
+          title: '陆军与登陆 · 行星征召',
+          note: '新兵经训练后编入预备役，可进一步整编为驻防军团。复员后返回民间。',
           noteOpen: openHelpTabs.has('warroom'),
-          kpisHtml: `
-            <span class="v2-pill v2-pill-gold">👥 人口 ${fmtPop(totCiv + totTrain + totRes + totDemob + totShip)}</span>
-            <span class="v2-pill v2-pill-cyan">⚓ 预备役 ${fmtPop(totRes)}</span>
-            <span class="${ctx.battles.length ? 'v2-wax-seal' : 'v2-pill v2-pill-good'}">${ctx.battles.length ? `⚔ 激战中 (${ctx.battles.length})` : '🛡 战线平息'}</span>
-          `,
           bottomHtml: `
             <div class="v2-conscript-strip" style="width:100%">
               ${sortedDraftPlanets.map((p) => {
@@ -2726,42 +2699,82 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                       <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(10000, Math.max(1000, maxDraft))}" min="1000" max="${Math.max(1000, maxDraft)}" step="1000" style="width:76px" ${canDraft ? '' : 'disabled'}>
                       <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary" ${canDraft ? '' : 'disabled'}>${!isOp ? '建城中' : canDraft ? '⚔ 征兵' : escapeHtml(delegatedLockLabel(pGovInfo))}</button>
                     </form>
+                    <form class="v2-row" data-form-demob="${escapeHtml(p.id)}">
+                      <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(10000, Math.max(1000, res))}" min="1000" step="1000" style="width:76px" ${res <= 0 ? 'disabled' : ''}>
+                      <button type="submit" class="v2-btn v2-btn-sm" ${res <= 0 ? 'disabled' : ''}>复员归民 (30日)</button>
+                    </form>
                   </div>
+                  ${toList(pool.training_queue).map(j => `<div class="v2-work-progress" data-morph-key="${escapeHtml(j.id)}">
+                    <div class="v2-between"><strong>${escapeHtml(j.label_zh)} · ${j.persons} 人</strong><span>${j.completed_days}/${j.total_days}天</span></div>
+                    <progress max="${j.total_days}" value="${j.completed_days}" aria-label="训练进度"></progress>
+                    <div class="v2-between"><small>可退 ${fmt(j.refundable, 3)} Cr</small>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-cancel-training="${escapeHtml(j.id)}" data-planet="${escapeHtml(p.id)}">✕ 取消训练</button></div>
+                  </div>`).join('')}
                 `;
               }).join('')}
             </div>
           `,
         })}
+        <!-- Multi-Branch Ground Warfare & Boarding Corps -->
+        ${renderLordGroundWarfareHtml(ctx.raw, ctx.royalFleets, [...ctx.shipsMap.values()], openFoldKeys)}
 
-        <!-- Center Visual Fleet Hangar Showcase -->
-        <div class="v2-choice-deck">
-          ${/* --- [p5a-swarm-multicorp] --- */ renderLordVoidSwarmCrisisHtml(ctx.raw, ctx.myFleets)}
-          ${/* --- [live-space-battles-theater] --- */ renderLordSpaceBattlesHtml(ctx.raw, openFoldKeys)}
-          ${ctx.myFleets.length === 0 ? '<div class="v2-empty">尚未编成皇家舰队。前往「宪章招标」采购战舰。</div>' : ctx.myFleets.map((f) => {
-            const isNoblePrivate = Boolean(f.owner_house);
+        <details class="v2-fold" data-fold-key="warroom_pop" ${openFoldKeys.has('warroom_pop') ? 'open' : ''}>
+          <summary>👥 人口守恒总账 · 按来源星核对</summary>
+          <div class="v2-fold-body">${[...ctx.popPoolsMap.values()].map(pool => `
+            <div class="v2-stage-glass">
+              <strong>${escapeHtml(ctx.ownedPlanets.find(p => p.id === pool.planet_id)?.name || pool.planet_id)} · ${pool.total_persons} 人</strong>
+              <div class="v2-row muster">${[['民口','civilian'],['训练','training'],['预备役','naval_reserve'],['陆军整训','ground_training'],
+                ['驻防','ground_garrison'],['在舰','assigned_ship'],['复员','demob']].map(([label, field]) =>
+                  `<span>${label} <b>${pool[field + '_persons']}</b></span>`).join('')}</div>
+            </div>`).join('')}</div>
+        </details>
+      </div>
+    `);
+  }
+
+  function shipCard(sh, selected) {
+    const c = sh.cutaway_summary;
+    const id = escapeHtml(sh.id);
+    const gauge = (label, value, max) => `<span>${label}<progress aria-label="${label}" value="${value}" max="${max}"></progress></span>`;
+    return `<button type="button" class="fleet-ship" data-morph-key="fleet-${id}" data-cutaway-ship="${id}"
+      aria-pressed="${selected === sh.id}">
+      <span class="v2-between">${warshipHullSvg(sh.hull_class, 59)}
+        <b class="v2-pill v2-pill-gold">${escapeHtml(HULL_META[sh.hull_class]?.label || sh.hull_class)}</b>
+        <span class="v2-muted">效能 ${fmtBp(sh.crew_efficiency_bp)}</span>
+      </span>
+      <strong>${escapeHtml(sh.name)}</strong>
+      <span class="fleet-bars">${gauge('耐久', sh.hp_milli, sh.max_hp_milli)}${gauge('燃料', sh.fuel_ratio_bp, 10000)}${gauge('补给', sh.supply_ratio_bp, 10000)}</span>
+      <span class="fleet-pills">
+        <span class="v2-pill ${sh.crew_assigned < sh.crew_nominal ? 'v2-pill-warn' : 'v2-pill-good'}">⚙ 工作人员 ${fmtPop(sh.crew_assigned)}/${fmtPop(sh.crew_nominal)}</span>
+        ${c?.marine_capacity_total || c?.marine_persons ? `<span class="v2-pill">🪖 搭载 ${fmtPop(c.marine_persons)}/${fmtPop(c.marine_capacity_total)}</span>` : ''}
+        ${c?.civilian_capacity_total || c?.civilian_persons ? `<span class="v2-pill">👥 ${fmtPop(c.civilian_persons)}/${fmtPop(c.civilian_capacity_total)}</span>` : ''}
+        <b>🔍 剖面与改装</b>
+      </span>
+    </button>`;
+  }
+
+  function renderFleet(ctx) {
+    const studio = renderLordShipCutawayTabsHtml(ctx.raw, crewDrafts);
+    const selected = selectedLordShipId();
+    const listed = new Set(ctx.royalFleets.flatMap(f => f.ship_ids));
+    const waiting = [...ctx.shipsMap.values()].filter(sh => !listed.has(sh.id));
+    morphHtml(stageEl, sectionsHtml() + `
+      <div class="v2-chamber-wrap" data-morph-key="fleet">
+        <div class="v2-choice-deck fleet-overview">
+          ${ctx.royalFleets.length === 0 && !waiting.length ? '<div class="v2-empty">尚未编成皇家舰队。前往「军购招标」采购战舰。</div>' : ctx.royalFleets.map((f) => {
             const ships = (f.ship_ids || []).map((sid) => ctx.shipsMap.get(sid)).filter(Boolean);
-            let smallCmd = 0, capCmd = 0, undercrewedCount = 0;
-            for (const sh of ships) {
-              const hClass = sh.hull_class || sh.specs?.hull_class;
-              const hm = HULL_META[hClass] || HULL_META.corvette;
-              if (hm.screen) smallCmd += hm.cmd;
-              if (hm.cap) capCmd += hm.cmd;
-              if (num(sh.crew_assigned) < num(sh.crew_nominal ?? sh.specs?.crew_nominal, 40)) undercrewedCount++;
-            }
-            const screenOk = capCmd === 0 || smallCmd * 100 >= capCmd * 40;
+            const needsCrew = ships.some(sh => sh.crew_assigned < sh.crew_nominal);
             const sysName = ctx.systemsMap.get(f.system_id)?.name || f.system_id;
             return `
               <div class="v2-card" style="padding:14px">
                 <div class="v2-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
                   <div class="v2-row" style="gap:8px">
-                    <strong class="v2-serif" style="font-size:16.5px;color:#f6e3b4">${isNoblePrivate ? '🛡' : '⚜'} ${escapeHtml(f.name)}</strong>
-                    ${isNoblePrivate ? '<span class="v2-pill v2-pill-purple">贵族私军 · 自主统辖</span>' : ''}
+                    <strong class="v2-serif" style="font-size:16.5px;color:#f6e3b4">⚜ ${escapeHtml(f.name)}</strong>
                     <span class="v2-pill">📍 ${escapeHtml(sysName)}${f.travel_days_left > 0 ? ` → ${f.travel_days_left}日` : ''}</span>
-                    <span class="v2-pill ${screenOk ? 'v2-pill-good' : 'v2-wax-seal'}">${capCmd === 0 ? '轻型分舰队' : screenOk ? `🛡 护屏 ${smallCmd}/${capCmd}` : `⚠ 护屏不足`}</span>
+                    <span class="v2-pill">🛡 ${escapeHtml(f.screen_status_zh)}</span>
                   </div>
                   <div class="v2-row" style="gap:6px">
-                    ${isNoblePrivate ? '<span class="v2-muted" style="font-size:11.5px">封臣私军不可由中央调遣或改令</span>' : `
-                      ${undercrewedCount > 0 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-crew-all-fleet="${escapeHtml(f.id)}">⚡ 一键满编</button>` : ''}
+                      ${needsCrew ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-crew-all-fleet="${escapeHtml(f.id)}">⚡ 一键满编</button>` : ''}
                       <select class="v2-select" data-fleet-doctrine="${escapeHtml(f.id)}" data-retreat="${num(f.retreat_threshold_bp, 3500)}">
                         ${Object.entries(DOCTRINE_LABELS).map(([k, lbl]) => `<option value="${k}" ${f.doctrine === k ? 'selected' : ''}>${lbl}</option>`).join('')}
                       </select>
@@ -2783,63 +2796,25 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                           .join('')}
                       </select>
                       <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-action="move-fleet-inline" data-fleet="${escapeHtml(f.id)}">⚔ 出征</button>
-                    `}
                   </div>
                 </div>
 
                 <div class="v2-fleet-hangar-grid">
-                  ${ships.map((sh) => {
-                    const hClass = sh.hull_class || sh.specs?.hull_class;
-                    const nom = Math.max(1, num(sh.crew_nominal ?? sh.specs?.crew_nominal, 40));
-                    const minC = Math.max(1, num(sh.crew_min ?? sh.specs?.crew_min, Math.ceil(nom * 0.5)));
-                    const serverCrew = num(sh.crew_assigned, nom);
-                    const curCrew = crewDrafts.has(sh.id) ? crewDrafts.get(sh.id) : serverCrew;
-                    const effBp = sh.crew_efficiency_bp != null ? num(sh.crew_efficiency_bp) : 0;
-                    const gPct = Math.round(effBp / 100);
-                    const hpPct = Math.round((num(sh.hp_milli) / Math.max(1, num(sh.max_hp_milli ?? sh.specs?.max_hp_milli, 1000))) * 100);
-                    const fuelPct = Math.round(num(sh.fuel_ratio_bp, 10000) / 100);
-                    const supPct = Math.round(num(sh.supply_ratio_bp, 10000) / 100);
-                    const grounded = serverCrew < minC || fuelPct <= 0;
-                    return `
-                      <div class="v2-ship-visual-card ${grounded ? 'is-grounded' : ''}">
-                        <div class="v2-between">
-                          ${warshipHullSvg(hClass, 74)}
-                          <div style="text-align:right">
-                            <span class="v2-pill v2-pill-gold" style="font-size:10px">${escapeHtml(HULL_META[hClass]?.label.split(' ')[0] || hClass)}</span>
-                            <div class="v2-mono ${serverCrew < minC ? 'v2-danger' : gPct >= 85 ? 'v2-good' : 'v2-warn'}" style="font-size:12px;margin-top:4px" data-crew-eff="${escapeHtml(sh.id)}">${curCrew !== serverCrew ? '待提交' : `效 ${gPct}%`}</div>
-                          </div>
-                        </div>
-                        <strong style="font-size:13px;color:#f6e3b4">${escapeHtml(sh.name || sh.id)}</strong>
-                        <div class="v2-mini-gauges">
-                          <div><span class="v2-muted">耐久</span><div class="v2-bar" style="margin-top:2px"><div class="v2-bar-fill is-good" style="width:${hpPct}%"></div></div></div>
-                          <div><span class="v2-muted">燃料</span><div class="v2-bar" style="margin-top:2px"><div class="v2-bar-fill" style="width:${fuelPct}%;background:#38bdf8"></div></div></div>
-                          <div><span class="v2-muted">补给</span><div class="v2-bar" style="margin-top:2px"><div class="v2-bar-fill is-gold" style="width:${supPct}%"></div></div></div>
-                        </div>
-                        <div class="v2-row" style="gap:6px;margin-top:2px">
-                          <span class="v2-mono v2-muted" style="font-size:11px" data-crew-val="${escapeHtml(sh.id)}">${fmtPop(curCrew)}/${fmtPop(nom)}</span>
-                          <input type="range" class="v2-range" style="flex:1" min="0" max="${nom}" step="1000" value="${curCrew}" data-crew-slider="${escapeHtml(sh.id)}" data-nom="${nom}" ${isNoblePrivate ? 'disabled' : ''}>
-                          <button type="button" class="v2-btn v2-btn-sm" data-apply-crew="${escapeHtml(sh.id)}" ${isNoblePrivate ? 'disabled' : ''}>配员</button>
-                        </div>
-                      </div>
-                    `;
-                  }).join('')}
+                  ${ships.map(sh => shipCard(sh, selected)).join('')}
                 </div>
               </div>
             `;
           }).join('')}
+          ${waiting.length ? `<div class="v2-fleet-hangar-grid">${waiting.map(sh => shipCard(sh, selected)).join('')}</div>` : ''}
         </div>
-
-        <details class="v2-fold" data-fold-key="warroom_space_city" ${openFoldKeys.has('warroom_space_city') ? 'open' : ''}>
-          <summary>
-            <span>🏙 进阶：巨舰太空移动城市补给剖面与内部舱室改装</span>
-            <span class="v2-fold-chevron"></span>
-          </summary>
-          <div class="v2-fold-body v2-col" style="gap:10px">
-            ${renderLordSpaceCityInspectorHtml(ctx.raw)}
-            ${renderLordShipCutawayTabsHtml(ctx.raw)}
-          </div>
-        </details>
-
+        ${studio}
+        ${ctx.nobleFleets.length ? `<details class="v2-fold" data-fold-key="noble-fleets">
+          <summary>🛡 封臣私军 · 自主统辖（${ctx.nobleFleets.length} 支）</summary>
+          <div class="v2-fold-body">${ctx.nobleFleets.map(f => `<div class="v2-between">
+            <strong>${escapeHtml(f.name)}</strong><span>${escapeHtml(ctx.systemsMap.get(f.system_id)?.name || f.system_id)} · ${f.ship_count} 艘 · ${escapeHtml(f.screen_status_zh)}</span>
+          </div>`).join('')}</div></details>` : ''}
+          ${/* --- [p5a-swarm-multicorp] --- */ renderLordVoidSwarmCrisisHtml(ctx.raw, ctx.myFleets)}
+          ${/* --- [live-space-battles-theater] --- */ renderLordSpaceBattlesHtml(ctx.raw, openFoldKeys)}
         ${(() => {
           const po = ctx.raw?.military?.peacetime_ops;
           if (!po || num(po.eligible_ship_count) <= 0) return '';
@@ -2855,6 +2830,9 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             ['orbital_mothball', '🧊 轨道封存减负 (75日)'],
           ];
           return `
+            <details class="v2-fold" data-fold-key="peace" ${openFoldKeys.has('peace') ? 'open' : ''}>
+              <summary>⚓ 和平期平战结合预设 · ${po.eligible_ship_count} 艘可用</summary>
+              <div class="v2-fold-body">
             <div class="v2-card" data-morph-key="lord-peacetime-ops" style="border-color:rgba(56,189,248,0.4)">
               <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
                 <div>
@@ -2911,6 +2889,8 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                 </div>
               </details>
             </div>
+              </div>
+            </details>
           `;
         })()}
 
@@ -2952,51 +2932,6 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           `;
         })()}
 
-        <!-- Multi-Branch Ground Warfare & Boarding Corps -->
-        ${renderLordGroundWarfareHtml(ctx.raw, ctx.royalFleets, [...ctx.shipsMap.values()], openFoldKeys)}
-
-        <!-- Collapsible Drawers: Population Conservation Ledger & Battle Chronicle -->
-        <details class="v2-fold" data-fold-key="warroom_pop" ${openFoldKeys.has('warroom_pop') ? 'open' : ''}>
-          <summary>
-            <div class="v2-row" style="flex:1;min-width:220px">
-              <strong>👥 人口守恒总账 &amp; 复员明细</strong>
-              <div class="v2-stacked-bar" style="flex:1;max-width:280px;height:10px">
-                <div class="v2-stacked-seg" style="width:${(freeCiv / grandPop) * 100}%;background:#64748b"></div>
-                <div class="v2-stacked-seg" style="width:${(reservedCorp / grandPop) * 100}%;background:#38bdf8"></div>
-                <div class="v2-stacked-seg" style="width:${(totTrain / grandPop) * 100}%;background:#f59e0b"></div>
-                <div class="v2-stacked-seg" style="width:${(totRes / grandPop) * 100}%;background:#34d399"></div>
-                <div class="v2-stacked-seg" style="width:${(totShip / grandPop) * 100}%;background:#d4a84f"></div>
-              </div>
-            </div>
-            <span class="v2-fold-chevron"></span>
-          </summary>
-          <div class="v2-fold-body">
-            <div class="v2-row" style="font-size:12px">
-              <span><b style="color:#94a3b8">■</b> 民口 ${fmtPop(freeCiv)}</span>
-              <span><b style="color:#38bdf8">■</b> 船坞豁免 ${fmtPop(reservedCorp)} (${fmtBp(reservedBp)})</span>
-              <span><b style="color:#f59e0b">■</b> 练兵 ${fmtPop(totTrain)}</span>
-              <span><b style="color:#34d399">■</b> 预备役 ${fmtPop(totRes)}</span>
-              <span><b style="color:#d4a84f">■</b> 在舰 ${fmtPop(totShip)}</span>
-              <span><b style="color:#a855f7">■</b> 复员 ${fmtPop(totDemob)}</span>
-            </div>
-            <div class="v2-grid-2">
-              ${sortedDraftPlanets.map((p) => {
-                const pool = ctx.popPoolsMap.get(p.id) || {};
-                const res = num(pool.naval_reserve_persons, 0);
-                return `
-                  <div class="v2-between" style="padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--v2-border)">
-                    <strong>${escapeHtml(p.name)}</strong>
-                    <form class="v2-row" data-form-demob="${escapeHtml(p.id)}">
-                      <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(10000, Math.max(1000, res))}" min="1000" step="1000" style="width:76px" ${res <= 0 ? 'disabled' : ''}>
-                      <button type="submit" class="v2-btn v2-btn-sm" ${res <= 0 ? 'disabled' : ''}>复员归民 (30日)</button>
-                    </form>
-                  </div>
-                `;
-              }).join('')}
-            </div>
-          </div>
-        </details>
-
         <details class="v2-fold" data-fold-key="warroom_battles" ${openFoldKeys.has('warroom_battles') || ctx.battles.length > 0 ? 'open' : ''}>
           <summary>
             <div class="v2-row"><strong>📜 皇家海战军史归档</strong><span class="v2-pill">${ctx.battleReports.length} 份战报</span></div>
@@ -3016,8 +2951,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     `);
   }
 
-  // ==================== TAB 5: IMPERIAL CHARTER & PROCUREMENT (VISUAL-FIRST) ====================
-  function renderCharterTab(ctx) {
+  function charterTerms(ctx) {
     const ch = ctx.charter || {};
     if (!charterDraft) {
       charterDraft = {
@@ -3031,32 +2965,16 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     const proposal = ch.pending_proposal;
     const isIncomingProposal = proposal && proposal.proposer?.kind === 'corp';
     const receivershipActive = Boolean(ctx.corpSummary?.receivership_active || ctx.raw?.corp_receivership_active);
-    const activeTenders = ctx.tenders.filter((t) => t.status === 'open' || t.status === 'corp_quoted');
-
-    morphHtml(stageEl, `
-      <div class="v2-chamber-wrap" data-morph-key="tab-charter">
-        ${imperialChamberStageHtml({
-          tabId: 'charter',
-          art: LORD_ART.charter,
-          kicker: 'IMPERIAL CHARTER · CROWN × MEGACORP PROCUREMENT',
-          title: '📜 帝国宪章与皇家军购',
-          note: '宪章以皇室封蜡与公司契印共签；发布定制军购招标后，垄断公司享 72h 优先匹配权，同步提供可成交 NPC 船厂报价基准。',
-          noteOpen: openHelpTabs.has('charter'),
-          kpisHtml: `
-            <span class="v2-wax-seal">👑 皇室封蜡</span>
-            <span class="v2-corp-seal">🏭 垄断契印</span>
+    return `<section class="v2-card v2-col">
+        <div class="v2-between"><strong>📜 巨企特许宪章</strong>
             ${typeof onOpenOtherRole === 'function' ? '<button type="button" class="v2-btn v2-btn-sm" data-open-other>查看公司视角</button>' : ''}
-          `,
-          bottomHtml: `
+        </div>
             <div class="v2-stage-strip">
               <div class="v2-stage-glass"><div class="v2-muted" style="font-size:10.5px">企业利润税</div><strong class="v2-mono v2-gold" style="font-size:17px">${fmtBp(ch.corp_tax_bp)}</strong></div>
               <div class="v2-stage-glass"><div class="v2-muted" style="font-size:10.5px">国有利润分成</div><strong class="v2-mono v2-gold" style="font-size:17px">${fmtBp(ch.profit_share_bp)}</strong></div>
               <div class="v2-stage-glass"><div class="v2-muted" style="font-size:10.5px">船坞豁免工位</div><strong class="v2-mono" style="font-size:17px">${fmtBp(ch.reserved_labor_bp)}</strong></div>
               <div class="v2-stage-glass"><div class="v2-muted" style="font-size:10.5px">审计权 / 军售</div><strong style="font-size:13.5px">${ch.audit_right ? '✓ 透视' : '✗ 保密'} · ${ch.arms_export ? '允外售' : '禁私售'}</strong></div>
             </div>
-          `,
-        })}
-
         ${receivershipActive ? `
           <div class="v2-dilemma-card" style="border-color:#ef4444">
             <div class="v2-between"><strong style="color:#fecaca">🚨 特许公司触发破产托管 · 请御前裁决</strong><span class="v2-wax-seal">紧急</span></div>
@@ -3086,6 +3004,46 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           </div>
         ` : ''}
 
+        <details class="v2-fold" data-fold-key="charter_amend" ${openFoldKeys.has('charter_amend') ? 'open' : ''}>
+          <summary>
+            <div class="v2-row"><strong>✍ 宪章条款修订与单方税改</strong><span class="v2-pill v2-pill-gold">税 ${fmtBp(ch.corp_tax_bp)} · 分红 ${fmtBp(ch.profit_share_bp)}</span></div>
+            <span class="v2-fold-chevron"></span>
+          </summary>
+          <div class="v2-fold-body">
+            <form class="v2-row" data-form-single-tax>
+              <label style="font-size:12px">单方调企业税 (60日公示, %)：</label>
+              <input class="v2-input v2-mono" name="new_tax_pct" type="number" min="5" max="45" step="1" value="${Math.round(num(ch.corp_tax_bp, 2000) / 100)}" style="width:72px">
+              <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">颁布税改公示</button>
+            </form>
+            <form class="v2-form-grid" data-form-propose-charter style="padding-top:10px;border-top:1px solid var(--v2-border)">
+              <div class="v2-field"><label>企业税 (%)</label><input class="v2-input v2-mono" name="corp_tax_pct" type="number" min="5" max="45" step="1" value="${Math.round(charterDraft.corp_tax_bp / 100)}"></div>
+              <div class="v2-field"><label>利润分成 (%)</label><input class="v2-input v2-mono" name="profit_share_pct" type="number" min="10" max="45" step="1" value="${Math.round(charterDraft.profit_share_bp / 100)}"></div>
+              <div class="v2-field"><label>豁免工位 (%)</label><input class="v2-input v2-mono" name="reserved_labor_pct" type="number" min="5" max="40" step="1" value="${Math.round(charterDraft.reserved_labor_bp / 100)}"></div>
+              <div class="v2-field" style="justify-content:flex-end">
+                <label class="v2-row"><input type="checkbox" name="audit_right" ${charterDraft.audit_right ? 'checked' : ''}> 审计权</label>
+                <label class="v2-row"><input type="checkbox" name="arms_export" ${charterDraft.arms_export ? 'checked' : ''}> 允军售贵族</label>
+              </div>
+              <div style="grid-column:span 2;text-align:right"><button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">发送双边宪章提案</button></div>
+            </form>
+          </div>
+        </details>
+    </section>`;
+  }
+
+  function renderProcurement(ctx) {
+    const activeTenders = ctx.tenders.filter((t) => t.status === 'open' || t.status === 'corp_quoted');
+
+    morphHtml(stageEl, sectionsHtml() + `
+      <div class="v2-chamber-wrap" data-morph-key="tab-charter">
+        ${imperialChamberStageHtml({
+          tabId: 'charter',
+          art: LORD_ART.charter,
+          kicker: 'IMPERIAL CHARTER · CROWN × MEGACORP PROCUREMENT',
+          title: '📜 皇家军购 · 招标与交付',
+          note: '发布定制军购招标后，垄断公司享 72h 优先匹配权，同步提供可成交的地方船厂报价基准。',
+          noteOpen: openHelpTabs.has('charter'),
+          kpisHtml: `<span class="v2-pill">在标 ${activeTenders.length}</span><span class="v2-pill">合同 ${ctx.procurements.length}</span>`,
+        })}
         <details class="v2-fold" data-fold-key="charter_showcase" ${openFoldKeys.has('charter_showcase') ? 'open' : ''}>
           <summary><strong>造船公司展示厅 · ${toList(ctx.fiscal?.demos).length} 款</strong><span class="v2-fold-chevron"></span></summary>
           <div class="v2-fold-body">
@@ -3175,6 +3133,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                     </div>
                     <div class="v2-between">
                       <div class="v2-row">
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-cancel-rfq="${escapeHtml(t.id)}">✕ 撤回招标</button>
                         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-award="${escapeHtml(t.id)}" data-to-corp="true" ${corpPrice == null ? 'disabled' : ''}>授标公司并付全款</button>
                         <button type="button" class="v2-btn v2-btn-sm" data-award="${escapeHtml(t.id)}" data-to-corp="false" ${t.partner_available ? '' : 'disabled'}>授标合作船厂并付全款</button>
                       </div>
@@ -3186,31 +3145,6 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             </div>
           </div>
         ` : ''}
-
-        <!-- Collapsible Drawers: Charter Clauses & Active Contracts -->
-        <details class="v2-fold" data-fold-key="charter_amend" ${openFoldKeys.has('charter_amend') ? 'open' : ''}>
-          <summary>
-            <div class="v2-row"><strong>✍ 宪章条款修订与单方税改</strong><span class="v2-pill v2-pill-gold">税 ${fmtBp(ch.corp_tax_bp)} · 分红 ${fmtBp(ch.profit_share_bp)}</span></div>
-            <span class="v2-fold-chevron"></span>
-          </summary>
-          <div class="v2-fold-body">
-            <form class="v2-row" data-form-single-tax>
-              <label style="font-size:12px">单方调企业税 (60日公示, %)：</label>
-              <input class="v2-input v2-mono" name="new_tax_pct" type="number" min="5" max="45" step="1" value="${Math.round(num(ch.corp_tax_bp, 2000) / 100)}" style="width:72px">
-              <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">颁布税改公示</button>
-            </form>
-            <form class="v2-form-grid" data-form-propose-charter style="padding-top:10px;border-top:1px solid var(--v2-border)">
-              <div class="v2-field"><label>企业税 (%)</label><input class="v2-input v2-mono" name="corp_tax_pct" type="number" min="5" max="45" step="1" value="${Math.round(charterDraft.corp_tax_bp / 100)}"></div>
-              <div class="v2-field"><label>利润分成 (%)</label><input class="v2-input v2-mono" name="profit_share_pct" type="number" min="10" max="45" step="1" value="${Math.round(charterDraft.profit_share_bp / 100)}"></div>
-              <div class="v2-field"><label>豁免工位 (%)</label><input class="v2-input v2-mono" name="reserved_labor_pct" type="number" min="5" max="40" step="1" value="${Math.round(charterDraft.reserved_labor_bp / 100)}"></div>
-              <div class="v2-field" style="justify-content:flex-end">
-                <label class="v2-row"><input type="checkbox" name="audit_right" ${charterDraft.audit_right ? 'checked' : ''}> 审计权</label>
-                <label class="v2-row"><input type="checkbox" name="arms_export" ${charterDraft.arms_export ? 'checked' : ''}> 允军售贵族</label>
-              </div>
-              <div style="grid-column:span 2;text-align:right"><button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">发送双边宪章提案</button></div>
-            </form>
-          </div>
-        </details>
 
         ${ctx.procurements.length > 0 ? `
           <details class="v2-fold" data-fold-key="charter_contracts" ${openFoldKeys.has('charter_contracts') ? 'open' : ''}>
@@ -3227,7 +3161,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
               `).join('')}
             </div>
           </details>
-        ` : ''}
+        ` : '<div class="v2-card">军购合同与交付进度 · 暂无在履行合同</div>'}
 
         ${renderLordRegionalShipyardsHtml(ctx.raw)}
       </div>
@@ -3360,6 +3294,13 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     `);
   }
 
+  function societyActions() {
+    return {
+      sendCmd, getView: () => getView?.() || lastView, getRoomAuth,
+      uiState: societyUiState, rerender: () => renderCurrentTab(true),
+    };
+  }
+
   function renderCurrentTab(force = false) {
     if (destroyed) return;
     const view = lastView || getView?.();
@@ -3383,28 +3324,23 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     }
     pendingRender = false;
     if (activeTab === 'planets') renderPlanetsTab(ctx);
-    else if (activeTab === 'court') renderCourtTab(ctx);
-    else if (activeTab === 'society') {
-      morphHtml(stageEl, `
-        <div class="v2-chamber-wrap" data-morph-key="tab-society">
-          ${renderLordGuidanceStripHtml(ctx)}
-          ${renderLordSocietyTabHtml(ctx.raw, societyUiState, {
-            art: LORD_ART.council,
-            helpOpen: openHelpTabs.has('society'),
-          })}
-        </div>
-      `);
-    }
-    else if (activeTab === 'treasury') renderTreasuryTab(ctx);
-    else if (activeTab === 'prices') {
-      morphHtml(stageEl, renderMarketPricesHtml({
-        role: 'lord',
-        markets: ctx.markets,
-        catFilter: pricesCategoryFilter,
+    else if (activeTab === 'ideology') morphHtml(stageEl, renderLordIdeologyTabHtml(ctx.raw, societyUiState));
+    else if (activeTab === 'council') {
+      if (subTabs.council === 'outer') renderCourtTab(ctx);
+      else {
+        syncCouncilPreview(ctx.raw, societyActions());
+        morphHtml(stageEl, sectionsHtml() + renderLordCouncilTabHtml(ctx.raw, societyUiState));
+      }
+    } else if (activeTab === 'finance') {
+      if (subTabs.finance === 'prices') morphHtml(stageEl, sectionsHtml() + renderMarketPricesHtml({
+        role: 'lord', markets: ctx.markets, catFilter: pricesCategoryFilter,
       }));
+      else renderTreasuryTab(ctx);
+    } else if (activeTab === 'warroom') {
+      if (subTabs.warroom === 'army') renderArmy(ctx);
+      else if (subTabs.warroom === 'procurement') renderProcurement(ctx);
+      else renderFleet(ctx);
     }
-    else if (activeTab === 'warroom') renderWarroomTab(ctx);
-    else if (activeTab === 'charter') renderCharterTab(ctx);
     else if (activeTab === 'diplomacy') renderDiplomacyTab(ctx);
     tutorialOverlay?.render(view);
   }
@@ -3413,10 +3349,15 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
   dockEl.addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-tab]');
     if (!btn) return;
-    activeTab = btn.dataset.tab;
-    renderCurrentTab(true);
+    setTab(btn.dataset.tab);
   });
 
+  stageEl.addEventListener('keydown', ev => {
+    if (ev.target.matches('[data-studio] [data-deck-cell]') && ['Enter', ' '].includes(ev.key)) {
+      ev.preventDefault();
+      ev.target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    }
+  });
   stageEl.addEventListener('focusout', () => {
     if (pendingRender && !isUserEditing()) {
       setTimeout(() => {
@@ -3426,6 +3367,10 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
   });
 
   stageEl.addEventListener('input', (ev) => {
+    if (ev.target.matches('[data-soc-field]')) {
+      handleLordSocietyInput(ev.target, societyActions());
+      return;
+    }
     const t = ev.target;
     if (t.matches('[data-route-slider]')) {
       const pid = t.dataset.planet;
@@ -3533,12 +3478,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       const nom = Math.max(1, num(t.dataset.nom, 40));
       crewDrafts.set(sid, v);
       const valEl = stageEl.querySelector(`[data-crew-val="${CSS.escape(sid)}"]`);
-      const effEl = stageEl.querySelector(`[data-crew-eff="${CSS.escape(sid)}"]`);
       if (valEl) valEl.textContent = `${v}/${nom}`;
-      if (effEl) {
-        effEl.textContent = '待点「配员」由内核重算';
-        effEl.className = 'v2-mono v2-muted';
-      }
     }
   });
 
@@ -3608,7 +3548,20 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
   }, true);
 
   stageEl.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('button');
+    const btn = ev.target.closest('button, [data-studio] [data-deck-cell]');
+    if (btn?.dataset.lordSubtab) return setTab(activeTab, '', btn.dataset.lordSubtab);
+    if (btn?.dataset.crewPreset) {
+      const slider = stageEl.querySelector('[data-crew-slider]');
+      slider.value = btn.dataset.crewPreset;
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    if (btn?.dataset.peaceShip) {
+      const select = stageEl.querySelector(`[data-ship-peacetime-mode="${CSS.escape(btn.dataset.peaceShip)}"]`);
+      for (let el = select; el; el = el.parentElement) if (el.tagName === 'DETAILS') el.open = true;
+      select?.focus();
+      return;
+    }
     const card = ev.target.closest('[data-open-map-planet]');
     const interactive = ev.target.closest('button, input, select, textarea, label, [data-stop-planet-open]');
     if (card && (!interactive || (btn && btn.hasAttribute('data-map-planet-action')))) {
@@ -3710,8 +3663,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     }
     if (btn.dataset.pricesGoto) {
       if (btn.dataset.pricesCatJump) tariffCategoryFilter = btn.dataset.pricesCatJump;
-      activeTab = btn.dataset.pricesGoto;
-      renderCurrentTab(true);
+      setTab(btn.dataset.pricesGoto);
       return;
     }
     if (btn.dataset.buildDistrict) {
@@ -3781,6 +3733,11 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       });
       return;
     }
+    if (btn.dataset.cancelConstruction) return sendCmd?.({ type: 'cancel_planet_construction', planet_id: btn.dataset.planet, job_id: btn.dataset.cancelConstruction });
+    if (btn.dataset.cancelWonder) return sendCmd?.({ type: 'cancel_empire_wonder', wonder: btn.dataset.cancelWonder });
+    if (btn.dataset.cancelSurvey) return sendCmd?.({ type: 'cancel_survey_expedition', system_id: btn.dataset.cancelSurvey });
+    if (btn.dataset.cancelTraining) return sendCmd?.({ type: 'cancel_ground_training', planet_id: btn.dataset.planet, job_id: btn.dataset.cancelTraining });
+    if (btn.dataset.cancelRfq) return sendCmd?.({ type: 'cancel_rfq', contract_id: btn.dataset.cancelRfq });
     if (btn.dataset.buildCivic) {
       sendCmd?.({
         type: 'build_imperial_project',
@@ -3896,14 +3853,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       renderCurrentTab(true);
       return;
     }
-    if (btn.dataset.jumpTab) {
-      if (LORD_TABS.some((t) => t.id === btn.dataset.jumpTab)) {
-        if (activeTab === 'map' && btn.dataset.jumpTab !== 'map') destroyMap();
-        activeTab = btn.dataset.jumpTab;
-        renderCurrentTab(true);
-      }
-      return;
-    }
+    if (btn.dataset.jumpTab) return setTab(btn.dataset.jumpTab);
     if (btn.dataset.pickRfqHull) {
       const h = btn.dataset.pickRfqHull;
       const presets = {
@@ -4124,7 +4074,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       return;
     }
     // --- [p3-boarding-cutaway] ---
-    if (handleShipCutawayUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
+    if (handleShipCutawayUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true), getRoomAuth)) {
       return;
     }
     // --- [phase2-voyager-nomads] ---
@@ -4144,15 +4094,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       return;
     }
     // --- [lord-social-science] ---
-    if (handleLordSocietyUiClick(btn, stageEl, {
-      sendCmd,
-      getView: () => lastView || getView?.(),
-      getRoomAuth,
-      uiState: societyUiState,
-      rerender: () => renderCurrentTab(true),
-    })) {
-      return;
-    }
+    if (handleLordSocietyUiClick(btn, stageEl, societyActions())) return;
     // --- [p5a-swarm-multicorp] ---
     if (handleVoidSwarmUiClick(btn, stageEl, sendCmd, (sysId) => {
       selectedSystemId = sysId;
@@ -4191,13 +4133,6 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     }
     // --- [p4c-rebellion-parliament] ---
     if (handleParliamentRebellionUiSubmit(form, sendCmd)) {
-      return;
-    }
-    // --- [lord-social-science] ---
-    if (handleLordSocietyUiSubmit(form, {
-      sendCmd,
-      getView: () => lastView || getView?.(),
-    })) {
       return;
     }
     const fd = new FormData(form);
@@ -4329,17 +4264,13 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       lastView = view;
       renderCurrentTab(false);
     },
-    setTab(tabId) {
-      if (LORD_TABS.some((t) => t.id === tabId)) {
-        activeTab = tabId;
-        renderCurrentTab(true);
-      }
-    },
+    setTab,
     getActiveTab() {
       return activeTab;
     },
     destroy() {
       destroyed = true;
+      societyUiState.destroyed = true;
       tutorialOverlay?.destroy();
       destroyMap();
       rootEl.innerHTML = '';

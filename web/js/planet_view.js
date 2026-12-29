@@ -292,7 +292,7 @@ function inlineDetails(planet, districtHtml, options) {
       ${planet.population ? line('人口', planet.populationFormatted) : ''}
     </section>`}
     ${planet.isOwned && operational && options.onInspectTaxes
-      ? '<button type="button" class="pv-action" data-pv-inline-taxes>🏛 税政企业 / 地方保护</button>' : ''}
+      ? '<button type="button" class="pv-action" data-pv-inline-taxes>🏛 行星建设 / 地方保护</button>' : ''}
     ${planet.canColonize && options.onColonize
       ? '<button type="button" class="pv-action" data-pv-inline-colonize>🏛 派遣殖民团建城</button>' : ''}
     ${climateDossier(planet.surfaceSummary)}

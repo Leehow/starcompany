@@ -3610,6 +3610,11 @@ pub struct ShipyardJobV2 {
 
 // --- [phase0-clock-ledger] ---
 impl ShipyardJobV2 {
+    pub fn can_cancel(&self) -> bool {
+        self.contract_id.is_none() && self.house_deal_id.is_none()
+            && !matches!(self.deployment_mode.as_str(), "carrier_prepaid" | "pitch_prototype" | "contract" | "house_deal" | "survey_ship")
+    }
+
     pub fn is_in_layup_mooring(&self) -> bool {
         self.milestone_schedule
             .as_ref()
@@ -3635,8 +3640,36 @@ pub struct CorpMonthlyFiling {
     pub cash_closing: Milli,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CorpInfraBuildKind {
+    BranchFacility { planet_id: PlanetId, kind: BranchFacilityKind },
+    WorkshopUpgrade { workshop_id: String, target_level: u8 },
+    AssemblyYardExpand { scale: YardScale },
+    ToolingInstall { tooling_id: String },
+    ConcessionInfraUpgrade { concession_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorpInfraBuildJob {
+    pub id: String,
+    pub kind: CorpInfraBuildKind,
+    pub label_zh: String,
+    pub planet_id: Option<PlanetId>,
+    pub system_id: Option<SystemId>,
+    pub started_day: u64,
+    pub total_days: u32,
+    pub completed_days: u32,
+    pub escrowed_cash: Milli,
+    pub materials_cost_settled: Milli,
+    pub depr_months: u32,
+    pub monthly_depreciation: Milli,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpState {
+    #[serde(default)]
+    pub infra_build_queue: Vec<CorpInfraBuildJob>,
     pub id: CorpId,
     pub name: String,
     pub host_polity_id: PolityId,
@@ -4111,6 +4144,12 @@ pub enum SeatCommand {
         #[serde(default)]
         claim_reward: bool,
     },
+    CancelPlanetConstruction { planet_id: PlanetId, job_id: String },
+    CancelEmpireWonder { wonder: EmpireWonderKind },
+    CancelSurveyExpedition { system_id: SystemId },
+    CancelRfq { contract_id: ContractId },
+    CancelGroundTraining { planet_id: PlanetId, job_id: String },
+    CancelSocialSurvey { survey_id: String },
     PublishRfq { title: String, spec: RfqSpec },
     AwardRfq { contract_id: ContractId, to_corp: bool },
     IssueRequisition { contract_id: ContractId },
@@ -4172,6 +4211,9 @@ pub enum SeatCommand {
         #[serde(default)]
         expected_quote_hash: Option<String>,
     },
+    CancelCorpInfraBuild { job_id: String },
+    WithdrawRfqQuote { contract_id: ContractId },
+    CancelComponentBenchTest { component_id: String },
     CancelShipBuild {
         job_id: String,
     },
@@ -4746,6 +4788,12 @@ impl SeatCommand {
             | SeatCommand::ClaimSystem { .. }
             | SeatCommand::ColonizePlanet { .. }
             | SeatCommand::UpdateLordTutorial { .. }
+            | SeatCommand::CancelPlanetConstruction { .. }
+            | SeatCommand::CancelEmpireWonder { .. }
+            | SeatCommand::CancelSurveyExpedition { .. }
+            | SeatCommand::CancelRfq { .. }
+            | SeatCommand::CancelGroundTraining { .. }
+            | SeatCommand::CancelSocialSurvey { .. }
             | SeatCommand::PublishRfq { .. }
             | SeatCommand::AwardRfq { .. }
             | SeatCommand::IssueRequisition { .. }
@@ -4808,6 +4856,9 @@ impl SeatCommand {
             | SeatCommand::SaveBlueprint { .. }
             | SeatCommand::SubmitRfqQuote { .. }
             | SeatCommand::StartShipBuild { .. }
+            | SeatCommand::CancelCorpInfraBuild { .. }
+            | SeatCommand::WithdrawRfqQuote { .. }
+            | SeatCommand::CancelComponentBenchTest { .. }
             | SeatCommand::CancelShipBuild { .. }
             // --- [phase0-clock-ledger] ---
             | SeatCommand::MoveBuildJobToLayupMooring { .. }
@@ -4933,6 +4984,12 @@ impl SeatCommand {
             SeatCommand::ClaimSystem { .. } => "claim_system",
             SeatCommand::ColonizePlanet { .. } => "colonize_planet",
             SeatCommand::UpdateLordTutorial { .. } => "update_lord_tutorial",
+            SeatCommand::CancelPlanetConstruction { .. } => "cancel_planet_construction",
+            SeatCommand::CancelEmpireWonder { .. } => "cancel_empire_wonder",
+            SeatCommand::CancelSurveyExpedition { .. } => "cancel_survey_expedition",
+            SeatCommand::CancelRfq { .. } => "cancel_rfq",
+            SeatCommand::CancelGroundTraining { .. } => "cancel_ground_training",
+            SeatCommand::CancelSocialSurvey { .. } => "cancel_social_survey",
             SeatCommand::PublishRfq { .. } => "publish_rfq",
             SeatCommand::AwardRfq { .. } => "award_rfq",
             SeatCommand::IssueRequisition { .. } => "issue_requisition",
@@ -4953,6 +5010,9 @@ impl SeatCommand {
             SeatCommand::SaveBlueprint { .. } => "save_blueprint",
             SeatCommand::SubmitRfqQuote { .. } => "submit_rfq_quote",
             SeatCommand::StartShipBuild { .. } => "start_ship_build",
+            SeatCommand::CancelCorpInfraBuild { .. } => "cancel_corp_infra_build",
+            SeatCommand::WithdrawRfqQuote { .. } => "withdraw_rfq_quote",
+            SeatCommand::CancelComponentBenchTest { .. } => "cancel_component_bench_test",
             SeatCommand::CancelShipBuild { .. } => "cancel_ship_build",
             // --- [phase0-clock-ledger] ---
             SeatCommand::MoveBuildJobToLayupMooring { .. } => "move_build_job_to_layup_mooring",
@@ -5316,6 +5376,24 @@ impl SeatCommand {
               r#"{"type":"list_concession_auction","deposit_id":"dep_1","term_months":36,"min_upfront":400,"royalty_bp":1500}"#),
 
             // --- Lord: Charter, Procurement & Receivership ---
+            c("cancel_planet_construction", "lord", "orders", "取消行星建设或帝国工程", vec![f("planet_id", "string", true, "planet_id"), f("job_id", "string", true, "job_id")],
+              r#"{"type":"cancel_planet_construction","planet_id":"planet_id_1","job_id":"job_id_1"}"#),
+            c("cancel_empire_wonder", "lord", "orders", "取消奇观施工", vec![f("wonder", "enum(imperial_palace|grand_exchange|astral_beacon|victory_monument)", true, "wonder")],
+              r#"{"type":"cancel_empire_wonder","wonder":"imperial_palace"}"#),
+            c("cancel_survey_expedition", "lord", "orders", "取消勘探", vec![f("system_id", "string", true, "system_id")],
+              r#"{"type":"cancel_survey_expedition","system_id":"system_id_1"}"#),
+            c("cancel_rfq", "lord", "orders", "撤回未授标的招标", vec![f("contract_id", "string", true, "contract_id")],
+              r#"{"type":"cancel_rfq","contract_id":"contract_id_1"}"#),
+            c("cancel_ground_training", "lord", "orders", "取消海军征兵或陆军整训", vec![f("planet_id", "string", true, "planet_id"), f("job_id", "string", true, "job_id")],
+              r#"{"type":"cancel_ground_training","planet_id":"planet_id_1","job_id":"job_id_1"}"#),
+            c("cancel_social_survey", "lord", "orders", "取消社会调研", vec![f("survey_id", "string", true, "survey_id")],
+              r#"{"type":"cancel_social_survey","survey_id":"survey_id_1"}"#),
+            c("cancel_corp_infra_build", "corp", "orders", "取消企业施工", vec![f("job_id", "string", true, "job_id")],
+              r#"{"type":"cancel_corp_infra_build","job_id":"job_id_1"}"#),
+            c("withdraw_rfq_quote", "corp", "orders", "撤回本公司未中标报价", vec![f("contract_id", "string", true, "contract_id")],
+              r#"{"type":"withdraw_rfq_quote","contract_id":"contract_id_1"}"#),
+            c("cancel_component_bench_test", "corp", "orders", "取消台架试车", vec![f("component_id", "string", true, "component_id")],
+              r#"{"type":"cancel_component_bench_test","component_id":"component_id_1"}"#),
             c("publish_rfq", "lord", "contracts", "发布国家定制战舰军购招标书",
               vec![
                   f("title", "string", true, "招标标题"),
@@ -5426,7 +5504,7 @@ impl SeatCommand {
                   f("expected_quote_hash", "string", false, "可选报价哈希（来自 /api/v2/order.quote 或 sc-cli order-quote，不一致则报 QuoteStale 零副作用拒绝）"),
               ],
               r#"{"type":"start_ship_build","blueprint_id":"bp_1","contract_id":null,"lot_id":null,"house_deal_id":null,"deployment_mode":"export","hull_custom_name":null,"procurement_channel":"auto_cheapest","max_quote_total":null,"expected_quote_hash":null}"#),
-            c("cancel_ship_build", "corp", "shipyard", "拆解已齐料的自建订单（仅按 45% 已付材料残值折现，严禁返还实物材料入仓囤货）",
+            c("cancel_ship_build", "corp", "shipyard", "取消自建订单，未结预付款退回，已收原料归库，签约订单不得单方撤销",
               vec![f("job_id", "string", true, "在建船坞任务 ID")],
               r#"{"type":"cancel_ship_build","job_id":"job_1"}"#),
             // --- [phase0-clock-ledger] ---
@@ -6572,6 +6650,15 @@ mod schema_tests {
                 mark_court_visited: false,
                 claim_reward: false,
             },
+            SeatCommand::CancelPlanetConstruction { planet_id: "planet_id_1".into(), job_id: "job_id_1".into() },
+            SeatCommand::CancelEmpireWonder { wonder: EmpireWonderKind::ImperialPalace },
+            SeatCommand::CancelSurveyExpedition { system_id: "system_id_1".into() },
+            SeatCommand::CancelRfq { contract_id: "contract_id_1".into() },
+            SeatCommand::CancelGroundTraining { planet_id: "planet_id_1".into(), job_id: "job_id_1".into() },
+            SeatCommand::CancelSocialSurvey { survey_id: "survey_id_1".into() },
+            SeatCommand::CancelCorpInfraBuild { job_id: "job_id_1".into() },
+            SeatCommand::WithdrawRfqQuote { contract_id: "contract_id_1".into() },
+            SeatCommand::CancelComponentBenchTest { component_id: "component_id_1".into() },
             SeatCommand::PublishRfq {
                 title: "Test".into(),
                 spec: RfqSpec {

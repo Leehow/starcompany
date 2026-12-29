@@ -94,6 +94,17 @@ export function indexFaceMap(entries) {
   return map;
 }
 
+export function fitoutVisual(kind) {
+  return FITOUT_VISUAL[kind] || ({
+    armored_command_bridge: COMP_VISUAL.citadel_bridge,
+    fusion_reactor_core: COMP_VISUAL.energy_pool,
+    magnetic_torch_engine: COMP_VISUAL.engine_room,
+    thermal_radiator_wing: COMP_VISUAL.thermal_chamber,
+    heavy_turret_or_spinal_mount: EXT_ASSET.heavy_rail_turret,
+    point_defense_array: EXT_ASSET.point_defense_cluster,
+  })[kind];
+}
+
 export function describeCompartmentVisual(comp) {
   if (!comp || typeof comp !== 'object') {
     return { short: '空舱', img: '', glyph: '◌', fixed: false, accent: '#475569', isSpaceBay: false };
@@ -389,6 +400,8 @@ export function renderMultiDeckBlueprintSvg({
   evaluation = null,
   runtime = null,
   boarding = null,
+  staffing = null,
+  byCell = null,
   activeDeckZ = 0,
   activeDomain = 'internal',
   activeFacePlane = 'dorsal',
@@ -398,7 +411,7 @@ export function renderMultiDeckBlueprintSvg({
   interactive = true,
   idPrefix = 'md',
 }) {
-  if (!geometry || !Array.isArray(geometry.cells) || (!layout && !boarding)) {
+  if (!geometry || !Array.isArray(geometry.cells) || (!layout && !boarding && !staffing)) {
     return '<div class="v2-empty" style="padding:20px">正在装载三维多甲板工程蓝图...</div>';
   }
 
@@ -406,7 +419,8 @@ export function renderMultiDeckBlueprintSvg({
   const vh = num(geometry.viewbox_h, 800);
   const deckDef = (geometry.decks || []).find((d) => num(d.z) === num(activeDeckZ)) || geometry.decks?.[0];
   const deckZ = deckDef ? num(deckDef.z) : 0;
-  const deckCells = geometry.cells.filter((c) => num(c.z) === deckZ);
+  const staff = new Map((staffing || []).map(c => [c.cell_id, c]));
+  const deckCells = geometry.cells.filter(c => num(c.z) === deckZ && (!staffing || staff.has(c.cell_id)));
 
   const blockByCell = new Map();
   for (const blk of layout?.blocks || []) {
@@ -466,11 +480,19 @@ export function renderMultiDeckBlueprintSvg({
     const w = num(cdef.svg_w);
     const h = num(cdef.svg_h);
     cellRectById.set(cid, { x, y, w, h, cx: x + w / 2, cy: y + h / 2 });
-    const blk = blockByCell.get(cid);
+    const roster = staff.get(cid);
+    const block = byCell?.get(cid);
+    const editable = block && !block.locked_core;
+    const blk = blockByCell.get(block?.anchor_cell ?? cid);
     const bcCell = boardingByCell.get(cid) || null;
     const isFogUnknown = Boolean(bcCell && bcCell.fog_state === 'fog_unknown');
     const comp = isFogUnknown ? null : (blk?.compartment || null);
     let vis = describeCompartmentVisual(comp);
+    if (roster) {
+      const module = fitoutVisual(roster.fitout_kind) || COMP_VISUAL[roster.fitout_kind];
+      if (module && comp?.kind !== 'engine_room') vis = module;
+      vis = { ...vis, fixed: !editable, isSpaceBay: editable };
+    }
     if (!isFogUnknown && bcCell && bcCell.art_asset) {
       vis = {
         short: bcCell.alien_kind_label_zh || bcCell.fitout_label_zh || vis.short,
@@ -505,7 +527,7 @@ export function renderMultiDeckBlueprintSvg({
           ? 'rgba(148,163,184,0.65)'
           : vis.accent || 'rgba(56,189,248,0.55)';
     const borderDash = vis.isSpaceBay ? '5,3' : 'none';
-    const tileOpacity = activeDomain === 'refit' && !vis.isSpaceBay ? '0.36' : '0.94';
+    const tileOpacity = !roster && activeDomain === 'refit' && !vis.isSpaceBay ? '0.36' : '0.94';
 
     artLayer.push(`
       <g opacity="${tileOpacity}">
@@ -519,11 +541,24 @@ export function renderMultiDeckBlueprintSvg({
         ` : ''}
         <rect x="${x + 4}" y="${y + h - 22}" width="${w - 8}" height="18" rx="4" fill="rgba(2,6,23,0.78)"/>
         <text x="${x + w / 2}" y="${y + h - 9}" text-anchor="middle" fill="#f8fafc" font-size="10.5" font-weight="600">${esc(vis.short)}</text>
-        <text x="${x + 9}" y="${y + 15}" fill="${vis.fixed ? '#cbd5e1' : '#7dd3fc'}" font-size="9.5" font-weight="700">${vis.fixed ? '🔩' : vis.spinGravRing ? '🌀' : '🛋'}</text>
+        <text x="${x + 9}" y="${y + 15}" fill="${vis.fixed ? '#cbd5e1' : '#7dd3fc'}" font-size="9.5" font-weight="700">${roster ? (editable ? '✎' : '🔒') : vis.fixed ? '🔩' : vis.spinGravRing ? '🌀' : '🛋'}</text>
         <text x="${x + w - 8}" y="${y + 15}" text-anchor="end" fill="rgba(203,213,225,0.62)" font-size="8.5">#${cid}</text>
       </g>
     `);
 
+    if (roster) {
+      const badge = (offset, text, color) => `
+        <rect x="${x + 6}" y="${y + h - offset}" width="${w - 12}" height="17" rx="6" fill="#030912ed"/>
+        <text x="${x + w / 2}" y="${y + h - offset + 13}" text-anchor="middle" fill="${color}" font-size="12" font-weight="700">${esc(text)}</text>`;
+      const compact = n => n >= 1000 && n % 1000 === 0 ? (n / 1000) + 'k' : n;
+      const pair = (n, cap) => `${compact(n)}/${compact(cap)}`;
+      overlayLayer.push(`<g data-staff-cell="${cid}">
+        ${badge(41, '⚙ ' + pair(roster.staff_assigned_persons, roster.staff_required_persons),
+          roster.staff_assigned_persons < roster.staff_required_persons ? '#fbbf64' : '#89f3d3')}
+        ${roster.embark_capacity_persons ? badge(60, (roster.fitout_kind === 'heavy_marine_barracks' ? '🪖 ' : '👥 ') +
+          pair(roster.embark_assigned_persons, roster.embark_capacity_persons), '#a5d9ff') : ''}
+      </g>`);
+    }
     // Visual Filter Overlays (Boarding Tactical / Gravity / Power / Battle Damage)
     const cp = physByCell.get(cid);
     const cellHp = cellHpArr ? num(cellHpArr[cid], 10000) : 10000;
@@ -704,7 +739,7 @@ export function renderMultiDeckBlueprintSvg({
       }
 
       // Layer 3: Interactive 18px Side Strip + Protruding Mount Hit Target (zero ambiguity!)
-      if (interactive) {
+      if (interactive && !roster) {
         const hitTitle = `${cdef.label_zh} · ${dir.toUpperCase()} 外露面 (${sv.label}${ext ? ` + ${EXT_ASSET[ext]?.short || ext}` : ''})`;
         hitLayer.push(`
           <rect x="${sx - 3}" y="${sy - 2}" width="${sw + 6}" height="${sh + 4}" rx="5"
@@ -738,7 +773,7 @@ export function renderMultiDeckBlueprintSvg({
       hitLayer.push(`
         <rect x="${x + 2}" y="${y + 2}" width="${w - 4}" height="${h - 4}" rx="7"
           fill="transparent" style="cursor:${(activeDomain === 'surface' || activeDomain === 'external') && isCoreLocked ? 'not-allowed' : 'pointer'}"
-          data-deck-cell="${cid}"
+          data-deck-cell="${cid}" ${roster ? `tabindex="0" role="button" aria-label="${esc(hoverHint)}" aria-pressed="${isSelCell}"` : ''}
           ${centerDir ? `data-deck-center-dir="${centerDir}"` : ''}>
           <title>${esc(hoverHint)}</title>
         </rect>

@@ -230,7 +230,15 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   }
 
   // ==================== WEBSOCKET ENGINE ====================
+  // A dependent command must wait for the authoritative patch and matching receipt.
+  const receipts = new Map();
+  function cancelReceipts() {
+    for (const done of receipts.values()) done({ ok: false });
+    receipts.clear();
+  }
+
   function closeWs() {
+    cancelReceipts();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = 0;
@@ -255,12 +263,10 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     return true;
   }
 
-  function sendCmd(cmd) {
+  function sendCmd(cmd, onReceipt) {
     const nonce = nonceSeq++;
     const ok = wsSend({ type: 'cmd', nonce, target_day: null, cmd });
-    if (ok) {
-      // Lightweight feedback only on ack or failure
-    }
+    if (ok && typeof onReceipt === 'function') receipts.set(nonce, onReceipt);
     return ok;
   }
 
@@ -325,6 +331,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     };
 
     ws.onclose = () => {
+      cancelReceipts();
       if (destroyed || mode !== 'room') return;
       wsState = 'reconnecting';
       updateHud();
@@ -462,6 +469,9 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       }
       case 'cmd_ack': {
         const rec = msg.receipt || msg;
+        const done = receipts.get(rec.nonce);
+        receipts.delete(rec.nonce);
+        done?.(rec);
         if (rec.ok) {
           if (rec.message) showToast(`✓ ${rec.message}`, 'ok', 2800);
         } else {
@@ -1287,7 +1297,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       if (res.room_id && res.lord_token) saveToken(res.room_id, 'lord', res.lord_token);
       if (res.room_id && res.corp_token) saveToken(res.room_id, 'corp', res.corp_token);
       lobbyLoading = false;
-      showToast('🏭 欢迎进入「垄断公司新手教学关」！先前往「物理与原型院」设定主力研发方向吧。', 'ok', 4800);
+      showToast('🏭 欢迎进入「垄断公司新手教学关」！先前往「研发蓝图 · 研发与专利」设定主力研发方向吧。', 'ok', 4800);
       await joinRoom(res.room_id, 'corp', res.corp_token);
     } catch (err) {
       lobbyLoading = false;

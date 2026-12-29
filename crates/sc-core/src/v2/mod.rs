@@ -30,6 +30,7 @@ pub mod exchange;
 pub mod galaxy_gen;
 pub mod governance;
 pub mod ledger;
+mod work_orders;
 pub mod land;
 pub mod nobility;
 pub mod ops;

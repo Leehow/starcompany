@@ -1405,3 +1405,71 @@ fn emergent_modular_soil_triggers_and_capital_core_ascension_hot_reload_override
         "High-literacy planet must organically germinate l3_social_contract from Layer-1 soil_triggers!"
     );
 }
+
+#[test]
+fn charter_preview_matches_four_presets_and_rejects_deadlocks() {
+    let mut w = make_society_test_world("charter_studio");
+    let pid = w.player_polity_id.clone();
+    let obs = academy::build_seat_observation(&w, &pid);
+    let data = w.data_arc();
+    let preview = |charter, force_override| {
+        academy::preview_society(
+            &data,
+            &obs,
+            &SeatCommand::AmendCouncilCharter { charter, force_override },
+            6,
+        )
+        .unwrap()
+    };
+    let view = project_society_view(&w, &Seat::Lord { polity_id: pid.clone() });
+    let presets = view.council.unwrap().presets;
+    let names = ["皇权亲政独裁制", "大贵族御前内阁制", "君主立宪两院制", "议会共和宪政体"];
+    assert_eq!(presets.len(), names.len());
+    for (preset, name) in presets.iter().zip(names) {
+        let p = preview(preset.charter.clone(), false);
+        assert!(p.ok);
+        assert_eq!(p.emergent_regime_zh.as_deref(), Some(name));
+        assert_eq!(p.projected_total_channels, Some(preset.channels));
+        assert_eq!(p.projected_chambers_count, Some(preset.charter.chambers.len()));
+    }
+    let mut bad = presets[3].charter.clone();
+    bad.chambers.clear();
+    let rejected = preview(bad, true);
+    assert!(!rejected.ok && !rejected.card.red_zh.is_empty());
+    assert_eq!(rejected.charter_valid, Some(false));
+
+    let mut cabinet = presets[1].charter.clone();
+    for (seat, holder) in cabinet.minister_seats.iter_mut().zip(["crown", "same", "same"]) {
+        seat.holder_id = Some(holder.into());
+    }
+    let p = preview(cabinet.clone(), true);
+    assert!(p.opposition_bp.unwrap() > 0);
+    assert_eq!(p.projected_minister_channels, Some(1));
+    council::apply_amend_council_charter(&mut w, &pid, cabinet, true).unwrap();
+    assert_eq!(w.society.polities[&pid].runtime.minister_channels_total, 1);
+    let mut locked = obs;
+    locked.council_charter = presets[3].charter.clone();
+    let cmd = SeatCommand::AmendCouncilCharter {
+        charter: presets[0].charter.clone(), force_override: false,
+    };
+    let blocked = academy::preview_society(&data, &locked, &cmd, 6).unwrap();
+    assert!(!blocked.ok && blocked.charter_valid == Some(true));
+    assert!(blocked.opposition_bp.unwrap() > 0);
+    w.ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn day_zero_horizon_and_practice_cards_are_lord_only() {
+    let w = make_society_test_world("day_zero_horizon");
+    let view = project_society_view(&w, &Seat::Lord { polity_id: w.player_polity_id.clone() });
+    assert_eq!(view.ascension_routes.len(), 4);
+    assert!(view.ascension_routes.values().all(|r|
+        !r.label_zh.is_empty() && !r.blockers_zh.is_empty() && r.sustained_months == 0));
+    assert_eq!(view.amendment_catalog.len(), 6);
+    assert!(view.amendment_catalog.iter().all(|a| !a.summary_zh.is_empty()));
+    assert!(view.practice_catalog.iter().any(|p| !p.ascension_tags.is_empty()
+        && p.demand_goods.contains(&"cultural_media".into())
+        && p.effect_chips_zh.contains(&"耗典籍".into())));
+    let public = project_society_view(&w, &Seat::Corp { corp_id: w.player_corp_id.clone() });
+    assert!(public.practice_catalog.is_empty() && public.ascension_routes.is_empty());
+}

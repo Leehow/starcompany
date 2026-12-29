@@ -9,7 +9,9 @@
  *   - Strictly in-universe StarCompany setting copy only; zero HTML comments inside templates.
  */
 
+import { renderLordSpaceCityInspectorHtml } from './space_city_ui.js';
 import {
+  fitoutVisual,
   renderDeckElevatorHtml,
   renderMultiDeckBlueprintSvg,
 } from './ship_deck_svg.js';
@@ -21,6 +23,8 @@ const uiState = {
 
 async function fetchCutawayRefitPreview(role, shipId, draftMap, getRoomAuth, onLocalRerender) {
   const st = uiState[role] || uiState.lord;
+  const requestId = st.requestId = (st.requestId || 0) + 1;
+  st.refitPreview = null;
   const auth = typeof getRoomAuth === 'function' ? getRoomAuth() : null;
   if (!auth?.roomId || !auth?.token || !shipId || !draftMap || draftMap.size === 0) {
     st.refitPreview = null;
@@ -47,16 +51,18 @@ async function fetchCutawayRefitPreview(role, shipId, draftMap, getRoomAuth, onL
       }),
     });
     const data = await res.json();
-    if (st.shipId === shipId) {
+    if (st.shipId === shipId && st.requestId === requestId) {
       st.refitPreview = data;
     }
   } catch (err) {
-    if (st.shipId === shipId) {
+    if (st.shipId === shipId && st.requestId === requestId) {
       st.refitPreview = { ok: false, error_zh: String(err?.message || err) };
     }
   } finally {
-    st.refitPreviewLoading = false;
-    onLocalRerender?.();
+    if (st.requestId === requestId) {
+      st.refitPreviewLoading = false;
+      onLocalRerender?.();
+    }
   }
 }
 
@@ -1346,20 +1352,195 @@ function renderShipCutawayCoreHtml(view, role) {
   `;
 }
 
-export function renderLordShipCutawayTabsHtml(view) {
-  return renderShipCutawayCoreHtml(view, 'lord');
+export function selectedLordShipId() {
+  return uiState.lord.shipId;
+}
+
+function clearRefit(st) {
+  st.requestId = (st.requestId || 0) + 1;
+  st.refitDraft = new Map();
+  st.refitPreview = null;
+  st.refitPreviewLoading = false;
+}
+
+function chooseShip(st, shipId) {
+  clearRefit(st);
+  st.shipId = shipId;
+  st.cellId = -1;
+  st.deckZ = 0;
+  if (st === uiState.lord) st.tab = 'interior';
+}
+
+function renderQuote(entry, st) {
+  if (!st.refitDraft.size) return '';
+  const pv = st.refitPreview;
+  const ready = pv?.ok && pv.valid && pv.can_afford && entry.interiorRefit.can_refit_now;
+  const pair = (label, k) => `<div><span>${label}</span><b>${pv[k + '_before']} → ${pv[k + '_after']}</b></div>`;
+  return `<section class="refit-bill" aria-live="polite">
+    ${st.refitPreviewLoading ? '船厂核价中…' : pv?.ok ? `
+      <strong>改装费用 · ${pv.total_payer_price_cr} Cr</strong>
+      <div class="refit-pairs">${pair('火力', 'firepower')}${pair('装甲', 'armor')}${pair('Δv × 1,000', 'delta_v')}
+        ${pair('工作人员', 'staff_required')}${pair('陆战床位', 'marine_capacity')}${pair('居住床位', 'civilian_capacity')}</div>
+      ${!pv.can_afford ? '<span class="v2-danger">国库余额不足</span>' : ''}
+      ${escapeHtml(pv.validation_errors.join(' · '))}` : escapeHtml(pv?.error_zh || '未取得船厂报价')}
+    <div class="fleet-pills"><button type="button" class="v2-btn v2-btn-primary" data-cutaway-exec-custom-refit="${escapeHtml(entry.id)}" ${ready ? '' : 'disabled'}>🔧 确认改装内饰</button>
+    <button type="button" class="v2-btn" data-reset-refit>↺ 重置草稿</button></div>
+  </section>`;
+}
+
+function renderCellInspector(entry, cell, block, st) {
+  if (!cell) return '';
+  const ir = entry.interiorRefit;
+  const editable = block && !block.locked_core;
+  const draft = st.refitDraft.get(block?.anchor_cell);
+  return `<section class="studio-panel" data-morph-key="cell-${cell.cell_id}">
+    <div class="v2-between"><span class="studio-label">选中舱室 · 内饰改装</span>
+      <span class="v2-pill ${editable ? 'v2-pill-cyan' : ''}">${editable ? '✎ 可自由改装内饰' : '🔒 核心龙骨锁定'}</span></div>
+    <h3>${escapeHtml(cell.fitout_label_zh)} <small>＃${cell.cell_id} · ${escapeHtml(cell.coord_label_zh)}</small></h3>
+    <div>本舱需工作人员 <b>${cell.staff_required_persons}</b> 人 · 当前配员 <b>${cell.staff_assigned_persons}</b> 人</div>
+    ${cell.embark_role_zh ? `<div>${escapeHtml(cell.embark_role_zh)} · ${cell.embark_assigned_persons} / ${cell.embark_capacity_persons} 人</div>` : ''}
+    ${!editable ? `<div class="v2-muted">${escapeHtml(block?.lock_reason_zh || '此处没有可更换的内饰')}</div>`
+      : !ir.can_refit_now ? escapeHtml(ir.block_reason_zh)
+      : `<div class="fitout-picks">${block.compatible_fitouts.map(([kind, label]) => {
+        const installed = block.current_fitout === kind;
+        const art = fitoutVisual(kind);
+        return `<button type="button" data-studio-fitout="${escapeHtml(kind)}" data-anchor="${block.anchor_cell}"
+          ${installed ? 'disabled' : ''} aria-pressed="${draft === kind}" title="${escapeHtml(label)}">
+          ${art?.img ? `<img decoding="sync" src="${art.img}" alt="">` : ''}
+          <span>${installed ? '✓ ' : ''}${escapeHtml(art?.short || label)}</span></button>`;
+      }).join('')}</div>${renderQuote(entry, st)}`}
+  </section>`;
+}
+
+function renderWatch(entry, crewDrafts, peace) {
+  const c = entry.cutaway;
+  const id = escapeHtml(entry.id);
+  const draft = crewDrafts.get(entry.id) ?? c.staff_assigned_total;
+  const docked = c.docked_at_friendly_port && !entry.boarding;
+  const disabled = docked ? '' : 'disabled';
+  return `<section class="studio-panel" data-morph-key="watch-${id}">
+    <div class="v2-between"><h3>⚙ 运转工作人员安排</h3><span>总需 ${c.staff_required_total} 人</span></div>
+    <div class="fleet-pills"><span data-crew-val="${id}">${draft}/${c.staff_required_total}</span>
+      <input class="v2-range" type="range" min="0" max="${c.staff_required_total}" step="1" value="${draft}"
+        data-crew-slider="${id}" data-nom="${c.staff_required_total}" aria-label="全舰工作人员编制" ${disabled}></div>
+    <div class="fleet-pills">
+      <button class="v2-btn v2-btn-sm" data-crew-preset="${c.staff_half_persons}" ${disabled}>50% 值守</button>
+      <button class="v2-btn v2-btn-sm" data-crew-preset="${c.staff_required_total}" ${disabled}>100% 满编</button>
+      <button class="v2-btn v2-btn-sm v2-btn-primary" data-apply-crew="${id}" ${disabled}>确认调配</button>
+    </div>
+    <div class="v2-muted">${docked ? '星港预备役调入或归还，按各舱需求自动分配。' : '停靠安全的友方星港后可调配。'}</div>
+    <details class="v2-fold" data-fold-key="roster-${id}" data-morph-key="roster-${id}"><summary>各舱值守清单 · ${c.cells.length} 格</summary>
+      <div class="v2-fold-body">${c.cells.map(v => `<div class="v2-between"><span>#${v.cell_id} · ${escapeHtml(v.fitout_label_zh)}</span>
+        <b>${v.staff_assigned_persons} / ${v.staff_required_persons}</b></div>`).join('')}</div></details>
+    ${c.marine_capacity_total || c.marine_persons ? `<h3>🪖 陆军登舰安排 · ${c.marine_persons} / ${c.marine_capacity_total}</h3>
+      ${c.embark_options.map(o => `<button class="v2-btn" data-embark-local="${id}" data-planet="${escapeHtml(o.planet_id)}" data-unit="${escapeHtml(o.unit_kind)}" data-heads="${o.heads}">
+      ${escapeHtml(o.planet_name)} · ${escapeHtml(o.unit_label_zh)} ${o.available} 人 · 登舰 ${o.heads} 人</button>`).join('') ||
+      (c.marine_persons >= c.marine_capacity_total ? '兵营已满' : '<button class="v2-btn" data-lord-subtab="army">本地暂无可用驻军 · 前往整编</button>')}` : ''}
+    ${peace || entry.spaceCity ? `<div class="fleet-pills">${entry.spaceCity ? '<button class="v2-btn" data-cutaway-tab="city">🏙 驻舰平民与舰城设置</button>' : ''}
+      ${peace ? `<button class="v2-btn" data-peace-ship="${id}">平战运营 · ${escapeHtml(peace.mode_label_zh)}</button>` : ''}</div>` : ''}
+  </section>`;
+}
+
+function renderStaffingStudio(view, entry, st, crewDrafts) {
+  const c = entry.cutaway, layout = entry.deckRuntime?.layout;
+  const geo = view.deck_geometries[layout?.chassis || c.chassis_tier];
+  const byCell = new Map();
+  for (const b of entry.interiorRefit?.blocks || []) {
+    for (const cid of b.covered_cells || [b.anchor_cell]) byCell.set(cid, b);
+  }
+  const visible = new Set(c.cells.map(v => v.cell_id));
+  const decks = geo.decks.filter(d => geo.cells.some(v => v.z === d.z && visible.has(v.cell_id)));
+  const deck = decks.find(d => d.z === st.deckZ) || decks[0];
+  if (!deck) return '<div class="v2-empty">暂无可查阅甲板</div>';
+  st.deckZ = deck.z;
+  const cells = geo.cells.filter(v => v.z === st.deckZ && visible.has(v.cell_id));
+  const pick = cells.find(v => v.cell_id === st.cellId) || cells.find(v => byCell.get(v.cell_id)?.locked_core === false) || cells[0];
+  st.cellId = pick.cell_id;
+  const cell = c.cells.find(v => v.cell_id === st.cellId);
+  const peace = view.military.peacetime_ops?.ships?.find(v => v.ship_id === entry.id);
+  return `<div class="studio-columns">
+    <div class="studio-dock">
+      <div class="fleet-pills"><span class="studio-label">分层甲板</span>${decks.map(d =>
+        `<button class="v2-btn v2-btn-sm" aria-pressed="${d.z === st.deckZ}" data-deck-select-z="${d.z}" data-deck-role="cutaway-lord">${escapeHtml(d.code)}</button>`).join('')}
+        <span class="v2-muted">✎ 可改装　🔒 固定舱</span></div>
+      ${renderMultiDeckBlueprintSvg({ geometry: geo, layout, runtime: entry.deckRuntime, staffing: c.cells, byCell,
+        activeDomain: 'refit', activeDeckZ: st.deckZ, selectedCellId: st.cellId, idPrefix: 'watch' })}
+    </div>
+    <aside>${renderCellInspector(entry, cell, byCell.get(st.cellId), st)}${renderWatch(entry, crewDrafts, peace)}</aside>
+  </div>`;
+}
+
+export function renderLordShipCutawayTabsHtml(view, crewDrafts) {
+  const st = uiState.lord;
+  const entries = collectCutawayEntries(view, 'lord');
+  if (st.room !== view.room_id || !entries.some(e => e.id === st.shipId)) {
+    st.room = view.room_id;
+    chooseShip(st, view.military.ships[0]?.id || entries[0]?.id);
+  }
+  const entry = entries.find(e => e.id === st.shipId);
+  if (!entry) return '';
+  const c = entry.cutaway;
+  const berth = (label, n, cap) => `<span class="${n > cap ? 'v2-warn' : ''}">${label} <b>${n} / ${cap}</b> ${n > cap ? '超额搭载' : ''}</span>
+    ${cap ? `<progress aria-label="${label}" max="${cap}" value="${n}"></progress>` : ''}`;
+  const modes = [['interior', '🔧 内饰与配员'], ['damage', '🛡 战损与跳帮'], ['city', '🏙 舰城与履历']];
+  if (!c) st.tab = 'damage';
+  return `<section class="ship-studio" data-studio="${escapeHtml(entry.id)}" data-morph-key="studio-${escapeHtml(entry.id)}">
+    <div class="studio-head"><div><div class="studio-label">皇家舰队　/　单舰剖面</div><h2>${escapeHtml(entry.name)}</h2></div>
+      ${c ? `<div class="staff-meter"><strong>⚙ 全舰运转工作人员</strong>
+        <div class="v2-between"><b>${c.staff_assigned_total} / ${c.staff_required_total}</b>
+        <span class="${c.staff_fill_bp < 10000 ? 'v2-warn' : 'v2-good'}">${c.staff_fill_bp < 10000 ? '缺员 · ' : ''}${c.staff_fill_bp / 100}%</span></div>
+        <progress max="10000" value="${c.staff_fill_bp}" aria-label="全舰配员率"></progress></div>
+      <div class="berth-meter"><strong>🪖 额外搭载人员</strong>
+        ${c.marine_capacity_total || c.civilian_capacity_total || c.marine_persons || c.civilian_persons ?
+          berth('陆战登舰兵员', c.marine_persons, c.marine_capacity_total) + berth('驻舰平民 / 学者', c.civilian_persons, c.civilian_capacity_total)
+          : '<span class="v2-muted">无额外搭载舱</span>'}
+        ${c.passenger_persons ? `<span>另有旅客 ${c.passenger_persons} 人</span>` : ''}</div>` : ''}
+    </div>
+    <div class="fleet-pills studio-modes">${modes.map(([key, label]) =>
+      `<button class="v2-btn" data-cutaway-tab="${key}" aria-pressed="${st.tab === key}" ${!c && key !== 'damage' ? 'disabled' : ''}>${label}</button>`).join('')}
+      ${entries.filter(e => e.isEnemyBoardedTarget).map(e => `<button class="v2-btn" data-cutaway-ship="${escapeHtml(e.id)}">⚔ ${escapeHtml(e.name)}</button>`).join('')}
+    </div>
+    ${st.tab === 'damage' ? renderTab2RegionalDamageAndKeel(view, entry, 'lord') + renderTab3BoardingCorridorCutaway(view, entry, 'lord', st)
+      : st.tab === 'city' ? renderTab1SpaceCityAndPrisoners(entry, 'lord') + renderTab4SeaTrialAndChronicle(entry, 'lord')
+        + (entry.spaceCity ? renderLordSpaceCityInspectorHtml({ ...view, military: { ...view.military, ships: [entry.ship] } }) : '')
+      : renderStaffingStudio(view, entry, st, crewDrafts)}
+  </section>`;
 }
 
 export function renderCorpShipCutawayTabsHtml(view) {
   return renderShipCutawayCoreHtml(view, 'corp');
 }
 
-export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender) {
+export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender, getRoomAuth) {
+  const studio = btn?.closest('[data-studio]');
+  if (studio) {
+    const st = uiState.lord;
+    if (btn.dataset.studioFitout) {
+      st.refitDraft = new Map([[Number(btn.dataset.anchor), btn.dataset.studioFitout]]);
+      fetchCutawayRefitPreview('lord', st.shipId, st.refitDraft, getRoomAuth, onLocalRerender);
+      return true;
+    }
+    if (btn.dataset.deckCell != null || btn.hasAttribute('data-reset-refit')) {
+      clearRefit(st);
+      if (btn.dataset.deckCell != null) st.cellId = Number(btn.dataset.deckCell);
+      onLocalRerender?.();
+      if (btn.dataset.deckCell != null && window.matchMedia('(max-width: 980px)').matches) {
+        studio.querySelector('.studio-panel')?.scrollIntoView({ block: 'nearest' });
+      }
+      return true;
+    }
+    if (btn.dataset.embarkLocal) {
+      const d = btn.dataset;
+      sendCmd({ type: 'embark_ground_forces', planet_id: d.planet, ship_id: d.embarkLocal, unit_kind: d.unit, heads: Number(d.heads) });
+      return true;
+    }
+  }
   if (!btn) return false;
 
   if (btn.dataset.deckSelectZ !== undefined && btn.dataset.deckRole?.startsWith('cutaway-')) {
     const role = btn.dataset.deckRole.replace('cutaway-', '') || 'lord';
     const st = uiState[role] || uiState.lord;
+    if (studio) clearRefit(st);
     st.deckZ = Number(btn.dataset.deckSelectZ);
     if (btn.dataset.cutawayFocusCell !== undefined) {
       st.cellId = Number(btn.dataset.cutawayFocusCell);
@@ -1371,11 +1552,9 @@ export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender
   if (btn.dataset.cutawayShip) {
     const role = btn.dataset.cutawayRole || 'lord';
     const st = uiState[role] || uiState.lord;
-    st.shipId = btn.dataset.cutawayShip;
-    st.cellId = -1;
-    st.refitDraft = new Map();
-    st.refitPreview = null;
+    chooseShip(st, btn.dataset.cutawayShip);
     onLocalRerender?.();
+    if (role === 'lord') _stageEl.querySelector('[data-studio]')?.scrollIntoView({ block: 'start' });
     return true;
   }
 
@@ -1397,6 +1576,7 @@ export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender
     const role = btn.dataset.cutawayRefitRole || 'lord';
     const st = uiState[role] || uiState.lord;
     const shipId = btn.dataset.cutawayExecCustomRefit;
+    if (studio && (shipId !== st.shipId || !st.refitPreview?.valid || !st.refitPreview.can_afford)) return true;
     if (st.refitDraft instanceof Map && st.refitDraft.size > 0) {
       const cell_fitouts = {};
       for (const [k, v] of st.refitDraft.entries()) {
@@ -1417,6 +1597,7 @@ export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender
   if (btn.dataset.cutawayTab) {
     const role = btn.dataset.cutawayRole || 'lord';
     const st = uiState[role] || uiState.lord;
+    if (studio) clearRefit(st);
     st.tab = btn.dataset.cutawayTab;
     onLocalRerender?.();
     return true;

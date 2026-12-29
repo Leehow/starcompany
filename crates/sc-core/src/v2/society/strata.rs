@@ -215,9 +215,9 @@ pub fn reconcile_all_planet_strata(world: &mut WorldV2) {
 }
 
 /// Transfer `persons` from a planet's civilian strata into its military pool (preserving exact skill vector!).
-pub fn draft_civilian_to_military(world: &mut WorldV2, polity_id: &str, planet_id: &str, persons: i64) {
+pub fn draft_civilian_to_military(world: &mut WorldV2, polity_id: &str, planet_id: &str, persons: i64) -> StratumVector {
     if persons <= 0 {
-        return;
+        return StratumVector::default();
     }
     reconcile_planet_strata(world, polity_id, planet_id);
     let mut civ = world
@@ -234,7 +234,7 @@ pub fn draft_civilian_to_military(world: &mut WorldV2, polity_id: &str, planet_i
         .get(planet_id)
         .copied()
         .unwrap_or_default();
-    let _ = move_persons(&mut civ, &mut mil, persons, None);
+    let drafted = move_persons(&mut civ, &mut mil, persons, None);
     world
         .society
         .strata
@@ -245,6 +245,7 @@ pub fn draft_civilian_to_military(world: &mut WorldV2, polity_id: &str, planet_i
         .strata
         .planet_military_pools
         .insert(planet_id.to_string(), mil);
+    drafted
 }
 
 /// Return `persons` from a planet's military pool back into its civilian strata (NEVER reconstructing skills!).

@@ -36,23 +36,17 @@ function pickTarget(selectors) {
 }
 
 const STEP_SELECTORS = {
-  science_budget: ['[data-form-patent-frontiers] button[type="submit"]', '[data-form-science-budget] button[type="submit"]', '[data-corp-dock] [data-tab="science"]'],
-  prototype_bench: ['[data-form-proto-design] button[type="submit"]', '[data-bench-test]', '[data-corp-subtab="laws_bench"]', '[data-corp-dock] [data-tab="science"]'],
-  modular_blueprint: ['[data-lego-save-btn]', '[data-form-lego-blueprint] button[type="submit"]', '[data-form-blueprint] button[type="submit"]', '[data-corp-dock] [data-tab="blueprints"]'],
+  science_budget: ['[data-form-patent-frontiers] button[type="submit"]', '[data-form-science-budget] button[type="submit"]', '[data-corp-dock] [data-tab="rd_design"]'],
+  prototype_bench: ['[data-form-proto-design] button[type="submit"]', '[data-bench-test]', '[data-corp-subtab="laws_bench"]', '[data-corp-dock] [data-tab="rd_design"]'],
+  modular_blueprint: ['[data-lego-save-btn]', '[data-form-lego-blueprint] button[type="submit"]', '[data-form-blueprint] button[type="submit"]', '[data-corp-dock] [data-tab="rd_design"]'],
   workshop_supply: ['[data-form-workshop-line] button[type="submit"]', '[data-upgrade-ws]', '[data-corp-subtab="component_workshops"]', '[data-corp-dock] [data-tab="shipyard"]'],
   drydock_launch: ['[data-confirm-jit-build]', '[data-build-ship]:not([disabled])', '[data-open-quote]', '[data-form-quote] button[type="submit"]', '[data-corp-dock] [data-tab="shipyard"]'],
-  patent_or_mine: ['[data-file-patent]', '[data-form-bid] button[type="submit"]', '[data-corp-subtab="patents_vendors"]', '[data-corp-dock] [data-tab="concessions"]'],
+  patent_or_mine: ['[data-file-patent]', '[data-form-bid] button[type="submit"]', '[data-corp-subtab="patents_vendors"]', '[data-corp-dock] [data-tab="starmap"]'],
 };
 
 const TAB_LABELS = {
-  starmap: '星区商路图',
-  shipyard: '车间与总装厂',
-  science: '物理与原型院',
-  blueprints: '蓝图设计院',
-  orders: '军购与商单',
-  supply: '物流与并购',
-  prices: '物价行情',
-  concessions: '矿权·政商·财报',
+  starmap: '星区商路', rd_design: '研发蓝图', shipyard: '船厂产线', orders: '订单展厅',
+  supply: '产业并购', finance: '物价财报',
 };
 
 export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, setTab } = {}) {
@@ -123,7 +117,7 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
       brBox.bottom < r.top - 8 ||
       brBox.top > r.bottom + 8
     );
-    const rightHeavyTab = ['blueprints', 'shipyard', 'science', 'concessions'].includes(curTab);
+    const rightHeavyTab = ['rd_design', 'shipyard', 'finance'].includes(curTab);
     if (overlapsTarget || rightHeavyTab) {
       coachEl.style.left = '96px';
       coachEl.style.right = 'auto';
@@ -154,7 +148,10 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
     const cur = tut.steps[idx];
     const doneCount = tut.steps.filter((s) => s.done).length;
     const curTab = getActiveTab?.();
-    const needJump = cur.target_tab && curTab !== cur.target_tab;
+    const targetSub = { science_budget: 'patents_vendors', prototype_bench: 'laws_bench', modular_blueprint: 'blueprints',
+      workshop_supply: 'component_workshops', drydock_launch: 'assembly_slipways', patent_or_mine: 'mines' }[cur.id];
+    const needJump = cur.target_tab && (curTab !== cur.target_tab ||
+      (targetSub && !mountRoot.querySelector(`[data-corp-subtab="${targetSub}"].is-active`)));
 
     layerEl.hidden = false;
     coachEl.hidden = false;
@@ -205,7 +202,7 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
             ${needJump
               ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="${escapeHtml(cur.target_tab)}" data-ctut-step="${escapeHtml(cur.id)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>`
               : cur.id === 'prototype_bench'
-                ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="science" data-ctut-step="prototype_bench">切到「物理探针与台架试车」→</button>`
+                ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="rd_design" data-ctut-step="prototype_bench">切到「探针与试车」→</button>`
                 : cur.id === 'workshop_supply'
                   ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="shipyard" data-ctut-step="workshop_supply">切到「七大组件车间」→</button>`
                   : ''}

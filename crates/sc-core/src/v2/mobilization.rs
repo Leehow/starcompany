@@ -756,6 +756,15 @@ pub fn reserve_with_cap(
     *trips.entry(now_day + days).or_default() += qty;
 }
 
+pub(super) fn release_reservation(w: &mut WorldV2, id: &str, day: u64, qty: Milli) {
+    let book = ensure_book(w, id);
+    if let Some(t) = book.trips.get_mut(&day) {
+        *t -= qty;
+        if *t <= Milli::ZERO { book.trips.remove(&day); }
+    }
+    if free(w, id) > Milli::ZERO { ensure_book(w, id).carrier.saturated = false; }
+}
+
 pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
     reserve_with_cap(w, id, qty, days, None);
 }

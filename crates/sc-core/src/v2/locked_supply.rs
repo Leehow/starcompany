@@ -3956,16 +3956,6 @@ pub(in crate::v2) fn auto_replace_missing_materials_with_cache(
     Ok(())
 }
 
-/// Returns true if the job still has active non-cancelled original locked-price POs pending delivery.
-pub(in crate::v2) fn job_has_active_locked_pos(w: &WorldV2, job_id: &str) -> bool {
-    w.ledger.material_orders.values().any(|po| {
-        po.job_id == job_id
-            && !po.is_replacement
-            && !po.cancellation_processed
-            && po.pending_qty > Milli::ZERO
-    })
-}
-
 /// Settle and close the job's original prepaid bill account when no active original POs or
 /// unpaid receivables remain on `job_id`.
 #[allow(dead_code)]

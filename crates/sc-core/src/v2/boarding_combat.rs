@@ -985,6 +985,16 @@ pub struct ViewBoardingReinforceOption {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewCutawayCell {
+    #[serde(default)]
+    pub staff_required_persons: i64,
+    #[serde(default)]
+    pub staff_assigned_persons: i64,
+    #[serde(default)]
+    pub embark_role_zh: String,
+    #[serde(default)]
+    pub embark_capacity_persons: i64,
+    #[serde(default)]
+    pub embark_assigned_persons: i64,
     pub cell_id: u8,
     pub row: u8,
     pub col: u8,
@@ -1206,7 +1216,31 @@ pub struct ViewSeaTrialChronicleSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewEmbarkOption {
+    pub planet_id: String,
+    pub planet_name: String,
+    pub unit_kind: String,
+    pub unit_label_zh: String,
+    pub available: i64,
+    pub heads: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewShipCutawaySummary {
+    #[serde(default)]
+    pub staff_required_total: i64,
+    #[serde(default)]
+    pub staff_assigned_total: i64,
+    #[serde(default)]
+    pub marine_capacity_total: i64,
+    #[serde(default)]
+    pub civilian_capacity_total: i64,
+    #[serde(default)]
+    pub staff_fill_bp: u16,
+    #[serde(default)]
+    pub staff_half_persons: i64,
+    #[serde(default)]
+    pub embark_options: Vec<ViewEmbarkOption>,
     pub ship_id: String,
     pub ship_name: String,
     pub chassis_tier: String,
@@ -9396,6 +9430,11 @@ fn build_view_cutaway_cells_for_ship(
         // STRICT `vtruth` ZERO-LEAK MASKING for `fog_unknown`: omit all compartment, art URL, hazard, troop & defense internals!
         if fog_enum == CellIntelFogState::FogUnknown {
             return ViewCutawayCell {
+                staff_required_persons: Default::default(),
+                staff_assigned_persons: Default::default(),
+                embark_role_zh: Default::default(),
+                embark_capacity_persons: Default::default(),
+                embark_assigned_persons: Default::default(),
                 cell_id: cid,
                 row,
                 col,
@@ -9580,6 +9619,11 @@ fn build_view_cutaway_cells_for_ship(
             && att_slices_opt.is_some_and(|sl| sl.iter().any(|s| s.heads > 0 && s.carrying_sample));
 
         ViewCutawayCell {
+            staff_required_persons: Default::default(),
+            staff_assigned_persons: Default::default(),
+            embark_role_zh: Default::default(),
+            embark_capacity_persons: Default::default(),
+            embark_assigned_persons: Default::default(),
             cell_id: cid,
             row,
             col,
@@ -10256,6 +10300,126 @@ pub fn project_ship_chronicle(world: &WorldV2, ship_id: &str) -> Vec<String> {
     out
 }
 
+// Floor shares, then hand out indivisible people in stable CellId order.
+// No simulated cohorts move when a viewer opens a cutaway.
+fn allocate_persons(total: i64, weights: &[i64]) -> Vec<i64> {
+    let denom: i128 = weights.iter().map(|&w| i128::from(w)).sum();
+    if denom == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut shares: Vec<_> = weights
+        .iter()
+        .map(|&w| (i128::from(total) * i128::from(w) / denom) as i64)
+        .collect();
+    let mut left = total - shares.iter().sum::<i64>();
+    for (share, weight) in shares.iter_mut().zip(weights) {
+        if left == 0 {
+            break;
+        }
+        if *weight > 0 {
+            *share += 1;
+            left -= 1;
+        }
+    }
+    shares
+}
+
+fn staff_cutaway(
+    data: &sc_v2_data::types::CompiledV2Data,
+    chassis: BlockChassisTier,
+    cells: &mut [ViewCutawayCell],
+    nominal: i64,
+    assigned: i64,
+    marines: i64,
+    civilians: i64,
+) -> (i64, i64) {
+    cells.sort_by_key(|c| c.cell_id);
+    let watch = chassis.watch_crew_per_cell_with_data(data);
+    let catalog = data.section("/shipbuilding/macro_blocks_and_presets/fitouts");
+    let mut weights = Vec::with_capacity(cells.len());
+    let mut marine = Vec::with_capacity(cells.len());
+    let mut civil = Vec::with_capacity(cells.len());
+    for c in cells.iter_mut() {
+        let fo = FitOutKind::from_key(&c.fitout_kind);
+        let bp = catalog
+            .and_then(|v| v.get(&c.fitout_kind))
+            .and_then(|v| v.get("watch_weight_bp"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10_000);
+        weights.push(if c.is_empty_corridor || c.fog_state == "fog_unknown" {
+            0
+        } else {
+            ((i128::from(watch) * i128::from(bp) / 10_000) as i64).max(1)
+        });
+        let (role, m, h) = crate::v2::ship_blocks::berths(data, chassis, fo);
+        c.embark_role_zh = role.into();
+        c.embark_capacity_persons = m + h;
+        marine.push(m);
+        civil.push(h);
+    }
+    let needs = allocate_persons(nominal, &weights);
+    let crew = allocate_persons(assigned, &needs);
+    let m_total = marine.iter().sum();
+    let h_total = civil.iter().sum();
+    let troops = allocate_persons(marines.min(m_total), &marine);
+    let residents = allocate_persons(civilians.min(h_total), &civil);
+    for (i, c) in cells.iter_mut().enumerate() {
+        c.staff_required_persons = needs[i];
+        c.staff_assigned_persons = crew[i];
+        c.embark_assigned_persons = troops[i] + residents[i];
+    }
+    (m_total, h_total)
+}
+
+fn embark_options(world: &WorldV2, seat: &Seat, ship_id: &str, free: i64) -> Vec<ViewEmbarkOption> {
+    let mut options = Vec::new();
+    let Seat::Lord { polity_id } = seat else {
+        return options;
+    };
+    let ship = &world.assets.ships[ship_id];
+    let LocationId::System(sid) = &ship.location else {
+        return options;
+    };
+    if free <= 0 || ship.hp_milli <= 0 || ship.owner != OwnerId::Polity(polity_id.clone()) {
+        return options;
+    }
+    let Some(sys) = world.galaxy.systems.get(sid) else {
+        return options;
+    };
+    for pid in &sys.planet_ids {
+        let Some(pl) = world.galaxy.planets.get(pid) else {
+            continue;
+        };
+        if pl.owner_polity.as_ref() != Some(polity_id) {
+            continue;
+        }
+        let Some(forces) = world.governance.ground_warfare.planet_forces.get(pid) else {
+            continue;
+        };
+        let mut by_kind = BTreeMap::new();
+        for unit in &forces.garrison_slices {
+            *by_kind.entry(unit.canonical_unit_id()).or_insert(0i64) += unit.heads;
+        }
+        for (kind, available) in by_kind {
+            if available <= 0 {
+                continue;
+            }
+            let Some(def) = ground_warfare::lookup_ground_unit_def(world.data(), kind) else {
+                continue;
+            };
+            options.push(ViewEmbarkOption {
+                planet_id: pid.clone(),
+                planet_name: pl.name.clone(),
+                unit_kind: kind.to_string(),
+                unit_label_zh: def.label_zh.clone(),
+                available,
+                heads: available.min(free),
+            });
+        }
+    }
+    options
+}
+
 pub fn project_ship_cutaway_summary(
     world: &WorldV2,
     seat: &Seat,
@@ -10270,14 +10434,16 @@ pub fn project_ship_cutaway_summary(
         Seat::Corp { corp_id } => world.corps.get(corp_id).map(|c| c.host_polity_id.as_str()),
         Seat::System => None,
     };
-    let cells = build_view_cutaway_cells_for_ship(
+    let native = crate::v2::ship_blocks::native_deck(world, ship_id);
+    let chassis = native.map_or(topo.chassis, |d| d.chassis);
+    let mut cells = build_view_cutaway_cells_for_ship(
         world,
         ship_id,
         &topo,
         &graph,
         camp,
         viewer_pol_for_fog,
-        false,
+        native.is_some(),
     );
 
     let hp_ratio_bp = (((ship.hp_milli.max(0) as i128) * 10_000)
@@ -10536,7 +10702,7 @@ pub fn project_ship_cutaway_summary(
         active_refit_label: active_refit,
     };
 
-    let chassis_tier = serde_json::to_value(topo.chassis)
+    let chassis_tier = serde_json::to_value(chassis)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "capital".to_string());
@@ -10545,15 +10711,27 @@ pub fn project_ship_cutaway_summary(
         None => resolve_or_synthesize_ship_macro_state(world, ship_id)?.1,
     };
 
+    let nominal = i64::from(ship.specs.crew_nominal);
+    let assigned = i64::from(ship.crew_assigned);
+    let (marine_capacity_total, civilian_capacity_total) = staff_cutaway(
+        world.data(), chassis, &mut cells, nominal, assigned, mar_cnt, civ_cnt,
+    );
     Some(ViewShipCutawaySummary {
+        staff_required_total: nominal,
+        staff_assigned_total: assigned,
+        staff_half_persons: nominal / 2,
+        staff_fill_bp: (assigned * 10_000 / nominal.max(1)).clamp(0, 10_000) as u16,
+        marine_capacity_total,
+        civilian_capacity_total,
+        embark_options: embark_options(world, seat, ship_id, marine_capacity_total - mar_cnt),
         ship_id: ship.id.clone(),
         ship_name: ship.name.clone(),
         chassis_tier,
-        chassis_label_zh: topo.chassis.label_zh_with_data(world.data()).to_string(),
+        chassis_label_zh: chassis.label_zh_with_data(world.data()).to_string(),
         dynamic_class_name: eval.dynamic_class_name.clone(),
-        grid_rows: topo.chassis.grid_rows_with_data(world.data()),
-        grid_cols: topo.chassis.grid_cols_with_data(world.data()),
-        has_deep_core: topo.chassis.has_deep_core_with_data(world.data()),
+        grid_rows: chassis.grid_rows_with_data(world.data()),
+        grid_cols: chassis.grid_cols_with_data(world.data()),
+        has_deep_core: chassis.has_deep_core_with_data(world.data()),
         keel_integrity_bp,
         keel_integrity_pct: ((keel_integrity_bp as u32) / 100).min(100) as u8,
         structural_max_util_bp: eval.structural.max_edge_util_bp,

@@ -283,9 +283,10 @@ pub fn apply_set_social_steering(
         .get_mut(polity_id)
         .ok_or_else(|| CoreError::InvalidAction("政权社会状态未初始化".into()))?;
 
+    let name = &ps.practice_versions[version_id].label_zh;
     if posture == SteerPosture::Suspend {
         ps.steer_orders.remove(version_id);
-        return Ok(format!("已暂停对实践 [{version_id}] 的官方引导/政令。"));
+        return Ok(format!("已撤销对「{name}」的引导"));
     }
 
     ps.steer_orders.insert(
@@ -299,8 +300,13 @@ pub fn apply_set_social_steering(
         },
     );
     Ok(format!(
-        "社会引导/政令已更新：[{version_id}] -> {}（月预算上限 {} Cr）",
-        posture.as_str(),
+        "「{name}」{} · 每月上限 {} Cr",
+        match posture {
+            SteerPosture::EnactDecree => "政令生效",
+            SteerPosture::Suppress => "开始压制",
+            SteerPosture::Catalyze => "开始推广",
+            _ => "停止干预",
+        },
         monthly_budget_cap_cr.max(0)
     ))
 }

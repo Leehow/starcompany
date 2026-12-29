@@ -1,9 +1,9 @@
 /**
  * StarCompany V2.3 · Live Animated 3-Scale Assembly Yards & 7-Component-Workshop Scene
  * ------------------------------------------------------------------------------------
- * Retained SVG industrial architecture + HTML5 Canvas real-time welding sparks.
- * Updates progress bars & 7-workshop JIT queues in-place on daily ticks without resetting
- * animations or losing input focus.
+ * Retained SVG industrial architecture (clean zero-spark layout for crisp legibility).
+ * Updates progress bars & 7-workshop JIT queues in-place on daily ticks without losing
+ * input focus or distracting overlays.
  */
 
 import { HULL_META, WORKSHOP_META, YARD_SCALE_MAP } from './corp_art.js';
@@ -50,12 +50,7 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
     'aria-label': '三级总装船坞与七大组件车间实时作业遥测图',
   });
 
-  const fxCanvas = document.createElement('canvas');
-  fxCanvas.className = 'v2-drydock-fx-canvas';
-  fxCanvas.width = 1120;
-  fxCanvas.height = 392;
-
-  wrap.append(svg, fxCanvas);
+  wrap.append(svg);
   hostEl.append(wrap);
 
   const defs = svgEl('defs', {}, svg);
@@ -108,68 +103,12 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
   // Right freight lift
   svgEl('rect', { x: 1052, y: 28, width: 52, height: 232, rx: 4, fill: '#0d1a28', stroke: '#334155', 'stroke-width': 1.1 }, convG);
   svgEl('line', { x1: 1078, y1: 34, x2: 1078, y2: 254, stroke: '#334155', 'stroke-dasharray': '5 5', 'stroke-width': 1.5 }, convG);
-  const liftCar = svgEl('rect', { x: 1059, y: 196, width: 38, height: 18, rx: 3, fill: '#1e293b', stroke: '#f59e0b', 'stroke-width': 1.4 }, convG);
+  svgEl('rect', { x: 1059, y: 196, width: 38, height: 18, rx: 3, fill: '#1e293b', stroke: '#f59e0b', 'stroke-width': 1.4 }, convG);
 
   const baysHost = svgEl('g', {}, svg);
   const workshopsHost = svgEl('g', {}, svg);
 
   let destroyed = false;
-  let activeWelderCoords = [];
-  let sparks = [];
-  let rafId = 0;
-  let lastTs = performance.now();
-  let liftPhase = 0;
-
-  function spawnSpark(x, y, color = '#fbbf24') {
-    const ang = (Math.random() - 0.5) * Math.PI * 1.4 + Math.PI * 0.5;
-    const spd = 28 + Math.random() * 80;
-    sparks.push({
-      x,
-      y,
-      vx: Math.cos(ang) * spd,
-      vy: Math.sin(ang) * spd - 26,
-      life: 0.28 + Math.random() * 0.36,
-      maxLife: 0.64,
-      color,
-      size: 1.3 + Math.random() * 1.7,
-    });
-  }
-
-  function tickParticles(now) {
-    if (destroyed) return;
-    const dt = Math.min(0.05, Math.max(0.005, (now - lastTs) / 1000));
-    lastTs = now;
-
-    if (activeWelderCoords.length > 0) {
-      liftPhase = (liftPhase + dt * 0.65) % 1;
-      const ly = 210 - Math.sin(liftPhase * Math.PI) * 150;
-      liftCar.setAttribute('y', ly.toFixed(1));
-      for (const pt of activeWelderCoords) {
-        if (Math.random() < 0.45) spawnSpark(pt.x, pt.y, pt.color);
-      }
-    }
-
-    const ctx2d = fxCanvas.getContext('2d');
-    ctx2d.clearRect(0, 0, 1120, 392);
-    const next = [];
-    for (const s of sparks) {
-      s.life -= dt;
-      if (s.life <= 0) continue;
-      s.x += s.vx * dt;
-      s.y += s.vy * dt;
-      s.vy += 155 * dt;
-      ctx2d.globalAlpha = Math.max(0, s.life / s.maxLife);
-      ctx2d.fillStyle = s.color;
-      ctx2d.beginPath();
-      ctx2d.arc(s.x, s.y, s.size, 0, Math.PI * 2);
-      ctx2d.fill();
-      next.push(s);
-    }
-    ctx2d.globalAlpha = 1;
-    sparks = next;
-    rafId = requestAnimationFrame(tickParticles);
-  }
-  rafId = requestAnimationFrame(tickParticles);
 
   svg.addEventListener('click', (ev) => {
     const upg = ev.target.closest('[data-scene-upgrade-ws]');
@@ -208,7 +147,6 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
     const bayW = Math.floor(1024 / slotCount);
 
     baysHost.replaceChildren();
-    activeWelderCoords = [];
 
     visibleSlots.forEach((slot, i) => {
       const bx = 16 + i * (bayW + 4);
@@ -280,7 +218,6 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
           const weldX = bx + 24 + ((bw - 48) * pct) / 100;
           svgEl('line', { x1: weldX, y1: 28, x2: weldX, y2: cy - 16, stroke: '#f59e0b', 'stroke-width': 2 }, g);
           svgEl('circle', { cx: weldX, cy: cy - 14, r: 3.3, fill: '#fde047' }, g);
-          activeWelderCoords.push({ x: weldX, y: cy - 12, color: job.is_prototype_trial ? '#38bdf8' : '#fbbf24' });
         }
 
         svgEl('rect', { x: bx + 11, y: 194, width: bw - 22, height: 7, rx: 3.5, fill: '#0f172a' }, g);
@@ -372,7 +309,6 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
           x: wx + 8, y: wy + 94, fill: '#94a3b8', 'font-family': 'ui-monospace,monospace', 'font-size': 9.2,
         }, g);
         qTxt.textContent = `队列 ${myTasks.length} 单 · ${pct}%`;
-        activeWelderCoords.push({ x: wx + wsW - 16, y: wy + 52, color: slot.accent });
       } else {
         const idle = svgEl('text', {
           x: wx + 8, y: wy + 68, fill: '#64748b', 'font-size': 10,
@@ -386,7 +322,6 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
     update,
     destroy() {
       destroyed = true;
-      if (rafId) cancelAnimationFrame(rafId);
       hostEl.replaceChildren();
     },
   };

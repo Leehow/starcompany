@@ -2055,7 +2055,7 @@ pub fn build_branch_facility(
         .host_polity_id
         .clone();
 
-    let (p_name, sys_id) = {
+    let p_name = {
         let pl = world
             .galaxy
             .planets
@@ -2068,37 +2068,75 @@ pub fn build_branch_facility(
                 "仅可在本国已建城运营的星球投建企业分支设施".into(),
             ));
         }
-        (pl.name.clone(), pl.system_id.clone())
+        pl.name.clone()
     };
 
-    let already = world
-        .corps
-        .get(corp_id)
-        .is_some_and(|c| c.branches.iter().any(|b| b.planet_id == planet_id && b.kind == kind));
+    let already = world.corps.get(corp_id).is_some_and(|c| {
+        c.branches
+            .iter()
+            .any(|b| b.planet_id == planet_id && b.kind == kind)
+    });
     if already {
-        return Err(CoreError::InvalidAction("该星球已建成同类企业分支设施".into()));
+        return Err(CoreError::InvalidAction(
+            "该星球已建成同类企业分支设施".into(),
+        ));
     }
 
     let br_ptr = "/shipbuilding/logistics_and_overhaul/branches";
     let cost_cr = match kind {
-        BranchFacilityKind::RegionalRefinery => {
-            world.data().i64_at(&format!("{br_ptr}/regional_refinery_cost_cr"), 650)
-        }
-        BranchFacilityKind::ForwardShipyard => {
-            world.data().i64_at(&format!("{br_ptr}/forward_shipyard_cost_cr"), 1_100)
-        }
+        BranchFacilityKind::RegionalRefinery => world
+            .data()
+            .i64_at(&format!("{br_ptr}/regional_refinery_cost_cr"), 650),
+        BranchFacilityKind::ForwardShipyard => world
+            .data()
+            .i64_at(&format!("{br_ptr}/forward_shipyard_cost_cr"), 1_100),
     };
     let depr_months = world
         .data()
         .u32_at(&format!("{br_ptr}/depreciation_months"), 24)
         .max(1);
-    let add_berths = world.data().u32_at(&format!("{br_ptr}/forward_shipyard_add_small_berths"), 1);
-    let add_labor = world.data().u32_at(&format!("{br_ptr}/forward_shipyard_add_daily_labor"), 4);
-    let max_daily_labor = world.data().u32_at(&format!("{br_ptr}/forward_shipyard_max_daily_labor"), 55);
-    let (_, base_sm_labor, _, _, max_sm_berths) = crate::v2::corp_industry::yard_scale_spec_with_data(
-        world.data(),
-        crate::v2::types::YardScale::Small,
-    );
+    let cost = Milli::from_int(cost_cr);
+    let label = match kind {
+        BranchFacilityKind::RegionalRefinery => "区域精炼厂",
+        BranchFacilityKind::ForwardShipyard => "前进小型分船坞",
+    };
+    super::work_orders::queue(
+        world,
+        corp_id,
+        super::types::CorpInfraBuildKind::BranchFacility {
+            planet_id: planet_id.into(),
+            kind,
+        },
+        format!("{p_name} · {label}"),
+        cost,
+        depr_months,
+        Milli(cost.raw() / i64::from(depr_months)),
+        Default::default(),
+    )
+}
+
+pub(super) fn activate_branch(
+    world: &mut WorldV2,
+    corp_id: &str,
+    planet_id: &str,
+    sys_id: String,
+    kind: BranchFacilityKind,
+) {
+    let br_ptr = "/shipbuilding/logistics_and_overhaul/branches";
+    let add_berths = world
+        .data()
+        .u32_at(&format!("{br_ptr}/forward_shipyard_add_small_berths"), 1);
+    let add_labor = world
+        .data()
+        .u32_at(&format!("{br_ptr}/forward_shipyard_add_daily_labor"), 4);
+    let max_daily_labor = world
+        .data()
+        .u32_at(&format!("{br_ptr}/forward_shipyard_max_daily_labor"), 55);
+    let (_, base_sm_labor, _, _, max_sm_berths) =
+        crate::v2::corp_industry::yard_scale_spec_with_data(
+            world.data(),
+            crate::v2::types::YardScale::Small,
+        );
     let init_sm_berths = u32::from(
         world
             .data()
@@ -2108,17 +2146,8 @@ pub fn build_branch_facility(
             .copied()
             .unwrap_or(2),
     );
-    let cost = Milli::from_int(cost_cr);
-    world.ledger.transfer(
-        AccountId::Corp(corp_id.to_string()),
-        AccountId::Households(host_pid),
-        cost,
-        format!("投建企业外环分部 ({p_name} · {kind:?})"),
-        None,
-    )?;
-
     let bid = world.ids.alloc("br");
-    let now_day = world.clock.day;
+    let now_day = world.clock.day + 1;
     let corp = world.corps.get_mut(corp_id).unwrap();
     corp.branches.push(BranchFacilityV2 {
         id: bid,
@@ -2138,21 +2167,10 @@ pub fn build_branch_facility(
                 daily_labor_per_berth: base_sm_labor,
             });
         entry.berths = (entry.berths + add_berths).min(max_sm_berths);
-        entry.daily_labor_per_berth = (entry.daily_labor_per_berth + add_labor).min(max_daily_labor);
+        entry.daily_labor_per_berth =
+            (entry.daily_labor_per_berth + add_labor).min(max_daily_labor);
         crate::v2::corp_industry::sync_legacy_shipyard_bays(corp);
     }
-    corp.capex_depreciation
-        .push((depr_months, Milli(cost.raw() / i64::from(depr_months))));
-
-    Ok(match kind {
-        BranchFacilityKind::RegionalRefinery => format!(
-            "已在「{p_name}」建成区域矿石精炼分厂：每月自动将当地原矿就地冶炼为高价值星舰合金，大幅削减跨星系货运吨位！"
-        ),
-        BranchFacilityKind::ForwardShipyard => format!(
-            "已在「{p_name}」建成前进轨道分船坞：公司总泊位扩充至 {} 座，单坞日工时提升至 {}h！",
-            corp.shipyard_bays, corp.labor_per_day_per_bay
-        ),
-    })
 }
 
 /// Proactively lobby/sponsor a Noble House (`Corp -> NobleHouse`), spawning a high-margin commercial contract!

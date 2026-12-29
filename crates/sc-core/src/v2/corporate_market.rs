@@ -6949,6 +6949,8 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 }
             }
             for wk in finished_wonders {
+                let id = super::planetary::wonder_order(pol_id, wk);
+                super::planetary::settle_construction(world, &id, &world.polities[pol_id].capital_planet_id.clone(), None, Some(wk), 0)?;
                 logs.push(format!(
                     "🏛 帝国奇观落成：「{}」正式启用，全境获得永久加成！",
                     wk.zh_name()
@@ -6968,6 +6970,12 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         }
 
         for pid in &planet_ids {
+            let pl = &world.galaxy.planets[pid];
+            let finished: Vec<_> = pl.dev.queue.iter().filter(|j| j.months_left <= 1).map(|j|(j.id.clone(),None))
+                .chain(pl.dev.civic_queue.iter().filter(|j| j.months_left <= 1).map(|j|(j.id.clone(),Some(j.project)))).collect();
+            for (id,project) in finished {
+                super::planetary::settle_construction(world,&id,pid,project,None,0)?;
+            }
             let mut completed_labels = Vec::new();
             let mut p_name = String::new();
             if let Some(pl) = world.galaxy.planets.get_mut(pid) {

@@ -308,6 +308,8 @@ pub struct ViewPlanet {
     pub districts: BTreeMap<PlanetDistrictKind, u16>,
     pub buildings: Vec<PlanetBuildingKind>,
     pub queue: Vec<PlanetBuildJob>,
+    #[serde(default)]
+    pub construction_refunds: BTreeMap<String, Milli>,
     pub firms: Vec<DomesticFirm>,
     pub civic_projects: BTreeMap<ImperialProjectKind, u8>,
     pub civic_queue: Vec<ImperialBuildJob>,
@@ -646,6 +648,10 @@ pub struct ViewExternalFlow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewFiscal {
     #[serde(default)]
+    pub recurring_estimate: Option<Milli>,
+    #[serde(default)]
+    pub sla_estimate: Option<Milli>,
+    #[serde(default)]
     pub demos:Vec<super::catalog::Demo>,
     #[serde(default)]
     pub demo_quotes:BTreeMap<String,super::catalog::DemoQuote>,
@@ -862,6 +868,8 @@ pub struct ViewBlueprint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewShipyardJob {
+    #[serde(default)]
+    pub can_cancel: bool,
     #[serde(default)]
     pub spot_replacement: bool,
     #[serde(default)]
@@ -1206,7 +1214,17 @@ pub struct ViewStockLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewInfraJob {
+    #[serde(flatten)]
+    pub job: super::types::CorpInfraBuildJob,
+    pub eta_days: u32,
+    pub refundable: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewCorpSummary {
+    #[serde(default)]
+    pub infra_build_queue: Vec<ViewInfraJob>,
     pub id: String,
     pub name: String,
     pub host_polity_id: String,
@@ -1537,7 +1555,23 @@ pub struct ViewPitchBook {
 // ============================= Military =============================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewTraining {
+    pub id: String,
+    pub label_zh: String,
+    pub persons: i64,
+    pub completed_days: u64,
+    pub total_days: u64,
+    pub refundable: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewPopPool {
+    #[serde(default)]
+    pub training_queue: Vec<ViewTraining>,
+    #[serde(default)]
+    pub ground_training_persons: i64,
+    #[serde(default)]
+    pub ground_garrison_persons: i64,
     pub planet_id: String,
     pub civilian_persons: i64,
     pub training_persons: i64,
@@ -1688,6 +1722,8 @@ fn project_ship_maintenance_status(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewFleet {
+    #[serde(default)]
+    pub screen_status_zh: String,
     pub id: String,
     pub name: String,
     pub owner_polity: String,
@@ -2456,6 +2492,15 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         used_building_slots: crate::v2::planetary::used_building_slots(&pl.dev),
                         districts: pl.dev.districts.clone(),
                         buildings: pl.dev.buildings.clone(),
+                        construction_refunds: if can_see_lord_private && pl.owner_polity.as_deref()==Some(viewer_polity_id) {
+                            pl.dev.queue.iter().map(|j|(&j.id,j.months_left))
+                                .chain(pl.dev.civic_queue.iter().map(|j|(&j.id,j.months_left)))
+                                .filter_map(|(id,left)| {
+                                    let f=world.ledger.work_funds.get(id)?;
+                                    matches!(&f.payer,AccountId::Polity(pid) if pid==viewer_polity_id)
+                                        .then(|| (id.clone(), f.refund(left.into())))
+                                }).collect()
+                        } else { BTreeMap::new() },
                         queue: if show_planet_internals || is_system {
                             pl.dev.queue.clone()
                         } else {
@@ -3416,7 +3461,13 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         })
         .unwrap_or_default();
 
+    let monthly = host_polity.filter(|_| can_see_lord_private).map(|p| {
+        let sla = super::public_finance::compute_sla_upkeep(world, p);
+        (super::public_finance::recurring_expense_with_sla(world, p, sla), sla)
+    });
     let fiscal = ViewFiscal {
+        recurring_estimate: monthly.map(|v| v.0),
+        sla_estimate: monthly.map(|v| v.1),
         demos:world.ledger.demos.values().filter(|d|is_system||
             (is_lord && d.visible(world,viewer_polity_id))||
             (is_corp && world.corps.get(viewer_corp_id).is_some_and(|c|c.blueprints.contains_key(&d.blueprint_id)))).cloned()
@@ -4017,6 +4068,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     Vec::new()
                 };
                 ViewShipyardJob {
+                    can_cancel: can_see_corp_private && j.can_cancel(),
                     spot_replacement: can_see_corp_bom && j.spot_replacement,
                     materials_ordered: if can_see_corp_bom {j.materials_ordered.clone()} else {Default::default()},
                     materials_due: if can_see_corp_bom {j.materials_due.clone()} else {Default::default()},
@@ -4702,6 +4754,17 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 None
             },
             blueprints,
+            infra_build_queue: if can_see_corp_private {
+                c.infra_build_queue.iter().map(|j| {
+                    let eta_days = j.total_days.saturating_sub(j.completed_days);
+                    ViewInfraJob {
+                        job: j.clone(), eta_days,
+                        refundable: world.ledger.work_funds.get(&j.id)
+                            .map_or(Milli::ZERO, |f| f.refund(eta_days.into()))
+                            + world.ledger.reserved_inputs.get(&j.id).map_or(Milli::ZERO, |r| r.paid),
+                    }
+                }).collect()
+            } else { Vec::new() },
             shipyard_jobs,
             patent_count: c.science.patents.len() as u32,
             doctrine: c.doctrine,
@@ -4769,6 +4832,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             rd_carryforward: None,
             cumulative_profit: None,
             blueprints: Vec::new(),
+            infra_build_queue: Vec::new(),
             shipyard_jobs: Vec::new(),
             patent_count: 0,
             doctrine: CorpDoctrine::VerticalTitan,
@@ -4802,8 +4866,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .contracts
         .tenders
         .values()
+        .filter(|t| t.status != RfqStatus::Cancelled)
         .filter(|t| {
-            is_system
+            is_system || (is_corp && t.corp_quote_seller_id.as_deref()==Some(viewer_corp_id))
                 || t.buyer_polity == viewer_polity_id
                 || (is_corp
                     && (world.ledger.demos.values().any(|d| {
@@ -5260,7 +5325,39 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         let total = pool.total_persons();
                         let cap = ((total as i128 * world.rules_cfg.max_monthly_draft_bp as i128)
                             / 10_000) as i64;
+    let training = |id: &str, label_zh: String, persons, left: u32| {
+        let fund = world.ledger.work_funds.get(id)?;
+        if !matches!(&fund.payer, AccountId::Polity(owner) if owner == viewer_polity_id) {
+            return None;
+        }
+        Some(ViewTraining {
+            id: id.into(),
+            label_zh,
+            persons,
+            total_days: fund.total,
+            completed_days: fund.total.saturating_sub(left.into()),
+            refundable: fund.refund(left.into()),
+        })
+    };
+    let mut training_queue: Vec<_> = pool
+        .training_cohorts
+        .iter()
+        .filter_map(|j| training(&j.id, "海军新兵".into(), j.persons, j.days_left))
+        .collect();
+    if let Some(g) = world.governance.ground_warfare.planet_forces.get(pid) {
+        training_queue.extend(g.training_queue.iter().filter_map(|j| {
+            let label = world
+                .data()
+                .ground_units
+                .get(j.canonical_unit_id())
+                .map_or_else(|| j.canonical_unit_id().into(), |d| d.label_zh.clone());
+            training(&j.id, label, j.reserved_persons, j.days_left)
+        }));
+    }
                         ViewPopPool {
+                            training_queue,
+                            ground_training_persons: pool.ground_training_persons,
+                            ground_garrison_persons: pool.ground_garrison_persons,
                             planet_id: pid.clone(),
                             civilian_persons: pool.civilian_persons,
                             training_persons: pool.training_persons,
@@ -5292,12 +5389,25 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             {
                 continue;
             }
-            let total_cmd: u32 = flt
-                .ship_ids
-                .iter()
-                .filter_map(|sid| world.assets.ships.get(sid))
-                .map(|s| s.specs.hull_class.command_size_with_data(world.data()))
-                .sum();
+            let (mut total_cmd, mut escorts, mut capitals) = (0u32, 0u32, 0u32);
+            for sh in flt.ship_ids.iter().filter_map(|sid| world.assets.ships.get(sid)) {
+                let hull = sh.specs.hull_class;
+                let size = hull.command_size_with_data(world.data());
+                total_cmd += size;
+                if hull.is_small_screen() { escorts += size; }
+                if hull.is_capital() { capitals += size; }
+            }
+            let ratio = world.try_luts().map_or_else(
+                || world.data().i64_at("/combat/naval_and_regional/naval_combat/screening_ratio_bp", 4_000),
+                |l| l.rule_i64("/naval/combat/screening_ratio_bp", 4_000),
+            );
+            let screen_status_zh = if capitals == 0 {
+                "轻型分舰队".to_owned()
+            } else if i128::from(escorts) * 10_000 >= i128::from(capitals) * i128::from(ratio) {
+                format!("护屏 {escorts}/{capitals}")
+            } else {
+                format!("护屏不足 {escorts}/{capitals}")
+            };
             let hide_route = !can_see_lord_private && flt.owner_polity == viewer_polity_id
                 || (is_lord && flt.owner_polity != viewer_polity_id);
             let aim_doc = world
@@ -5307,6 +5417,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 .copied()
                 .unwrap_or_default();
             fleets_view.push(ViewFleet {
+                screen_status_zh,
                 id: flt.id.clone(),
                 name: flt.name.clone(),
                 owner_polity: flt.owner_polity.clone(),
@@ -6214,6 +6325,7 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
+                infra_build_queue: Vec::new(),
                 capex_depreciation: Vec::new(),
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,

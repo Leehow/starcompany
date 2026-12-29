@@ -375,7 +375,7 @@ export function renderCorpVoyagerCommissionsHtml(view) {
                     type="button"
                     class="v2-btn v2-btn-sm v2-btn-primary"
                     data-accept-voyager-comm="${escapeHtml(c.commission_id)}"
-                    ${freeBerths === 0 ? 'title="请先在车间与总装厂扩建大型主力总装船坞泊位"' : ''}
+                    ${freeBerths === 0 ? 'title="请先在船厂产线扩建大型主力总装船坞泊位"' : ''}
                   >
                     ⚓ 签约收首付并入重坞排产
                   </button>

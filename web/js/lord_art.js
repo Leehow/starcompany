@@ -21,6 +21,10 @@ export const LORD_ART = {
   admiralty: 'assets/lord_admiralty.jpg',
   charter: 'assets/lord_charter.jpg',
   council: 'assets/lord_council.jpg',
+  silicon_forge: 'assets/ship_designer/alien/bg_silicant_forge.webp',
+  bio_evolution: 'assets/ship_designer/alien/bg_voidswarm_bio.webp',
+  noosphere_resonance: 'assets/ship_designer/alien/bg_inversewake_rift.webp',
+  cosmopolitan_ark: 'assets/ship_designer/alien/bg_starweave_ark.webp',
 };
 
 // Eagerly preload & decode all Imperial Chamber backdrops into browser GPU cache (zero flash on tab switch)

@@ -34,15 +34,13 @@ export function mountFactoryScene(host, callbacks = {}) {
     'aria-label': '轨道造船坞与四层工业制造厂房实景',
   });
 
-  const fxCanvas = document.createElement('canvas');
-  fxCanvas.className = 'factory-fx-canvas';
-  fxCanvas.width = 1120;
-  fxCanvas.height = 448;
+  // Clear distracting spark overlay cleanly (kept static for sharp legibility)
+  const fxCanvas = null;
 
   const toastLayer = document.createElement('div');
   toastLayer.className = 'factory-toast-layer';
 
-  wrap.append(svg, fxCanvas, toastLayer);
+  wrap.append(svg, toastLayer);
   host.append(wrap);
 
   // State tracking for animations & sparks
@@ -524,72 +522,7 @@ export function mountFactoryScene(host, callbacks = {}) {
     });
   }
 
-  function tickParticles(ts) {
-    const dt = Math.min(0.05, (ts - lastTs) / 1000);
-    lastTs = ts;
-
-    const ctx = fxCanvas.getContext('2d');
-    ctx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
-
-    const builds = activeState?.ship_company?.shipyard_builds || [];
-    const queue = activeState?.ship_company?.factory_queue || [];
-    const speedBoost = clockRunning ? Math.min(2.0, 0.8 + clockSpeed * 0.35) : 0.25;
-
-    // Emit live welding sparks from active drydock bays when sim is running (or mild ambient embers when paused)
-    if (clockRunning || Object.values(burstTimers).some((t) => t > ts)) {
-      builds.forEach((job, idx) => {
-        if (idx > 1) return;
-        const baseX = idx === 0 ? 38 : 574;
-        if (job.stage_index === 1 || job.stage_index === 2) {
-          if (Math.random() < 0.38 * speedBoost) {
-            const wx = baseX + 210 + Math.sin(ts * 0.0022 + idx) * 85;
-            spawnSpark(wx, 118, '#fbbf24', 2);
-          }
-          if (Math.random() < 0.22 * speedBoost) {
-            spawnSpark(baseX + 368, 178, '#fde047', 1);
-          }
-        } else if (job.stage_index === 3 && Math.random() < 0.32 * speedBoost) {
-          spawnSpark(baseX + 115, 134, '#38bdf8', 2);
-        }
-      });
-    }
-
-    // Machine sparks for actively queued jobs OR recent bursts
-    const machineCoords = { composites: 84, superconductors: 336, armor_plate: 588, parts: 840 };
-    const queuedSet = new Set(queue.map((j) => j.machine_id));
-    for (const [mid, mx] of Object.entries(machineCoords)) {
-      const bursting = (burstTimers[mid] || 0) > ts;
-      const working = clockRunning && queuedSet.has(mid);
-      if ((bursting && Math.random() < 0.55) || (working && Math.random() < 0.32 * speedBoost)) {
-        const color = mid === 'superconductors' ? '#38bdf8' : mid === 'parts' ? '#34d399' : '#fbbf24';
-        spawnSpark(mx, 378, color, bursting ? 2 : 1);
-      }
-    }
-
-    // Update & draw sparks
-    for (let i = sparks.length - 1; i >= 0; i--) {
-      const p = sparks[i];
-      p.life -= dt;
-      if (p.life <= 0) {
-        sparks.splice(i, 1);
-        continue;
-      }
-      p.vy += 170 * dt;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      const alpha = Math.max(0, p.life / p.maxLife);
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-
-    rafId = requestAnimationFrame(tickParticles);
-  }
-
-  rafId = requestAnimationFrame(tickParticles);
+  rafId = null;
 
   return {
     update(state, rules, clockInfo = null) {

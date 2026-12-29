@@ -6708,6 +6708,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
 
                 let (tot_cap, mut free_cap) = capital_berth_counts(world, corp_id);
                 if tot_cap == 0
+                    && crate::v2::work_orders::pending_berths(world,&world.corps[corp_id],YardScale::Capital)==0
                     && world.ledger.balance(&AccountId::Corp(corp_id.clone()))
                         >= Milli::from_int(cfg["yard_expansion_cash_cr"].as_i64().unwrap())
                 {
@@ -7321,6 +7322,7 @@ mod tests {
             },
         );
         assert!(r.ok, "ExpandAssemblyYard(Capital) failed: {}", r.message);
+        crate::v2::work_orders::finish_test_builds(w);
     }
 
     #[test]

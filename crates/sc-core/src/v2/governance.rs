@@ -5641,6 +5641,7 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
+                infra_build_queue: Vec::new(),
                 capex_depreciation: vec![],
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,

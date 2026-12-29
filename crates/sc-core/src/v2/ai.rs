@@ -5538,7 +5538,7 @@ fn apply_corp_lua_strategy(
                     .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
                     .count();
                 let expand_cost = Milli::from_int(scale.expand_capex_trade_with_data(world.data()));
-                cur_berths < scale.max_berths_with_data(world.data())
+                super::work_orders::pending_berths(world,corp,scale)==0 && cur_berths < scale.max_berths_with_data(world.data())
                     && (busy_in_scale as u32) >= cur_berths.max(1)
                     && corp_cash.raw() >= weights.corp_expand_cash_milli
                     && corp_cash >= expand_cost + exp_buf
@@ -6383,6 +6383,7 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
+                infra_build_queue: Vec::new(),
                 capex_depreciation: Vec::new(),
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,

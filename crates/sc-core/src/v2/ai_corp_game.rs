@@ -3918,6 +3918,8 @@ fn collect_workshop_queue_facts_json(
         workshops_json.push(serde_json::json!({
             "id": wid,
             "level": w.level,
+            "upgrading": corp.infra_build_queue.iter().any(|j|matches!(&j.kind,
+                super::types::CorpInfraBuildKind::WorkshopUpgrade{workshop_id,..} if workshop_id==wid)),
             "retool_days_left": w.retool_days_left,
             "line_mode": mode_slug,
             "assigned_component_ids": sorted_assigned,
@@ -4060,7 +4062,8 @@ pub fn plan_corp_production_and_capacity_month(
 
     let mut tooling_candidates = Vec::new();
     for entry in &world.data().workshops_and_yards.tooling_catalog {
-        if corp.unlocked_tooling.contains(&entry.id) {
+        if corp.unlocked_tooling.contains(&entry.id) || corp.infra_build_queue.iter().any(|j| matches!(&j.kind,
+            super::types::CorpInfraBuildKind::ToolingInstall{tooling_id} if tooling_id==&entry.id)) {
             continue;
         }
         let mut mat_demands = BTreeMap::new();
@@ -4096,6 +4099,9 @@ pub fn plan_corp_production_and_capacity_month(
         "small_berths": small_berths,
         "med_berths": med_berths,
         "cap_berths": cap_berths,
+        "pending_cap": super::work_orders::pending_berths(world,corp,YardScale::Capital),
+        "pending_med": super::work_orders::pending_berths(world,corp,YardScale::Medium),
+        "pending_small": super::work_orders::pending_berths(world,corp,YardScale::Small),
         "has_cap_demand": has_cap_demand,
         "active_small_jobs": active_small_jobs,
         "cap_capex_milli": Milli::from_int(YardScale::Capital.expand_capex_trade_with_data(world.data())).raw(),
@@ -4122,13 +4128,14 @@ pub fn plan_corp_production_and_capacity_month(
                 "small" => Some(YardScale::Small),
                 _ => None,
             };
-            if let Some(sc) = scale {
+            if let Some(sc) = scale.filter(|&s| super::work_orders::pending_berths(world,corp,s)==0) {
                 cmds.push((seat.clone(), SeatCommand::ExpandAssemblyYard { scale: sc }));
             }
         }
         if let Some(wid) = plan
             .get("upgrade_workshop_id")
             .and_then(|v| v.as_str())
+            .filter(|wid| !corp.infra_build_queue.iter().any(|j| matches!(&j.kind, super::types::CorpInfraBuildKind::WorkshopUpgrade{workshop_id,..} if workshop_id==*wid)))
             .filter(|s| !s.is_empty())
         {
             cmds.push((
@@ -5082,6 +5089,7 @@ mod tests {
                     monthly_cogs_acc: Milli::ZERO,
                     monthly_rd_acc: Milli::ZERO,
                     rd_carryforward: Milli::ZERO,
+                    infra_build_queue: Vec::new(),
                     capex_depreciation: Vec::new(),
                     dividend_payable: Milli::ZERO,
                     wages_payable: Milli::ZERO,

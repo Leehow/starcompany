@@ -58,6 +58,10 @@ impl Eq for ActivePoIndexCache {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
+    #[serde(default)]
+    pub(super) work_funds: BTreeMap<String, super::work_orders::WorkFund>,
+    #[serde(default)]
+    pub(super) reserved_inputs: BTreeMap<String, super::vic3_economy::ReservedInputs>,
     /// Older saves held purchase funds in escrow until construction milestones.
     #[serde(default)]
     pub(super) orders_paid_upfront: bool,
@@ -443,6 +447,11 @@ impl Ledger {
 
     /// Verify I1 (zero-sum), I2 (`M_internal == cumulative_external_flow`), and I3 (non-negative internals).
     pub fn verify_invariants(&self) -> Result<(), CoreError> {
+        for (id, fund) in &self.work_funds {
+            if self.balance(&super::work_orders::account(id)) != fund.amount {
+                return Err(CoreError::InvalidAction(format!("工单 {id} 托管余额与预付款不符")));
+            }
+        }
         if self.sealed_money.is_some_and(|initial| initial != self.cumulative_external_flow) {
             return Err(CoreError::InvalidAction("内部货币总额已偏离开局余额".into()));
         }

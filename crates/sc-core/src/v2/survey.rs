@@ -228,6 +228,33 @@ fn best_available_ship_and_skill_with_luts(
     (cap, skill)
 }
 
+pub(super) fn cancel_expedition(
+    w: &mut WorldV2,
+    pid: &str,
+    sys: &str,
+) -> Result<String, CoreError> {
+    let agency = w
+        .survey_agencies
+        .get_mut(pid)
+        .ok_or_else(|| CoreError::InvalidAction("未设勘探局".into()))?;
+    let i = agency
+        .orders
+        .iter()
+        .position(|o| o.system_id == sys)
+        .ok_or_else(|| CoreError::InvalidAction("未找到勘探任务".into()))?;
+    let o = &agency.orders[i];
+    let refund =
+        super::work_orders::settle(&mut w.ledger, &o.id, 10_000 - u64::from(o.progress_bp))?;
+    for ship in &mut agency.ships {
+        if ship.assigned_system_id.as_deref() == Some(sys) {
+            ship.assigned_system_id = None;
+        }
+    }
+    agency.orders.remove(i);
+    assign_idle_ships_to_orders(agency);
+    Ok(format!("勘探委托已取消，退回 {} Cr", fmt_milli(refund)))
+}
+
 fn assign_idle_ships_to_orders(agency: &mut SurveyAgencyState) {
     for order in &mut agency.orders {
         if order.assigned_ship_id.is_some() {
@@ -755,17 +782,11 @@ pub fn order_survey_expedition(
             .unwrap_or(40_000),
     );
 
-    // Validate & settle fee atomically BEFORE mutating agency orders.
-    world.ledger.transfer(
-        AccountId::Polity(polity_id.to_string()),
-        AccountId::SurveyAgency(polity_id.to_string()),
-        total_fee,
-        format!("深空勘探委托 ({sys_name} · {tier_label})"),
-        None,
-    )?;
-
-    ensure_survey_agency(world, polity_id);
     let order_id = world.ids.alloc("svexp");
+    super::work_orders::hold(world,&order_id,AccountId::Polity(polity_id.into()),
+        AccountId::SurveyAgency(polity_id.into()),total_fee,10_000,
+        format!("深空勘探委托 ({sys_name} · {tier_label})"))?;
+    ensure_survey_agency(world, polity_id);
     let now_day = world.clock.day;
     let luts = world
         .runtime_luts
@@ -913,6 +934,11 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             let agency = world.survey_agencies.get_mut(&pid).unwrap();
 
             if !already_known.is_empty() {
+                for o in agency.orders.iter().filter(|o| already_known.contains(&o.system_id)){
+                    if world.ledger.work_funds.contains_key(&o.id) {
+                        super::work_orders::settle(&mut world.ledger,&o.id,10_000-u64::from(o.progress_bp))?;
+                    }
+                }
                 agency
                     .orders
                     .retain(|o| !already_known.contains(&o.system_id));
@@ -961,6 +987,7 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                     order.progress_bp = order.progress_bp.saturating_add(rate).min(10_000);
                 }
                 if order.progress_bp >= 10_000 {
+                    super::work_orders::settle(&mut world.ledger,&order.id,0)?;
                     if let Some(sid) = order.assigned_ship_id.take() {
                         freed_ships.insert(sid);
                     }
@@ -1678,7 +1705,7 @@ mod tests {
             "royal_rush + extra_funding ({rush_rate} bp/d) must strongly outpace standard ({std_rate} bp/d)"
         );
 
-        // Also queue sys_b with expedited budget (100 Cr): total SurveyAgency cash >= 320 Cr -> emits ship order!
+        // Survey cash becomes spendable only once each assignment completes.
         let r_b = exec(
             &mut world,
             lord.clone(),
@@ -1689,6 +1716,11 @@ mod tests {
             },
         );
         assert!(r_b.ok, "{}", r_b.message);
+        assert!(world.survey_agencies[&pid].active_ship_offer.is_none());
+        for _ in 0..40 {
+            if world.survey_agencies[&pid].active_ship_offer.is_some(){ break; }
+            step_day_v2(&mut world, &weights).unwrap();
+        }
 
         let agency_cash = world.ledger.balance(&AccountId::SurveyAgency(pid.clone()));
         assert!(

@@ -2238,6 +2238,7 @@ pub fn recruit_ground_regiment(
     }
 
     // Atomically deduct physical equipment BOM across local market -> capital market -> polity firm stocks
+    let mut equipment = std::collections::BTreeMap::new();
     let mut arms_consumed_milli = 0i64;
     for (res_id, &unit_qty) in &def.batch_bom {
         let mut rem = Milli::from_int(unit_qty.saturating_mul(eff_batches as i64));
@@ -2291,24 +2292,17 @@ pub fn recruit_ground_regiment(
                 }
             }
         }
+        let taken = Milli::from_int(unit_qty.saturating_mul(eff_batches as i64)) - rem;
+        if taken > Milli::ZERO { equipment.insert(res_id.clone(),taken); }
     }
     if arms_consumed_milli > 0 {
-        *world
-            .society
-            .armaments_audit_consumed_milli
-            .entry(polity_id.to_string())
-            .or_insert(0) += arms_consumed_milli;
+        *world.society.armaments_audit_consumed_milli.entry(polity_id.to_string()).or_insert(0) += arms_consumed_milli;
     }
-
-    // 100% SFC-conserved training/equipment payment -> Households
+    let ord_id = world.ids.alloc("gord");
+    super::work_orders::hold(world,&ord_id,pol_acc,AccountId::Households(polity_id.into()),total_cost,
+        total_days.into(),format!("陆战兵种整编与装备拨款 ({pl_name} · {})", def.label_zh))?;
+    world.ledger.work_funds.get_mut(&ord_id).unwrap().inputs=equipment;
     if total_cost > Milli::ZERO {
-        world.ledger.transfer(
-            pol_acc,
-            AccountId::Households(polity_id.to_string()),
-            total_cost,
-            format!("陆战兵种整编与装备拨款 ({pl_name} · {})", def.label_zh),
-            None,
-        )?;
         if let Some(p) = world.polities.get_mut(polity_id) {
             p.last_monthly_expense += total_cost;
         }
@@ -2324,7 +2318,6 @@ pub fn recruit_ground_regiment(
         pool.ground_training_persons += draft_persons;
     }
 
-    let ord_id = world.ids.alloc("gord");
     let pf = world
         .governance
         .ground_warfare
@@ -3378,6 +3371,7 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             pf.training_queue = rem_q;
         }
         for ord in finished {
+            super::work_orders::settle(&mut world.ledger,&ord.id,0)?;
             let washout = (ord.reserved_persons - ord.output_heads).max(0);
             let pool_pol = find_polity_for_origin_pool(world, &ord.planet_id)
                 .unwrap_or_else(|| ord.polity_id.clone());

@@ -604,10 +604,22 @@ pub fn project_deck_to_legacy_macro_layout_with_data(
     data: &CompiledV2Data,
     deck: &DeckLayout,
 ) -> MacroBlockLayout {
+    let mut out = deck_refit_placements(deck);
     let legacy_count = deck.chassis.cell_count_with_data(data);
+    out.blocks.retain(|b| b.anchor_cell < legacy_count);
+    for b in &mut out.blocks {
+        b.span_rows = 1;
+        b.span_cols = 1;
+    }
+    out
+}
+
+/// Preserve native anchors and spans for interior selection, including upper decks.
+/// These placements are never passed to the smaller legacy physics grid.
+pub(super) fn deck_refit_placements(deck: &DeckLayout) -> MacroBlockLayout {
     let mut blocks = Vec::new();
     for blk in &deck.blocks {
-        if blk.anchor_cell >= legacy_count || blk.compartment.is_sealed_legacy() {
+        if blk.compartment.is_sealed_legacy() {
             continue;
         }
         let (shell, fitout) = match blk.compartment {
@@ -646,8 +658,8 @@ pub fn project_deck_to_legacy_macro_layout_with_data(
         };
         blocks.push(MacroBlockPlacement {
             anchor_cell: blk.anchor_cell,
-            span_rows: 1,
-            span_cols: 1,
+            span_rows: blk.span_rows,
+            span_cols: blk.span_cols,
             shell,
             fitout,
         });

@@ -701,16 +701,16 @@ impl CouncilCharter {
         let has_chambers = !self.chambers.is_empty();
         let has_cabinet = !self.minister_seats.is_empty();
         if self.executive_source == ExecutiveSource::Assembly && !has_chambers {
-            return Err("宪章非法：无商议院时不可将最高执行源设为 Assembly".into());
+            return Err("请先开启议会，再交由议会执政".into());
         }
         if self.executive_source == ExecutiveSource::Cabinet && !has_cabinet {
-            return Err("宪章非法：无大臣席位时不可将最高执行源设为 Cabinet".into());
+            return Err("请先增设大臣，再交由内阁执政".into());
         }
         for seat in &self.minister_seats {
             if seat.source == MinisterSource::Majority && !has_chambers {
                 return Err(format!(
-                    "宪章非法：席位 {} 设为多数派责任内阁但未设立任何商议院",
-                    seat.seat_id
+                    "{} 由多数派推举，请先开启议会",
+                    seat.title_zh
                 ));
             }
         }
@@ -718,10 +718,10 @@ impl CouncilCharter {
             let actors = [rule.propose, rule.approve, rule.execute, rule.veto];
             for actor in actors {
                 if actor == AuthorityActor::Assembly && !has_chambers {
-                    return Err("宪章非法：权限路由引用了不存在的商议院 Assembly".into());
+                    return Err("分域权责需要议会，请先开院".into());
                 }
                 if actor == AuthorityActor::Cabinet && !has_cabinet {
-                    return Err("宪章非法：权限路由引用了不存在的内阁 Cabinet".into());
+                    return Err("分域权责需要内阁，请先增设大臣".into());
                 }
             }
         }
@@ -1153,6 +1153,15 @@ pub struct PlanetPublicObs {
     pub top_practices: BTreeMap<String, u16>,
 }
 
+/// Public limits from the active room and the currently supplied crown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CouncilChannelRules {
+    pub crown: u8,
+    pub max_crony: u8,
+    pub max_total: u8,
+    pub silicon_online: bool,
+}
+
 /// Strictly allowlisted public snapshot passed to `preview_society()` and `strategy_ai.lua`.
 /// Physically excludes `WorldV2`, `Governor.greed_bp`, `death_month`, undetected `UndergroundPact`,
 /// `cosmic_truth`, and `rng_secret`.
@@ -1171,6 +1180,9 @@ pub struct SeatObservation {
     pub known_versions: BTreeMap<String, PracticeVersion>,
     pub completed_surveys: Vec<SurveyRecord>,
     pub council_charter: CouncilCharter,
+    pub channel_rules: CouncilChannelRules,
+    pub living_deity: bool,
+    pub contract_adoption_bp: i64,
     pub noble_public_retention: BTreeMap<HouseId, Milli>,
     pub foreign_trade_partners: BTreeSet<PolityId>,
 }
@@ -1181,6 +1193,14 @@ pub struct SocietyPreview {
     pub ok: bool,
     pub card: DiagnosticCard,
     pub compact_acceptance_band_zh: Option<String>,
+    pub charter_valid: Option<bool>,
+    pub emergent_regime_zh: Option<String>,
+    pub projected_crown_channels: Option<u8>,
+    pub projected_minister_channels: Option<u8>,
+    pub projected_total_channels: Option<u8>,
+    pub projected_chambers_count: Option<usize>,
+    pub opposition_bp: Option<u16>,
+    pub triggers_crisis: Option<bool>,
     pub estimated_cost: Milli,
     pub warnings_zh: Vec<String>,
 }

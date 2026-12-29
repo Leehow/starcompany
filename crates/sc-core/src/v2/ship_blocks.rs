@@ -6127,6 +6127,185 @@ fn eval_interior_refit_quote_lua(
         }
 }
 
+pub(super) fn native_deck<'a>(world: &'a WorldV2, id: &str) -> Option<&'a super::ship::DeckLayout> {
+    let deck = &world.assets.ship_deck_states.get(id)?.layout;
+    (!deck.legacy_topology_v1 && deck.alien.is_none()).then_some(deck)
+}
+
+// Permanent quarters only. A shuttle's temporary lift is not a barracks.
+pub(super) fn berths(
+    data: &CompiledV2Data,
+    chassis: BlockChassisTier,
+    fo: Option<FitOutKind>,
+) -> (&'static str, i64, i64) {
+    match fo {
+        Some(FitOutKind::HeavyMarineBarracks) => (
+            "陆战兵员",
+            chassis.marine_persons_per_cell_with_data(data),
+            0,
+        ),
+        Some(FitOutKind::CivilianHabitatCity) => (
+            "驻舰平民",
+            0,
+            chassis.habitat_persons_per_cell_with_data(data),
+        ),
+        _ => ("", 0, 0),
+    }
+}
+
+fn locked_compartment(deck: Option<&super::ship::DeckLayout>, b: &MacroBlockPlacement) -> bool {
+    if let Some(d) = deck {
+        return !d
+            .blocks
+            .iter()
+            .any(|v| v.anchor_cell == b.anchor_cell && v.compartment.is_space_bay());
+    }
+    matches!(
+        b.fitout,
+        Some(
+            FitOutKind::ArmoredCommandBridge
+                | FitOutKind::FusionReactorCore
+                | FitOutKind::MagneticTorchEngine
+        )
+    ) || matches!(
+        b.shell,
+        HullShellKind::ArmoredCitadelVault | HullShellKind::SternNozzleBay
+    )
+}
+
+fn refit_placements(world: &WorldV2, ship_id: &str, layout: &MacroBlockLayout) -> MacroBlockLayout {
+    native_deck(world, ship_id)
+        .map(super::ship::deck_refit_placements)
+        .unwrap_or_else(|| layout.clone())
+}
+
+fn berth_totals(data: &CompiledV2Data, layout: &MacroBlockLayout) -> (i64, i64) {
+    let mut totals = (0, 0);
+    for b in &layout.blocks {
+        let n = i64::from(b.span_cols.max(1)) * i64::from(b.span_rows.max(1));
+        let (_, m, h) = berths(data, layout.chassis, b.fitout);
+        totals.0 += n * m;
+        totals.1 += n * h;
+    }
+    totals
+}
+
+struct InteriorPlan {
+    layout: MacroBlockLayout,
+    evaluation: MacroBlockEvaluation,
+    changes: BTreeMap<u8, FitOutKind>,
+    total: u32,
+    before: (i64, i64),
+    after: (i64, i64),
+}
+
+// Preview and settlement must resolve exactly the same anchors, fit-outs and specs.
+// Native ships can have an independent, much smaller economic macro layout.
+fn plan_interior(
+    world: &WorldV2,
+    ship_id: &str,
+    corp_id: &str,
+    base: &MacroBlockLayout,
+    previous: &MacroBlockEvaluation,
+    targets: &BTreeMap<u8, FitOutKind>,
+) -> Result<InteriorPlan, String> {
+    let data = world.data_arc();
+    let deck = native_deck(world, ship_id);
+    let mut placements = refit_placements(world, ship_id, base);
+    let before = berth_totals(&data, &placements);
+    let mut changes = BTreeMap::new();
+    for (&cid, &fo) in targets {
+        let b = placements
+            .blocks
+            .iter_mut()
+            .find(|b| {
+                b.anchor_cell == cid
+                    || (deck.is_none()
+                        && b.covered_cells_with_data(&data, base.chassis)
+                            .is_ok_and(|v| v.contains(&cid)))
+            })
+            .ok_or_else(|| format!("舱格 #{cid} 没有可改装的舱块"))?;
+        if locked_compartment(deck, b) {
+            return Err(format!("舱格 #{cid} 核心龙骨舱不可私改"));
+        }
+        if !fo.is_chassis_compatible_with_data(&data, placements.chassis)
+            || !fo.is_compatible_with_data(&data, b.shell)
+        {
+            return Err(format!(
+                "舱格 #{cid} 不兼容「{}」",
+                fo.label_zh_with_data(&data)
+            ));
+        }
+        if b.fitout != Some(fo) {
+            b.fitout = Some(fo);
+            changes.insert(b.anchor_cell, fo);
+        }
+    }
+    let total = placements.blocks.len().max(1) as u32;
+    let after = berth_totals(&data, &placements);
+    let (layout, evaluation) = if let Some(d) = deck {
+        let (_, ev) = super::ship::diagnose::evaluate_interior_refit(&data, d, &changes)
+            .map_err(|errors| errors.join("；"))?;
+        let mut result = previous.clone();
+        // Preserve the commissioned hull, external weapon mounts and armor. Only
+        // apply interior-dependent values from the validated deck.
+        let ship = &world.assets.ships[ship_id];
+        let mut specs = ship.specs.clone();
+        // A retrofit must not replace frozen standard-hull propulsion, price or
+        // crew with the independent 3D preset used for boarding. Only designs
+        // actually commissioned from this evaluator use its absolute specs.
+        if world
+            .assets
+            .blueprint_deck_layouts
+            .contains_key(&ship.blueprint_id)
+        {
+            specs.crew_nominal = ev.watch_crew_nominal;
+            specs.crew_min = (ev.watch_crew_nominal / 2).max(1_000);
+            specs.delta_v_milli = ev.delta_v_milli;
+            specs.estimated_cost = Milli(ev.estimated_cost_milli);
+        }
+        specs.cargo_cap_milli = ev.cargo_capacity_milli;
+        result.dynamic_class_name = ev.dynamic_class_name;
+        result.marine_capacity_persons = after.0;
+        result.civilian_capacity_persons = after.1;
+        result.population_capacity_persons = after.0 + after.1 + i64::from(specs.crew_nominal);
+        result.commercial_income_per_port_milli = ev.commercial_income_milli;
+        result.delta_v_milli = specs.delta_v_milli;
+        result.capabilities.can_board = ev.marine_capacity_persons > 0;
+        result.capabilities.can_haul = ev.cargo_capacity_milli > 0;
+        result.capabilities.can_colonize = after.1 > 0;
+        result.synthesized_specs = specs;
+        // Update a legacy economic slot only when it represents the same bay.
+        // Other decks are stored in the native runtime, never aliased onto D0.
+        let mut economic = base.clone();
+        for b in &mut economic.blocks {
+            if let Some(&fo) = changes.get(&b.anchor_cell) {
+                if placements
+                    .blocks
+                    .iter()
+                    .any(|v| v.anchor_cell == b.anchor_cell && v.shell == b.shell)
+                    && !locked_compartment(None, b)
+                {
+                    b.fitout = Some(fo);
+                }
+            }
+        }
+        (economic, result)
+    } else {
+        let ev =
+            evaluate_macro_block_layout_with_data(&data, world.corps.get(corp_id), &placements);
+        (placements, ev)
+    };
+    Ok(InteriorPlan {
+        layout,
+        evaluation,
+        changes,
+        total,
+        before,
+        after,
+    })
+}
+
 /// Authoritative handler for `SeatCommand::RefitShipInteriorFitOut`.
 pub fn refit_ship_interior_fitout(
     world: &mut WorldV2,
@@ -6190,76 +6369,27 @@ pub fn refit_ship_interior_fitout(
         ));
     }
 
-    let (base_layout, prev_eval) = resolve_ship_macro_state(world, ship_id).ok_or_else(|| {
+    let (base_layout, prev_eval) = super::boarding_combat::resolve_or_synthesize_ship_macro_state(world, ship_id).ok_or_else(|| {
         CoreError::InvalidAction(format!(
             "舰船「{ship_name}」不是采用积木毛坯×装修架构建造的舰体，无法执行模块化室内重装修"
         ))
     })?;
 
     let data = world.data_arc();
-    let mut next_layout = base_layout.clone();
-    let mut changed_blocks = BTreeSet::new();
-    let mut changed_target_fitouts = Vec::new();
-
-    for (&cell_id, &new_fo) in cell_fitouts {
-        if !new_fo.is_chassis_compatible_with_data(&data, base_layout.chassis) {
-            return Err(CoreError::InvalidAction(format!(
-                "舱格 #{cell_id} 不可安装「{}」：该重型精密车间仅限大型主力船壳 (Capital · 12格) 与泰坦船壳 (Titan · 16格) 安装，当前为 {:?}",
-                new_fo.label_zh_with_data(&data),
-                base_layout.chassis
-            )));
-        }
-        let Some((b_idx, blk)) = next_layout
-            .blocks
-            .iter_mut()
-            .enumerate()
-            .find(|(_, b)| {
-                b.covered_cells_with_data(&data, base_layout.chassis)
-                    .is_ok_and(|cov| cov.contains(&cell_id))
-            })
-        else {
-            return Err(CoreError::InvalidAction(format!(
-                "舱格 #{cell_id} 为无毛坯骨架走廊，不可在不焊毛坯舱的情况下直接安装内部装修"
-            )));
-        };
-        if !new_fo.is_compatible_with_data(&data, blk.shell) {
-            return Err(CoreError::InvalidAction(format!(
-                "舱格 #{cell_id} 的现有毛坯「{}」无法兼容内部装修「{}」（不拆毛坯不可跨结构强装）",
-                blk.shell.label_zh_with_data(&data),
-                new_fo.label_zh_with_data(&data)
-            )));
-        }
-        if blk.fitout != Some(new_fo) {
-            blk.fitout = Some(new_fo);
-            if changed_blocks.insert(b_idx) {
-                changed_target_fitouts.push(new_fo);
-            }
-        }
+    let plan = plan_interior(world, ship_id, corp_id, &base_layout, &prev_eval, cell_fitouts)
+        .map_err(CoreError::InvalidAction)?;
+    let next_layout = plan.layout;
+    let next_eval = plan.evaluation;
+    let cell_fitouts = &plan.changes;
+    if cell_fitouts.is_empty() {
+        return Err(CoreError::InvalidAction("所选舱格已是目标内部装修用途，无需改装".into()));
     }
-
-    if changed_blocks.is_empty() {
-        return Err(CoreError::InvalidAction(
-            "所选舱格已是目标内部装修用途，无需改装".into(),
-        ));
-    }
-
-    let next_eval = {
-        let corp = world.corps.get(corp_id);
-        evaluate_macro_block_layout_with_data(&data, corp, &next_layout)
-    };
     if !next_eval.synthesized_specs.valid {
-        return Err(CoreError::InvalidAction(format!(
-            "重装修后物理/龙骨应力校验未通过：{}",
-            next_eval.synthesized_specs.validation_errors.join("；")
-        )));
+        return Err(CoreError::InvalidAction(next_eval.synthesized_specs.validation_errors.join("；")));
     }
-
-    let total_blocks = next_layout.blocks.len().max(1) as i64;
-    let changed_cnt = changed_blocks.len() as i64;
-    let ordered_target_fitouts: Vec<FitOutKind> = changed_blocks
-        .iter()
-        .filter_map(|&b_idx| next_layout.blocks.get(b_idx).and_then(|b| b.fitout))
-        .collect();
+    let total_blocks = i64::from(plan.total);
+    let changed_cnt = cell_fitouts.len() as i64;
+    let ordered_target_fitouts: Vec<_> = cell_fitouts.values().copied().collect();
     let (onboard_parts_used, keys_to_consume) =
         plan_shipboard_fitout_refit_consumption(world, ship_id, &ordered_target_fitouts);
 
@@ -6452,13 +6582,9 @@ pub fn refit_ship_interior_fitout(
         c.monthly_cogs_acc += mat_paid + labor_wage_fee;
     }
 
-    let overrides_entry = world
-        .assets
-        .ship_fitouts
-        .entry(ship_id.to_string())
-        .or_default();
-    for (&cid, &fo) in cell_fitouts {
-        overrides_entry.insert(cid, fo);
+    if native_deck(world, ship_id).is_none() {
+        let overrides = world.assets.ship_fitouts.entry(ship_id.to_string()).or_default();
+        overrides.extend(cell_fitouts.iter().map(|(&cid, &fo)| (cid, fo)));
     }
 
     let old_class = prev_eval.dynamic_class_name;
@@ -6472,10 +6598,7 @@ pub fn refit_ship_interior_fitout(
         sh.hp_milli = ((i128::from(sh.specs.max_hp_milli) * hp_ratio_bp) / 10_000) as i64;
         sh.remaining_dv_milli = sh.remaining_dv_milli.min(sh.specs.delta_v_milli);
     }
-    let luts = world
-        .runtime_luts
-        .clone()
-        .unwrap_or_else(crate::v2::policy_host::official_base_luts);
+    let luts = world.runtime_luts.clone().expect("bound ship runtime");
     world
         .assets
         .ship_block_layouts
@@ -6494,7 +6617,6 @@ pub fn refit_ship_interior_fitout(
     );
     crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
     crate::v2::ship_intel::on_ship_interior_refitted(world, ship_id);
-    let _ = changed_target_fitouts;
 
     let workshop_note = if onboard_parts_used > 0 {
         format!(
@@ -6646,7 +6768,12 @@ pub struct ViewShipInteriorRefitBlock {
     pub shell_label_zh: String,
     pub current_fitout: Option<FitOutKind>,
     pub current_fitout_label_zh: String,
+    #[serde(default)]
     pub locked_core: bool,
+    #[serde(default)]
+    pub lock_reason_zh: String,
+    #[serde(default)]
+    pub covered_cells: Vec<u8>,
     pub compatible_fitouts: Vec<(FitOutKind, String)>,
 }
 
@@ -6701,6 +6828,18 @@ pub struct ShipInteriorRefitPreviewResponse {
     pub cargo_cap_after: i64,
     pub population_before: i64,
     pub population_after: i64,
+    #[serde(default)]
+    pub staff_required_before: i64,
+    #[serde(default)]
+    pub staff_required_after: i64,
+    #[serde(default)]
+    pub marine_capacity_before: i64,
+    #[serde(default)]
+    pub marine_capacity_after: i64,
+    #[serde(default)]
+    pub civilian_capacity_before: i64,
+    #[serde(default)]
+    pub civilian_capacity_after: i64,
     pub marine_cap_before: i64,
     pub marine_cap_after: i64,
     pub commercial_income_before_cr: i64,
@@ -6908,6 +7047,12 @@ pub fn preview_ship_interior_refit(
         cargo_cap_after: 0,
         population_before: 0,
         population_after: 0,
+        staff_required_before: 0,
+        staff_required_after: 0,
+        marine_capacity_before: 0,
+        marine_capacity_after: 0,
+        civilian_capacity_before: 0,
+        civilian_capacity_after: 0,
         marine_cap_before: 0,
         marine_cap_after: 0,
         commercial_income_before_cr: 0,
@@ -6936,66 +7081,31 @@ pub fn preview_ship_interior_refit(
             .unwrap_or_else(|| world.player_corp_id.clone()),
     };
 
-    let Some((base_layout, prev_eval)) = resolve_ship_macro_state(world, ship_id) else {
+    let Some((base_layout, prev_eval)) = super::boarding_combat::resolve_or_synthesize_ship_macro_state(world, ship_id) else {
         return err_resp(format!(
             "「{}」非积木毛坯×内饰架构舰船，无法进行模块化内舱重装",
             sh.name
         ));
     };
 
-    let mut target_map = if let Some(pid) = preset_id {
-        synthesize_interior_refit_preset_for_layout_with_data(&data, &base_layout, pid)
-    } else {
-        BTreeMap::new()
-    };
+    let mut target_map = BTreeMap::new();
+    if let Some(pid) = preset_id {
+        let mut placements = refit_placements(world, ship_id, &base_layout);
+        placements.blocks.retain(|b| !locked_compartment(native_deck(world, ship_id), b));
+        target_map = synthesize_interior_refit_preset_for_layout_with_data(&data, &placements, pid);
+    }
     if let Some(custom) = custom_cell_fitouts {
-        for (&k, &v) in custom {
-            target_map.insert(k, v);
-        }
+        target_map.extend(custom);
     }
-
-    let mut next_layout = base_layout.clone();
-    let mut changed_blocks = BTreeSet::new();
-    let mut applied_map = BTreeMap::new();
-    let mut compat_errors = Vec::new();
-
-    for (&cid, &fo) in &target_map {
-        if !fo.is_chassis_compatible_with_data(&data, base_layout.chassis) {
-            compat_errors.push(format!(
-                "舱格 #{cid} 不可安装「{}」（需大型/泰坦船壳）",
-                fo.label_zh_with_data(&data)
-            ));
-            continue;
-        }
-        if let Some((idx, blk)) = next_layout.blocks.iter_mut().enumerate().find(|(_, b)| {
-            b.covered_cells_with_data(&data, base_layout.chassis)
-                .is_ok_and(|cov| cov.contains(&cid))
-        }) {
-            if !fo.is_compatible_with_data(&data, blk.shell) {
-                compat_errors.push(format!(
-                    "舱格 #{cid} 毛坯「{}」不兼容「{}」",
-                    blk.shell.label_zh_with_data(&data),
-                    fo.label_zh_with_data(&data)
-                ));
-                continue;
-            }
-            if blk.fitout != Some(fo) {
-                blk.fitout = Some(fo);
-                changed_blocks.insert(idx);
-                applied_map.insert(blk.anchor_cell, fo);
-            }
-        }
-    }
-
-    let next_eval =
-        evaluate_macro_block_layout_with_data(&data, world.corps.get(&corp_id), &next_layout);
-    let total_blocks = next_layout.blocks.len().max(1) as u32;
-    let changed_cnt = changed_blocks.len() as u32;
-
-    let ordered_target_fitouts: Vec<FitOutKind> = changed_blocks
-        .iter()
-        .filter_map(|&b_idx| next_layout.blocks.get(b_idx).and_then(|b| b.fitout))
-        .collect();
+    let plan = match plan_interior(world, ship_id, &corp_id, &base_layout, &prev_eval, &target_map) {
+        Ok(plan) => plan,
+        Err(msg) => return err_resp(msg),
+    };
+    let next_eval = plan.evaluation;
+    let total_blocks = plan.total;
+    let applied_map = plan.changes;
+    let changed_cnt = applied_map.len() as u32;
+    let ordered_target_fitouts: Vec<_> = applied_map.values().copied().collect();
     let (onboard_parts_used, _) =
         plan_shipboard_fitout_refit_consumption(world, ship_id, &ordered_target_fitouts);
 
@@ -7089,7 +7199,7 @@ pub fn preview_ship_interior_refit(
         ),
     };
 
-    let mut validation_errors = compat_errors;
+    let mut validation_errors = Vec::new();
     if !next_eval.synthesized_specs.valid {
         validation_errors.extend(next_eval.synthesized_specs.validation_errors.clone());
     }
@@ -7131,18 +7241,24 @@ pub fn preview_ship_interior_refit(
         next_class_name: next_eval.dynamic_class_name.clone(),
         prev_role_tags_zh: prev_eval.capabilities.role_tags_zh.clone(),
         next_role_tags_zh: next_eval.capabilities.role_tags_zh.clone(),
-        firepower_before: prev_eval.synthesized_specs.firepower_milli / 1_000,
+        firepower_before: sh.specs.firepower_milli / 1_000,
         firepower_after: next_eval.synthesized_specs.firepower_milli / 1_000,
-        armor_before: prev_eval.synthesized_specs.armor_milli / 1_000,
+        armor_before: sh.specs.armor_milli / 1_000,
         armor_after: next_eval.synthesized_specs.armor_milli / 1_000,
-        delta_v_before: prev_eval.synthesized_specs.delta_v_milli,
+        delta_v_before: sh.specs.delta_v_milli,
         delta_v_after: next_eval.synthesized_specs.delta_v_milli,
-        cargo_cap_before: prev_eval.synthesized_specs.cargo_cap_milli / 1_000,
+        cargo_cap_before: sh.specs.cargo_cap_milli / 1_000,
         cargo_cap_after: next_eval.synthesized_specs.cargo_cap_milli / 1_000,
         population_before: prev_eval.population_capacity_persons,
         population_after: next_eval.population_capacity_persons,
-        marine_cap_before: prev_eval.marine_capacity_persons,
-        marine_cap_after: next_eval.marine_capacity_persons,
+        staff_required_before: i64::from(sh.specs.crew_nominal),
+        staff_required_after: i64::from(next_eval.synthesized_specs.crew_nominal),
+        marine_capacity_before: plan.before.0,
+        marine_capacity_after: plan.after.0,
+        civilian_capacity_before: plan.before.1,
+        civilian_capacity_after: plan.after.1,
+        marine_cap_before: plan.before.0,
+        marine_cap_after: plan.after.0,
         commercial_income_before_cr: prev_eval.commercial_income_per_port_milli / 1_000,
         commercial_income_after_cr: next_eval.commercial_income_per_port_milli / 1_000,
         duty_cycle_before_bp: prev_eval.duty_cycle_bp,
@@ -7158,7 +7274,18 @@ pub fn project_ship_interior_refit_summary(
     ship_id: &str,
 ) -> Option<ViewShipInteriorRefitSummary> {
     let sh = world.assets.ships.get(ship_id)?;
-    let (layout, prev_eval) = resolve_ship_macro_state(world, ship_id)?;
+    // A legacy hull has only a reconstructed cutaway. Expose its interior to
+    // the Lord, but do not price an entire catalog of nonexistent blueprint
+    // presets on every seat refresh. Explicit previews still use plan_interior.
+    let registered = resolve_ship_macro_state(world, ship_id);
+    let with_presets = registered.is_some();
+    let (layout, prev_eval) = match registered {
+        Some(state) => state,
+        None if matches!(seat, Seat::Lord { .. } | Seat::System) => {
+            super::boarding_combat::resolve_or_synthesize_ship_macro_state(world, ship_id)?
+        }
+        None => return None,
+    };
     let data = world.data_arc();
 
     let (can_refit_now, block_reason_zh) = match &sh.location {
@@ -7180,25 +7307,31 @@ pub fn project_ship_interior_refit_summary(
         ),
     };
 
+    let deck = native_deck(world, ship_id);
+    let layout = refit_placements(world, ship_id, &layout);
+    let coverage = deck.and_then(|d| {
+        let geo = super::ship::build_deck_geometry_with_data(&data, d.chassis);
+        super::ship::map_cells_to_blocks_with_data(&data, &geo, d).ok()
+    });
     let blocks: Vec<ViewShipInteriorRefitBlock> = layout
         .blocks
         .iter()
         .map(|blk| {
-            let locked_core = matches!(
-                blk.fitout,
-                Some(
-                    FitOutKind::ArmoredCommandBridge
-                        | FitOutKind::FusionReactorCore
-                        | FitOutKind::MagneticTorchEngine
-                )
-            ) || blk.shell == HullShellKind::ArmoredCitadelVault
-                || blk.shell == HullShellKind::SternNozzleBay;
+            let locked_core = locked_compartment(deck, blk);
+            let covered_cells = match (deck, &coverage) {
+                (Some(d), Some(map)) => map.iter().filter_map(|(&id, &idx)|
+                    (d.blocks[idx].anchor_cell == blk.anchor_cell).then_some(id)).collect(),
+                (Some(_), None) => vec![blk.anchor_cell],
+                _ => blk.covered_cells_with_data(&data, layout.chassis).unwrap_or_default(),
+            };
             let compatible_fitouts: Vec<(FitOutKind, String)> = FitOutKind::ALL
                 .iter()
                 .copied()
                 .filter(|f| {
-                    f.is_compatible_with_data(&data, blk.shell)
+                    !locked_core && f.is_compatible_with_data(&data, blk.shell)
                         && f.is_chassis_compatible_with_data(&data, layout.chassis)
+                        && deck.is_none_or(|_| super::ship::SpaceBayShell::from_key(blk.shell.as_str())
+                            .is_some_and(|shell| shell.compatible_with_fitout_with_data(&data, *f)))
                 })
                 .map(|f| (f, f.label_zh_with_data(&data).to_string()))
                 .collect();
@@ -7214,6 +7347,8 @@ pub fn project_ship_interior_refit_summary(
                     .map(|f| f.label_zh_with_data(&data).to_string())
                     .unwrap_or_else(|| "未装修".into()),
                 locked_core,
+                covered_cells,
+                lock_reason_zh: if locked_core { "核心龙骨舱不可私改".into() } else { String::new() },
                 compatible_fitouts,
             }
         })
@@ -7227,7 +7362,7 @@ pub fn project_ship_interior_refit_summary(
 
     let mut presets = Vec::new();
     let mut payer_label_zh = "帝国国库".to_string();
-    for pid in preset_ids {
+    for pid in preset_ids.into_iter().filter(|_| with_presets) {
         let lbl = data.str_at(
             &format!(
                 "/shipbuilding/macro_blocks_and_presets/interior_refit/presets/{pid}/label_zh"
@@ -7321,6 +7456,136 @@ mod tests {
     use super::*;
     use crate::v2::engine::{apply_command, new_world_v2};
     use crate::v2::types::{CommandEnvelope, GalaxySpec, Seat, SeatCommand, V2RulesConfig};
+
+    #[test]
+    fn watch_and_berths_reconcile_real_decks_and_refit() {
+        let mut w = new_world_v2(
+            "watch".into(),
+            &GalaxySpec {
+                map_seed: "watch".into(),
+                empire_count: 2,
+                ..Default::default()
+            },
+            "皇室".into(),
+            "船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+        let seat = Seat::Lord {
+            polity_id: pid.clone(),
+        };
+        let corp = w.player_corp_id.clone();
+        let cut = |w: &WorldV2, id: &str| {
+            let v = crate::v2::boarding_combat::project_ship_cutaway_summary(w, &seat, id).unwrap();
+            let ship = &w.assets.ships[id];
+            assert_eq!(v.staff_required_total, i64::from(ship.specs.crew_nominal));
+            assert_eq!(v.staff_assigned_total, i64::from(ship.crew_assigned));
+            assert_eq!(
+                v.cells
+                    .iter()
+                    .map(|c| c.staff_required_persons)
+                    .sum::<i64>(),
+                v.staff_required_total
+            );
+            assert_eq!(
+                v.cells
+                    .iter()
+                    .map(|c| c.staff_assigned_persons)
+                    .sum::<i64>(),
+                v.staff_assigned_total
+            );
+            assert!(v
+                .cells
+                .iter()
+                .all(|c| c.is_empty_corridor || c.staff_required_persons > 0));
+            v
+        };
+        for hull in [HullClass::Corvette, HullClass::Cruiser] {
+            let ship = w
+                .assets
+                .ships
+                .values()
+                .find(|sh| sh.owner == OwnerId::Polity(pid.clone()) && sh.specs.hull_class == hull)
+                .unwrap();
+            let id = ship.id.clone();
+            let before = cut(&w, &id);
+            assert_eq!(
+                before.cells.len(),
+                native_deck(&w, &id).unwrap().blocks.len()
+            );
+            let mut uneven = w.clone();
+            uneven.assets.ships.get_mut(&id).unwrap().crew_assigned = 1001;
+            assert_eq!(cut(&uneven, &id).staff_assigned_total, 1001);
+            let ir = project_ship_interior_refit_summary(&w, &seat, &id).unwrap();
+            let fixed = ir.blocks.iter().find(|b| b.locked_core).unwrap();
+            let locked = BTreeMap::from([(fixed.anchor_cell, FitOutKind::BulkCargoRacks)]);
+            assert!(!preview_ship_interior_refit(&w, &seat, &id, Some(&locked), None).valid);
+            assert!(refit_ship_interior_fitout(&mut w, &corp, &id, &locked).is_err());
+            if hull == HullClass::Cruiser {
+                for fo in [
+                    FitOutKind::HeavyMarineBarracks,
+                    FitOutKind::CivilianHabitatCity,
+                ] {
+                    let b = ir
+                        .blocks
+                        .iter()
+                        .find(|b| !b.locked_core && b.compatible_fitouts.iter().any(|f| f.0 == fo))
+                        .unwrap();
+                    assert!(b.anchor_cell >= ir.chassis.cell_count_with_data(w.data()));
+                    let delta = BTreeMap::from([(b.anchor_cell, fo)]);
+                    let old = cut(&w, &id);
+                    let pv = preview_ship_interior_refit(&w, &seat, &id, Some(&delta), None);
+                    assert!(
+                        pv.ok && pv.valid,
+                        "{:?} {:?}",
+                        pv.error_zh,
+                        pv.validation_errors
+                    );
+                    assert_eq!(pv.staff_required_before, old.staff_required_total);
+                    assert_eq!(pv.delta_v_before, pv.delta_v_after);
+                    assert_eq!(pv.staff_required_after, pv.staff_required_before);
+                    assert_eq!(pv.marine_capacity_before, old.marine_capacity_total);
+                    assert_eq!(pv.civilian_capacity_before, old.civilian_capacity_total);
+                    refit_ship_interior_fitout(&mut w, &corp, &id, &delta).unwrap();
+                    let after = cut(&w, &id);
+                    assert_eq!(pv.staff_required_after, after.staff_required_total);
+                    assert_eq!(pv.marine_capacity_after, after.marine_capacity_total);
+                    assert_eq!(pv.civilian_capacity_after, after.civilian_capacity_total);
+                    let cell = after
+                        .cells
+                        .iter()
+                        .find(|c| c.cell_id == b.anchor_cell)
+                        .unwrap();
+                    assert_eq!(cell.fitout_kind, fo.as_str());
+                    assert!(cell.embark_capacity_persons > 0);
+                    let mut loaded = w.clone();
+                    let role = if fo == FitOutKind::HeavyMarineBarracks {
+                        crate::v2::ship_cohorts::ShipCohortRole::Marine
+                    } else {
+                        crate::v2::ship_cohorts::ShipCohortRole::Civilian
+                    };
+                    let cohorts = loaded.assets.ship_cohorts.get_mut(&id).unwrap();
+                    let mut passengers = cohorts[0].clone();
+                    passengers.role = role;
+                    passengers.persons = 997;
+                    cohorts.push(passengers);
+                    let manifest = cut(&loaded, &id);
+                    assert_eq!(
+                        manifest
+                            .cells
+                            .iter()
+                            .map(|c| c.embark_assigned_persons)
+                            .sum::<i64>(),
+                        997
+                    );
+                    w.ledger.verify_invariants().unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn capital_chassis_auto_classifies_armed_merchant_vs_liner_and_refits_in_port_without_rebuilding_shell()

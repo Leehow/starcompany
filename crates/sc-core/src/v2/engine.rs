@@ -553,6 +553,7 @@ pub fn new_world_v2_with_bundle(
             monthly_cogs_acc: Milli::ZERO,
             monthly_rd_acc: Milli::ZERO,
             rd_carryforward: Milli::ZERO,
+            infra_build_queue: Vec::new(),
             capex_depreciation: Vec::new(),
             dividend_payable: Milli::ZERO,
             wages_payable: Milli::ZERO,
@@ -665,6 +666,7 @@ pub fn new_world_v2_with_bundle(
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
+                infra_build_queue: Vec::new(),
                 capex_depreciation: Vec::new(),
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,
@@ -1423,6 +1425,24 @@ fn dispatch_command_inner(
                 "太空领主教学引导已隐藏".into()
             })
         }
+        (Seat::Lord { polity_id }, SeatCommand::CancelPlanetConstruction { planet_id, job_id }) =>
+            super::planetary::cancel_construction(world, polity_id, planet_id, job_id),
+        (Seat::Lord { polity_id }, SeatCommand::CancelEmpireWonder { wonder }) =>
+            super::planetary::cancel_wonder(world, polity_id, *wonder),
+        (Seat::Lord { polity_id }, SeatCommand::CancelSurveyExpedition { system_id }) =>
+            survey::cancel_expedition(world, polity_id, system_id),
+        (Seat::Lord { polity_id }, SeatCommand::CancelRfq { contract_id }) =>
+            contracts::retract_rfq(world, contract_id, Some(polity_id), None),
+        (Seat::Lord { polity_id }, SeatCommand::CancelGroundTraining { planet_id, job_id }) =>
+            super::work_orders::cancel_training(world, polity_id, planet_id, job_id),
+        (Seat::Lord { polity_id }, SeatCommand::CancelSocialSurvey { survey_id }) =>
+            super::society::academy::cancel_survey(world, polity_id, survey_id),
+        (Seat::Corp { corp_id }, SeatCommand::CancelCorpInfraBuild { job_id }) =>
+            super::work_orders::cancel_infra(world, corp_id, job_id),
+        (Seat::Corp { corp_id }, SeatCommand::WithdrawRfqQuote { contract_id }) =>
+            contracts::retract_rfq(world, contract_id, None, Some(corp_id)),
+        (Seat::Corp { corp_id }, SeatCommand::CancelComponentBenchTest { component_id }) =>
+            corp_science::cancel_bench(world, corp_id, component_id),
         (Seat::Lord { polity_id }, SeatCommand::PublishRfq { title, spec }) => {
             let cid = contracts::publish_rfq(world, polity_id, title.clone(), spec.clone())?;
             Ok(format!("发布定制军购标书「{title}」({cid})"))
@@ -4709,6 +4729,9 @@ mod tests {
             },
         );
         assert!(r_upg.ok, "{}", r_upg.message);
+        assert_eq!(world.corps[&world.player_corp_id].infra_build_queue.len(),2);
+        super::super::work_orders::finish_test_builds(&mut world);
+        assert!(world.corps[&world.player_corp_id].unlocked_tooling.contains("imp_quick_jig"));
 
         // Old QueueFactory must be rejected under V2.3 JIT!
         assert!(
@@ -4902,6 +4925,9 @@ mod tests {
             },
         );
         assert!(r_branch.ok, "{}", r_branch.message);
+        assert!(world.corps[&world.player_corp_id].branches.is_empty());
+        super::super::work_orders::finish_test_builds(&mut world);
+        assert_eq!(world.corps[&world.player_corp_id].branches.len(),1);
 
         for (res, qty) in [
             ("alloys", 90),
@@ -6255,7 +6281,7 @@ mod tests {
         assert!(world.corps[&world.player_corp_id].shipyard_jobs.is_empty());
         assert!(world.corps[&world.player_corp_id].workshop_tasks.is_empty());
         assert_eq!(world.assets.total_owner_stock(&corp_owner, "alloys"), Milli::ZERO);
-        assert!(world.ledger.balance(&AccountId::Corp(world.player_corp_id.clone())) > cash_after_start);
+        assert_eq!(world.ledger.balance(&AccountId::Corp(world.player_corp_id.clone())),cash_before);
         world.ledger.verify_invariants().unwrap();
     }
 
@@ -6322,6 +6348,7 @@ mod tests {
 
         // Expand Capital Megadock & verify Battleship realistic duration (160-220d) vs Corvette (8-18d) vs Cruiser (70-115d)!
         assert!(exec(&mut world, SeatCommand::ExpandAssemblyYard { scale: YardScale::Capital }).ok);
+        super::super::work_orders::finish_test_builds(&mut world);
         let q_corv = corp_industry::quote_ship_build_jit(
             &world,
             &world.player_corp_id,

@@ -1014,10 +1014,7 @@ pub fn apply_society_command(
         } => {
             let ver =
                 ecology::register_practice_version(world, polity_id, base_practice_id, amendments)?;
-            Ok(format!(
-                "已登记不可变实践版本 [{}]（{}）",
-                ver.version_id, ver.label_zh
-            ))
+            Ok(format!("条款已应用 · {}", ver.label_zh))
         }
         SeatCommand::StartSocialPilot {
             version_id,
@@ -1104,7 +1101,7 @@ pub fn apply_society_command(
                 ps.planet_media_share_bp.insert(planet_id.clone(), clamped);
             }
             Ok(format!(
-                "星球 {planet_id} 轻工典籍印务产线占比已设为 {clamped} bp（上限 {max_bp} bp）"
+                "典籍印务配额已设为 {}%（上限 {}%）", clamped / 100, max_bp / 100
             ))
         }
         SeatCommand::OfferCapitalCompact {

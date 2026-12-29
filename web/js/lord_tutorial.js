@@ -39,21 +39,15 @@ function pickTarget(selectors) {
 const STEP_SELECTORS = {
   survey_frontier: ['[data-cmd="survey_system"]', '[data-lord-map-canvas]', '[data-lord-dock] [data-tab="map"]'],
   claim_and_colonize: ['[data-settle-submit]', '[data-cmd="colonize_planet"]', '[data-cmd="claim_system"]', '[data-lord-map-canvas]', '[data-lord-dock] [data-tab="map"]'],
-  fiscal_and_concession: ['[data-sector-tax]', '[data-city-tax]', '[data-subsidize-firm]', '[data-lord-dock] [data-tab="treasury"]'],
-  charter_and_rfq: ['[data-form-rfq] button[type="submit"]', '[data-lord-dock] [data-tab="charter"]'],
+  fiscal_and_concession: ['[data-sector-tax]', '[data-city-tax]', '[data-subsidize-firm]', '[data-lord-dock] [data-tab="finance"]'],
+  charter_and_rfq: ['[data-form-rfq] button[type="submit"]', '[data-lord-dock] [data-tab="warroom"]'],
   warroom_sortie: ['[data-form-draft][data-draft-ready="1"] button[type="submit"]', '[data-action="move-fleet-inline"]', '[data-lord-dock] [data-tab="warroom"]'],
-  court_graduation: ['[data-lord-dock] [data-tab="court"]', '.v2-chamber-stage', '.v2-imp-hero'],
+  court_graduation: ['[data-lord-dock] [data-tab="council"]', '.v2-chamber-stage', '.v2-imp-hero'],
 };
 
 const TAB_LABELS = {
-  map: '星图疆域',
-  planets: '税政企业',
-  court: '宫廷封臣',
-  society: '社科商议',
-  treasury: '财政海关',
-  warroom: '军务战区',
-  charter: '宪章招标',
-  diplomacy: '列强外交',
+  map: '星图疆域', planets: '行星建设', council: '皇家议事厅', ideology: '主体思想',
+  warroom: '军务战区', diplomacy: '列强外交', finance: '财政物价',
 };
 
 export function createLordTutorialOverlay(mountRoot, { sendCmd, getActiveTab, setTab, focusSurveyTarget, focusColonizeTarget } = {}) {
@@ -136,14 +130,18 @@ export function createLordTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
 
     const total = tut.steps.length;
     const idx = Math.max(0, Math.min(total - 1, Number(tut.current_step || 0)));
-    const cur = tut.steps[idx];
+    const step = tut.steps[idx];
+    const cur = step.target_tab === 'society' ? { ...step, target_tab: 'ideology' } : step;
     const doneCount = tut.steps.filter((s) => s.done).length;
     const curTab = getActiveTab?.();
-    const needJumpTab = cur.target_tab && curTab !== cur.target_tab;
+    const targetSub = { fiscal_and_concession: 'fiscal', charter_and_rfq: 'procurement',
+      warroom_sortie: 'army', court_graduation: 'outer' }[cur.id];
+    const needJumpTab = cur.target_tab && (curTab !== cur.target_tab ||
+      (targetSub && !mountRoot.querySelector(`[data-lord-subtab="${targetSub}"].is-active`)));
 
     let extraActionHtml = '';
     if (needJumpTab) {
-      extraActionHtml = `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-tut-jump="${escapeHtml(cur.target_tab)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>`;
+      extraActionHtml = `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-tut-jump="${escapeHtml(cur.target_tab)}" data-tut-step="${escapeHtml(cur.id)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>`;
     } else if (cur.id === 'survey_frontier') {
       extraActionHtml = `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-tut-focus-survey>🔭 定位最近待勘探星系</button>`;
     } else if (cur.id === 'claim_and_colonize') {
@@ -173,7 +171,7 @@ export function createLordTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
       ${expandedList ? `
         <div class="v2-tut-checklist">
           ${tut.steps.map((s, i) => `
-            <button type="button" class="v2-tut-step-row ${s.done ? 'is-done' : i === idx ? 'is-now' : ''}" data-tut-jump="${escapeHtml(s.target_tab)}">
+            <button type="button" class="v2-tut-step-row ${s.done ? 'is-done' : i === idx ? 'is-now' : ''}" data-tut-jump="${escapeHtml(s.target_tab)}" data-tut-step="${escapeHtml(s.id)}">
               <span>${s.done ? '✓' : `${i + 1}.`}</span>
               <span style="flex:1;text-align:left">${escapeHtml(s.title)}</span>
               <small class="v2-muted">${escapeHtml(TAB_LABELS[s.target_tab] || s.target_tab)}</small>
@@ -211,7 +209,7 @@ export function createLordTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
       return;
     }
     if (btn.dataset.tutJump) {
-      setTab?.(btn.dataset.tutJump);
+      setTab?.(btn.dataset.tutJump, btn.dataset.tutStep);
       return;
     }
     if (btn.dataset.tutFocusSurvey !== undefined) {

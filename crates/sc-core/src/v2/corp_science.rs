@@ -2965,25 +2965,6 @@ pub fn run_component_bench_test(
         )));
     }
 
-    // 1. JIT procure test-article materials atomically (zero hoarding)
-    let (mat_paid, _, _) = vic3_economy::jit_procure_materials(
-        world,
-        corp_id,
-        &sample_bom,
-        JitProcurementChannel::AutoCheapest,
-        None,
-        &format!("原型试车样件 {design_id}"),
-    )?;
-
-    // 2. Pay test-stand instrumentation & technician fee via Ledger (Corp -> Households).
-    world.ledger.transfer(
-        AccountId::Corp(corp_id.to_string()),
-        AccountId::Households(host_polity),
-        cash_fee,
-        format!("部件原型 {design_id} Rev.{rev} 台架试车费"),
-        None,
-    )?;
-
     let test_days = if doctrine == CorpDoctrine::SkunkWorks {
         world.data()
             .u32_at(
@@ -2999,6 +2980,32 @@ pub fn run_component_bench_test(
             )
             .max(1)
     };
+    let id = bench_id(corp_id, design_id);
+    super::work_orders::hold(
+        world,
+        &id,
+        AccountId::Corp(corp_id.into()),
+        AccountId::Households(host_polity),
+        cash_fee,
+        test_days.into(),
+        format!("部件原型 {design_id} Rev.{rev} 台架试车费"),
+    )?;
+    let mat_paid = match vic3_economy::reserve_inputs(
+        world,
+        corp_id,
+        &id,
+        &sample_bom,
+        JitProcurementChannel::AutoCheapest,
+    ) {
+        Ok((paid, _)) => paid,
+        Err(err) => {
+            super::work_orders::settle(&mut world.ledger, &id, test_days.into())?;
+            return Err(err);
+        }
+    };
+    let f = world.ledger.work_funds.get_mut(&id).unwrap();
+    f.previous_stage = Some(stage);
+    f.inputs = sample_bom;
     let rng_secret = world.rng_secret.clone();
     let cosmos_genesis_id = world.cosmos_genesis_id.clone();
     if let Some(corp) = world.corps.get_mut(corp_id) {
@@ -3063,6 +3070,39 @@ pub fn run_component_bench_test(
         fmt_milli(mat_paid),
         fmt_milli(cash_fee)
     ))
+}
+
+fn bench_id(cid: &str, id: &str) -> String {
+    format!("bench/{cid}/{id}")
+}
+
+pub(super) fn cancel_bench(
+    w: &mut WorldV2,
+    cid: &str,
+    component: &str,
+) -> Result<String, CoreError> {
+    let id = bench_id(cid, component);
+    let Some(ComponentDevStage::BenchTesting { days_left, .. }) = w
+        .corps
+        .get(cid)
+        .and_then(|c| c.science.components.get(component))
+        .map(|d| d.stage)
+    else {
+        return Err(CoreError::InvalidAction("该部件未在试车".into()));
+    };
+    let previous = w
+        .ledger
+        .work_funds
+        .get(&id)
+        .and_then(|f| f.previous_stage)
+        .ok_or_else(|| CoreError::InvalidAction("试车无托管记录".into()))?;
+    let refund = vic3_economy::return_inputs(w, cid, &id, &BTreeMap::new())?
+        + super::work_orders::settle(&mut w.ledger, &id, days_left.into())?;
+    let c = w.corps.get_mut(cid).unwrap();
+    c.science.staged_bench_outcomes.remove(component);
+    c.science.components.get_mut(component).unwrap().stage = previous;
+    c.monthly_rd_acc -= refund;
+    Ok(format!("试车已取消，退回 {} Cr", fmt_milli(refund)))
 }
 
 /// Modify operating intensity, harmonic tuning, material family, or process for the next prototype revision.
@@ -3211,7 +3251,11 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
                     total_days,
                 } = d.stage
                 {
+                    if days_left==total_days {
+                        vic3_economy::commit_inputs(&mut world.ledger,&bench_id(cid,id)).expect("reserved bench inputs");
+                    }
                     if days_left <= 1 {
+                        super::work_orders::settle(&mut world.ledger,&bench_id(cid,id),0).expect("funded bench");
                         Some(id.clone())
                     } else {
                         d.stage = ComponentDevStage::BenchTesting {
@@ -6909,6 +6953,30 @@ mod tests {
             .unwrap()
             .id
             .clone();
+
+    let mut cancelled = world.clone();
+    let acc = AccountId::Corp(cid.clone());
+    let before = cancelled.ledger.balance(&acc);
+    run_component_bench_test(&mut cancelled, &cid, &comp_a_id).unwrap();
+    let mut mid = cancelled.clone();
+    cancel_bench(&mut cancelled, &cid, &comp_a_id).unwrap();
+    assert_eq!(cancelled.ledger.balance(&acc), before);
+    assert_eq!(
+        cancelled.corps[&cid].science.components[&comp_a_id].stage,
+        ComponentDevStage::Draft
+    );
+    assert!(cancelled.corps[&cid]
+        .science
+        .staged_bench_outcomes
+        .is_empty());
+    cancelled.ledger.verify_invariants().unwrap();
+    step_science_bench_tests_day(&mut mid);
+    let f = &mid.ledger.work_funds[&bench_id(&cid, &comp_a_id)];
+    let expected =
+        mid.ledger.balance(&acc) + Milli(f.amount.raw() * (f.total as i64 - 1) / f.total as i64);
+    cancel_bench(&mut mid, &cid, &comp_a_id).unwrap();
+    assert_eq!(mid.ledger.balance(&acc), expected);
+    mid.ledger.verify_invariants().unwrap();
 
         // Start BOTH bench tests concurrently in the same week & same domain.
         run_component_bench_test(&mut world, &cid, &comp_a_id).unwrap();

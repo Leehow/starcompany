@@ -100,6 +100,9 @@ pub fn render_state(snap: &Value, section: &str) -> String {
             }
         }
     }
+    if matches!(section,"summary"|"all"|"corp"|"workshops"|"shipyard"|"logistics"|"planets"|"contracts"|"fleets"|"military"|"science"|"map"|"society"|"academy"|"rd") {
+        render_orders(&mut out,view,role);
+    }
     match section {
         "summary" => render_summary(&mut out, view, role),
         "map" | "galaxy" | "systems" => render_map(&mut out, view),
@@ -137,6 +140,99 @@ pub fn render_state(snap: &Value, section: &str) -> String {
     out
 }
 
+fn render_orders(out: &mut String, view: &Value, role: &str) {
+    fn rows<'a>(v: &'a Value, path: &str) -> impl Iterator<Item = &'a Value> {
+        v.pointer(path)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    }
+    if role == "corp" {
+        for j in rows(view, "/corp/infra_build_queue") {
+            out.push_str(&format!(
+                "施工 {} {}/{}天 ETA {}天 可退 {:.3} Cr | cancel_corp_infra_build job_id={}\n",
+                s(j, "/label_zh"),
+                i(j, "/completed_days"),
+                i(j, "/total_days"),
+                i(j, "/eta_days"),
+                f(j, "/refundable"),
+                s(j, "/id")
+            ));
+        }
+        for j in rows(view, "/corp/shipyard_jobs") {
+            out.push_str(&format!(
+                "{}{}\n",
+                if b(j, "/can_cancel") {
+                    "cancel_ship_build job_id="
+                } else {
+                    "已签约 · 不可单方撤单 "
+                },
+                s(j, "/id")
+            ));
+        }
+        for c in rows(view, "/corp/science/components")
+            .filter(|c| s(c, "/stage/state") == "bench_testing")
+        {
+            out.push_str(&format!(
+                "cancel_component_bench_test component_id={} 剩{}天\n",
+                s(c, "/id"),
+                i(c, "/stage/days_left")
+            ));
+        }
+    } else {
+        for p in collect_all_planets(view) {
+            for j in rows(p, "/queue").chain(rows(p, "/civic_queue")) {
+                let id = s(j, "/id");
+                if let Some(refund) = p["construction_refunds"].get(id) {
+                    out.push_str(&format!("施工 剩{}/{}月 可退 {} Cr | cancel_planet_construction planet_id={} job_id={}\n",
+                        i(j,"/months_left"),i(j,"/total_months"),refund,s(p,"/id"),id));
+                }
+            }
+        }
+        for p in rows(view, "/military/pop_pools") {
+            for j in rows(p, "/training_queue") {
+                out.push_str(&format!(
+                    "{} {}人 {}/{}天 | cancel_ground_training planet_id={} job_id={}\n",
+                    s(j, "/label_zh"),
+                    i(j, "/persons"),
+                    i(j, "/completed_days"),
+                    i(j, "/total_days"),
+                    s(p, "/planet_id"),
+                    s(j, "/id")
+                ));
+            }
+        }
+        for j in rows(view, "/fiscal/wonders").filter(|j| !b(j, "/completed")) {
+            out.push_str(&format!(
+                "cancel_empire_wonder wonder={} 剩{}月\n",
+                s(j, "/kind"),
+                i(j, "/months_left")
+            ));
+        }
+        for j in rows(view, "/galaxy/systems").filter(|j| j["survey_order"].is_object()) {
+            out.push_str(&format!(
+                "cancel_survey_expedition system_id={}\n",
+                s(j, "/id")
+            ));
+        }
+        for j in rows(view, "/society/surveys").filter(|j| !b(j, "/completed")) {
+            out.push_str(&format!(
+                "cancel_social_survey survey_id={}\n",
+                s(j, "/survey_id")
+            ));
+        }
+    }
+    for t in rows(view, "/contracts/tenders")
+        .filter(|t| matches!(s(t, "/status"), "open" | "corp_quoted"))
+    {
+        if role == "lord" {
+            out.push_str(&format!("cancel_rfq contract_id={}\n", s(t, "/id")));
+        } else if s(t, "/corp_quote_seller_id") == s(view, "/corp/id") {
+            out.push_str(&format!("withdraw_rfq_quote contract_id={}\n", s(t, "/id")));
+        }
+    }
+}
+
 fn find_player_polity(view: &Value) -> Option<&Value> {
     view.get("polities")
         .and_then(Value::as_array)
@@ -155,6 +251,61 @@ fn collect_all_planets(view: &Value) -> Vec<&Value> {
         }
     }
     out
+}
+
+fn render_watch(out: &mut String, sh: &Value, cut: &Value) {
+    out.push_str(&format!(
+        "  [WATCH] ship_id={} crew={}/{} marines={}/{} civilians={}/{}\n",
+        s(sh, "/id"),
+        i(cut, "/staff_assigned_total"),
+        i(cut, "/staff_required_total"),
+        i(cut, "/marine_persons"),
+        i(cut, "/marine_capacity_total"),
+        i(cut, "/civilian_persons"),
+        i(cut, "/civilian_capacity_total")
+    ));
+    for cell in cut["cells"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "    #{} {} crew={}/{} {} {}/{}\n",
+            i(cell, "/cell_id"),
+            s(cell, "/fitout_label_zh"),
+            i(cell, "/staff_assigned_persons"),
+            i(cell, "/staff_required_persons"),
+            s(cell, "/embark_role_zh"),
+            i(cell, "/embark_assigned_persons"),
+            i(cell, "/embark_capacity_persons")
+        ));
+    }
+    for blk in sh
+        .pointer("/interior_refit/blocks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if b(blk, "/locked_core") {
+            continue;
+        }
+        let options = blk["compatible_fitouts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pair| pair[0].as_str())
+            .collect::<Vec<_>>();
+        out.push_str(&format!(
+            "    refit anchor={} options={}\n",
+            i(blk, "/anchor_cell"),
+            options.join("|")
+        ));
+    }
+    for opt in cut["embark_options"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "    embark_ground_forces ship_id={} planet_id={} unit_kind={} heads={}\n",
+            s(sh, "/id"),
+            s(opt, "/planet_id"),
+            s(opt, "/unit_kind"),
+            i(opt, "/heads")
+        ));
+    }
 }
 
 fn render_summary(out: &mut String, view: &Value, role: &str) {
@@ -1094,6 +1245,14 @@ fn render_court(out: &mut String, view: &Value) {
 }
 
 fn render_markets(out: &mut String, view: &Value) {
+    if view.pointer("/fiscal/recurring_estimate").is_some_and(Value::is_number) {
+        out.push_str(&format!(
+            "[FISCAL] monthly_tax={:.1} recorded_expense={:.1} recurring_est={:.1} incl_sla_est={:.1} industrial_procurement_cumulative={:.1}\n",
+            f(view, "/fiscal/last_monthly_tax_revenue"), f(view, "/fiscal/last_monthly_expense"),
+            f(view, "/fiscal/recurring_estimate"), f(view, "/fiscal/sla_estimate"),
+            f(view, "/fiscal/mobilization/procurement_spent")
+        ));
+    }
     let intl_open = b(view, "/markets/interstellar_market_open");
     let partners: Vec<String> = view
         .pointer("/markets/open_market_partners")
@@ -1576,6 +1735,7 @@ fn render_fleets(out: &mut String, view: &Value) {
     if let Some(ships) = view.pointer("/military/ships").and_then(Value::as_array) {
         for sh in ships {
             if let Some(cut) = sh.get("cutaway_summary").filter(|v| v.is_object()) {
+                render_watch(out, sh, cut);
                 let pris = i(cut, "/prisoner_persons");
                 let can_re = b(cut, "/can_reverse_engineer");
                 let is_prize = b(cut, "/is_captured_foreign_prize");
@@ -2986,6 +3146,7 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
             }
             // --- [p3-boarding-cutaway] ---
             if let Some(cut) = sh.get("cutaway_summary").filter(|v| v.is_object()) {
+                render_watch(out, sh, cut);
                 if b(cut, "/is_captured_foreign_prize") || i(cut, "/prisoner_persons") > 0 {
                     out.push_str(&format!(
                         "      [CUTAWAY PRIZE] keel={}% prisoners={} can_reverse_eng={} chronicles={} | reverse_engineer_captured_ship ship_id={}\n",
@@ -3380,6 +3541,23 @@ fn render_society(out: &mut String, view: &Value) {
             c.get("standing_cases").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
             c.get("contingency_rules").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
         ));
+    }
+    for (key, label) in [("practice_catalog", "IDEAS"), ("amendment_catalog", "CLAUSES")] {
+        if let Some(items) = soc.get(key).and_then(Value::as_array) {
+            out.push_str(&format!("  [{label}]\n"));
+            for item in items {
+                let chips = item["effect_chips_zh"].as_array().map(|rows|
+                    rows.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" · ")
+                ).unwrap_or_else(|| s(item, "/summary_zh").to_owned());
+                out.push_str(&format!("    {} {} {} {}\n", s(item, "/id"),
+                    s(item, "/layer"), s(item, "/label_zh"), chips));
+            }
+        }
+    }
+    for key in ["practice_versions", "steer_orders", "active_pilots", "council", "ascension_targets"] {
+        if let Some(value) = soc.get(key) {
+            out.push_str(&format!("  {key}={value}\n"));
+        }
     }
     if let Some(w) = soc.get("wings").filter(|v| v.is_object()) {
         out.push_str(&format!(

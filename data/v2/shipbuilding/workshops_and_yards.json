@@ -1,4 +1,15 @@
 {
+  "construction": {
+    "days": {
+      "regional_refinery": 60,
+      "forward_shipyard": 90,
+      "workshop": { "2": 45, "3": 75, "4": 120 },
+      "berth": { "small": 60, "medium": 120, "capital": 180 },
+      "tooling": 30,
+      "concession": 45
+    },
+    "unbuilt_refund_bp": 10000
+  },
   "retool_flow_line_cost_cr": 120,
   "retool_flow_line_days": 15,
   "flow_line_labor_mult_bp": 7000,

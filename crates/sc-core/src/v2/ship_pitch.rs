@@ -10350,6 +10350,8 @@ mod tests {
             },
         );
 
+        crate::v2::work_orders::finish_test_builds(&mut w);
+
         // Verify starter fleet is ALREADY full in peacetime (`3` active starter ships >= `target_ships = 3` for 1 capital system!)
         let starter_cruiser_id = w
             .assets

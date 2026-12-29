@@ -254,7 +254,7 @@ pub fn apply_offer_capital_compact(
     }
 
     Ok(format!(
-        "首都核心-边缘契约 [{compact_id}] 签发完成：自愿签约 {accepted} 席，拒绝 {rejected} 席（优先分红上限 {capped_pref} bp）"
+        "首都契约已签发 · 签约 {accepted} 席 · 拒绝 {rejected} 席 · 分红上限 {}%", capped_pref / 100
     ))
 }
 
@@ -274,7 +274,7 @@ pub fn apply_terminate_capital_compact(
         }
     }
     Ok(format!(
-        "首都特许契约 [{compact_id}] 已依法终止并清算 {cleared} 笔优先股份额（剩余权益已归还居民池，未误关任何家族账户）。"
+        "首都契约已终止 · 已清算 {cleared} 笔优先股份额"
     ))
 }
 

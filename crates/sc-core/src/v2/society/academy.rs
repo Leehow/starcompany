@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::policy_host::eval_data_lua_policy;
-use crate::v2::society::ecology;
+use crate::v2::society::{council, domain_bits, ecology};
 use crate::v2::society::state::{
     ActivePilot, CivilStratum, DiagnosticActionBtn, DiagnosticCard, PilotDesignMode,
     PilotEvidenceGrade, PilotReport, PlanetPublicObs, SeatObservation, SocietyPreview,
@@ -195,6 +195,9 @@ pub fn build_seat_observation(world: &WorldV2, polity_id: &str) -> SeatObservati
         completed_surveys: ps
             .map(|s| s.surveys.iter().filter(|sv| sv.completed).cloned().collect())
             .unwrap_or_default(),
+        channel_rules: council::channel_rules(world, polity_id),
+        living_deity: ps.is_some_and(|s| s.wings.living_deity_proclaimed),
+        contract_adoption_bp: council::contract_adoption_bp(world, polity_id),
         council_charter: ps.map(|s| s.charter.clone()).unwrap_or_default(),
         noble_public_retention,
         foreign_trade_partners,
@@ -211,6 +214,53 @@ pub fn preview_society(
 ) -> Result<SocietyPreview, CoreError> {
     let _ = horizon_months;
     match cmd {
+        SeatCommand::AmendCouncilCharter { charter, force_override } => {
+            if let Err(reason) = charter.validate() {
+                return Ok(SocietyPreview {
+                    charter_valid: Some(false),
+                    card: DiagnosticCard {
+                        headline_zh: "宪章待修订".into(),
+                        red_zh: reason,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            let blocked = !force_override && obs.council_charter
+                .domain_requires_assembly_approval(domain_bits::CHARTER_AMEND);
+            let risk = council::amendment_resistance(
+                data, &obs.council_charter, charter, *force_override,
+                obs.noble_public_retention.len(), obs.contract_adoption_bp,
+            )?;
+            let pressure = risk["opposition_bp"].as_u64().unwrap_or_default() as u16;
+            let crisis = risk["triggers_crisis"].as_bool().unwrap_or_default();
+            let rules = obs.channel_rules;
+            let ministers = council::minister_channels(charter, rules, |_| {});
+            let title = charter.emergent_title_zh(obs.living_deity, rules.silicon_online);
+            Ok(SocietyPreview {
+                ok: !blocked,
+                charter_valid: Some(true),
+                emergent_regime_zh: Some(title.clone()),
+                projected_crown_channels: Some(rules.crown),
+                projected_minister_channels: Some(ministers),
+                projected_total_channels: Some(rules.crown + ministers),
+                projected_chambers_count: Some(charter.chambers.len()),
+                opposition_bp: Some(pressure),
+                triggers_crisis: Some(crisis),
+                card: DiagnosticCard {
+                    headline_zh: title,
+                    green_zh: format!("皇权 {} · 实权大臣 {}", rules.crown, ministers),
+                    red_zh: if blocked {
+                        "现行宪章要求议会批准，强行改制将引发反制".into()
+                    } else if crisis {
+                        "正统危机 · 政变风险".into()
+                    } else { String::new() },
+                    amber_zh: format!("反制强度 {}%", pressure / 100),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        }
         SeatCommand::StartSocialPilot {
             version_id,
             treatment_planet_id,
@@ -279,7 +329,24 @@ pub fn preview_society(
                 }),
             )?;
             let resist_bp = drv["r_star_bp"].as_u64().unwrap_or(1_500);
-            let resistor = drv["primary_resistor"].as_str().unwrap_or("none");
+            let resistor = match drv["primary_resistor"].as_str().unwrap_or_default() {
+                "marginal_firms" => "小商户",
+                "fief_mine_owners" => "封地矿主",
+                "wage_loss_workers" => "减薪劳工",
+                "compact_nobles_protecting_wages" | "fief_nobles" | "excluded_fief_lords" |
+                "hereditary_nobles" => "封地贵族",
+                "displaced_unskilled_labor" => "失业劳工",
+                "orthodox_traditionalists" | "orthodox_clergy" | "orthodoxy_convergence" => "正统派",
+                "secular_skeptics" => "世俗派",
+                "periphery_workers" | "periphery_workers_and_burghers" => "边疆居民",
+                "nobles_and_firm_owners" => "贵族与业主",
+                "autocratic_court" => "宫廷",
+                "constitutional_citizens" => "立宪派",
+                "hardware_shortage" => "设备短缺",
+                "peacetime_fatigue" => "厌战民众",
+                "scope_excluded" => "未受惠群体",
+                _ => "当地居民",
+            };
 
             let card_json = eval_data_lua_policy(
                 data,
@@ -309,7 +376,7 @@ pub fn preview_society(
             }];
             if card_json["suggest_graft"].as_bool().unwrap_or(false) {
                 actions.push(DiagnosticActionBtn {
-                    label_zh: "嫁接为「雇主赞助夜校」修订版".into(),
+                    label_zh: "附加雇主赞助条款".into(),
                     command_type: "register_practice_version".into(),
                     args_hint_json: json!({
                         "base_practice_id": base_id,
@@ -340,6 +407,7 @@ pub fn preview_society(
                 } else {
                     Vec::new()
                 },
+                ..Default::default()
             })
         }
         SeatCommand::OfferCapitalCompact {
@@ -371,7 +439,7 @@ pub fn preview_society(
                 },
                 compact_acceptance_band_zh: card_json["acceptance_band_zh"].as_str().map(str::to_string),
                 estimated_cost: Milli::from_int(sweet_total),
-                warnings_zh: Vec::new(),
+                ..Default::default()
             })
         }
         _ => Ok(SocietyPreview {
@@ -387,7 +455,7 @@ pub fn preview_society(
             },
             compact_acceptance_band_zh: None,
             estimated_cost: Milli::ZERO,
-            warnings_zh: Vec::new(),
+            ..Default::default()
         }),
     }
 }
@@ -454,14 +522,6 @@ pub fn apply_launch_survey(
     if world.ledger.balance(&pol_acc) < budget {
         return Err(CoreError::InvalidAction("国库资金不足以支付社会调研经费".into()));
     }
-    world.ledger.transfer(
-        pol_acc,
-        AccountId::Households(polity_id.to_string()),
-        budget,
-        format!("社会科学院田野调研经费 {target_id}"),
-        None,
-    )?;
-
     let duration_days = world
         .try_luts()
         .and_then(|l| l.rule_at("/society_daily/survey_base_duration_days"))
@@ -469,7 +529,12 @@ pub fn apply_launch_survey(
         .unwrap_or(20);
     let started_day = world.clock.day;
     let completes_day = started_day.saturating_add(duration_days);
+    if !world.society.polities.contains_key(polity_id) {
+        return Err(CoreError::InvalidAction("本国尚未设立社会科学院".into()));
+    }
     let sid = world.society.alloc_id("survey");
+    crate::v2::work_orders::hold(world,&sid,pol_acc,AccountId::Households(polity_id.into()),
+        budget,duration_days,format!("社会科学院田野调研经费 {target_id}"))?;
     let parsed_strata: Vec<CivilStratum> = focus_strata
         .iter()
         .filter_map(|s| CivilStratum::parse(s))
@@ -515,6 +580,29 @@ pub fn apply_launch_survey(
         ps.surveys.push(rec);
     }
     Ok(format!("已派出社会田野调研团前往「{target_label}」（经费 {budget_cr} Cr）"))
+}
+
+pub(crate) fn cancel_survey(w: &mut WorldV2, pid: &str, id: &str) -> Result<String, CoreError> {
+    let end = w
+        .society
+        .polities
+        .get(pid)
+        .and_then(|p| p.surveys.iter().find(|s| s.survey_id == id && !s.completed))
+        .map(|s| s.completes_day)
+        .ok_or_else(|| CoreError::InvalidAction("未找到进行中的社会调研".into()))?;
+    let refund =
+        crate::v2::work_orders::settle(&mut w.ledger, id, end.saturating_sub(w.clock.day))?;
+    w.society
+        .polities
+        .get_mut(pid)
+        .unwrap()
+        .surveys
+        .retain(|s| s.survey_id != id);
+    w.society.remove_expiry(end, &format!("survey:{pid}:{id}"));
+    Ok(format!(
+        "社会调研已取消，退回 {} Cr",
+        crate::v2::ledger::fmt_amount(refund, 3)
+    ))
 }
 
 /// Start an immutable Social Pilot Experiment bound to `(version_id, bundle_hash, baseline_snapshot)`.
@@ -671,7 +759,7 @@ pub fn apply_start_pilot(
         ps.active_pilots.push(pilot);
     }
     Ok(format!(
-        "已在星球 {treatment_planet_id} 启动社会试点实验 [{pilot_id}]（版本={version_id}, 周期={clamped_months}月）"
+        "社会试点已启动 · 为期 {clamped_months} 个月"
     ))
 }
 
@@ -685,7 +773,7 @@ pub fn apply_cancel_pilot(
         Some(ps.active_pilots.remove(pos))
     });
     let Some(pilot) = removed else {
-        return Err(CoreError::InvalidAction(format!("未找到进行中的试点 {pilot_id}")));
+        return Err(CoreError::InvalidAction("该试点已结束".into()));
     };
     world
         .society
@@ -694,7 +782,7 @@ pub fn apply_cancel_pilot(
     let saved_whole = saved.raw() / 1_000;
     let saved_cent = (saved.raw().abs() % 1_000) / 10;
     Ok(format!(
-        "已中止社会试点 [{pilot_id}]，未拨付预算 {saved_whole}.{saved_cent:02} Cr 保留在国库。"
+        "已中止社会试点，未拨付预算 {saved_whole}.{saved_cent:02} Cr 保留在国库。"
     ))
 }
 
@@ -717,6 +805,7 @@ pub fn step_day_expiry_buckets(world: &mut WorldV2) -> Vec<String> {
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| pol_id.to_string());
             let is_player_pol = pol_id == world.player_polity_id;
+            crate::v2::work_orders::settle(&mut world.ledger,item_id,0).expect("funded social survey");
             let mut target_id_opt = None;
             if let Some(ps) = world.society.polities.get_mut(pol_id) {
                 if let Some(sv) = ps.surveys.iter_mut().find(|s| s.survey_id == item_id) {

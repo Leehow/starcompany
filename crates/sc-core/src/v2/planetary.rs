@@ -1417,7 +1417,7 @@ fn queue_build_internal(
         }
     };
 
-    let (freight_cost, lag_months, hops_used) = if matches!(payer, AccountId::Polity(_)) {
+    let (freight_cost, lag_months, _hops_used) = if matches!(payer, AccountId::Polity(_)) {
         let hops = planet_effective_hops_from_capital(world, polity_id, planet_id);
         if hops > 0 {
             let dom = compute_polity_domain_stats(world, polity_id);
@@ -1450,30 +1450,16 @@ fn queue_build_internal(
         )));
     }
 
-    // Real SFC-conserving Ledger payment: payer -> Households(polity_id) (+ cross-hop carrier freight)
-    world.ledger.transfer(
-        payer.clone(),
-        AccountId::Households(polity_id.to_string()),
-        cost_milli,
-        format!("行星建设 {p_name}：{label}"),
-        None,
-    )?;
-    if freight_cost.raw() > 0 {
-        world.ledger.transfer(
-            payer.clone(),
-            crate::v2::haulers::account(polity_id),
-            freight_cost,
-            format!("直辖跨跳工程调拨运费 {p_name}：{label} ({hops_used}跳)"),
-            None,
-        )?;
-    }
+    let job_id = world.ids.alloc("pbuild");
+    super::work_orders::hold(world, &job_id, payer.clone(), AccountId::Households(polity_id.into()),
+        total_cost, total_months.into(), format!("行星建设 {p_name}：{label}"))?;
+    world.ledger.work_funds.get_mut(&job_id).unwrap().freight = freight_cost;
     if matches!(payer, AccountId::Polity(_)) {
         if let Some(p) = world.polities.get_mut(polity_id) {
             p.last_monthly_expense += total_cost;
         }
     }
 
-    let job_id = world.ids.alloc("pbuild");
     if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
         pl.dev.queue.push(PlanetBuildJob {
             id: job_id,
@@ -2048,7 +2034,7 @@ fn queue_civic_project_internal(
         (pl.name.clone(), target_lv, cost)
     };
 
-    let (freight_cost, lag_months, hops_used) = if matches!(payer, AccountId::Polity(_)) {
+    let (freight_cost, lag_months, _hops_used) = if matches!(payer, AccountId::Polity(_)) {
         let hops = planet_effective_hops_from_capital(world, polity_id, planet_id);
         if hops > 0 {
             let dom = compute_polity_domain_stats(world, polity_id);
@@ -2082,83 +2068,15 @@ fn queue_civic_project_internal(
         )));
     }
 
-    let mut rem_cost = cost_milli;
-    for &(res, qty) in &spec.contractor_materials {
-        if rem_cost.raw() <= 0 {
-            break;
-        }
-        let fill = crate::v2::corporate_market::execute_domestic_fill(
-            world,
-            polity_id,
-            planet_id,
-            &payer,
-            res,
-            Milli::from_int(qty),
-            rem_cost,
-            true,
-            None,
-            true,
-        )?;
-        rem_cost -= fill.total_spent;
-    }
-    if rem_cost.raw() > 0 {
-        let half = Milli(rem_cost.raw() / 2);
-        let other = rem_cost - half;
-        let alloy_acc = AccountId::DomesticFirm(crate::v2::corporate_market::firm_id_for(
-            planet_id,
-            FirmSector::HeavyAlloy,
-        ));
-        let tech_acc = AccountId::DomesticFirm(crate::v2::corporate_market::firm_id_for(
-            planet_id,
-            FirmSector::HiTech,
-        ));
-        if half.raw() > 0 {
-            world.ledger.transfer(
-                payer.clone(),
-                alloy_acc.clone(),
-                half,
-                format!("公共基建承建费：{p_name}·{} Lv.{next_lv}", project.zh_name()),
-                None,
-            )?;
-        }
-        if other.raw() > 0 {
-            world.ledger.transfer(
-                payer.clone(),
-                tech_acc.clone(),
-                other,
-                format!("公共基建承建费：{p_name}·{} Lv.{next_lv}", project.zh_name()),
-                None,
-            )?;
-        }
-        let a_bal = world.ledger.balance(&alloy_acc);
-        let t_bal = world.ledger.balance(&tech_acc);
-        if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
-            if let Some(f) = pl.dev.firms.get_mut(&FirmSector::HeavyAlloy) {
-                f.cash = a_bal;
-            }
-            if let Some(f) = pl.dev.firms.get_mut(&FirmSector::HiTech) {
-                f.cash = t_bal;
-            }
-        }
-    }
-    if freight_cost.raw() > 0 {
-        world.ledger.transfer(
-            payer.clone(),
-            crate::v2::haulers::account(polity_id),
-            freight_cost,
-            format!(
-                "直辖跨跳公共基建调拨运费：{p_name}·{} Lv.{next_lv} ({hops_used}跳)",
-                project.zh_name()
-            ),
-            None,
-        )?;
-    }
+    let job_id = world.ids.alloc("civic");
+    super::work_orders::hold(world, &job_id, payer.clone(), AccountId::Households(polity_id.into()),
+        total_cost, total_months.into(), format!("公共基建 {p_name}"))?;
+    world.ledger.work_funds.get_mut(&job_id).unwrap().freight = freight_cost;
     if matches!(payer, AccountId::Polity(_)) {
         if let Some(p) = world.polities.get_mut(polity_id) {
             p.last_monthly_expense += total_cost;
         }
     }
-    let job_id = world.ids.alloc("civic");
     if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
         pl.dev.civic_queue.push(ImperialBuildJob {
             id: job_id,
@@ -2186,6 +2104,10 @@ fn queue_civic_project_internal(
         project.zh_name(),
     ))
 }
+
+#[path = "construction.rs"]
+mod construction;
+pub(super) use construction::{cancel_construction, cancel_wonder, settle_construction, wonder_order};
 
 /// Lord pure-Credit commission of planetary civic infrastructure.
 pub fn build_imperial_project(
@@ -2243,59 +2165,9 @@ pub fn start_empire_wonder(
         )));
     }
 
-    // Pure Credit payment: domestic wonder contractors buy real materials via `execute_domestic_fill`
-    // and split remaining contracting fees cleanly across capital's HeavyAlloy, HiTech & LuxuryAtelier firms!
-    let cap_pid = world
-        .polities
-        .get(polity_id)
-        .map(|p| p.capital_planet_id.clone())
-        .unwrap_or_default();
-    let mut rem_cost = cost_milli;
-    for &(res, qty) in &spec.contractor_materials {
-        if rem_cost.raw() <= 0 {
-            break;
-        }
-        let fill = crate::v2::corporate_market::execute_domestic_fill(
-            world,
-            polity_id,
-            &cap_pid,
-            &pol_acc,
-            res,
-            Milli::from_int(qty),
-            rem_cost,
-            true,
-            None,
-            true,
-        )?;
-        rem_cost -= fill.total_spent;
-    }
-    if rem_cost.raw() > 0 {
-        let third = Milli(rem_cost.raw() / 3);
-        let sectors = [
-            (FirmSector::HeavyAlloy, third),
-            (FirmSector::HiTech, third),
-            (FirmSector::LuxuryAtelier, rem_cost - third - third),
-        ];
-        for (sec, share) in sectors {
-            if share.raw() <= 0 {
-                continue;
-            }
-            let facc = AccountId::DomesticFirm(crate::v2::corporate_market::firm_id_for(&cap_pid, sec));
-            world.ledger.transfer(
-                pol_acc.clone(),
-                facc.clone(),
-                share,
-                format!("皇室奇观承建费：{}", wonder.zh_name()),
-                None,
-            )?;
-            let bal = world.ledger.balance(&facc);
-            if let Some(cap) = world.galaxy.planets.get_mut(&cap_pid) {
-                if let Some(f) = cap.dev.firms.get_mut(&sec) {
-                    f.cash = bal;
-                }
-            }
-        }
-    }
+    let id = wonder_order(polity_id, wonder);
+    super::work_orders::hold(world, &id, pol_acc, AccountId::Households(polity_id.into()),
+        cost_milli, spec.build_months.into(), format!("奇观施工 {}",wonder.zh_name()))?;
     if let Some(pol) = world.polities.get_mut(polity_id) {
         pol.last_monthly_expense += cost_milli;
         pol.wonders.insert(
@@ -4608,11 +4480,9 @@ mod tests {
 
         // 1) District build: 180 Cr base + 16% (28.8 Cr) cross-hop central freight = 208.8 Cr exact!
         lord_build_district(&mut world, &pid, &far_pid, PlanetDistrictKind::Mining).unwrap();
-        assert_eq!(
-            world.ledger.balance(&carrier_acc) - carrier_before,
-            Milli(28_800),
-            "4-hop DirectRule district build must pay exact 16% (28.80 Cr) cross-hop freight to carrier"
-        );
+        assert_eq!(world.ledger.balance(&carrier_acc),carrier_before);
+        let district_id=&world.galaxy.planets[&far_pid].dev.queue[0].id;
+        assert_eq!(world.ledger.work_funds[district_id].freight,Milli(28_800));
         assert_eq!(
             pol_before - world.ledger.balance(&AccountId::Polity(pid.clone())),
             Milli(208_800)
@@ -4625,18 +4495,20 @@ mod tests {
             .unwrap();
 
         let pol_spent = pol_before - world.ledger.balance(&AccountId::Polity(pid.clone()));
-        let civic_carrier_gained = world.ledger.balance(&carrier_acc) - carrier_mid;
-        // 208.8 Cr + 371.2 Cr = 580.0 Cr exact from Polity!
         assert_eq!(pol_spent, Milli::from_int(580));
-        assert!(
-            civic_carrier_gained >= Milli(51_200),
-            "carrier must receive 51.20 Cr central freight + domestic material shipping freight, got {}",
-            civic_carrier_gained.raw()
-        );
+        assert_eq!(world.ledger.balance(&carrier_acc),carrier_mid);
         let d_job = &world.galaxy.planets[&far_pid].dev.queue[0];
         let c_job = &world.galaxy.planets[&far_pid].dev.civic_queue[0];
         assert_eq!(d_job.total_months, 4, "2m base + 2m remote approval lag at 4 hops");
         assert_eq!(c_job.total_months, 4, "2m base + 2m remote approval lag at 4 hops");
+        assert_eq!(world.ledger.work_funds[&c_job.id].freight, Milli(51_200));
+        let (d,c)=(d_job.id.clone(),c_job.id.clone());
+        for _ in 0..4 {
+            world.clock.day+=crate::v2::types::DAYS_PER_MONTH_V2;
+            crate::v2::corporate_market::settle_competitive_corporate_month(&mut world).unwrap();
+        }
+        assert!(!world.ledger.work_funds.contains_key(&d) && !world.ledger.work_funds.contains_key(&c));
+        assert!(world.ledger.balance(&carrier_acc)-carrier_before >= Milli(80_000));
         assert_eq!(world.ledger.balance(&AccountId::External), ext0);
         world.ledger.verify_invariants().unwrap();
     }

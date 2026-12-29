@@ -1556,7 +1556,12 @@ pub fn jit_procure_materials(
     Ok((paid, tariff, lines))
 }
 
+#[path = "reserved_inputs.rs"]
+mod reserved_inputs;
+pub(super) use reserved_inputs::{commit_inputs, reserve_inputs, return_inputs, ReservedInputs};
+
 pub(super) enum JitUse {
+    Reserve(String),
     Consume,
     #[allow(dead_code)]
     Stage,
@@ -1742,21 +1747,20 @@ pub(super) fn settle_jit(
         }
     }
 
-    if !postings.is_empty() {
+    let mut reserved = if let JitUse::Reserve(id) = &usage {
+        Some(ReservedInputs::lock(world,id,corp_id,&host_pid,total_paid,postings)?)
+    } else {
         world.ledger.commit_batch(postings)?;
-    }
-
+        None
+    };
     let mut used_cost = Milli::ZERO;
-    match usage {
-        JitUse::Consume => {
+    match &usage {
+        JitUse::Consume | JitUse::Reserve(_) => {
             for (res_id, lien_opt, qty) in stock_removals {
-                used_cost += world.assets.take_costed_stock(
-                    &owner,
-                    &hq_loc,
-                    &ItemKey::resource(&res_id),
-                    lien_opt.as_ref(),
-                    qty,
-                )?;
+                let basis = world.assets.take_costed_stock(
+                    &owner,&hq_loc,&ItemKey::resource(&res_id),lien_opt.as_ref(),qty)?;
+                used_cost += basis;
+                if let Some(r)=&mut reserved {r.own.push((res_id,qty,basis));}
             }
         }
         JitUse::Stage => {
@@ -1784,6 +1788,12 @@ pub(super) fn settle_jit(
 
     for line in &lines {
         if line.order_qty.raw() > 0 {
+            if let Some(r)=&mut reserved {
+                r.demand.push((line.channel=="domestic",line.resource_id.clone(),line.order_qty));
+                for load in &manifests[&line.resource_id] {
+                    if load.days>0 {r.trips.push((world.clock.day+load.days,load.qty));}
+                }
+            }
             if line.channel == "domestic" {
                 if let Some(dm) = world.markets.domestic.get_mut(&host_pid) {
                     *dm.monthly_demand
@@ -1829,6 +1839,9 @@ pub(super) fn settle_jit(
                                 .copied()
                                 .unwrap_or_default(),
                         );
+                        if let Some(r)=&mut reserved {
+                            r.firms.push((pid.clone(),sec,line.resource_id.clone(),load.qty,value,cogs));
+                        }
                         let sale = world
                             .ledger
                             .mobilization
@@ -1842,6 +1855,9 @@ pub(super) fn settle_jit(
                         sale.2 += cogs;
                         f.cash = world.ledger.balance(&load.seller);
                     } else {
+                        if let Some(r)=&mut reserved {
+                            r.markets.push((host_pid.clone(),cap_sys.clone(),line.resource_id.clone(),load.qty));
+                        }
                         world.assets.remove_stock(
                             &mkt_owner,
                             &LocationId::System(cap_sys.clone()),
@@ -1854,6 +1870,9 @@ pub(super) fn settle_jit(
             } else if line.channel == "international" {
                 for load in &manifests[&line.resource_id] {
                     if let AccountId::DomesticCorpPool(partner) = &load.seller {
+                        if let Some(r)=&mut reserved {
+                            r.markets.push((partner.clone(),world.polities[partner].capital_system_id.clone(),line.resource_id.clone(),load.qty));
+                        }
                         world.assets.remove_stock(
                             &OwnerId::Market(partner.clone()),
                             &LocationId::System(world.polities[partner].capital_system_id.clone()),
@@ -1883,10 +1902,16 @@ pub(super) fn settle_jit(
     }
     if let Some(corp) = world.corps.get_mut(corp_id) {
         if heat_gain > 0 {
+            let before=corp.smuggling_heat_bp;
             corp.smuggling_heat_bp = corp.smuggling_heat_bp.saturating_add(heat_gain).min(max_smug_heat);
+            if let Some(r)=&mut reserved {r.heat=corp.smuggling_heat_bp.saturating_sub(before);}
         }
     }
 
+    if let (JitUse::Reserve(id),Some(mut r))=(usage,reserved){
+        r.tariff=net_tariff_total;
+        world.ledger.reserved_inputs.insert(id,r);
+    }
     Ok((total_paid, net_tariff_total, lines, used_cost))
 }
 
@@ -4678,6 +4703,7 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
+                infra_build_queue: Vec::new(),
                 capex_depreciation: vec![],
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,

@@ -998,7 +998,7 @@ function M.plan_workshop_and_capex(ctx)
   local med_capex = ctx.med_capex_milli or 2400000
   local small_capex = ctx.small_capex_milli or 1200000
 
-  if (ctx.cap_berths or 0) == 0 and (
+  if (ctx.pending_cap or 0) == 0 and (ctx.cap_berths or 0) == 0 and (
     corp_cash >= expand_cash_floor + pcap.cap_expand_extra_cash_milli
     or (cur_m >= pcap.cap_expand_month and (corp_cash - reserved_cash) >= pcap.cap_expand_alt_cash_milli)
     or (ctx.has_cap_demand == true and (corp_cash - reserved_cash) >= cap_capex + pcap.cap_expand_demand_buffer_milli)
@@ -1007,7 +1007,7 @@ function M.plan_workshop_and_capex(ctx)
     reserved_cash = reserved_cash + cap_capex
     avail_cash = avail_cash - cap_capex
     if avail_cash < 0 then avail_cash = 0 end
-  elseif (ctx.med_berths or 0) == 0 and (
+  elseif (ctx.pending_med or 0) == 0 and (ctx.med_berths or 0) == 0 and (
     corp_cash >= expand_cash_floor
     or (cur_m >= pcap.med_expand_month and (corp_cash - reserved_cash) >= pcap.med_expand_alt_cash_milli)
   ) then
@@ -1015,7 +1015,7 @@ function M.plan_workshop_and_capex(ctx)
     reserved_cash = reserved_cash + med_capex
     avail_cash = avail_cash - med_capex
     if avail_cash < 0 then avail_cash = 0 end
-  elseif (ctx.small_berths or 0) < pcap.small_max_berths
+  elseif (ctx.pending_small or 0) == 0 and (ctx.small_berths or 0) < pcap.small_max_berths
     and corp_cash >= expand_cash_floor
     and (ctx.active_small_jobs or 0) >= (ctx.small_berths or 0)
     and avail_cash >= small_capex + pcap.small_expand_buffer_milli
@@ -1034,7 +1034,7 @@ function M.plan_workshop_and_capex(ctx)
     for i = 1, #workshops do
       local w = workshops[i]
       local lv = w.level or 1
-      if lv < pcap.workshop_max_level then
+      if not w.upgrading and lv < pcap.workshop_max_level then
         local upg_cost = pcap.workshop_upg_lv3_cost_milli
         if lv == 1 then
           upg_cost = pcap.workshop_upg_lv1_cost_milli

@@ -167,7 +167,7 @@ export function renderMarketPricesHtml({ role = 'lord', markets = {}, catFilter 
           </div>
           <div class="v2-price-hero-actions">
             ${isLord ? `
-              <button type="button" class="v2-btn v2-btn-sm v2-btn-gold" data-prices-goto="treasury">⚖ 财政海关调税 →</button>
+              <button type="button" class="v2-btn v2-btn-sm v2-btn-gold" data-prices-goto="treasury">⚖ 财政物价调税 →</button>
               <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-prices-goto="diplomacy">🌐 列强外交签互开 →</button>
             ` : `
               <button type="button" class="v2-btn v2-btn-sm v2-btn-cyan" data-prices-goto="supply">🛒 前往国内市场与并购下单 →</button>
