@@ -393,6 +393,7 @@ pub fn settle_monthly_post_settlement(
     notes.extend(studies::settle_social_studies_and_disciplines_month(world)?);
     notes.extend(institutions::settle_research_and_talent_domain_month(world)?);
     notes.extend(institutions::settle_resource_consortium_domain_month(world)?);
+    notes.extend(institutions::settle_remaining_three_domains_month(world)?);
     Ok(notes)
 }
 
@@ -993,6 +994,194 @@ pub fn plan_quarterly_society_ai_cmds(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                             },
                         ));
                     }
+                }
+            }
+        }
+
+        // 7. Phase 3 Bounded Complementary-Pair Institutional AI (strictly public observations ONLY — ZERO hidden_truth!)
+        if let Some(ps) = world.society.polities.get(&pid) {
+            let pol_cash_cr = world
+                .ledger
+                .balance(&crate::v2::types::AccountId::Polity(pid.clone()))
+                .raw()
+                / 1_000;
+            let op_cnt = world
+                .galaxy
+                .planets
+                .values()
+                .filter(|pl| {
+                    pl.stage == ColonizationStage::Operational
+                        && pl.owner_polity.as_deref() == Some(pid.as_str())
+                })
+                .count();
+            let at_war = world.polities.get(&pid).is_some_and(|pol| {
+                pol.diplomacy
+                    .values()
+                    .any(|d| matches!(d, crate::v2::types::DiplomaticState::War { .. }))
+            });
+            let total_disc_b: i64 = ps.research_plan.discipline_budgets_cr.values().copied().sum();
+            let focus_str = ps.directive.focus.as_str();
+            let swarm_crisis = world.governance.void_swarm.stage
+                == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+            let all_methods_unlocked = ps.research_plan.unlocked_methods.len() >= 8;
+            let monthly_tax_cr = world
+                .polities
+                .get(&pid)
+                .map(|p| (p.last_monthly_tax_revenue.raw() / 1_000).max(0))
+                .unwrap_or(0);
+
+            // 7a. Rational fiscal budgeting: pause discipline spend during existential war / once all
+            // methods unlocked; in peacetime scale strictly to <= 12% of actual monthly tax revenue!
+            if (at_war || swarm_crisis || all_methods_unlocked) && total_disc_b > 0 {
+                let mut zeros = std::collections::BTreeMap::new();
+                for d in ["psychology", "sociology", "economics", "education", "political_science"] {
+                    zeros.insert(d.to_string(), 0);
+                }
+                out.push((
+                    seat.clone(),
+                    SeatCommand::SetSocialResearchPlan {
+                        discipline_budgets: zeros,
+                        active_method_id: None,
+                    },
+                ));
+            } else if total_disc_b == 0 && !at_war && !swarm_crisis && !all_methods_unlocked && pol_cash_cr >= 450 {
+                let cap_total = ((monthly_tax_cr * 12) / 100).clamp(15, 45);
+                let mut budgets = std::collections::BTreeMap::new();
+                let (w1, w2, w3, w4, w5, target_m) = if op_cnt >= 3 {
+                    (14, 16, 28, 16, 26, "verify_delivery")
+                } else if focus_str.contains("silicon") || focus_str.contains("enlightenment") {
+                    (26, 18, 18, 26, 12, "blind_merit_screen")
+                } else {
+                    (20, 22, 22, 18, 18, "honor_citation")
+                };
+                budgets.insert("psychology".to_string(), (cap_total * w1 / 100).max(2));
+                budgets.insert("sociology".to_string(), (cap_total * w2 / 100).max(2));
+                budgets.insert("economics".to_string(), (cap_total * w3 / 100).max(2));
+                budgets.insert("education".to_string(), (cap_total * w4 / 100).max(2));
+                budgets.insert("political_science".to_string(), (cap_total * w5 / 100).max(2));
+                out.push((
+                    seat.clone(),
+                    SeatCommand::SetSocialResearchPlan {
+                        discipline_budgets: budgets,
+                        active_method_id: Some(target_m.to_string()),
+                    },
+                ));
+            } else if ps.active_studies.is_empty() && ps.completed_studies.is_empty() && !at_war && !swarm_crisis && pol_cash_cr >= 750 {
+                // 7b. Launch a 4-school competing empirical study once affordable
+                let topic = if op_cnt >= 3 {
+                    "noble_ore_supply_compact"
+                } else {
+                    "research_talent_pipeline"
+                };
+                out.push((
+                    seat.clone(),
+                    SeatCommand::LaunchCompetingStudy {
+                        topic_id: topic.to_string(),
+                        school_ids: Vec::new(),
+                        budget_cr: 160,
+                        months: 18,
+                        idempotency_key: format!("ai_study_{pid}_{month}"),
+                    },
+                ));
+            } else {
+                // 7c. Complementary-pair domain blueprint synthesis once methods unlock!
+                let u = &ps.research_plan.unlocked_methods;
+                let data = world.data();
+                let mut emit_pair = |dom: institutions::InstitutionDomain,
+                                     name: &str,
+                                     axes: institutions::TypedInstitutionAxes9,
+                                     nodes: Vec<String>| {
+                    let mut dag = institutions::MethodDag { nodes, edges: Vec::new() };
+                    dag.canonicalize();
+                    let vid = institutions::canonical_institution_hash(dom, &axes, &dag);
+                    out.push((
+                        seat.clone(),
+                        SeatCommand::SaveInstitutionBlueprint {
+                            domain: dom.key().to_string(),
+                            name_zh: name.to_string(),
+                            axes,
+                            method_dag: dag,
+                            idempotency_key: format!("ai_bp_{pid}_{vid}"),
+                        },
+                    ));
+                    out.push((
+                        seat.clone(),
+                        SeatCommand::SubmitInstitutionForEnactment {
+                            blueprint_version_id: vid,
+                            scope_kind: "empire_wide".to_string(),
+                            scope_planet_id: None,
+                            rules_rev: 0,
+                            idempotency_key: format!("ai_en_{pid}_{month}_{}", dom.key()),
+                        },
+                    ));
+                };
+
+                if !ps.enacted_by_domain.contains_key(&institutions::InstitutionDomain::ResearchAndTalent)
+                    && u.contains_key("blind_merit_screen")
+                {
+                    let mut ax = institutions::TypedInstitutionAxes9::default_for_domain(data, institutions::InstitutionDomain::ResearchAndTalent);
+                    let mut nodes = vec!["blind_merit_screen".to_string()];
+                    if u.contains_key("peer_review_autonomy") && !focus_str.contains("orthodox") {
+                        ax.incentives = institutions::TypedAxisChoice::single("autonomy_grant");
+                        ax.org_structure = institutions::TypedAxisChoice::single("autonomous_labs");
+                        ax.talent_selection = institutions::TypedAxisChoice::single("merit_track");
+                        ax.information_flow = institutions::TypedAxisChoice::single("open_public");
+                        nodes.push("peer_review_autonomy".to_string());
+                    } else if u.contains_key("honor_citation") {
+                        ax.incentives = institutions::TypedAxisChoice::single("honor");
+                        ax.talent_selection = institutions::TypedAxisChoice::single("open_exam");
+                        nodes.push("honor_citation".to_string());
+                    }
+                    if u.contains_key("cross_audit") {
+                        nodes.push("cross_audit".to_string());
+                    }
+                    emit_pair(institutions::InstitutionDomain::ResearchAndTalent, "帝国科研人才法典", ax, nodes);
+                } else if op_cnt >= 2
+                    && !ps.enacted_by_domain.contains_key(&institutions::InstitutionDomain::ResourceConsortium)
+                    && u.contains_key("verify_delivery")
+                    && u.contains_key("property_registry")
+                {
+                    let ax = institutions::TypedInstitutionAxes9::default_for_domain(data, institutions::InstitutionDomain::ResourceConsortium);
+                    let mut nodes = vec!["verify_delivery".to_string(), "property_registry".to_string()];
+                    if u.contains_key("cross_audit") {
+                        nodes.push("cross_audit".to_string());
+                    }
+                    emit_pair(institutions::InstitutionDomain::ResourceConsortium, "星区联合持股供矿法", ax, nodes);
+                } else if !ps.enacted_by_domain.contains_key(&institutions::InstitutionDomain::CorporateGovernance)
+                    && u.contains_key("property_registry")
+                    && u.contains_key("cross_audit")
+                {
+                    let ax = institutions::TypedInstitutionAxes9::default_for_domain(data, institutions::InstitutionDomain::CorporateGovernance);
+                    emit_pair(
+                        institutions::InstitutionDomain::CorporateGovernance,
+                        "帝国公司产权与审计法",
+                        ax,
+                        vec!["property_registry".to_string(), "cross_audit".to_string()],
+                    );
+                } else if !ps.enacted_by_domain.contains_key(&institutions::InstitutionDomain::MilitaryOrganization)
+                    && u.contains_key("honor_citation")
+                    && u.contains_key("task_command_delegation")
+                {
+                    let mut ax = institutions::TypedInstitutionAxes9::default_for_domain(data, institutions::InstitutionDomain::MilitaryOrganization);
+                    ax.org_structure = institutions::TypedAxisChoice::single("decentralized");
+                    ax.decision_making = institutions::TypedAxisChoice::single("consultative");
+                    emit_pair(
+                        institutions::InstitutionDomain::MilitaryOrganization,
+                        "荣誉任务式建军纲要",
+                        ax,
+                        vec!["honor_citation".to_string(), "task_command_delegation".to_string()],
+                    );
+                } else if !ps.enacted_by_domain.contains_key(&institutions::InstitutionDomain::FiscalAndAdministration)
+                    && u.contains_key("cross_audit")
+                    && u.contains_key("escrow_milestone")
+                {
+                    let ax = institutions::TypedInstitutionAxes9::default_for_domain(data, institutions::InstitutionDomain::FiscalAndAdministration);
+                    emit_pair(
+                        institutions::InstitutionDomain::FiscalAndAdministration,
+                        "帝国财政交叉审计典章",
+                        ax,
+                        vec!["cross_audit".to_string(), "escrow_milestone".to_string()],
+                    );
                 }
             }
         }

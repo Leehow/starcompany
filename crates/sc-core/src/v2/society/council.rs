@@ -77,8 +77,9 @@ pub(super) fn channel_rules(world: &WorldV2, polity_id: &str) -> CouncilChannelR
         return CouncilChannelRules::default();
     };
 
-    // Check whether Silicon Coprocessor Grid decree is enacted and physically supplied
-    // against Layer-1 JSON `silicon_coprocessor_monthly_upkeep`!
+    // Check whether Silicon Coprocessor Grid is enabled via EITHER legacy decree OR a modern
+    // enacted FiscalAndAdministration / ResearchAndTalent institution with escrow_milestone + cross_audit,
+    // physically backed by Layer-1 JSON `silicon_coprocessor_monthly_upkeep` (closes B5 item #1)!
     let has_coprocessor_decree = ps.steer_orders.values().any(|o| {
         o.version_id.starts_with("l4_neural_coprocessor_grid")
             && matches!(
@@ -86,6 +87,14 @@ pub(super) fn channel_rules(world: &WorldV2, polity_id: &str) -> CouncilChannelR
                 crate::v2::society::state::SteerPosture::EnactDecree
                     | crate::v2::society::state::SteerPosture::Catalyze
             )
+    }) || ps.enacted_by_domain.values().any(|rt_id| {
+        ps.institution_runtimes
+            .get(rt_id)
+            .and_then(|rt| ps.institution_blueprints.get(&rt.version_id))
+            .is_some_and(|bp| {
+                bp.method_dag.has_method("escrow_milestone")
+                    && bp.method_dag.has_method("cross_audit")
+            })
     });
     let silicon_online = if has_coprocessor_decree {
         if let Some(pol) = world.polities.get(polity_id) {
@@ -240,7 +249,29 @@ pub(super) fn contract_adoption_bp(world: &WorldV2, polity_id: &str) -> i64 {
                     cnt += 1;
                 }
             }
-            if cnt > 0 { acc / cnt } else { 0 }
+            let legacy_bp = if cnt > 0 { acc / cnt } else { 0 };
+            // Label-free institutional legitimacy contribution (closes B5 item #2!):
+            // enacted institutions using open_public / peer_vote / representative contribute directly.
+            let inst_bp = ps
+                .enacted_by_domain
+                .values()
+                .filter_map(|rt_id| ps.institution_runtimes.get(rt_id))
+                .filter_map(|rt| {
+                    let bp = ps.institution_blueprints.get(&rt.version_id)?;
+                    let open = bp.axes.information_flow.primary == "open_public"
+                        || bp.axes.information_flow.primary == "independent_audit";
+                    let delib = bp.axes.decision_making.primary == "peer_vote"
+                        || bp.axes.decision_making.primary == "representative"
+                        || bp.axes.decision_making.primary == "consultative";
+                    if open || delib {
+                        Some(i64::from(rt.series_reliability_bp))
+                    } else {
+                        None
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            legacy_bp.max(inst_bp)
         })
         .unwrap_or(0)
 }
@@ -749,7 +780,16 @@ pub fn settle_council_and_wings_month(world: &mut WorldV2) -> Result<Vec<String>
                 .values()
                 .filter_map(|m| m.get("l2_humanist_eminence").map(|e| i64::from(e.x_bp)))
                 .max()
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(
+                    // Label-free Hall of Laureates unlock via `honor_citation` method mastery (closes B5 item #3!)
+                    ps.research_plan
+                        .unlocked_methods
+                        .get("honor_citation")
+                        .copied()
+                        .map(i64::from)
+                        .unwrap_or(0),
+                );
             let cap_m_share = ps
                 .planet_media_share_bp
                 .get(&cap)

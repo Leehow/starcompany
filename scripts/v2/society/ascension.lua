@@ -110,6 +110,21 @@ function M.evaluate_polity_ascension_month(ctx)
         end
       end
 
+      -- Label-free matured institutional engineering signal contribution (closes B5 item #5!)
+      local inst_sig = ctx.institutional_signals
+      if inst_sig then
+        local inst_bp = inst_sig[route_id] or 0
+        local enacted_n = inst_sig.enacted_domains or 0
+        if inst_bp > 0 then
+          tag_cov_sum = tag_cov_sum + inst_bp
+          local inst_layers = enacted_n
+          if inst_layers > req_layers then inst_layers = req_layers end
+          if inst_layers > layers_count then
+            layers_count = inst_layers
+          end
+        end
+      end
+
       local mat_cov = silicon_mat_bp
       if route_id == "cosmopolitan_ark" then
         mat_cov = avg_lit_bp

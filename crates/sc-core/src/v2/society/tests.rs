@@ -2067,14 +2067,15 @@ fn phase2_identical_consortium_blueprint_diverges_across_trust_freight_and_verif
     let pid = w.player_polity_id.clone();
     let cap_pl = w.polities[&pid].capital_planet_id.clone();
 
-    // Ensure polity has a non-capital FeudalFief planet with real mineral stock & noble house
-    let outer_pl = w
+    // Ensure polity has a non-capital FeudalFief planet in another system with real physical mineral stock
+    let cap_sys = w.polities[&pid].capital_system_id.clone();
+    let (outer_pl, outer_sys) = w
         .galaxy
         .planets
         .values()
-        .find(|pl| pl.id != cap_pl)
-        .map(|pl| pl.id.clone())
-        .expect("second planet exists");
+        .find(|pl| pl.id != cap_pl && pl.system_id != cap_sys)
+        .map(|pl| (pl.id.clone(), pl.system_id.clone()))
+        .expect("second planet in outer system exists");
     let house_id = w
         .governance
         .houses
@@ -2114,6 +2115,15 @@ fn phase2_identical_consortium_blueprint_diverges_across_trust_freight_and_verif
             f.output_inventory.insert("minerals".into(), Milli::from_int(80));
         }
     }
+    w.assets
+        .add_stock(
+            crate::v2::types::OwnerId::Market(pid.clone()),
+            crate::v2::types::LocationId::System(outer_sys),
+            crate::v2::types::ItemKey::resource("minerals"),
+            None,
+            Milli::from_int(80),
+        )
+        .unwrap();
     w.governance.planets.insert(
         outer_pl.clone(),
         crate::v2::types::PlanetGovRecord {
@@ -2315,4 +2325,143 @@ fn phase2_atomic_ore_for_equity_idempotency_buyout_bankruptcy_and_40pct_megacorp
         "Bankruptcy waterfall must conserve 100% of firm balance with ZERO drift!"
     );
     w.ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn phase3_corporate_military_fiscal_domains_emerge_and_diagnose_real_failures() {
+    use super::institutions::{
+        InstitutionDomain, MethodDag, TypedAxisChoice, TypedInstitutionAxes9,
+    };
+    use super::state::PolicyScope;
+
+    let mut w = make_society_test_world("phase3_domains");
+    let pid = w.player_polity_id.clone();
+
+    if let Some(ps) = w.society.polities.get_mut(&pid) {
+        for m in [
+            "property_registry",
+            "cross_audit",
+            "honor_citation",
+            "task_command_delegation",
+            "escrow_milestone",
+        ] {
+            ps.research_plan.unlocked_methods.insert(m.into(), 9_000);
+        }
+    }
+
+    // 1. CorporateGovernance: LimitedLiability WITHOUT cross_audit -> insider_tunneling; WITH audit -> clean efficiency!
+    let mut w_corp_bad = w.clone();
+    let mut w_corp_good = w.clone();
+    w_corp_bad.society.hidden_truth.get_mut(&pid).unwrap().theta_bp = [5_000, 3_000, 2_000, 7_500, 5_000, 8_000];
+    let ax_corp = TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::CorporateGovernance);
+    let dag_bad = MethodDag { nodes: vec!["property_registry".into()], edges: vec![] };
+    let dag_good = MethodDag { nodes: vec!["property_registry".into(), "cross_audit".into()], edges: vec![(0, 1)] };
+    let vb = super::institutions::canonical_institution_hash(InstitutionDomain::CorporateGovernance, &ax_corp, &dag_bad);
+    let vg = super::institutions::canonical_institution_hash(InstitutionDomain::CorporateGovernance, &ax_corp, &dag_good);
+    super::institutions::apply_save_institution_blueprint(&mut w_corp_bad, &pid, InstitutionDomain::CorporateGovernance, "无审计有限责".into(), ax_corp.clone(), dag_bad, "cb".into()).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(&mut w_corp_bad, &pid, &vb, PolicyScope::EmpireWide, 0, "ceb".into()).unwrap();
+    super::institutions::apply_save_institution_blueprint(&mut w_corp_good, &pid, InstitutionDomain::CorporateGovernance, "审计有限责".into(), ax_corp, dag_good, "cg".into()).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(&mut w_corp_good, &pid, &vg, PolicyScope::EmpireWide, 0, "ceg".into()).unwrap();
+    let _ = super::institutions::settle_remaining_three_domains_month(&mut w_corp_bad).unwrap();
+    let _ = super::institutions::settle_remaining_three_domains_month(&mut w_corp_good).unwrap();
+    assert_eq!(
+        w_corp_bad.society.polities[&pid].corporate_governance_telemetry.active_failure_mode_id.as_deref(),
+        Some("insider_tunneling")
+    );
+    assert!(
+        w_corp_good.society.polities[&pid].corporate_governance_telemetry.primary_kpi_bp
+            > w_corp_bad.society.polities[&pid].corporate_governance_telemetry.primary_kpi_bp + 1_500
+    );
+
+    // 2. MilitaryOrganization: high-autonomy society + centralized autocracy vs task_command_delegation!
+    let mut w_mil_rigid = w.clone();
+    let mut w_mil_task = w.clone();
+    for ww in [&mut w_mil_rigid, &mut w_mil_task] {
+        ww.society.hidden_truth.get_mut(&pid).unwrap().theta_bp = [4_000, 1_500, 7_000, 7_500, 8_500, 7_000];
+    }
+    let ax_rigid = TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::MilitaryOrganization);
+    let mut ax_task = ax_rigid.clone();
+    ax_task.org_structure = TypedAxisChoice::single("decentralized");
+    ax_task.decision_making = TypedAxisChoice::single("consultative");
+    let dag_m_bad = MethodDag::default();
+    let dag_m_good = MethodDag { nodes: vec!["honor_citation".into(), "task_command_delegation".into()], edges: vec![(0, 1)] };
+    let vmb = super::institutions::canonical_institution_hash(InstitutionDomain::MilitaryOrganization, &ax_rigid, &dag_m_bad);
+    let vmg = super::institutions::canonical_institution_hash(InstitutionDomain::MilitaryOrganization, &ax_task, &dag_m_good);
+    super::institutions::apply_save_institution_blueprint(&mut w_mil_rigid, &pid, InstitutionDomain::MilitaryOrganization, "僵化集权军制".into(), ax_rigid, dag_m_bad, "mb".into()).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(&mut w_mil_rigid, &pid, &vmb, PolicyScope::EmpireWide, 0, "meb".into()).unwrap();
+    super::institutions::apply_save_institution_blueprint(&mut w_mil_task, &pid, InstitutionDomain::MilitaryOrganization, "任务指挥军制".into(), ax_task, dag_m_good, "mg".into()).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(&mut w_mil_task, &pid, &vmg, PolicyScope::EmpireWide, 0, "meg".into()).unwrap();
+    let _ = super::institutions::settle_remaining_three_domains_month(&mut w_mil_rigid).unwrap();
+    let _ = super::institutions::settle_remaining_three_domains_month(&mut w_mil_task).unwrap();
+    assert!(
+        w_mil_task.society.polities[&pid].military_organization_telemetry.primary_kpi_bp
+            > w_mil_rigid.society.polities[&pid].military_organization_telemetry.primary_kpi_bp
+    );
+    assert!(w_mil_task.society.polities[&pid].military_organization_telemetry.secondary_metric_raw > 0);
+    super::cohort::verify_all_cohort_invariants(&w_mil_task).unwrap();
+
+    // 3. FiscalAndAdministration + Label-Free constitutional legitimacy check (closes B5!)
+    let ax_fisc = TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::FiscalAndAdministration);
+    let dag_fisc = MethodDag { nodes: vec!["cross_audit".into(), "escrow_milestone".into()], edges: vec![(0, 1)] };
+    let vf = super::institutions::canonical_institution_hash(InstitutionDomain::FiscalAndAdministration, &ax_fisc, &dag_fisc);
+    super::institutions::apply_save_institution_blueprint(&mut w, &pid, InstitutionDomain::FiscalAndAdministration, "交叉审计行政法".into(), ax_fisc, dag_fisc, "fb".into()).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(&mut w, &pid, &vf, PolicyScope::EmpireWide, 0, "fe".into()).unwrap();
+    let _ = super::institutions::settle_remaining_three_domains_month(&mut w).unwrap();
+    assert!(w.society.polities[&pid].fiscal_administration_telemetry.active_failure_mode_id.is_none());
+    assert!(w.society.polities[&pid].fiscal_administration_telemetry.primary_kpi_bp >= 11_000);
+    assert!(super::council::contract_adoption_bp(&w, &pid) > 0);
+    w.ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn phase3_seven_empire_ai_diversifies_institutions_without_hidden_truth_leak() {
+    let mut w = make_society_test_world("phase3_ai_div");
+    let pids: Vec<String> = w
+        .polities
+        .keys()
+        .filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(p))
+        .cloned()
+        .collect();
+    for p in &pids {
+        let _ = w.ledger.transfer(
+            AccountId::Households(p.clone()),
+            AccountId::Polity(p.clone()),
+            Milli::from_int(3_000),
+            "ai_seed",
+            None,
+        );
+    }
+
+    for m in 1..=36u32 {
+        w.clock.day = u64::from(m) * 30;
+        let _ = super::studies::settle_social_studies_and_disciplines_month(&mut w).unwrap();
+        let _ = super::institutions::settle_research_and_talent_domain_month(&mut w).unwrap();
+        let _ = super::institutions::settle_resource_consortium_domain_month(&mut w).unwrap();
+        let _ = super::institutions::settle_remaining_three_domains_month(&mut w).unwrap();
+        if m % 3 == 0 {
+            let cmds = super::plan_quarterly_society_ai_cmds(&mut w);
+            for (seat, cmd) in cmds {
+                if let Seat::Lord { polity_id } = seat {
+                    let _ = super::apply_society_command(&mut w, &polity_id, &cmd);
+                }
+            }
+        }
+    }
+
+    let ai_funded = w
+        .society
+        .polities
+        .values()
+        .filter(|ps| ps.research_plan.discipline_xp.values().sum::<i64>() > 0)
+        .count();
+    let ai_enacted = w
+        .society
+        .polities
+        .values()
+        .filter(|ps| !ps.enacted_by_domain.is_empty())
+        .count();
+    assert!(ai_funded >= 1, "AI polities must autonomously fund 5 social science disciplines!");
+    assert!(ai_enacted >= 1, "AI polities must autonomously unlock methods and enact institutions!");
+    w.ledger.verify_invariants().unwrap();
+    super::cohort::verify_all_cohort_invariants(&w).unwrap();
 }

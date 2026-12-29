@@ -12,6 +12,7 @@
 //!    and `OriginCohort Drift == 0` after every monthly tick and atomic occupation transfer!
 //! 5. 100% pure-integer (`i64`/`i128`), deterministic `BTreeMap`, `DailyLuaCalls == 0`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -450,8 +451,25 @@ pub struct BakedCohortParams {
     pub corners_bp: Vec<[i64; 3]>,
 }
 
+thread_local! {
+    static BAKED_COHORT_CACHE: RefCell<(String, u64, Option<BakedCohortParams>)> =
+        const { RefCell::new((String::new(), 0, None)) };
+}
+
 impl BakedCohortParams {
     pub fn from_world(world: &WorldV2) -> Self {
+        let bh = &world.data().bundle_hash;
+        let ep = world.script_epoch;
+        if let Some(hit) = BAKED_COHORT_CACHE.with(|c| {
+            let b = c.borrow();
+            if b.0 == *bh && b.1 == ep {
+                b.2.clone()
+            } else {
+                None
+            }
+        }) {
+            return hit;
+        }
         let read_arr_i64 = |k: &str, ptr: &str, fb: &[i64]| -> Vec<i64> {
             world
                 .try_luts()
@@ -551,7 +569,7 @@ impl BakedCohortParams {
                 ]
             });
 
-        Self {
+        let built = Self {
             active_k: corners_bp.len() as u8,
             band_years: [by[0] as u8, by[1] as u8, by[2] as u8, by[3] as u8],
             initial_share_bp: [init_s[0], init_s[1], init_s[2], init_s[3], init_s[4]],
@@ -560,7 +578,11 @@ impl BakedCohortParams {
             max_cum_vocational_shift_bp: max_shift,
             monthly_training_step_cap_bp: step_cap,
             corners_bp,
-        }
+        };
+        BAKED_COHORT_CACHE.with(|c| {
+            *c.borrow_mut() = (bh.clone(), ep, Some(built.clone()));
+        });
+        built
     }
 }
 
@@ -891,7 +913,8 @@ pub fn ensure_cohorts_initialized_and_reconciled(world: &mut WorldV2) {
 }
 
 /// Monthly pure-integer Rust cohort aging & exact strata reconciliation across all operational planets.
-/// Zero Lua overhead (`< 0.15ms/month` across 60 planets), exact `StrataLedger` conservation!
+/// Parallelized over strictly disjoint per-planet shards via unified `daily_pool::daily_par_for_each_mut`
+/// (zero Lua overhead, zero `swtch_pri`, `1T == NT` bit-exact, exact `StrataLedger` conservation!).
 pub fn step_all_cohorts_month(world: &mut WorldV2) {
     let params = BakedCohortParams::from_world(world);
     let op_planets: Vec<(PlanetId, StratumVector)> = world
@@ -917,13 +940,28 @@ pub fn step_all_cohorts_month(world: &mut WorldV2) {
         })
         .collect();
 
+    if op_planets.is_empty() {
+        return;
+    }
+    let mut sv_by_pl: BTreeMap<PlanetId, StratumVector> = BTreeMap::new();
     for (pid, sv) in op_planets {
-        let entry = world.society.planet_cohorts.entry(pid).or_default();
+        world.society.planet_cohorts.entry(pid.clone()).or_default();
+        sv_by_pl.insert(pid, sv);
+    }
+
+    let mut work: Vec<(&mut PlanetCohortLedger, StratumVector)> = world
+        .society
+        .planet_cohorts
+        .iter_mut()
+        .filter_map(|(pid, ledger)| sv_by_pl.get(pid).copied().map(|sv| (ledger, sv)))
+        .collect();
+
+    crate::v2::daily_pool::daily_par_for_each_mut(&mut work, |(entry, sv)| {
         if entry.initialized {
             step_planet_cohort_month(entry);
         }
-        reconcile_planet_cohort_with_strata(entry, sv, &params);
-    }
+        reconcile_planet_cohort_with_strata(entry, *sv, &params);
+    });
 }
 
 /// Audit exact marginal conservation across every operational planet (used in tests & invariants).

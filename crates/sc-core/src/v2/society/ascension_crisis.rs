@@ -264,6 +264,35 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
             }
         }
 
+        // Label-free matured institutional trait signals (closes B5 item #5!)
+        let mut inst_enacted_cnt = 0i64;
+        let mut inst_silicon_bp = 0i64;
+        let mut inst_noosphere_bp = 0i64;
+        let mut inst_bio_bp = 0i64;
+        let mut inst_cosmo_bp = 0i64;
+        if let Some(ps) = world.society.polities.get(&pid) {
+            for rt_id in ps.enacted_by_domain.values() {
+                if let Some(rt) = ps.institution_runtimes.get(rt_id) {
+                    if let Some(bp) = ps.institution_blueprints.get(&rt.version_id) {
+                        inst_enacted_cnt += 1;
+                        let rel = i64::from(rt.series_reliability_bp);
+                        if bp.method_dag.has_method("cross_audit") || bp.method_dag.has_method("escrow_milestone") {
+                            inst_silicon_bp += rel;
+                        }
+                        if bp.method_dag.has_method("peer_review_autonomy") || bp.method_dag.has_method("honor_citation") {
+                            inst_noosphere_bp += rel;
+                        }
+                        if bp.method_dag.has_method("verify_delivery") || bp.method_dag.has_method("task_command_delegation") {
+                            inst_bio_bp += rel;
+                        }
+                        if bp.method_dag.has_method("property_registry") || bp.method_dag.has_method("blind_merit_screen") {
+                            inst_cosmo_bp += rel;
+                        }
+                    }
+                }
+            }
+        }
+
         tasks.push((
             pid,
             cap_sys,
@@ -278,6 +307,13 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
                 "corp_gens_by_frontier": corp_gens,
                 "practice_stats": practice_stats,
                 "current_states": current_states,
+                "institutional_signals": {
+                    "enacted_domains": inst_enacted_cnt,
+                    "silicon_forge": inst_silicon_bp,
+                    "noosphere_awakening": inst_noosphere_bp,
+                    "bio_ascendancy": inst_bio_bp,
+                    "cosmopolitan_ark": inst_cosmo_bp,
+                },
             }),
         ));
     }

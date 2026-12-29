@@ -57,7 +57,7 @@ function M.compute_soil_metrics(raw)
   return compute_soil_metrics_fast(raw, ps.strata_rules, ps.ecology_rules)
 end
 
-local function evaluate_practice_drivers_fast(ctx, eco, w, sm, practices_cat)
+local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
   local base_id = ctx.base_practice_id or ""
   local is_capital = ctx.is_capital == true
   local is_fief = ctx.is_fief == true
@@ -88,14 +88,7 @@ local function evaluate_practice_drivers_fast(ctx, eco, w, sm, practices_cat)
   -- 若限定仅首都适用（条款嫁接或模块自身 eligibility 声明），在外围星本土萌发与吸引力均为 0
   local elig = def and def.eligibility or ""
   if (has_capital_only_patch or elig == "capital_crown" or elig == "capital_firms") and not is_capital then
-    return {
-      s_bp = 0,
-      u_bp = 0,
-      f_bp = 10000,
-      r_star_bp = 0,
-      q_bp = sm.scope_excluded_q_bp or 1200,
-      primary_resistor = "scope_excluded",
-    }
+    return 0, 0, 10000, 0, (sm.scope_excluded_q_bp or 1200), "scope_excluded"
   end
 
   local s_bp = w.default_s_bp or 180
@@ -314,12 +307,17 @@ local function evaluate_practice_drivers_fast(ctx, eco, w, sm, practices_cat)
     q_bp = q_bp + (sm.suppress_q_add_bp or 1200)
   end
 
+  return clamp_bp(s_bp), clamp_bp(u_bp), clamp_bp(f_bp), clamp_bp(r_star_bp), clamp_bp(q_bp), resistor
+end
+
+local function evaluate_practice_drivers_fast(ctx, eco, w, sm, practices_cat)
+  local s_bp, u_bp, f_bp, r_star_bp, q_bp, resistor = evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
   return {
-    s_bp = clamp_bp(s_bp),
-    u_bp = clamp_bp(u_bp),
-    f_bp = clamp_bp(f_bp),
-    r_star_bp = clamp_bp(r_star_bp),
-    q_bp = clamp_bp(q_bp),
+    s_bp = s_bp,
+    u_bp = u_bp,
+    f_bp = f_bp,
+    r_star_bp = r_star_bp,
+    q_bp = q_bp,
     primary_resistor = resistor,
   }
 end
@@ -463,7 +461,162 @@ function M.evaluate_planet_ecology(ctx)
   )
 end
 
--- 单政权批量评估入口：一次跨 FFI 调用完成该政权全部运营星球的思潮生态求值，外提只读静态表并消除冗余元数据回传！
+local STEER_DECODE = { [0] = "neutral", [1] = "catalyze", [2] = "enact_decree", [3] = "suppress" }
+
+local function evaluate_planet_ecology_compact(p, str, eco, w, sm, practices_cat, drv_ctx)
+  local flags = p[1] or 0
+  local is_capital = (flags % 2) == 1
+  local is_fief = ((flags // 2) % 2) == 1
+  local is_constitutional_or_republic = ((flags // 4) % 2) == 1
+  local planet_in_compact = ((flags // 8) % 2) == 1
+  local quarantine = ((flags // 16) % 2) == 1
+  local at_war = ((flags // 32) % 2) == 1
+  local living_deity = ((flags // 64) % 2) == 1
+
+  local unskilled_bp = p[2] or 6000
+  local literate_plus_bp = p[3] or 4000
+  local skilled_plus_bp = p[4] or 1500
+  local pp_loss_bp = p[5] or 0
+  local media_share = p[6] or (eco.default_planet_media_share_bp or 2000)
+  local mach_k_raw = p[7] or 0
+  local arms_milli = p[8] or 0
+  local food_milli = p[9] or 0
+  local sc_milli = p[10] or 0
+  local last_cas = p[11] or 0
+  local versions = p[12] or {}
+
+  -- Inline soil metrics (exact same pure-integer arithmetic as compute_soil_metrics_fast, zero table alloc!)
+  local media_afford_bp = CTX.clamp(
+    (eco.media_afford_base_bp or 3500) + ((media_share * (eco.media_afford_share_weight_bp or 8000)) // 10000),
+    eco.media_floor_afford_bp or 2500,
+    10000
+  )
+  local machinery_intensity_bp = clamp_bp(math.max(0, mach_k_raw) // math.max(1, str.machinery_intensity_k_divisor or 25))
+  local armaments_cover_bp = clamp_bp((math.max(0, arms_milli) * 10000) // math.max(1, str.armaments_cover_ref_milli_per_planet or 12000))
+  local food_surplus_bp = clamp_bp((math.max(0, food_milli) * 10000) // math.max(1, str.food_surplus_ref_milli_per_planet or 25000))
+  local superconductors_cover_bp = clamp_bp((math.max(0, sc_milli) * 10000) // math.max(1, str.superconductors_cover_ref_milli_per_planet or 10000))
+  local target_sk = str.skilled_target_share_bp or 2000
+  local skilled_shortage_bp = 0
+  if skilled_plus_bp < target_sk then
+    skilled_shortage_bp = clamp_bp((target_sk - skilled_plus_bp) * (str.skilled_shortage_scale_mult or 3))
+  end
+  local cas = math.min(math.max(0, last_cas), eco.war_trauma_casualty_cap or 50000)
+  local war_trauma_bp = clamp_bp(cas // math.max(1, eco.war_trauma_casualty_divisor or 5))
+
+  local q_mult = eco.quarantine_diffusion_mult_bp or 2500
+  local conv_acc = living_deity and (eco.living_deity_convergence_bp or 2800) or 0
+  local axis_strength = {}
+  local has_any_dominant_axis = false
+  local dom_min_bp = eco.convergence_dominant_axis_min_bp or 4500
+
+  local vlen = #versions
+  local i = 1
+  while i <= vlen do
+    local bid = versions[i]
+    local cur_x = versions[i + 1] or 0
+    if cur_x > 0 then
+      local def = practices_cat[bid]
+      if def then
+        local hooks = def.behavioral_hooks
+        if hooks and hooks.orthodoxy_convergence_bp then
+          conv_acc = conv_acc + ((cur_x * hooks.orthodoxy_convergence_bp) // 10000)
+        end
+        local axes = def.ideology_axes
+        if axes then
+          for k = 1, #axes do
+            local ax = axes[k]
+            local next_v = (axis_strength[ax] or 0) + cur_x
+            axis_strength[ax] = next_v
+            if next_v >= dom_min_bp then
+              has_any_dominant_axis = true
+            end
+          end
+        end
+      end
+    end
+    i = i + 5
+  end
+
+  local convergence_bp = CTX.clamp(conv_acc, 0, 9000)
+  local div_d_cut_bp = (convergence_bp * (eco.convergence_divergent_d_cut_bp or 7000)) // 10000
+
+  drv_ctx.is_capital = is_capital
+  drv_ctx.is_fief = is_fief
+  drv_ctx.is_constitutional_or_republic = is_constitutional_or_republic
+  drv_ctx.planet_in_compact = planet_in_compact
+  drv_ctx.at_war = at_war
+  drv_ctx.convergence_bp = convergence_bp
+  drv_ctx.unskilled_bp = unskilled_bp
+  drv_ctx.literate_plus_bp = literate_plus_bp
+  drv_ctx.skilled_plus_bp = skilled_plus_bp
+  drv_ctx.pp_loss_bp = pp_loss_bp
+  drv_ctx.media_afford_bp = media_afford_bp
+  drv_ctx.machinery_intensity_bp = machinery_intensity_bp
+  drv_ctx.armaments_cover_bp = armaments_cover_bp
+  drv_ctx.food_surplus_bp = food_surplus_bp
+  drv_ctx.superconductors_cover_bp = superconductors_cover_bp
+  drv_ctx.skilled_shortage_bp = skilled_shortage_bp
+  drv_ctx.war_trauma_bp = war_trauma_bp
+
+  local out_flat = {}
+  local o = 0
+  i = 1
+  while i <= vlen do
+    local bid = versions[i]
+    local dom_mean = versions[i + 2] or 0
+    local steer_code = versions[i + 3] or 0
+    local pmask = versions[i + 4] or 0
+
+    local d_bp = 0
+    if quarantine and not is_capital then
+      d_bp = (dom_mean * media_afford_bp * q_mult) // 100000000
+    else
+      d_bp = (dom_mean * media_afford_bp) // 10000
+    end
+
+    local axis_alignment = 0
+    if convergence_bp > 0 and has_any_dominant_axis then
+      local def = practices_cat[bid]
+      local axes = def and def.ideology_axes or nil
+      if axes and #axes > 0 then
+        local aligned = false
+        for k = 1, #axes do
+          if (axis_strength[axes[k]] or 0) >= dom_min_bp then
+            aligned = true
+            break
+          end
+        end
+        axis_alignment = aligned and 1 or -1
+      end
+    end
+    if axis_alignment < 0 and div_d_cut_bp > 0 then
+      d_bp = (d_bp * math.max(1000, 10000 - div_d_cut_bp)) // 10000
+    end
+
+    drv_ctx.base_practice_id = bid
+    drv_ctx.axis_alignment = axis_alignment
+    drv_ctx.steer_posture = STEER_DECODE[steer_code] or "neutral"
+    drv_ctx.has_night_shift_patch = (pmask % 2) == 1
+    drv_ctx.has_capital_only_patch = ((pmask // 2) % 2) == 1
+    drv_ctx.has_noble_exempt_patch = ((pmask // 4) % 2) == 1
+    drv_ctx.has_crown_tech_patch = ((pmask // 8) % 2) == 1
+    drv_ctx.has_syncretic_patch = ((pmask // 16) % 2) == 1
+
+    local s_bp, u_bp, f_bp, r_star_bp, q_bp, resistor = evaluate_practice_drivers_vals(drv_ctx, eco, w, sm, practices_cat)
+    out_flat[o + 1] = s_bp
+    out_flat[o + 2] = clamp_bp(d_bp)
+    out_flat[o + 3] = u_bp
+    out_flat[o + 4] = f_bp
+    out_flat[o + 5] = r_star_bp
+    out_flat[o + 6] = q_bp
+    out_flat[o + 7] = resistor
+    o = o + 7
+    i = i + 5
+  end
+  return out_flat
+end
+
+-- 单政权批量评估入口：同时兼容对象格式与紧凑位置数组格式（零哈希表与零中间对象分配）！
 function M.evaluate_polity_ecology(ctx)
   local ps = DATA.society.practices_and_strata
   local str = ps.strata_rules
@@ -473,8 +626,15 @@ function M.evaluate_polity_ecology(ctx)
   local practices_cat = ps.practices or {}
   local planets = ctx.planets or {}
   local out = {}
-  for i = 1, #planets do
-    out[i] = evaluate_planet_ecology_fast(planets[i], str, eco, w, sm, practices_cat, false)
+  if ctx.compact == true then
+    local drv_ctx = {}
+    for i = 1, #planets do
+      out[i] = evaluate_planet_ecology_compact(planets[i], str, eco, w, sm, practices_cat, drv_ctx)
+    end
+  else
+    for i = 1, #planets do
+      out[i] = evaluate_planet_ecology_fast(planets[i], str, eco, w, sm, practices_cat, false)
+    end
   end
   return { planets = out }
 end

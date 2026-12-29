@@ -2031,15 +2031,23 @@ pub fn complete_lot_delivery(
 pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut logs = Vec::new();
     let now_day = world.clock.day;
-    let contract_ids: Vec<String> = world.contracts.procurements.keys().cloned().collect();
+    let contract_ids: Vec<String> = world
+        .contracts
+        .procurements
+        .iter()
+        .filter_map(|(cid, pc)| {
+            (pc.status == ProcurementStatus::Active && !pc.seller_is_player_corp)
+                .then(|| cid.clone())
+        })
+        .collect();
+    if contract_ids.is_empty() {
+        return Ok(logs);
+    }
 
     for cid in contract_ids {
         let Some(pc) = world.contracts.procurements.get(&cid).cloned() else {
             continue;
         };
-        if pc.status != ProcurementStatus::Active || pc.seller_is_player_corp {
-            continue;
-        }
         let Some(tender) = world.contracts.tenders.get(&cid).cloned() else {
             continue;
         };

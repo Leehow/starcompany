@@ -7,6 +7,7 @@
 //! - STRICT `SocialTruthHost` Isolation: `HiddenSocietyTruth` is private to authoritative settlement/sampling
 //!   and NEVER appears in `SeatObservation`, `SeatView`, `preview_society`, or AI decision inputs!
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -108,7 +109,7 @@ pub struct SocialTruthHost<'a> {
     polity_id: &'a str,
     truth: &'a HiddenSocietyTruth,
     rng_secret: &'a str,
-    exp_lut_bp: Vec<i64>,
+    exp_lut_bp: &'a [i64],
     exp_lut_min_bp: i64,
     exp_lut_step_bp: i64,
     temperature_bp: i64,
@@ -209,8 +210,25 @@ pub struct BakedBehaviorParams {
     pub temperature_bp: i64,
 }
 
+thread_local! {
+    static BAKED_BEHAVIOR_CACHE: RefCell<(String, u64, Option<BakedBehaviorParams>)> =
+        const { RefCell::new((String::new(), 0, None)) };
+}
+
 impl BakedBehaviorParams {
     pub fn from_world(world: &WorldV2) -> Self {
+        let bh = &world.data().bundle_hash;
+        let ep = world.script_epoch;
+        if let Some(hit) = BAKED_BEHAVIOR_CACHE.with(|c| {
+            let b = c.borrow();
+            if b.0 == *bh && b.1 == ep {
+                b.2.clone()
+            } else {
+                None
+            }
+        }) {
+            return hit;
+        }
         let get_i = |k: &str, json_ptr: &str, fb: i64| -> i64 {
             world
                 .try_luts()
@@ -230,7 +248,7 @@ impl BakedBehaviorParams {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![10, 100, 1_000, 3_679, 10_000]);
 
-        Self {
+        let built = Self {
             min_trait_bp: get_i("min_trait_bp", "/society/behavioral_truth_and_cohorts/hidden_trait_rules/min_trait_bp", 500),
             max_trait_bp: get_i("max_trait_bp", "/society/behavioral_truth_and_cohorts/hidden_trait_rules/max_trait_bp", 9_500),
             drift_tau_months: get_i("drift_tau_months", "/society/behavioral_truth_and_cohorts/hidden_trait_rules/drift_tau_months", 420).max(12),
@@ -247,7 +265,11 @@ impl BakedBehaviorParams {
             exp_lut_step_bp: get_i("exp_lut_step_bp", "/society/behavioral_truth_and_cohorts/discrete_choice/exp_lut_step_bp", 2_000).max(1),
             exp_lut_bp,
             temperature_bp: get_i("temperature_bp", "/society/behavioral_truth_and_cohorts/discrete_choice/temperature_bp", 1_400).max(100),
-        }
+        };
+        BAKED_BEHAVIOR_CACHE.with(|c| {
+            *c.borrow_mut() = (bh.clone(), ep, Some(built.clone()));
+        });
+        built
     }
 }
 
@@ -328,14 +350,14 @@ impl<'a> SocialTruthHost<'a> {
     pub fn open_for_settlement(
         world: &'a WorldV2,
         polity_id: &'a str,
-        params: &BakedBehaviorParams,
+        params: &'a BakedBehaviorParams,
     ) -> Option<Self> {
         let truth = world.society.hidden_truth.get(polity_id)?;
         Some(Self {
             polity_id,
             truth,
             rng_secret: &world.rng_secret,
-            exp_lut_bp: params.exp_lut_bp.clone(),
+            exp_lut_bp: &params.exp_lut_bp,
             exp_lut_min_bp: params.exp_lut_min_bp,
             exp_lut_step_bp: params.exp_lut_step_bp.max(1),
             temperature_bp: params.temperature_bp.max(100),
@@ -425,6 +447,55 @@ impl<'a> SocialTruthHost<'a> {
             out.shares_bp.insert(aid, s.clamp(0, 10_000) as u16);
         }
         out
+    }
+
+    /// Zero-allocation stack-only binary logit share (`0..=10_000 bp`) for hot monthly domain loops.
+    /// Mathematically bit-identical to 2-action `sample_discrete_choice`, with ZERO heap allocations!
+    pub fn sample_binary_choice_bp(
+        &self,
+        archetype_bias_bp: &[i32; HIDDEN_TRAIT_COUNT],
+        food_shortage: bool,
+        a_traits: &[i32; HIDDEN_TRAIT_COUNT],
+        a_material_bp: i32,
+        a_switch_cost_bp: i32,
+        a_high_order: bool,
+        b_traits: &[i32; HIDDEN_TRAIT_COUNT],
+        b_material_bp: i32,
+        b_switch_cost_bp: i32,
+        b_high_order: bool,
+    ) -> u16 {
+        let eval_u = |traits: &[i32; HIDDEN_TRAIT_COUNT], mat: i32, sw: i32, high: bool| -> i64 {
+            let mut u_sum: i128 = i128::from(mat);
+            for j in 0..HIDDEN_TRAIT_COUNT {
+                let eff_sens = (i128::from(self.truth.theta_bp[j]) + i128::from(archetype_bias_bp[j]))
+                    .clamp(0, BP_SCALE);
+                u_sum += div_trunc_zero(eff_sens * i128::from(traits[j]), BP_SCALE);
+            }
+            if food_shortage && high && u_sum > 0 {
+                u_sum = div_trunc_zero(u_sum * i128::from(self.survival_honor_attenuation_bp), BP_SCALE);
+            }
+            if u_sum < 0 {
+                u_sum = div_trunc_zero(u_sum * i128::from(self.loss_aversion_mult_bp), BP_SCALE);
+            }
+            u_sum -= i128::from(sw.max(0));
+            div_trunc_zero(u_sum * BP_SCALE, i128::from(self.temperature_bp))
+                .clamp(-100_000, 100_000) as i64
+        };
+        let ua = eval_u(a_traits, a_material_bp, a_switch_cost_bp, a_high_order);
+        let ub = eval_u(b_traits, b_material_bp, b_switch_cost_bp, b_high_order);
+        let max_u = ua.max(ub);
+        let wa = i128::from(self.eval_exp_lut_bp(ua - max_u).max(1));
+        let wb = i128::from(self.eval_exp_lut_bp(ub - max_u).max(1));
+        let sum_w = wa + wb;
+        if sum_w <= 0 {
+            return 5_000;
+        }
+        let num_a = wa * BP_SCALE;
+        let q_a = num_a / sum_w;
+        let r_a = num_a % sum_w;
+        let r_b = (wb * BP_SCALE) % sum_w;
+        let bonus = i128::from(q_a + (wb * BP_SCALE) / sum_w < BP_SCALE && r_a >= r_b);
+        (q_a + bonus).clamp(0, BP_SCALE) as u16
     }
 
     /// Deterministic private draw in `[-span_bp, +span_bp]` strictly keyed by `(rng_secret, polity, domain, tag)`.
@@ -550,17 +621,30 @@ struct DriftScalarParams {
 
 impl DriftScalarParams {
     fn from_world(world: &WorldV2) -> Self {
-        let get_i = |k: &str, json_ptr: &str, fb: i64| -> i64 {
+        let get_i = |lut_ptr: &str, json_ptr: &str, fb: i64| -> i64 {
             world
                 .try_luts()
-                .and_then(|l| l.rule_at(&format!("/society_cohorts/{k}")))
+                .and_then(|l| l.rule_at(lut_ptr))
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or_else(|| world.data().i64_at(json_ptr, fb))
         };
         Self {
-            min_trait_bp: get_i("min_trait_bp", "/society/behavioral_truth_and_cohorts/hidden_trait_rules/min_trait_bp", 500),
-            max_trait_bp: get_i("max_trait_bp", "/society/behavioral_truth_and_cohorts/hidden_trait_rules/max_trait_bp", 9_500),
-            drift_tau_months: get_i("drift_tau_months", "/society/behavioral_truth_and_cohorts/hidden_trait_rules/drift_tau_months", 420).max(12),
+            min_trait_bp: get_i(
+                "/society_cohorts/min_trait_bp",
+                "/society/behavioral_truth_and_cohorts/hidden_trait_rules/min_trait_bp",
+                500,
+            ),
+            max_trait_bp: get_i(
+                "/society_cohorts/max_trait_bp",
+                "/society/behavioral_truth_and_cohorts/hidden_trait_rules/max_trait_bp",
+                9_500,
+            ),
+            drift_tau_months: get_i(
+                "/society_cohorts/drift_tau_months",
+                "/society/behavioral_truth_and_cohorts/hidden_trait_rules/drift_tau_months",
+                420,
+            )
+            .max(12),
         }
     }
 }
@@ -572,13 +656,13 @@ pub fn step_all_hidden_truth_drift_month(world: &mut WorldV2) {
     let dparams = DriftScalarParams::from_world(world);
     let mut full_params: Option<BakedBehaviorParams> = None;
 
-    // Single pass over operational planets to aggregate per-polity literacy and planet count
-    let mut pol_stats: BTreeMap<PolityId, (i128, i128, i64)> = BTreeMap::new();
+    // Zero-alloc single pass over operational planets & noble houses (borrows `&str` keys!)
+    let mut pol_stats: BTreeMap<&str, (i128, i128, i64)> = BTreeMap::new();
     for pl in world.galaxy.planets.values() {
         if pl.stage == crate::v2::types::ColonizationStage::Operational {
             if let Some(pid) = pl.owner_polity.as_deref() {
                 if !crate::v2::wild_factions::is_non_civilized_polity(pid) {
-                    let e = pol_stats.entry(pid.to_string()).or_insert((0, 0, 0));
+                    let e = pol_stats.entry(pid).or_insert((0, 0, 0));
                     e.2 += 1;
                     if let Some(sv) = world.society.strata.planet_civilians.get(&pl.id) {
                         e.0 += i128::from(sv.total().max(0));
@@ -588,62 +672,56 @@ pub fn step_all_hidden_truth_drift_month(world: &mut WorldV2) {
             }
         }
     }
-    let mut houses_by_pol: BTreeMap<PolityId, i64> = BTreeMap::new();
+    let mut houses_by_pol: BTreeMap<&str, i64> = BTreeMap::new();
     for h in world.governance.houses.values() {
-        *houses_by_pol.entry(h.polity_id.clone()).or_insert(0) += 1;
+        *houses_by_pol.entry(h.polity_id.as_str()).or_insert(0) += 1;
     }
 
-    let pids: Vec<PolityId> = world
+    let targets_by_pol: Vec<(PolityId, [u16; HIDDEN_TRAIT_COUNT])> = world
         .polities
-        .keys()
-        .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid))
-        .cloned()
+        .iter()
+        .filter(|(pid, _)| !crate::v2::wild_factions::is_non_civilized_polity(pid))
+        .map(|(pid, pol)| {
+            let (total_pop, lit_pop, op_planets) = pol_stats.get(pid.as_str()).copied().unwrap_or((0, 0, 0));
+            let lit_bp = if total_pop > 0 {
+                ((lit_pop * BP_SCALE) / total_pop).clamp(0, BP_SCALE) as i64
+            } else {
+                3_000
+            };
+            let trade_pacts = pol
+                .diplomacy
+                .values()
+                .filter(|d| matches!(d, crate::v2::types::DiplomaticState::TradePact))
+                .count() as i64;
+            let at_war = pol
+                .diplomacy
+                .values()
+                .any(|d| matches!(d, crate::v2::types::DiplomaticState::War { .. }));
+            let (chambers, ministers) = world
+                .society
+                .polities
+                .get(pid)
+                .map(|ps| (ps.charter.chambers.len() as i64, ps.charter.minister_seats.len() as i64))
+                .unwrap_or((0, 0));
+            let houses_cnt = houses_by_pol.get(pid.as_str()).copied().unwrap_or(0);
+            let target = [
+                (7_500 - lit_bp / 2).clamp(1_500, 8_500) as u16,
+                (7_000 - chambers * 1_100 - ministers * 250 + if at_war { 700 } else { 0 }).clamp(1_500, 8_800) as u16,
+                (3_000 + trade_pacts * 900 + lit_bp / 4 - if at_war { 500 } else { 0 }).clamp(1_200, 8_800) as u16,
+                (4_200 + houses_cnt * 450 - chambers * 400).clamp(1_500, 8_800) as u16,
+                (2_500 + lit_bp / 2 + trade_pacts * 500 + op_planets * 120).clamp(1_500, 8_800) as u16,
+                (3_800 + op_planets * 220 + trade_pacts * 400 - if at_war { 600 } else { 0 }).clamp(1_500, 8_800) as u16,
+            ];
+            (pid.clone(), target)
+        })
         .collect();
 
-    for pid in pids {
+    for (pid, target) in targets_by_pol {
         if !world.society.hidden_truth.contains_key(&pid) {
             let bp = full_params.get_or_insert_with(|| BakedBehaviorParams::from_world(world));
             let init = init_hidden_truth_for_polity(world, &pid, bp);
             world.society.hidden_truth.insert(pid.clone(), init);
         }
-        let (total_pop, lit_pop, op_planets) = pol_stats.get(&pid).copied().unwrap_or((0, 0, 0));
-        let lit_bp = if total_pop > 0 {
-            ((lit_pop * BP_SCALE) / total_pop).clamp(0, BP_SCALE) as i64
-        } else {
-            3_000
-        };
-        let (trade_pacts, at_war) = world
-            .polities
-            .get(&pid)
-            .map(|pol| {
-                let tp = pol
-                    .diplomacy
-                    .values()
-                    .filter(|d| matches!(d, crate::v2::types::DiplomaticState::TradePact))
-                    .count() as i64;
-                let war = pol
-                    .diplomacy
-                    .values()
-                    .any(|d| matches!(d, crate::v2::types::DiplomaticState::War { .. }));
-                (tp, war)
-            })
-            .unwrap_or((0, false));
-        let (chambers, ministers) = world
-            .society
-            .polities
-            .get(&pid)
-            .map(|ps| (ps.charter.chambers.len() as i64, ps.charter.minister_seats.len() as i64))
-            .unwrap_or((0, 0));
-        let houses_cnt = houses_by_pol.get(&pid).copied().unwrap_or(0);
-
-        let target = [
-            (7_500 - lit_bp / 2).clamp(1_500, 8_500) as u16,
-            (7_000 - chambers * 1_100 - ministers * 250 + if at_war { 700 } else { 0 }).clamp(1_500, 8_800) as u16,
-            (3_000 + trade_pacts * 900 + lit_bp / 4 - if at_war { 500 } else { 0 }).clamp(1_200, 8_800) as u16,
-            (4_200 + houses_cnt * 450 - chambers * 400).clamp(1_500, 8_800) as u16,
-            (2_500 + lit_bp / 2 + trade_pacts * 500 + op_planets * 120).clamp(1_500, 8_800) as u16,
-            (3_800 + op_planets * 220 + trade_pacts * 400 - if at_war { 600 } else { 0 }).clamp(1_500, 8_800) as u16,
-        ];
         if let Some(truth) = world.society.hidden_truth.get_mut(&pid) {
             let tau = i128::from(dparams.drift_tau_months);
             let lo = dparams.min_trait_bp as u16;

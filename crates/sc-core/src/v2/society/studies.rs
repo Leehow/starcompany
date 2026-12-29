@@ -9,7 +9,9 @@
 //! - Pure-integer empirical variance + Bonferroni/t-table confidence intervals (`compute_empirical_interval_bp`).
 //!   Returns `InsufficientEvidence` if `< 2` blocks!
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -376,15 +378,25 @@ fn lookup_t_crit_bp(world: &WorldV2, n_blocks: usize, k_arms: usize) -> i64 {
     }
 }
 
-/// Monthly settlement of 5-discipline XP/MethodSpec unlocking AND completing Competing-School Studies.
-/// Fast path: polities with 0 budget & 0 completing studies execute in `O(1)` (`< 0.05ms/month`).
-pub fn settle_social_studies_and_disciplines_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
-    let mut notes = Vec::new();
-    let data = world.data_arc();
-    let month = world.clock.month_index();
+type MethodsCatalog = Vec<(String, String, Vec<SocialDiscipline>, i64, u16, u16)>;
 
-    // 1. Five-Discipline Budget Settlement & MethodSpec Unlock/Quality Growth
-    let methods_catalog: Vec<(String, String, Vec<SocialDiscipline>, i64, u16, u16)> = data
+thread_local! {
+    static METHODS_CATALOG_CACHE: RefCell<(String, Option<Arc<MethodsCatalog>>)> =
+        const { RefCell::new((String::new(), None)) };
+}
+
+fn cached_methods_catalog(data: &sc_v2_data::types::CompiledV2Data) -> Arc<MethodsCatalog> {
+    if let Some(hit) = METHODS_CATALOG_CACHE.with(|c| {
+        let b = c.borrow();
+        if b.0 == data.bundle_hash {
+            b.1.clone()
+        } else {
+            None
+        }
+    }) {
+        return hit;
+    }
+    let built: MethodsCatalog = data
         .section("/society/institutional_engineering/methods")
         .and_then(serde_json::Value::as_object)
         .map(|obj| {
@@ -401,14 +413,28 @@ pub fn settle_social_studies_and_disciplines_month(world: &mut WorldV2) -> Resul
                         })
                         .unwrap_or_default();
                     let unlock_xp = v.get("unlock_xp").and_then(serde_json::Value::as_i64).unwrap_or(100);
-                    let base_q = v.get("base_quality_bp").and_then(serde_json::Value::as_u64).unwrap_or(6_200) as u16;
-                    let max_q = v.get("max_quality_bp").and_then(serde_json::Value::as_u64).unwrap_or(9_600) as u16;
+                    let base_q = v.get("base_quality_bp").and_then(serde_json::Value::as_u64).unwrap_or(8_200) as u16;
+                    let max_q = v.get("max_quality_bp").and_then(serde_json::Value::as_u64).unwrap_or(9_800) as u16;
                     (mid.clone(), lbl, discs, unlock_xp, base_q, max_q)
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let arc = Arc::new(built);
+    METHODS_CATALOG_CACHE.with(|c| {
+        *c.borrow_mut() = (data.bundle_hash.clone(), Some(arc.clone()));
+    });
+    arc
+}
 
+/// Monthly settlement of 5-discipline XP/MethodSpec unlocking AND completing Competing-School Studies.
+/// Fast path: polities with 0 budget & 0 completing studies execute in `O(1)` (`< 0.05ms/month`).
+pub fn settle_social_studies_and_disciplines_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    let data = world.data_arc();
+    let month = world.clock.month_index();
+
+    // 1. Five-Discipline Budget Settlement & MethodSpec Unlock/Quality Growth
     let pol_ids: Vec<PolityId> = world
         .society
         .polities
@@ -416,6 +442,20 @@ pub fn settle_social_studies_and_disciplines_month(world: &mut WorldV2) -> Resul
         .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid))
         .cloned()
         .collect();
+
+    let any_budget_planned = pol_ids.iter().any(|pid| {
+        world
+            .society
+            .polities
+            .get(pid)
+            .is_some_and(|ps| ps.research_plan.discipline_budgets_cr.values().any(|&v| v > 0))
+    });
+
+    let methods_catalog: Option<Arc<MethodsCatalog>> = if any_budget_planned {
+        Some(cached_methods_catalog(&data))
+    } else {
+        None
+    };
 
     let mut due_studies: Vec<(PolityId, ActiveCompetingStudy)> = Vec::new();
     for pid in &pol_ids {
@@ -429,7 +469,12 @@ pub fn settle_social_studies_and_disciplines_month(world: &mut WorldV2) -> Resul
         if planned_cr > 0 {
             let pol_acc = AccountId::Polity(pid.clone());
             let bal_cr = (world.ledger.balance(&pol_acc).raw() / 1_000).max(0);
-            let affordable_cr = planned_cr.min(bal_cr / 5);
+            // Real fiscal solvency guard: never drain emergency wartime/operating cash below reserve
+            let affordable_cr = if bal_cr < 120 {
+                0
+            } else {
+                planned_cr.min((bal_cr - 100) / 8)
+            };
             if affordable_cr > 0 {
                 let _ = world.ledger.transfer(
                     pol_acc,
@@ -452,7 +497,7 @@ pub fn settle_social_studies_and_disciplines_month(world: &mut WorldV2) -> Resul
                         *xp_slot = xp_slot.saturating_add(real_b.max(1));
                     }
                     // Check method unlocks & continuous quality refinement from discipline XP
-                    for (mid, lbl, discs, unlock_xp, base_q, max_q) in &methods_catalog {
+                    for (mid, lbl, discs, unlock_xp, base_q, max_q) in methods_catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]) {
                         let parent_xp: i64 = discs
                             .iter()
                             .map(|d| ps.research_plan.discipline_xp.get(d).copied().unwrap_or(0))

@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::v2::society::behavior::{effective_uncertainty_bp, BakedBehaviorParams, SocialObservationRecord};
 use crate::v2::society::cohort::{AgeBand, BakedCohortParams, OccupationKind};
 use crate::v2::society::institutions::{
-    compile_institution_from_obs, DomainFlowLinkView, InstitutionDomain, InstitutionRuntimeRecord,
-    InstitutionVersion, MethodDag, ResearchTalentTelemetry, ResourceConsortiumTelemetry,
-    SocialDiscipline, TypedInstitutionAxes9,
+    compile_institution_from_obs, DomainFlowLinkView, DomainInstitutionalTelemetry,
+    InstitutionDomain, InstitutionRuntimeRecord, InstitutionVersion, MethodDag,
+    ResearchTalentTelemetry, ResourceConsortiumTelemetry, SocialDiscipline,
+    TypedInstitutionAxes9,
 };
 use crate::v2::society::studies::{ActiveCompetingStudy, CompletedCompetingStudy};
 use crate::v2::society::state::{
@@ -174,6 +175,9 @@ pub struct ViewSocietyEngineering {
     pub runtimes: Vec<InstitutionRuntimeRecord>,
     pub research_talent_telemetry: ResearchTalentTelemetry,
     pub resource_consortium_telemetry: ResourceConsortiumTelemetry,
+    pub corporate_governance_telemetry: DomainInstitutionalTelemetry,
+    pub military_organization_telemetry: DomainInstitutionalTelemetry,
+    pub fiscal_administration_telemetry: DomainInstitutionalTelemetry,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1051,5 +1055,8 @@ fn build_society_engineering_view(
         runtimes: ps.institution_runtimes.values().cloned().collect(),
         research_talent_telemetry: ps.research_talent_telemetry.clone(),
         resource_consortium_telemetry: ps.resource_consortium_telemetry.clone(),
+        corporate_governance_telemetry: ps.corporate_governance_telemetry.clone(),
+        military_organization_telemetry: ps.military_organization_telemetry.clone(),
+        fiscal_administration_telemetry: ps.fiscal_administration_telemetry.clone(),
     }
 }

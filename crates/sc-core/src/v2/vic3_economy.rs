@@ -4305,10 +4305,16 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                     .filter(|s| s.owner == OwnerId::Polity(pid.clone()))
                     .map(|s| s.id.clone())
                     .collect();
+                let new_pol_owner = OwnerId::Polity(new_host.clone());
                 for sid in moved_sids {
                     let _ = world
                         .assets
-                        .transfer_ship_owner(&sid, OwnerId::Polity(new_host.clone()));
+                        .transfer_ship_owner(&sid, new_pol_owner.clone());
+                    crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+                        world,
+                        &sid,
+                        &new_pol_owner,
+                    );
                 }
                 let (moved_pools, moved_fleets) = if let Some(fallen) = world.polities.get_mut(pid) {
                     (

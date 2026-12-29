@@ -6733,8 +6733,9 @@ fn sell_bare_hull_to_voyager_or_market(
             }
         }
         world.governance.ground_warfare.ship_ground_slices.remove(ship_id);
-    crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
-        world.assets.transfer_ship_owner(ship_id, b_owner)?;
+        crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
+        world.assets.transfer_ship_owner(ship_id, b_owner.clone())?;
+        crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(world, ship_id, &b_owner);
         (pay, label)
     } else {
         world.governance.ground_warfare.ship_ground_slices.remove(ship_id);

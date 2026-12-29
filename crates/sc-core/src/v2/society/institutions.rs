@@ -9,6 +9,7 @@
 //! - `compile_institution_from_obs` accepts `&SeatObservation` ONLY — ZERO `&WorldV2` or `&HiddenSocietyTruth`!
 //! - Pre-commitment pilot exposure reservation blocks unbounded `joint_liability` & caps max liability.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,7 @@ use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::policy_host::eval_data_lua_policy;
 use crate::v2::society::behavior::{
-    div_trunc_zero, BakedBehaviorParams, ChoiceActionExposure, SocialTruthHost, BP_SCALE,
-    HIDDEN_TRAIT_COUNT,
+    div_trunc_zero, BakedBehaviorParams, SocialTruthHost, BP_SCALE, HIDDEN_TRAIT_COUNT,
 };
 use crate::v2::society::cohort::{AgeBand, BakedCohortParams, OccupationKind};
 use crate::v2::society::state::{
@@ -453,6 +453,23 @@ pub struct ResourceConsortiumTelemetry {
     pub months_operating: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DomainInstitutionalTelemetry {
+    pub active_version_id: Option<String>,
+    pub series_reliability_bp: u16,
+    /// Domain primary KPI in `bp` (`10_000 = baseline`):
+    /// - CorporateGovernance: domestic capital efficiency (`bp`)
+    /// - MilitaryOrganization: recruitment & command readiness (`bp`)
+    /// - FiscalAndAdministration: fiscal & telemetry fidelity (`bp`)
+    pub primary_kpi_bp: u16,
+    /// Domain secondary real quantity (e.g., recruited military reserve heads, tunneled mCr, or skim prevented mCr).
+    pub secondary_metric_raw: i64,
+    pub active_failure_mode_id: Option<String>,
+    pub active_failure_zh: Option<String>,
+    pub months_operating: u32,
+}
+
 // ============================= 2. Compiled Domain Flow Graph & Preview Types =============================
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,75 +520,103 @@ pub struct CompiledAxisAggregate {
     pub has_unbounded_liability: bool,
 }
 
-/// Pure-integer aggregation of all 9 typed axes strictly from Layer-1 JSON catalog.
-pub fn aggregate_axes_from_data(
+thread_local! {
+    /// Deterministic bundle-hash-keyed cache eliminating repeated JSON array linear scans in hot loops!
+    static AXIS_CATALOG_CACHE: RefCell<(String, BTreeMap<(String, String), CompiledAxisAggregate>)> =
+        const { RefCell::new((String::new(), BTreeMap::new())) };
+}
+
+fn ensure_axis_cache_loaded(
     data: &sc_v2_data::types::CompiledV2Data,
-    axes: &TypedInstitutionAxes9,
-) -> Result<CompiledAxisAggregate, CoreError> {
-    let mut agg = CompiledAxisAggregate::default();
+    cache: &mut (String, BTreeMap<(String, String), CompiledAxisAggregate>),
+) -> Result<(), CoreError> {
+    if cache.0 == data.bundle_hash && !cache.1.is_empty() {
+        return Ok(());
+    }
     let Some(cat) = data
         .section("/society/institutional_engineering/axes_catalog")
         .and_then(serde_json::Value::as_object)
     else {
         return Err(CoreError::InvalidAction("制度九维属性库缺失".into()));
     };
-
-    for (axis_key, choice) in axes.pairs() {
-        let Some(opts) = cat
-            .get(axis_key)
-            .and_then(|a| a.get("options"))
-            .and_then(serde_json::Value::as_array)
-        else {
-            return Err(CoreError::InvalidAction(format!("未知制度轴 {axis_key}")));
-        };
-        let find_opt = |id: &str| -> Result<&serde_json::Value, CoreError> {
-            opts.iter()
-                .find(|o| o.get("id").and_then(serde_json::Value::as_str) == Some(id))
-                .ok_or_else(|| {
-                    CoreError::InvalidAction(format!("制度轴 {axis_key} 不存在选项 {id}"))
-                })
-        };
-        let primary_opt = find_opt(choice.primary.trim())?;
-        let w1 = i64::from(choice.primary_weight_bp.min(10_000));
-        let w2 = 10_000 - w1;
-        let sec_opt = if w2 > 0 {
-            if let Some(sec_id) = choice.secondary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(find_opt(sec_id)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let blend = |field: &str| -> i64 {
-            let v1 = primary_opt.get(field).and_then(serde_json::Value::as_i64).unwrap_or(0);
-            match sec_opt {
-                Some(o2) => {
-                    let v2 = o2.get(field).and_then(serde_json::Value::as_i64).unwrap_or(0);
-                    div_trunc_zero(i128::from(v1) * i128::from(w1) + i128::from(v2) * i128::from(w2), BP_SCALE) as i64
+    cache.1.clear();
+    for (axis_key, axis_val) in cat {
+        if let Some(opts) = axis_val.get("options").and_then(serde_json::Value::as_array) {
+            for o in opts {
+                if let Some(id) = o.get("id").and_then(serde_json::Value::as_str) {
+                    let g = |f: &str| o.get(f).and_then(serde_json::Value::as_i64).unwrap_or(0);
+                    cache.1.insert(
+                        (axis_key.clone(), id.to_string()),
+                        CompiledAxisAggregate {
+                            cost_bp: g("cost_bp"),
+                            autonomy_bp: g("autonomy_bp"),
+                            curiosity_pull_bp: g("curiosity_pull_bp"),
+                            extrinsic_pull_bp: g("extrinsic_pull_bp"),
+                            screening_bp: g("screening_bp"),
+                            audit_need_bp: g("audit_need_bp"),
+                            has_unbounded_liability: g("unbounded_exposure") > 0,
+                        },
+                    );
                 }
-                None => v1,
             }
-        };
-
-        agg.cost_bp += blend("cost_bp");
-        agg.autonomy_bp += blend("autonomy_bp");
-        agg.curiosity_pull_bp += blend("curiosity_pull_bp");
-        agg.extrinsic_pull_bp += blend("extrinsic_pull_bp");
-        agg.screening_bp += blend("screening_bp");
-        agg.audit_need_bp += blend("audit_need_bp");
-        if primary_opt.get("unbounded_exposure").and_then(serde_json::Value::as_i64).unwrap_or(0) > 0
-            || sec_opt
-                .and_then(|o| o.get("unbounded_exposure"))
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0)
-                > 0
-        {
-            agg.has_unbounded_liability = true;
         }
     }
-    Ok(agg)
+    cache.0 = data.bundle_hash.clone();
+    Ok(())
+}
+
+/// Pure-integer aggregation of all 9 typed axes strictly from Layer-1 JSON catalog (bundle-hash cached!).
+pub fn aggregate_axes_from_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    axes: &TypedInstitutionAxes9,
+) -> Result<CompiledAxisAggregate, CoreError> {
+    AXIS_CATALOG_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        ensure_axis_cache_loaded(data, &mut cache)?;
+        let mut agg = CompiledAxisAggregate::default();
+        for (axis_key, choice) in axes.pairs() {
+            let p_key = (axis_key.to_string(), choice.primary.trim().to_string());
+            let Some(&p) = cache.1.get(&p_key) else {
+                return Err(CoreError::InvalidAction(format!(
+                    "制度轴 {axis_key} 不存在选项 {}",
+                    choice.primary
+                )));
+            };
+            let w1 = i64::from(choice.primary_weight_bp.min(10_000));
+            let w2 = 10_000 - w1;
+            let s_opt = if w2 > 0 {
+                if let Some(sec_id) = choice.secondary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let s_key = (axis_key.to_string(), sec_id.to_string());
+                    let Some(&s) = cache.1.get(&s_key) else {
+                        return Err(CoreError::InvalidAction(format!(
+                            "制度轴 {axis_key} 不存在选项 {sec_id}"
+                        )));
+                    };
+                    Some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let blend = |v1: i64, v2_opt: Option<i64>| -> i64 {
+                match v2_opt {
+                    Some(v2) => div_trunc_zero(i128::from(v1) * i128::from(w1) + i128::from(v2) * i128::from(w2), BP_SCALE) as i64,
+                    None => v1,
+                }
+            };
+            agg.cost_bp += blend(p.cost_bp, s_opt.map(|s| s.cost_bp));
+            agg.autonomy_bp += blend(p.autonomy_bp, s_opt.map(|s| s.autonomy_bp));
+            agg.curiosity_pull_bp += blend(p.curiosity_pull_bp, s_opt.map(|s| s.curiosity_pull_bp));
+            agg.extrinsic_pull_bp += blend(p.extrinsic_pull_bp, s_opt.map(|s| s.extrinsic_pull_bp));
+            agg.screening_bp += blend(p.screening_bp, s_opt.map(|s| s.screening_bp));
+            agg.audit_need_bp += blend(p.audit_need_bp, s_opt.map(|s| s.audit_need_bp));
+            if p.has_unbounded_liability || s_opt.is_some_and(|s| s.has_unbounded_liability) {
+                agg.has_unbounded_liability = true;
+            }
+        }
+        Ok(agg)
+    })
 }
 
 /// Pure-integer maturity formula `M_l = M_floor + (M_ceil - M_floor) * E / (E + H)` (closes M2!).
@@ -1162,10 +1207,20 @@ pub fn apply_submit_institution_for_enactment(
         ps.institution_runtimes.insert(runtime_id, rec);
     }
 
-    if bp.domain == InstitutionDomain::ResearchAndTalent {
-        world.society.migration_flags.research_and_talent_v2 = true;
-    } else if bp.domain == InstitutionDomain::ResourceConsortium {
-        world.society.migration_flags.resource_consortium_v2 = true;
+    match bp.domain {
+        InstitutionDomain::ResearchAndTalent => world.society.migration_flags.research_and_talent_v2 = true,
+        InstitutionDomain::ResourceConsortium => world.society.migration_flags.resource_consortium_v2 = true,
+        InstitutionDomain::CorporateGovernance => world.society.migration_flags.corporate_governance_v2 = true,
+        InstitutionDomain::MilitaryOrganization => world.society.migration_flags.military_organization_v2 = true,
+        InstitutionDomain::FiscalAndAdministration => world.society.migration_flags.fiscal_administration_v2 = true,
+    }
+    if world
+        .society
+        .polities
+        .get(polity_id)
+        .is_some_and(|ps| ps.enacted_by_domain.len() >= 2)
+    {
+        world.society.migration_flags.ascension_label_free_v2 = true;
     }
 
     Ok(format!(
@@ -1199,6 +1254,80 @@ pub fn apply_retire_institution(
 
 // ============================= 4. Vertical Slice #1: ResearchAndTalent 7-Stage Monthly Settlement =============================
 
+#[derive(Debug, Clone, Copy)]
+struct BakedInstRules {
+    m_floor_bp: i64,
+    m_ceil_bp: i64,
+    max_exp_per_mo: i64,
+    base_q: i64,
+    min_eff: i64,
+    max_eff: i64,
+    ore_eq_bp_per_k: i64,
+    max_batch_eq_bp: i64,
+    max_firm_eq_bp: u32,
+    hop_cost_bp: i64,
+    freight_mcr_per_k_hop: i64,
+    max_freight_mcr: i64,
+    min_deliv: i64,
+    max_deliv: i64,
+}
+
+thread_local! {
+    static BAKED_INST_RULES_CACHE: RefCell<(String, u64, Option<BakedInstRules>)> =
+        const { RefCell::new((String::new(), 0, None)) };
+}
+
+impl BakedInstRules {
+    fn from_world(world: &WorldV2) -> Self {
+        let bh = &world.data().bundle_hash;
+        let ep = world.script_epoch;
+        if let Some(hit) = BAKED_INST_RULES_CACHE.with(|c| {
+            let b = c.borrow();
+            if b.0 == *bh && b.1 == ep {
+                b.2
+            } else {
+                None
+            }
+        }) {
+            return hit;
+        }
+        let data = world.data();
+        let lut_i = |lut_ptr: &str, json_ptr: &str, fb: i64| -> i64 {
+            world
+                .try_luts()
+                .and_then(|l| l.rule_at(lut_ptr))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| data.i64_at(json_ptr, fb))
+        };
+        let min_deliv = lut_i(
+            "/society_inst/min_delivery_milli_per_fief",
+            "/society/institutional_engineering/consortium_rules/min_delivery_milli_per_fief",
+            1_000,
+        )
+        .max(100);
+        let built = Self {
+            m_floor_bp: lut_i("/society_inst/m_floor_bp", "/society/institutional_engineering/reliability_rules/m_floor_bp", 6_800),
+            m_ceil_bp: lut_i("/society_inst/m_ceil_bp", "/society/institutional_engineering/reliability_rules/m_ceil_bp", 9_900),
+            max_exp_per_mo: lut_i("/society_inst/max_monthly_exposure_per_counterparty", "/society/institutional_engineering/reliability_rules/max_monthly_exposure_per_counterparty", 240),
+            base_q: lut_i("/society_inst/baseline_method_quality_bp", "/society/institutional_engineering/reliability_rules/baseline_method_quality_bp", 7_600),
+            min_eff: lut_i("/society_inst/research_talent_min_eff_bp", "/society/institutional_engineering/reliability_rules/research_talent_min_eff_bp", 7_000),
+            max_eff: lut_i("/society_inst/research_talent_max_eff_bp", "/society/institutional_engineering/reliability_rules/research_talent_max_eff_bp", 15_500),
+            ore_eq_bp_per_k: lut_i("/society_inst/ore_unit_equity_bp_per_1000_milli", "/society/institutional_engineering/consortium_rules/ore_unit_equity_bp_per_1000_milli", 25).max(5),
+            max_batch_eq_bp: lut_i("/society_inst/max_single_batch_equity_bp", "/society/institutional_engineering/consortium_rules/max_single_batch_equity_bp", 250).max(20),
+            max_firm_eq_bp: lut_i("/society_inst/max_total_consortium_equity_bp_per_firm", "/society/institutional_engineering/consortium_rules/max_total_consortium_equity_bp_per_firm", 3_500).clamp(500, 5_000) as u32,
+            hop_cost_bp: lut_i("/society_inst/freight_hop_cost_bp_per_hop", "/society/institutional_engineering/consortium_rules/freight_hop_cost_bp_per_hop", 650).max(100),
+            freight_mcr_per_k_hop: lut_i("/society_inst/freight_mcr_per_1000_milli_per_hop", "/society/institutional_engineering/consortium_rules/freight_mcr_per_1000_milli_per_hop", 180).max(0),
+            max_freight_mcr: lut_i("/society_inst/max_freight_mcr_per_batch", "/society/institutional_engineering/consortium_rules/max_freight_mcr_per_batch", 6_000).max(0),
+            min_deliv,
+            max_deliv: lut_i("/society_inst/max_delivery_milli_per_fief", "/society/institutional_engineering/consortium_rules/max_delivery_milli_per_fief", 12_000).max(min_deliv),
+        };
+        BAKED_INST_RULES_CACHE.with(|c| {
+            *c.borrow_mut() = (bh.clone(), ep, Some(built));
+        });
+        built
+    }
+}
+
 /// Authoritative 7-stage monthly execution of `ResearchAndTalent` institutions across all polities:
 /// `[1] PublicSnapshot -> [2] CandidateActions -> [3] PrivateBatchSample(SocialTruthHost ONLY)
 ///  -> [4] Atomic Occupation Transfer -> [5] DomainCommit (Realized MegaCorp Hiring Efficiency + SFC Wage)
@@ -1207,22 +1336,13 @@ pub fn apply_retire_institution(
 pub fn settle_research_and_talent_domain_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     let data = world.data_arc();
-    let bparams = BakedBehaviorParams::from_world(world);
-    let cparams = BakedCohortParams::from_world(world);
-
-    let lut_i = |k: &str, json_ptr: &str, fb: i64| -> i64 {
-        world
-            .try_luts()
-            .and_then(|l| l.rule_at(&format!("/society_inst/{k}")))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or_else(|| data.i64_at(json_ptr, fb))
-    };
-    let m_floor = lut_i("m_floor_bp", "/society/institutional_engineering/reliability_rules/m_floor_bp", 6_800);
-    let m_ceil = lut_i("m_ceil_bp", "/society/institutional_engineering/reliability_rules/m_ceil_bp", 9_900);
-    let max_exp_per_mo = lut_i("max_monthly_exposure_per_counterparty", "/society/institutional_engineering/reliability_rules/max_monthly_exposure_per_counterparty", 240);
-    let base_q = lut_i("baseline_method_quality_bp", "/society/institutional_engineering/reliability_rules/baseline_method_quality_bp", 7_600);
-    let min_eff = lut_i("research_talent_min_eff_bp", "/society/institutional_engineering/reliability_rules/research_talent_min_eff_bp", 7_000);
-    let max_eff = lut_i("research_talent_max_eff_bp", "/society/institutional_engineering/reliability_rules/research_talent_max_eff_bp", 15_500);
+    let rules = BakedInstRules::from_world(world);
+    let m_floor = rules.m_floor_bp;
+    let m_ceil = rules.m_ceil_bp;
+    let max_exp_per_mo = rules.max_exp_per_mo;
+    let base_q = rules.base_q;
+    let min_eff = rules.min_eff;
+    let max_eff = rules.max_eff;
 
     // Collect polities that have an enacted or piloting ResearchAndTalent institution
     let mut active_polities: Vec<(PolityId, String, InstitutionVersion, bool)> = Vec::new();
@@ -1254,6 +1374,8 @@ pub fn settle_research_and_talent_domain_month(world: &mut WorldV2) -> Result<Ve
     if active_polities.is_empty() {
         return Ok(notes);
     }
+    let bparams = BakedBehaviorParams::from_world(world);
+    let cparams = BakedCohortParams::from_world(world);
 
     for (pid, rt_id, bp, is_pilot) in active_polities {
         let Ok(agg) = aggregate_axes_from_data(&data, &bp.axes) else {
@@ -1308,31 +1430,20 @@ pub fn settle_research_and_talent_domain_month(world: &mut WorldV2) -> Result<Ve
             4_800
         };
 
-        // Candidate actions for eligible Literate/Skilled young adults: JoinAcademy vs StayCivilian
-        let join_action = ChoiceActionExposure {
-            action_id: "join_academy".to_string(),
-            trait_exposures_bp: [
-                -400,
-                (-agg.autonomy_bp / 2).clamp(-6_000, 6_000) as i32,
-                (agg.screening_bp / 2).clamp(-6_000, 6_000) as i32,
-                (if has_honor_cite { 2_400 } else { 800 } + agg.curiosity_pull_bp / 4).clamp(-6_000, 6_000) as i32,
-                (agg.curiosity_pull_bp + if has_peer_review { 1_800 } else { 0 }).clamp(-6_000, 6_000) as i32,
-                (agg.autonomy_bp / 3).clamp(-6_000, 6_000) as i32,
-            ],
-            material_payoff_bp: (agg.extrinsic_pull_bp / 2 + agg.cost_bp / 4).clamp(-4_000, 6_000) as i32,
-            switching_cost_bp: 1_200,
-            is_high_order_incentive: agg.extrinsic_pull_bp < agg.curiosity_pull_bp,
-        };
-        let stay_action = ChoiceActionExposure {
-            action_id: "stay_civilian".to_string(),
-            trait_exposures_bp: [600, 400, 0, 0, -400, -600],
-            material_payoff_bp: 1_100,
-            switching_cost_bp: 0,
-            is_high_order_incentive: false,
-        };
-        let actions = [join_action, stay_action];
+        // Candidate actions for eligible Literate/Skilled young adults: JoinAcademy vs StayCivilian (zero heap alloc!)
+        let join_traits: [i32; HIDDEN_TRAIT_COUNT] = [
+            -400,
+            (-agg.autonomy_bp / 2).clamp(-6_000, 6_000) as i32,
+            (agg.screening_bp / 2).clamp(-6_000, 6_000) as i32,
+            (if has_honor_cite { 2_400 } else { 800 } + agg.curiosity_pull_bp / 4).clamp(-6_000, 6_000) as i32,
+            (agg.curiosity_pull_bp + if has_peer_review { 1_800 } else { 0 }).clamp(-6_000, 6_000) as i32,
+            (agg.autonomy_bp / 3).clamp(-6_000, 6_000) as i32,
+        ];
+        let join_mat = (agg.extrinsic_pull_bp / 2 + agg.cost_bp / 4).clamp(-4_000, 6_000) as i32;
+        let join_high = agg.extrinsic_pull_bp < agg.curiosity_pull_bp;
+        let stay_traits: [i32; HIDDEN_TRAIT_COUNT] = [600, 400, 0, 0, -400, -600];
 
-        // Step 3: Strictly transient `SocialTruthHost` private batch sample across K archetypes!
+        // Step 3: Strictly transient `SocialTruthHost` zero-allocation private batch sample across K archetypes!
         let k_cnt = cparams.corners_bp.len().max(1);
         let mut recruit_weights_by_arch = vec![100i64; k_cnt];
         let mut applicant_pull_bp: i64 = 0;
@@ -1340,7 +1451,6 @@ pub fn settle_research_and_talent_domain_month(world: &mut WorldV2) -> Result<Ve
             if let Some(truth_host) = SocialTruthHost::open_for_settlement(world, &pid, &bparams) {
                 let mut sum_share = 0i64;
                 for (a_idx, corner) in cparams.corners_bp.iter().enumerate() {
-                    // Map 3 orthogonal hypercube axes `[authority, extrinsic/honor, openness]` into trait bias!
                     let bias: [i32; HIDDEN_TRAIT_COUNT] = [
                         0,
                         (corner[0] - 5_000) as i32,
@@ -1349,8 +1459,18 @@ pub fn settle_research_and_talent_domain_month(world: &mut WorldV2) -> Result<Ve
                         (corner[2] - 5_000) as i32,
                         ((corner[2] - 5_000) / 2) as i32,
                     ];
-                    let res = truth_host.sample_discrete_choice(10_000, &bias, food_shortage, &actions);
-                    let share = i64::from(res.shares_bp.get("join_academy").copied().unwrap_or(1_000));
+                    let share = i64::from(truth_host.sample_binary_choice_bp(
+                        &bias,
+                        food_shortage,
+                        &join_traits,
+                        join_mat,
+                        1_200,
+                        join_high,
+                        &stay_traits,
+                        1_100,
+                        0,
+                        false,
+                    ));
                     // Screening precision weights high-openness (`corner[2]`) & autonomous (`10000 - corner[0]`) candidates!
                     let curiosity_score = (corner[2] * 7 + (10_000 - corner[0]) * 3) / 10;
                     let screen_strength = (agg.screening_bp + if has_blind_screen { screen_q / 2 } else { -1_500 })
@@ -1425,7 +1545,8 @@ pub fn settle_research_and_talent_domain_month(world: &mut WorldV2) -> Result<Ve
         let desired_cost_cr = (8 + agg.cost_bp / 280 + (bp.method_dag.nodes.len() as i64) * 5).max(5);
         let pol_acc = AccountId::Polity(pid.clone());
         let avail_mcr = world.ledger.balance(&pol_acc).raw().max(0);
-        let mut spend_mcr = (desired_cost_cr * 1_000).min(avail_mcr / 10);
+        let spendable_mcr = (avail_mcr - 150_000).max(0);
+        let mut spend_mcr = (desired_cost_cr * 1_000).min(spendable_mcr / 10);
         if is_pilot {
             if let Some(rt) = world
                 .society
@@ -1608,25 +1729,20 @@ pub fn host_polity_research_talent_eff_bp(world: &WorldV2, polity_id: &str) -> i
 pub fn settle_resource_consortium_domain_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     let data = world.data_arc();
-    let bparams = BakedBehaviorParams::from_world(world);
     let month = world.clock.month_index();
-
-    let lut_i = |k: &str, json_ptr: &str, fb: i64| -> i64 {
-        world
-            .try_luts()
-            .and_then(|l| l.rule_at(&format!("/society_inst/{k}")))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or_else(|| data.i64_at(json_ptr, fb))
-    };
-    let m_floor = lut_i("m_floor_bp", "/society/institutional_engineering/reliability_rules/m_floor_bp", 6_800);
-    let m_ceil = lut_i("m_ceil_bp", "/society/institutional_engineering/reliability_rules/m_ceil_bp", 9_900);
-    let max_exp_per_mo = lut_i("max_monthly_exposure_per_counterparty", "/society/institutional_engineering/reliability_rules/max_monthly_exposure_per_counterparty", 240);
-    let base_q = lut_i("baseline_method_quality_bp", "/society/institutional_engineering/reliability_rules/baseline_method_quality_bp", 7_600);
-    let ore_eq_bp_per_k = data.i64_at("/society/institutional_engineering/consortium_rules/ore_unit_equity_bp_per_1000_milli", 25).max(5);
-    let max_batch_eq_bp = data.i64_at("/society/institutional_engineering/consortium_rules/max_single_batch_equity_bp", 250).max(20);
-    let hop_cost_bp = data.i64_at("/society/institutional_engineering/consortium_rules/freight_hop_cost_bp_per_hop", 650).max(100);
-    let min_deliv = data.i64_at("/society/institutional_engineering/consortium_rules/min_delivery_milli_per_fief", 1_000).max(100);
-    let max_deliv = data.i64_at("/society/institutional_engineering/consortium_rules/max_delivery_milli_per_fief", 12_000).max(min_deliv);
+    let rules = BakedInstRules::from_world(world);
+    let m_floor = rules.m_floor_bp;
+    let m_ceil = rules.m_ceil_bp;
+    let max_exp_per_mo = rules.max_exp_per_mo;
+    let base_q = rules.base_q;
+    let ore_eq_bp_per_k = rules.ore_eq_bp_per_k;
+    let max_batch_eq_bp = rules.max_batch_eq_bp;
+    let max_firm_eq_bp = rules.max_firm_eq_bp;
+    let hop_cost_bp = rules.hop_cost_bp;
+    let freight_unit_mcr = rules.freight_mcr_per_k_hop;
+    let max_freight_mcr = rules.max_freight_mcr;
+    let min_deliv = rules.min_deliv;
+    let max_deliv = rules.max_deliv;
 
     // Collect polities with enacted or piloting `ResourceConsortium`
     let mut active_polities: Vec<(PolityId, String, InstitutionVersion, bool)> = Vec::new();
@@ -1655,6 +1771,95 @@ pub fn settle_resource_consortium_domain_month(world: &mut WorldV2) -> Result<Ve
     }
     if active_polities.is_empty() {
         return Ok(notes);
+    }
+    let bparams = BakedBehaviorParams::from_world(world);
+    let max_pref_pool = u32::from(crate::v2::society::equity_registry::max_preferred_pool_bp(world));
+
+    // Single pass over operational planets to index real surplus mineral suppliers per polity!
+    let ore_item = crate::v2::types::ItemKey::resource("minerals");
+    let mut suppliers_by_pol: BTreeMap<PolityId, Vec<(crate::v2::society::state::CompactBeneficiary, String, i64, i64)>> =
+        BTreeMap::new();
+    for pl in world.galaxy.planets.values() {
+        if pl.stage != ColonizationStage::Operational {
+            continue;
+        }
+        let Some(owner) = pl.owner_polity.as_deref() else {
+            continue;
+        };
+        if crate::v2::wild_factions::is_non_civilized_polity(owner) {
+            continue;
+        }
+        let Some((cap_pl_id, cap_sys_id)) = world
+            .polities
+            .get(owner)
+            .map(|p| (p.capital_planet_id.as_str(), p.capital_system_id.as_str()))
+        else {
+            continue;
+        };
+        if cap_pl_id == pl.id {
+            continue;
+        }
+        let firm_ore: i64 = pl
+            .dev
+            .firms
+            .values()
+            .filter_map(|f| f.output_inventory.get("minerals").map(|q| q.raw().max(0)))
+            .sum();
+        let sys_ore: i64 = if pl.system_id != cap_sys_id {
+            world
+                .assets
+                .stock(
+                    &crate::v2::types::OwnerId::Market(owner.to_string()),
+                    &crate::v2::types::LocationId::System(pl.system_id.clone()),
+                    &ore_item,
+                    None,
+                )
+                .raw()
+                .max(0)
+        } else {
+            0
+        };
+        let ore_avail = firm_ore.saturating_add(sys_ore);
+        // Genuine physical backing ONLY: never fabricate phantom deliveries from 0-mineral planets!
+        if ore_avail < min_deliv {
+            continue;
+        }
+        let hops = world
+            .governance
+            .planets
+            .get(&pl.id)
+            .map(|g| i64::from(g.effective_hops.max(1)))
+            .unwrap_or(1);
+        let beneficiary = match world.governance.planets.get(&pl.id).map(|g| &g.governance) {
+            Some(crate::v2::types::PlanetGovernance::FeudalFief { house_id, .. }) => {
+                if world
+                    .governance
+                    .houses
+                    .get(house_id)
+                    .is_some_and(|h| h.stance != crate::v2::types::HouseStance::Revolting)
+                {
+                    Some(crate::v2::society::state::CompactBeneficiary::NobleHouse {
+                        house_id: house_id.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(crate::v2::types::PlanetGovernance::AppointedGov { .. }) => {
+                Some(crate::v2::society::state::CompactBeneficiary::ProvincialSeat {
+                    planet_id: pl.id.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(ben) = beneficiary {
+            suppliers_by_pol.entry(owner.to_string()).or_default().push((
+                ben,
+                pl.id.clone(),
+                hops,
+                ore_avail.min(max_deliv),
+            ));
+        }
     }
 
     for (pid, rt_id, bp, is_pilot) in active_polities {
@@ -1693,92 +1898,62 @@ pub fn settle_resource_consortium_domain_month(world: &mut WorldV2) -> Result<Ve
         let reg_q = if has_registry { i64::from(unlocked.get("property_registry").copied().unwrap_or(base_q as u16)) } else { 4_000 };
         let audit_q = if has_audit { i64::from(unlocked.get("cross_audit").copied().unwrap_or(base_q as u16)) } else { 4_200 };
 
-        // Gather outer fiefs & provincial seats with hop distance and available ore
-        let mut suppliers: Vec<(crate::v2::society::state::CompactBeneficiary, String, i64, i64)> = Vec::new();
-        for pl in world.galaxy.planets.values() {
-            if pl.stage != ColonizationStage::Operational
-                || pl.owner_polity.as_deref() != Some(pid.as_str())
-                || pl.id == cap_pl
-            {
-                continue;
-            }
-            let hops = world
-                .governance
-                .planets
-                .get(&pl.id)
-                .map(|g| i64::from(g.effective_hops.max(1)))
-                .unwrap_or(1);
-            let beneficiary = match world.governance.planets.get(&pl.id).map(|g| &g.governance) {
-                Some(crate::v2::types::PlanetGovernance::FeudalFief { house_id, .. }) => {
-                    if world
-                        .governance
-                        .houses
-                        .get(house_id)
-                        .is_some_and(|h| h.stance != crate::v2::types::HouseStance::Revolting)
-                    {
-                        Some(crate::v2::society::state::CompactBeneficiary::NobleHouse {
-                            house_id: house_id.clone(),
-                        })
-                    } else {
-                        None
-                    }
-                }
-                Some(crate::v2::types::PlanetGovernance::AppointedGov { .. }) => {
-                    Some(crate::v2::society::state::CompactBeneficiary::ProvincialSeat {
-                        planet_id: pl.id.clone(),
-                    })
-                }
-                _ => None,
-            };
-            let Some(ben) = beneficiary else {
-                continue;
-            };
-            let ore_avail: i64 = pl
-                .dev
-                .firms
-                .values()
-                .filter_map(|f| f.output_inventory.get("minerals").map(|q| q.raw().max(0)))
-                .sum();
-            let base_capacity = ore_avail.max(min_deliv * 3).min(max_deliv);
-            suppliers.push((ben, pl.id.clone(), hops, base_capacity));
-        }
+        // Check whether target capital firm still has available consortium equity headroom
+        let eq_key = crate::v2::society::state::FirmEquityKey {
+            firm_id: target_firm_id.clone(),
+            generation: firm_gen,
+        };
+        let has_equity_room = world
+            .society
+            .equity_books
+            .get(&eq_key)
+            .is_none_or(|b| {
+                b.household_residual_bp > 0
+                    && b.active_compact_bp() < max_firm_eq_bp
+                    && b.active_priority_cap_bp() < max_pref_pool
+            });
+
+        let empty_vec = Vec::new();
+        let suppliers = if has_equity_room {
+            suppliers_by_pol.get(&pid).unwrap_or(&empty_vec)
+        } else {
+            &empty_vec
+        };
 
         // Step 3: Open transient `SocialTruthHost` ONLY for voluntary supply share sampling!
         let mut planned_deliveries: Vec<(crate::v2::society::state::CompactBeneficiary, String, i64, i64, i64)> = Vec::new();
-        {
+        if !suppliers.is_empty() {
             if let Some(truth_host) = SocialTruthHost::open_for_settlement(world, &pid, &bparams) {
-                for (ben, src_pl, hops, cap_milli) in &suppliers {
+                for (ben, src_pl, hops, cap_milli) in suppliers {
                     let freight_penalty = (hops * hop_cost_bp).clamp(0, 6_000) as i32;
                     let dividend_pull = ((cap_profit_mcr / 80).clamp(400, 3_500)
                         + if bp.axes.distribution.primary == "equity_dividend" { 1_400 } else { 400 }
                         + if has_registry { 1_200 } else { -1_400 }
                         + if has_audit { 900 } else { -900 }) as i32;
-                    let supply_act = ChoiceActionExposure {
-                        action_id: "supply_ore".to_string(),
-                        trait_exposures_bp: [
-                            0,
-                            0,
-                            (if has_registry { 2_800 } else { 3_600 }),
-                            (agg.curiosity_pull_bp / 3 + 800).clamp(-4_000, 4_000) as i32,
-                            0,
-                            (1_200 - freight_penalty / 3).clamp(-4_000, 4_000),
-                        ],
-                        material_payoff_bp: (dividend_pull - freight_penalty).clamp(-5_000, 6_000),
-                        switching_cost_bp: 600,
-                        is_high_order_incentive: bp.axes.incentives.primary == "honor",
-                    };
-                    let hold_act = ChoiceActionExposure {
-                        action_id: "withhold".to_string(),
-                        trait_exposures_bp: [0, 800, -1_200, 0, 0, -800],
-                        material_payoff_bp: 1_100,
-                        switching_cost_bp: 0,
-                        is_high_order_incentive: false,
-                    };
-                    let res = truth_host.sample_discrete_choice(10_000, &[0; HIDDEN_TRAIT_COUNT], false, &[supply_act, hold_act]);
-                    let share_bp = i64::from(res.shares_bp.get("supply_ore").copied().unwrap_or(1_000));
+                    let supply_traits = [
+                        0,
+                        0,
+                        if has_registry { 2_800 } else { 3_600 },
+                        (agg.curiosity_pull_bp / 3 + 800).clamp(-4_000, 4_000) as i32,
+                        0,
+                        (1_200 - freight_penalty / 3).clamp(-4_000, 4_000),
+                    ];
+                    let hold_traits = [0, 800, -1_200, 0, 0, -800];
+                    let share_bp = i64::from(truth_host.sample_binary_choice_bp(
+                        &[0; HIDDEN_TRAIT_COUNT],
+                        false,
+                        &supply_traits,
+                        (dividend_pull - freight_penalty).clamp(-5_000, 6_000),
+                        600,
+                        bp.axes.incentives.primary == "honor",
+                        &hold_traits,
+                        1_100,
+                        0,
+                        false,
+                    ));
                     if share_bp >= 1_200 {
                         let nom = ((i128::from(*cap_milli) * i128::from(share_bp)) / BP_SCALE) as i64;
-                        let nom_clamped = nom.clamp(min_deliv, max_deliv);
+                        let nom_clamped = nom.clamp(min_deliv, *cap_milli);
                         planned_deliveries.push((ben.clone(), src_pl.clone(), *hops, nom_clamped, share_bp));
                     }
                 }
@@ -1822,7 +1997,12 @@ pub fn settle_resource_consortium_domain_month(world: &mut WorldV2) -> Result<Ve
             };
             let verified_milli = div_trunc_zero(i128::from(*nominal_milli) * i128::from(verified_ratio_bp), BP_SCALE) as i64;
             let ghost_milli = (*nominal_milli - verified_milli).max(0);
-            let freight_mcr = (*hops * 4_000).min(24_000);
+            // Unit-proportional inter-system freight from Layer-1 JSON (`freight_mcr_per_1000_milli_per_hop`)!
+            let freight_mcr = div_trunc_zero(
+                i128::from(verified_milli) * i128::from(*hops) * i128::from(freight_unit_mcr),
+                1_000,
+            )
+            .clamp(0, i128::from(max_freight_mcr)) as i64;
             // Pilot exposure cap check (B6)
             if is_pilot {
                 if let Some(rt) = world
@@ -1949,6 +2129,325 @@ pub fn settle_resource_consortium_domain_month(world: &mut WorldV2) -> Result<Ve
                 series_reliability_bp: series_acc.clamp(0, BP_SCALE) as u16,
                 active_failure_mode_id: active_failure_id,
                 active_failure_zh,
+                months_operating: prev_mo.saturating_add(1),
+            };
+        }
+    }
+
+    Ok(notes)
+}
+
+// ============================= 6. Phase 3: CorporateGovernance, MilitaryOrganization & FiscalAndAdministration =============================
+
+/// Authoritative monthly execution for the remaining 3 concrete domains (`06_final_design.md` §2.3):
+/// - `CorporateGovernance`: diagnoses insider tunneling under weak audit + limited liability (SFC-conserved
+///   diversion to rentier households) vs. clean audited capital efficiency!
+/// - `MilitaryOrganization`: recruits strictly from non-occupied `GeneralCivilian` into `MilitaryReserve`
+///   via atomic cohort transfers; diagnoses recruitment shortfall & rigid command paralysis in high-autonomy
+///   societies lacking `task_command_delegation` + `honor_citation`!
+/// - `FiscalAndAdministration`: partners strictly WITH `CouncilCharter` (never bypassing approval/veto!),
+///   diagnosing governor skim & telemetry sycophancy when lacking `cross_audit` / `escrow_milestone`!
+pub fn settle_remaining_three_domains_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    let data = world.data_arc();
+    let rules = BakedInstRules::from_world(world);
+    let m_floor = rules.m_floor_bp;
+    let m_ceil = rules.m_ceil_bp;
+    let max_exp_per_mo = rules.max_exp_per_mo;
+    let base_q = rules.base_q;
+
+    let target_domains = [
+        InstitutionDomain::CorporateGovernance,
+        InstitutionDomain::MilitaryOrganization,
+        InstitutionDomain::FiscalAndAdministration,
+    ];
+
+    let mut active_items: Vec<(PolityId, InstitutionDomain, String, InstitutionVersion, bool)> = Vec::new();
+    for (pid, ps) in &world.society.polities {
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+            continue;
+        }
+        for &dom in &target_domains {
+            if let Some(rt_id) = ps.enacted_by_domain.get(&dom) {
+                if let Some(rt) = ps.institution_runtimes.get(rt_id) {
+                    if rt.lifecycle == InstitutionLifecycle::Enacted {
+                        if let Some(bp) = ps.institution_blueprints.get(&rt.version_id) {
+                            active_items.push((pid.clone(), dom, rt_id.clone(), bp.clone(), false));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some((rt_id, rt)) = ps
+                .institution_runtimes
+                .iter()
+                .find(|(_, r)| r.domain == dom && r.lifecycle == InstitutionLifecycle::Piloting)
+            {
+                if let Some(bp) = ps.institution_blueprints.get(&rt.version_id) {
+                    active_items.push((pid.clone(), dom, rt_id.clone(), bp.clone(), true));
+                }
+            }
+        }
+    }
+    if active_items.is_empty() {
+        return Ok(notes);
+    }
+    let bparams = BakedBehaviorParams::from_world(world);
+    let mut op_planets_by_pol: BTreeMap<PolityId, i64> = BTreeMap::new();
+    for pl in world.galaxy.planets.values() {
+        if pl.stage == ColonizationStage::Operational {
+            if let Some(owner) = pl.owner_polity.as_deref() {
+                *op_planets_by_pol.entry(owner.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    for (pid, dom, rt_id, bp, is_pilot) in active_items {
+        let Ok(agg) = aggregate_axes_from_data(&data, &bp.axes) else {
+            continue;
+        };
+        let Some(cap_pl) = world.polities.get(&pid).map(|p| p.capital_planet_id.clone()) else {
+            continue;
+        };
+        let unlocked = world
+            .society
+            .polities
+            .get(&pid)
+            .map(|ps| ps.research_plan.unlocked_methods.clone())
+            .unwrap_or_default();
+        let cap_sv = world.society.strata.planet_civilians.get(&cap_pl).copied().unwrap_or_default();
+        let staff_adeq = (7_200 + i64::from(cap_sv.literate_plus_bp()) / 4).clamp(6_800, 9_800);
+        let admin_cap = world
+            .society
+            .polities
+            .get(&pid)
+            .map(|ps| 7_800 + i64::from(ps.runtime.crown_channels_total + ps.runtime.minister_channels_total) * 350)
+            .unwrap_or(8_200)
+            .clamp(7_500, 9_800);
+
+        let mut primary_kpi_bp: u16 = 10_000;
+        let mut secondary_raw: i64 = 0;
+        let mut active_fail_id: Option<String> = None;
+        let mut active_fail_zh: Option<String> = None;
+        let mut exp_add: i64 = 120;
+
+        match dom {
+            InstitutionDomain::CorporateGovernance => {
+                let has_reg = bp.method_dag.has_method("property_registry");
+                let has_aud = bp.method_dag.has_method("cross_audit");
+                let limited = bp.axes.liability.primary == "limited_liability";
+
+                // Step 3: transient `SocialTruthHost` check for opportunistic insider tunneling under weak audit
+                let mut tunnel_share_bp: i64 = 0;
+                if limited && !has_aud {
+                    if let Some(th) = SocialTruthHost::open_for_settlement(world, &pid, &bparams) {
+                        tunnel_share_bp = i64::from(th.sample_binary_choice_bp(
+                            &[0; HIDDEN_TRAIT_COUNT],
+                            false,
+                            &[0, -800, -2_800, 1_400, 0, 1_800],
+                            2_800,
+                            300,
+                            false,
+                            &[0, 800, 2_400, 0, 0, -600],
+                            1_200,
+                            0,
+                            false,
+                        ));
+                    }
+                }
+                // SFC-conserved tunneling diversion from capital firm cash -> Households rentiers (zero money creation!)
+                if tunnel_share_bp >= 2_500 {
+                    let cap_firm_id = world
+                        .galaxy
+                        .planets
+                        .get(&cap_pl)
+                        .and_then(|pl| pl.dev.firms.values().next())
+                        .map(|f| f.id.clone());
+                    if let Some(fid) = cap_firm_id {
+                        let f_acc = AccountId::DomesticFirm(fid);
+                        let f_bal = world.ledger.balance(&f_acc).raw().max(0);
+                        let divert = ((i128::from(f_bal) * i128::from(tunnel_share_bp)) / (BP_SCALE * 40)) as i64;
+                        if divert >= 1_000 {
+                            let _ = world.ledger.transfer(
+                                f_acc,
+                                AccountId::Households(pid.clone()),
+                                Milli(divert),
+                                "企业治理缺审计-内部利益输送",
+                                None,
+                            );
+                            secondary_raw = divert;
+                        }
+                    }
+                    active_fail_id = Some("insider_tunneling".into());
+                    active_fail_zh = Some("内部掏空警报：有限责任缺乏独立交叉审计，高管转移利润导致融资效率下挫。".into());
+                    primary_kpi_bp = (8_800 - tunnel_share_bp / 6).clamp(6_500, 9_500) as u16;
+                } else if !has_reg {
+                    active_fail_id = Some("capital_flight".into());
+                    active_fail_zh = Some("产权缺失警报：缺少星际产权登记，民间资本投资意愿低迷。".into());
+                    primary_kpi_bp = 8_600;
+                } else {
+                    primary_kpi_bp = (10_800 + if has_aud { 1_100 } else { 0 } + agg.autonomy_bp / 12).clamp(9_500, 13_500) as u16;
+                    exp_add = 180;
+                }
+            }
+            InstitutionDomain::MilitaryOrganization => {
+                let has_honor = bp.method_dag.has_method("honor_citation");
+                let has_task_cmd = bp.method_dag.has_method("task_command_delegation");
+                let rigid = bp.axes.org_structure.primary == "centralized"
+                    || bp.axes.decision_making.primary == "autocratic";
+
+                // Step 3: transient `SocialTruthHost` sampling of voluntary military enlistment!
+                let mut enlist_share_bp: i64 = 2_000;
+                {
+                    if let Some(th) = SocialTruthHost::open_for_settlement(world, &pid, &bparams) {
+                        let enlist_traits = [
+                            0,
+                            if rigid && !has_task_cmd { 3_400 } else { 400 },
+                            600,
+                            if has_honor { 2_800 } else { 600 },
+                            if has_task_cmd { 2_200 } else { -1_600 },
+                            1_800,
+                        ];
+                        let stay_traits = [600, -600, 0, 0, 800, -800];
+                        enlist_share_bp = i64::from(th.sample_binary_choice_bp(
+                            &[0; HIDDEN_TRAIT_COUNT],
+                            false,
+                            &enlist_traits,
+                            (1_000 + agg.extrinsic_pull_bp / 3 + if has_task_cmd { 1_200 } else { 0 }).clamp(-3_000, 5_000) as i32,
+                            if rigid && !has_task_cmd { 1_800 } else { 900 },
+                            has_honor,
+                            &stay_traits,
+                            1_400,
+                            0,
+                            false,
+                        ));
+                    }
+                } // `SocialTruthHost` DROPPED HERE!
+
+                // Atomic transfer strictly from non-occupied `GeneralCivilian` -> `MilitaryReserve` (zero double-counting!)
+                let mut drafted = 0i64;
+                if let Some(led) = world.society.planet_cohorts.get_mut(&cap_pl) {
+                    let avail_civ: i64 = led
+                        .partitions
+                        .iter()
+                        .filter(|(k, _)| {
+                            k.occupation == OccupationKind::GeneralCivilian
+                                && k.age == AgeBand::YoungAdult
+                        })
+                        .map(|(_, &v)| v)
+                        .sum();
+                    let rate_bp = (10 + (enlist_share_bp * 90) / 10_000).clamp(5, 110);
+                    let want = ((i128::from(avail_civ) * i128::from(rate_bp)) / BP_SCALE) as i64;
+                    if want > 0 {
+                        drafted = led.atomic_transfer_occupation(
+                            OccupationKind::GeneralCivilian,
+                            OccupationKind::MilitaryReserve,
+                            None,
+                            &[AgeBand::YoungAdult],
+                            &[1_000; 8],
+                            want,
+                        );
+                    }
+                }
+                secondary_raw = drafted;
+                exp_add = ((drafted / 400).max(1) * 20).min(max_exp_per_mo);
+
+                if rigid && !has_task_cmd && enlist_share_bp < 4_200 {
+                    active_fail_id = Some("rigid_paralysis".into());
+                    active_fail_zh = Some("僵化征募受阻：高自主倾向社会抗拒硬性集权服从，建议引入任务式指挥与荣誉激励。".into());
+                    primary_kpi_bp = (7_500 + enlist_share_bp / 3).clamp(6_500, 9_400) as u16;
+                } else if !has_honor && enlist_share_bp < 3_500 {
+                    active_fail_id = Some("recruitment_shortfall".into());
+                    active_fail_zh = Some("兵源吸引力不足：缺少军人荣誉谱系，适龄青年自愿从军率偏低。".into());
+                    primary_kpi_bp = (8_200 + enlist_share_bp / 3).clamp(7_000, 9_600) as u16;
+                } else {
+                    primary_kpi_bp = (9_800 + enlist_share_bp / 3 + if has_task_cmd { 1_000 } else { 0 }).clamp(9_500, 14_000) as u16;
+                }
+            }
+            InstitutionDomain::FiscalAndAdministration => {
+                let has_aud = bp.method_dag.has_method("cross_audit");
+                let has_escrow = bp.method_dag.has_method("escrow_milestone");
+                let op_planets = op_planets_by_pol.get(&pid).copied().unwrap_or(0);
+                exp_add = (op_planets * 35).clamp(40, max_exp_per_mo);
+
+                if !has_aud {
+                    active_fail_id = Some("governor_skim".into());
+                    active_fail_zh = Some("税款跑冒滴漏警报：地方行政缺乏独立交叉审计，边疆财政透明度偏低。".into());
+                    primary_kpi_bp = 8_300;
+                } else if !has_escrow {
+                    active_fail_id = Some("telemetry_sycophancy".into());
+                    active_fail_zh = Some("奏报失真警报：缺乏分期托管考核，地方易报喜不报忧。".into());
+                    primary_kpi_bp = 9_200;
+                } else {
+                    primary_kpi_bp = (11_200 + agg.screening_bp / 10).clamp(10_200, 13_800) as u16;
+                    secondary_raw = op_planets;
+                }
+            }
+            _ => {}
+        }
+
+        // Update link maturities, series reliability & domain telemetry
+        let mut series_acc = BP_SCALE;
+        if let Some(ps) = world.society.polities.get_mut(&pid) {
+            let ver_exp_map = ps.version_link_exposures.entry(bp.version_id.clone()).or_default();
+            let mut worst_rel = 10_001u16;
+            let mut worst_id = String::new();
+            let mut worst_zh = String::new();
+
+            if let Some(rt) = ps.institution_runtimes.get_mut(&rt_id) {
+                for lk in &mut rt.links {
+                    let e_slot = ver_exp_map.entry(lk.link_id.clone()).or_insert(0);
+                    *e_slot = e_slot.saturating_add(exp_add.min(max_exp_per_mo));
+                    lk.exposure_accumulated = *e_slot;
+                    lk.verified_batches = lk.verified_batches.saturating_add(1);
+                    let m_q = if lk.method_mounted {
+                        i64::from(unlocked.get(&lk.required_method_id).copied().unwrap_or(base_q as u16))
+                    } else {
+                        4_200
+                    };
+                    lk.maturity_bp = compute_link_maturity_bp(*e_slot, 1_100, m_floor, m_ceil);
+                    lk.capability_bp = m_q.min(staff_adeq).min(admin_cap).clamp(1_500, 10_000) as u16;
+                    lk.reliability_bp = div_trunc_zero(i128::from(lk.maturity_bp) * i128::from(lk.capability_bp), BP_SCALE).clamp(0, BP_SCALE) as u16;
+                    series_acc = div_trunc_zero(series_acc * i128::from(lk.reliability_bp), BP_SCALE);
+                    if lk.reliability_bp < worst_rel {
+                        worst_rel = lk.reliability_bp;
+                        worst_id = lk.link_id.clone();
+                        worst_zh = if !lk.method_mounted {
+                            format!("缺配套方法（{}可靠度仅{}%）", lk.label_zh, lk.reliability_bp / 100)
+                        } else {
+                            format!("{}（可靠度{}%）", lk.label_zh, lk.reliability_bp / 100)
+                        };
+                    }
+                }
+                rt.series_reliability_bp = series_acc.clamp(0, BP_SCALE) as u16;
+                rt.bottleneck_link_id = worst_id;
+                rt.bottleneck_reason_zh = worst_zh;
+                rt.last_failure_diagnosis_zh = active_fail_zh.clone();
+                if is_pilot && world.clock.day >= rt.completes_day {
+                    rt.lifecycle = InstitutionLifecycle::Retired;
+                    rt.unsettled_max_liability_cr = 0;
+                    notes.push(format!(
+                        "制度试点【{}】期满结项（串联可靠度 {}%）。",
+                        bp.name_zh,
+                        rt.series_reliability_bp / 100
+                    ));
+                }
+            }
+
+            let target_tel = match dom {
+                InstitutionDomain::CorporateGovernance => &mut ps.corporate_governance_telemetry,
+                InstitutionDomain::MilitaryOrganization => &mut ps.military_organization_telemetry,
+                InstitutionDomain::FiscalAndAdministration => &mut ps.fiscal_administration_telemetry,
+                _ => continue,
+            };
+            let prev_mo = target_tel.months_operating;
+            *target_tel = DomainInstitutionalTelemetry {
+                active_version_id: Some(bp.version_id.clone()),
+                series_reliability_bp: series_acc.clamp(0, BP_SCALE) as u16,
+                primary_kpi_bp,
+                secondary_metric_raw: secondary_raw,
+                active_failure_mode_id: active_fail_id,
+                active_failure_zh: active_fail_zh,
                 months_operating: prev_mo.saturating_add(1),
             };
         }

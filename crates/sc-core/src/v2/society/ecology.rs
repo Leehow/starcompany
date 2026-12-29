@@ -312,16 +312,26 @@ pub fn apply_set_social_steering(
 }
 
 #[derive(Clone)]
+struct VersionEvalTask {
+    version_id: String,
+    base_practice_id: String,
+    layer: SocialLayer,
+    exclusive_group: String,
+    x_bp: u16,
+    r_bp: u16,
+    rem_x: i128,
+    rem_r: i128,
+    dormant_months: u8,
+    steer_code: u8,
+    patch_mask: u8,
+    dom_mean_bp: u16,
+}
+
+#[derive(Clone)]
 struct PlanetEvalTask {
     polity_id: String,
     planet_id: String,
-    is_capital: bool,
-    is_fief: bool,
-    is_constitutional_or_republic: bool,
-    in_compact: bool,
-    quarantine: bool,
-    at_war: bool,
-    living_deity_proclaimed: bool,
+    flags_mask: u8,
     unskilled_bp: u16,
     literate_plus_bp: u16,
     skilled_plus_bp: u16,
@@ -332,7 +342,7 @@ struct PlanetEvalTask {
     food_stock_milli: i64,
     superconductors_stock_milli: i64,
     last_monthly_casualties: i64,
-    versions: Vec<(PracticeVersion, AdoptionEntry, String, u16)>, // (ver, current, steer_str, dom_mean_bp)
+    versions: Vec<VersionEvalTask>,
 }
 
 struct PlanetEvalResult {
@@ -505,36 +515,69 @@ pub fn step_monthly_ecology_par_with_mach(
                 );
 
             let cur_adopts = ps.planet_adoptions.get(&pl_id);
-            let mut versions_vec = Vec::new();
+            let mut versions_vec = Vec::with_capacity(ps.practice_versions.len());
             for (vid, ver) in &ps.practice_versions {
-                let entry = cur_adopts
+                let (x_bp, r_bp, rem_x, rem_r, dormant_months) = cur_adopts
                     .and_then(|m| m.get(vid))
-                    .cloned()
-                    .unwrap_or_default();
-                let steer_str = ps
+                    .map(|e| (e.x_bp, e.r_bp, e.rem_x, e.rem_r, e.dormant_months))
+                    .unwrap_or((0, 0, 0, 0, 0));
+                let steer_code: u8 = ps
                     .steer_orders
                     .get(vid)
                     .filter(|o| o.scope.applies_to_planet(&pl_id, &pol.capital_planet_id, is_fief))
-                    .map(|o| o.posture.as_str().to_string())
-                    .unwrap_or_else(|| "neutral".to_string());
-                let dom_mean = polity_mean_x
+                    .map(|o| match o.posture {
+                        SteerPosture::Neutral => 0,
+                        SteerPosture::Catalyze => 1,
+                        SteerPosture::EnactDecree => 2,
+                        SteerPosture::Suppress => 3,
+                        SteerPosture::Suspend => 4,
+                    })
+                    .unwrap_or(0);
+                let mut patch_mask: u8 = 0;
+                for a in &ver.amendments {
+                    match a.as_str() {
+                        "employer_night_shift_stipend" => patch_mask |= 1,
+                        "capital_core_exclusive" => patch_mask |= 2,
+                        "noble_estate_exemption" => patch_mask |= 4,
+                        "crown_technical_curriculum" => patch_mask |= 8,
+                        "orthodox_syncretic_gloss" => patch_mask |= 16,
+                        _ => {}
+                    }
+                }
+                let dom_mean_bp = polity_mean_x
                     .get(pid)
                     .and_then(|m| m.get(vid))
                     .copied()
                     .unwrap_or(0);
-                versions_vec.push((ver.clone(), entry, steer_str, dom_mean));
+                versions_vec.push(VersionEvalTask {
+                    version_id: ver.version_id.clone(),
+                    base_practice_id: ver.base_practice_id.clone(),
+                    layer: ver.layer,
+                    exclusive_group: ver.exclusive_group.clone(),
+                    x_bp,
+                    r_bp,
+                    rem_x,
+                    rem_r,
+                    dormant_months,
+                    steer_code,
+                    patch_mask,
+                    dom_mean_bp,
+                });
             }
+
+            let mut flags_mask: u8 = 0;
+            if is_capital { flags_mask |= 1; }
+            if is_fief { flags_mask |= 2; }
+            if is_constitutional_or_republic { flags_mask |= 4; }
+            if in_compact { flags_mask |= 8; }
+            if quarantine { flags_mask |= 16; }
+            if at_war { flags_mask |= 32; }
+            if ps.wings.living_deity_proclaimed { flags_mask |= 64; }
 
             tasks.push(PlanetEvalTask {
                 polity_id: pid.clone(),
                 planet_id: pl_id,
-                is_capital,
-                is_fief,
-                is_constitutional_or_republic,
-                in_compact,
-                quarantine,
-                at_war,
-                living_deity_proclaimed: ps.wings.living_deity_proclaimed,
+                flags_mask,
                 unskilled_bp: sv.unskilled_bp(),
                 literate_plus_bp: sv.literate_plus_bp(),
                 skilled_plus_bp: sv.skilled_plus_bp(),
@@ -556,32 +599,38 @@ pub fn step_monthly_ecology_par_with_mach(
 
     struct EcologyChunkTask {
         planets: Vec<PlanetEvalTask>,
+        total_versions: usize,
     }
 
-    // Partition operational planets into 5 balanced chunks matching P-core budget (cuts Lua FFI
-    // overhead 3× vs 4-planet chunks while preserving 100% bit-exact 1T == NT parity!).
+    // LPT-balance operational planets across 5 chunks weighted by `versions.len()` (eliminates
+    // straggler thread imbalance while preserving 100% bit-exact 1T == NT parity!).
     const ECOLOGY_TARGET_CHUNKS: usize = 5;
-    let chunk_size = ((tasks.len() + ECOLOGY_TARGET_CHUNKS - 1) / ECOLOGY_TARGET_CHUNKS).max(1);
-    let mut chunk_tasks: Vec<EcologyChunkTask> = Vec::with_capacity(ECOLOGY_TARGET_CHUNKS);
-    let mut cur_chunk: Vec<PlanetEvalTask> = Vec::with_capacity(chunk_size);
-    for t in tasks {
-        cur_chunk.push(t);
-        if cur_chunk.len() >= chunk_size {
-            chunk_tasks.push(EcologyChunkTask {
-                planets: std::mem::replace(&mut cur_chunk, Vec::with_capacity(chunk_size)),
-            });
-        }
-    }
-    if !cur_chunk.is_empty() {
-        chunk_tasks.push(EcologyChunkTask { planets: cur_chunk });
-    }
-    chunk_tasks.sort_by(|a, b| {
-        b.planets
+    tasks.sort_by(|a, b| {
+        b.versions
             .len()
-            .cmp(&a.planets.len())
-            .then_with(|| a.planets[0].polity_id.cmp(&b.planets[0].polity_id))
-            .then_with(|| a.planets[0].planet_id.cmp(&b.planets[0].planet_id))
+            .cmp(&a.versions.len())
+            .then_with(|| a.polity_id.cmp(&b.polity_id))
+            .then_with(|| a.planet_id.cmp(&b.planet_id))
     });
+    let num_chunks = tasks.len().min(ECOLOGY_TARGET_CHUNKS);
+    let mut chunk_tasks: Vec<EcologyChunkTask> = (0..num_chunks)
+        .map(|_| EcologyChunkTask {
+            planets: Vec::with_capacity((tasks.len() / num_chunks) + 2),
+            total_versions: 0,
+        })
+        .collect();
+    for t in tasks {
+        let mut best_idx = 0usize;
+        let mut best_load = usize::MAX;
+        for (ci, c) in chunk_tasks.iter().enumerate() {
+            if c.total_versions < best_load {
+                best_load = c.total_versions;
+                best_idx = ci;
+            }
+        }
+        chunk_tasks[best_idx].total_versions += t.versions.len();
+        chunk_tasks[best_idx].planets.push(t);
+    }
 
     let results: Vec<Result<Vec<PlanetEvalResult>, CoreError>> =
         daily_pool::daily_par_map(&chunk_tasks, |ptask| {
@@ -589,52 +638,37 @@ pub fn step_monthly_ecology_par_with_mach(
                 .planets
                 .iter()
                 .map(|task| {
-                    let versions_payload: Vec<serde_json::Value> = task
-                        .versions
-                        .iter()
-                        .map(|(ver, entry, steer_str, dom_mean)| {
-                            json!({
-                                "base_practice_id": ver.base_practice_id,
-                                "x_bp": entry.x_bp,
-                                "dom_mean_bp": *dom_mean,
-                                "steer_posture": steer_str,
-                                "has_night_shift_patch": ver.amendments.iter().any(|a| a == "employer_night_shift_stipend"),
-                                "has_capital_only_patch": ver.amendments.iter().any(|a| a == "capital_core_exclusive"),
-                                "has_noble_exempt_patch": ver.amendments.iter().any(|a| a == "noble_estate_exemption"),
-                                "has_crown_tech_patch": ver.amendments.iter().any(|a| a == "crown_technical_curriculum"),
-                                "has_syncretic_patch": ver.amendments.iter().any(|a| a == "orthodox_syncretic_gloss"),
-                            })
-                        })
-                        .collect();
-                    json!({
-                        "is_capital": task.is_capital,
-                        "is_fief": task.is_fief,
-                        "is_constitutional_or_republic": task.is_constitutional_or_republic,
-                        "planet_in_compact": task.in_compact,
-                        "quarantine": task.quarantine,
-                        "at_war": task.at_war,
-                        "living_deity_proclaimed": task.living_deity_proclaimed,
-                        "unskilled_bp": task.unskilled_bp,
-                        "literate_plus_bp": task.literate_plus_bp,
-                        "skilled_plus_bp": task.skilled_plus_bp,
-                        "pp_loss_bp": task.pp_loss_bp,
-                        "media_share_bp": task.media_share_bp,
-                        "mach_k_raw": task.mach_k_raw,
-                        "armaments_stock_milli": task.armaments_stock_milli,
-                        "food_stock_milli": task.food_stock_milli,
-                        "superconductors_stock_milli": task.superconductors_stock_milli,
-                        "last_monthly_casualties": task.last_monthly_casualties,
-                        "versions": versions_payload,
-                    })
+                    let mut vflat: Vec<serde_json::Value> = Vec::with_capacity(task.versions.len() * 5);
+                    for v in &task.versions {
+                        vflat.push(serde_json::Value::String(v.base_practice_id.clone()));
+                        vflat.push(serde_json::Value::from(v.x_bp));
+                        vflat.push(serde_json::Value::from(v.dom_mean_bp));
+                        vflat.push(serde_json::Value::from(v.steer_code));
+                        vflat.push(serde_json::Value::from(v.patch_mask));
+                    }
+                    serde_json::Value::Array(vec![
+                        serde_json::Value::from(task.flags_mask),
+                        serde_json::Value::from(task.unskilled_bp),
+                        serde_json::Value::from(task.literate_plus_bp),
+                        serde_json::Value::from(task.skilled_plus_bp),
+                        serde_json::Value::from(task.pp_loss_bp),
+                        serde_json::Value::from(task.media_share_bp),
+                        serde_json::Value::from(task.mach_k_raw),
+                        serde_json::Value::from(task.armaments_stock_milli),
+                        serde_json::Value::from(task.food_stock_milli),
+                        serde_json::Value::from(task.superconductors_stock_milli),
+                        serde_json::Value::from(task.last_monthly_casualties),
+                        serde_json::Value::Array(vflat),
+                    ])
                 })
                 .collect();
 
-            // Single batched Lua call per polity: evaluates ALL planets in one FFI round-trip!
+            // Single compact-array batched Lua call per chunk: zero per-version JSON maps or Lua tables!
             let polity_out = eval_data_lua_policy(
                 &data,
                 "society/ecology.lua",
                 "evaluate_polity_ecology",
-                &json!({ "planets": planets_payload }),
+                &json!({ "compact": true, "planets": planets_payload }),
             )?;
             let pl_outs = polity_out["planets"].as_array();
 
@@ -644,35 +678,43 @@ pub fn step_monthly_ecology_par_with_mach(
                 let mut prev_x: BTreeMap<String, u16> = BTreeMap::new();
                 let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-                let out_arr = pl_outs
+                let flat_arr = pl_outs
                     .and_then(|arr| arr.get(p_idx))
-                    .and_then(|po| po["versions"].as_array());
-                for (idx, (ver, base_entry, steer_str, _)) in task.versions.iter().enumerate() {
-                    let mut entry = base_entry.clone();
-                    prev_x.insert(ver.version_id.clone(), entry.x_bp);
-                    if !ver.exclusive_group.is_empty() {
-                        groups
-                            .entry(ver.exclusive_group.clone())
-                            .or_default()
-                            .push(ver.version_id.clone());
-                    }
-
-                    let out = out_arr
-                        .and_then(|arr| arr.get(idx))
-                        .unwrap_or(&serde_json::Value::Null);
-                    let s_bp = out["s_bp"].as_u64().unwrap_or(0).min(10_000) as u16;
-                    let d_bp = out["d_bp"].as_u64().unwrap_or(0).min(10_000) as u16;
-                    let u_bp = out["u_bp"].as_u64().unwrap_or(0).min(10_000) as u16;
-                    let f_bp = out["f_bp"].as_u64().unwrap_or(10_000).min(10_000) as u16;
-                    let r_star_bp = out["r_star_bp"].as_u64().unwrap_or(0).min(10_000) as u16;
-                    let q_bp = out["q_bp"].as_u64().unwrap_or(0).min(10_000) as u16;
-                    entry.primary_resistor = out["primary_resistor"]
-                        .as_str()
+                    .and_then(serde_json::Value::as_array);
+                for (idx, v) in task.versions.iter().enumerate() {
+                    let base = idx * 7;
+                    let s_bp = flat_arr.and_then(|a| a.get(base)).and_then(serde_json::Value::as_u64).unwrap_or(0).min(10_000) as u16;
+                    let d_bp = flat_arr.and_then(|a| a.get(base + 1)).and_then(serde_json::Value::as_u64).unwrap_or(0).min(10_000) as u16;
+                    let u_bp = flat_arr.and_then(|a| a.get(base + 2)).and_then(serde_json::Value::as_u64).unwrap_or(0).min(10_000) as u16;
+                    let f_bp = flat_arr.and_then(|a| a.get(base + 3)).and_then(serde_json::Value::as_u64).unwrap_or(10_000).min(10_000) as u16;
+                    let r_star_bp = flat_arr.and_then(|a| a.get(base + 4)).and_then(serde_json::Value::as_u64).unwrap_or(0).min(10_000) as u16;
+                    let q_bp = flat_arr.and_then(|a| a.get(base + 5)).and_then(serde_json::Value::as_u64).unwrap_or(0).min(10_000) as u16;
+                    let primary_resistor = flat_arr
+                        .and_then(|a| a.get(base + 6))
+                        .and_then(serde_json::Value::as_str)
                         .unwrap_or("none")
                         .to_string();
-                    entry.spark_bp = s_bp.min(1_000);
 
-                    let tau = match ver.layer {
+                    prev_x.insert(v.version_id.clone(), v.x_bp);
+                    if !v.exclusive_group.is_empty() {
+                        groups
+                            .entry(v.exclusive_group.clone())
+                            .or_default()
+                            .push(v.version_id.clone());
+                    }
+
+                    let mut entry = AdoptionEntry {
+                        x_bp: v.x_bp,
+                        r_bp: v.r_bp,
+                        f_bp,
+                        rem_x: v.rem_x,
+                        rem_r: v.rem_r,
+                        spark_bp: s_bp.min(1_000),
+                        dormant_months: v.dormant_months,
+                        primary_resistor,
+                    };
+
+                    let tau = match v.layer {
                         SocialLayer::OntologyFaith => tau_l1,
                         SocialLayer::CultureEpistemology => tau_l2,
                         SocialLayer::PoliticalIdeology => tau_l3,
@@ -695,14 +737,14 @@ pub fn step_monthly_ecology_par_with_mach(
                     let is_dormant = entry.x_bp == 0
                         && entry.spark_bp == 0
                         && entry.rem_x == 0
-                        && steer_str == "neutral";
+                        && v.steer_code == 0;
                     if is_dormant {
                         entry.dormant_months = entry.dormant_months.saturating_add(1);
                     } else {
                         entry.dormant_months = 0;
                     }
                     if entry.dormant_months < prune_months {
-                        updated.insert(ver.version_id.clone(), entry);
+                        updated.insert(v.version_id.clone(), entry);
                     }
                 }
 

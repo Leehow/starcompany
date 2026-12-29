@@ -248,15 +248,35 @@ function academy(e, u, p, day) {
 function domains(e, u) {
   return `<div class="ie-domains" ${key('domains')}>${e.domains_catalog.map(d => {
     const pilot = e.runtimes.some(r => r.domain === d.domain && r.lifecycle === 'piloting');
-    const status = d.active_runtime_id ? '已颁布 ' + percent(d.series_reliability_bp) : pilot ? '试点中' : '第 ' + d.phase + ' 期';
+    const status = d.active_runtime_id ? '已颁布 ' + percent(d.series_reliability_bp) : pilot ? '试点中' : '待建制';
     return pick(['domain', d.domain], `<strong>${esc(d.short_zh)}</strong><small>${status}</small>`, '', d.domain === u.domain, false, d.summary_zh);
   }).join('')}</div>`;
 }
 
-function telemetry(t) {
-  const items = [['研究院在编', count(t.academy_research_pool) + ' 人'], ['好奇心纯度', percent(t.curiosity_purity_bp)],
-    ['巨企科研转化效率', percent(t.realized_research_talent_eff_bp)], ['失效诊断', t.active_failure_zh || '暂无告警']];
-  return `<section class="ie-telemetry" ${key('talent')}>${items.map(([k, v]) =>
+function telemetry(e, domain) {
+  let items;
+  if (domain === 'research_and_talent') {
+    const t = e.research_talent_telemetry || {};
+    items = [['研究院在编', count(t.academy_research_pool || 0) + ' 人'], ['好奇心纯度', percent(t.curiosity_purity_bp || 5000)],
+      ['巨企科研转化效率', percent(t.realized_research_talent_eff_bp || 10000)], ['失效诊断', t.active_failure_zh || '暂无告警']];
+  } else if (domain === 'resource_consortium') {
+    const t = e.resource_consortium_telemetry || {};
+    items = [['参股封地', (t.participating_fiefs || 0) + ' 席'], ['上月实核原矿', count(Math.round((t.verified_ore_milli_last_month || 0) / 1000)) + ' 批'],
+      ['累计入股比例', percent(t.cumulative_equity_transferred_bp || 0)], ['失效诊断', t.active_failure_zh || '暂无告警']];
+  } else if (domain === 'corporate_governance') {
+    const t = e.corporate_governance_telemetry || {};
+    items = [['资本运行效率', percent(t.primary_kpi_bp || 10000)], ['串联可靠度', percent(t.series_reliability_bp || 0)],
+      ['已运行月数', (t.months_operating || 0) + ' 月'], ['失效诊断', t.active_failure_zh || '暂无告警']];
+  } else if (domain === 'military_organization') {
+    const t = e.military_organization_telemetry || {};
+    items = [['征募与指挥效率', percent(t.primary_kpi_bp || 10000)], ['上月净入役', count(t.secondary_metric_raw || 0) + ' 人'],
+      ['串联可靠度', percent(t.series_reliability_bp || 0)], ['失效诊断', t.active_failure_zh || '暂无告警']];
+  } else {
+    const t = e.fiscal_administration_telemetry || {};
+    items = [['行政财政保真度', percent(t.primary_kpi_bp || 10000)], ['覆盖星域', (t.secondary_metric_raw || 0) + ' 星'],
+      ['串联可靠度', percent(t.series_reliability_bp || 0)], ['失效诊断', t.active_failure_zh || '暂无告警']];
+  }
+  return `<section class="ie-telemetry" ${key('tel-' + domain)}>${items.map(([k, v]) =>
     `<div ${key(k)}><small>${k}</small><b>${esc(v)}</b></div>`).join('')}</section>`;
 }
 
@@ -346,7 +366,7 @@ function blueprint(s, u, p) {
       串联可靠度 ${percent(r.series_reliability_bp)} ${pilot ? '· 第 ' + r.completes_day + ' 日届满' : ''}
       ${pick([pilot ? 'stop' : 'retire', r.runtime_id], pilot ? '终止试点' : '废止制度', 'danger')}</article>`;
   }).join('');
-  return `${domains(e, u)}${d.domain === 'research_and_talent' ? telemetry(e.research_talent_telemetry) : ''}
+  return `${domains(e, u)}${telemetry(e, d.domain)}
     <div class="ie-workbench" ${key('workbench')}>
       <div class="ie-editor" ${key(d.domain)}>
         ${panel('flows', esc(d.short_zh) + ' · 价值流向', flow(p.institution_preview?.links || d.flow_links), 'ie-flow')}

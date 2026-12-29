@@ -1246,6 +1246,9 @@ pub struct PolitySocietyState {
     pub version_link_exposures: BTreeMap<String, BTreeMap<String, i64>>,
     pub research_talent_telemetry: super::institutions::ResearchTalentTelemetry,
     pub resource_consortium_telemetry: super::institutions::ResourceConsortiumTelemetry,
+    pub corporate_governance_telemetry: super::institutions::DomainInstitutionalTelemetry,
+    pub military_organization_telemetry: super::institutions::DomainInstitutionalTelemetry,
+    pub fiscal_administration_telemetry: super::institutions::DomainInstitutionalTelemetry,
     pub seen_idempotency_keys: BTreeSet<String>,
 }
 

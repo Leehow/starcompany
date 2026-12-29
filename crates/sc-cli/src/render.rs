@@ -3722,6 +3722,23 @@ fn render_society(out: &mut String, view: &Value) {
                 ));
             }
         }
+        for (lbl, key) in [
+            ("corporate_governance", "corporate_governance_telemetry"),
+            ("military_organization", "military_organization_telemetry"),
+            ("fiscal_administration", "fiscal_administration_telemetry"),
+        ] {
+            if let Some(dt) = eng.get(key).filter(|v| v.is_object()) {
+                if dt.get("months_operating").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                    out.push_str(&format!(
+                        "    {lbl}: kpi={} rel={} sec={} fail={}\n",
+                        fmt_bp(i(dt, "/primary_kpi_bp")),
+                        fmt_bp(i(dt, "/series_reliability_bp")),
+                        i(dt, "/secondary_metric_raw"),
+                        s(dt, "/active_failure_mode_id"),
+                    ));
+                }
+            }
+        }
     }
 }
 

@@ -364,39 +364,26 @@ pub fn execute_atomic_ore_for_equity_receipt(
         .min(u32::from(grant_res_bp))
         .min(room_pref) as u16;
 
-    // Pay real freight cost from Polity -> Households if affordable (strictly SFC conserved!)
-    if receipt.freight_cost_mcr > 0 {
-        let pol_acc = AccountId::Polity(polity_id.to_string());
-        let pay = Milli(receipt.freight_cost_mcr).min(world.ledger.balance(&pol_acc).max(Milli::ZERO));
-        if pay.raw() > 0 {
-            world.ledger.transfer(
-                pol_acc,
-                AccountId::Households(polity_id.to_string()),
-                pay,
-                format!("跨星资源联合体原矿运费 {}", receipt.source_planet_id),
-                None,
-            )?;
-        }
-    }
-
-    // Physical mineral transfer from outer planet mining firm output -> capital market/refinery (zero fabrication!)
+    // Physical mineral transfer FIRST from outer planet mining firm output (and then outer system market stock)
+    // into capital refinery / capital system market (100% conserved, zero fabrication!)
+    let mut taken = 0i64;
     if receipt.verified_ore_milli > 0 {
-        let mut taken = 0i64;
+        let mut firm_taken = 0i64;
         if let Some(src_pl) = world.galaxy.planets.get_mut(&receipt.source_planet_id) {
             for firm in src_pl.dev.firms.values_mut() {
                 if let Some(q) = firm.output_inventory.get_mut("minerals") {
-                    let take = q.raw().max(0).min(receipt.verified_ore_milli - taken);
+                    let take = q.raw().max(0).min(receipt.verified_ore_milli - firm_taken);
                     if take > 0 {
                         *q = Milli(q.raw() - take);
-                        taken += take;
+                        firm_taken += take;
                     }
                 }
-                if taken >= receipt.verified_ore_milli {
+                if firm_taken >= receipt.verified_ore_milli {
                     break;
                 }
             }
         }
-        if taken > 0 {
+        if firm_taken > 0 {
             if let Some(cap_pl) = world.galaxy.planets.get_mut(cap_planet_id) {
                 if let Some(dst_firm) = cap_pl
                     .dev
@@ -408,9 +395,73 @@ pub fn execute_atomic_ore_for_equity_receipt(
                         .output_inventory
                         .entry("minerals".to_string())
                         .or_insert(Milli::ZERO);
-                    *slot = Milli(slot.raw().saturating_add(taken));
+                    *slot = Milli(slot.raw().saturating_add(firm_taken));
                 }
             }
+            taken += firm_taken;
+        }
+        // Remaining verified physical ore drawn from outer system market stock -> capital system market
+        let rem_need = receipt.verified_ore_milli - taken;
+        if rem_need > 0 {
+            let src_sys = world
+                .galaxy
+                .planets
+                .get(&receipt.source_planet_id)
+                .map(|p| p.system_id.clone());
+            let cap_sys = world
+                .galaxy
+                .planets
+                .get(cap_planet_id)
+                .map(|p| p.system_id.clone());
+            if let (Some(ss), Some(cs)) = (src_sys, cap_sys) {
+                if ss != cs {
+                    let mkt = crate::v2::types::OwnerId::Market(polity_id.to_string());
+                    let src_loc = crate::v2::types::LocationId::System(ss);
+                    let dst_loc = crate::v2::types::LocationId::System(cs);
+                    let ore_item = crate::v2::types::ItemKey::resource("minerals");
+                    let avail = world.assets.stock(&mkt, &src_loc, &ore_item, None).raw().max(0);
+                    let move_amt = rem_need.min(avail);
+                    if move_amt > 0
+                        && world
+                            .assets
+                            .remove_stock(&mkt, &src_loc, &ore_item, None, Milli(move_amt))
+                            .is_ok()
+                    {
+                        let _ = world
+                            .assets
+                            .add_stock(mkt, dst_loc, ore_item, None, Milli(move_amt));
+                        taken += move_amt;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pay real proportional freight cost from Polity -> Households ONLY when ore actually moved or
+    // equity is granted, while strictly preserving the sovereign's Layer-1 operating cash reserve!
+    if receipt.freight_cost_mcr > 0 && (taken > 0 || grant_res_bp > 0) {
+        let reserve_mcr = world
+            .try_luts()
+            .and_then(|l| l.rule_at("/society_inst/min_treasury_reserve_cr"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| {
+                world
+                    .data()
+                    .i64_at("/society/institutional_engineering/consortium_rules/min_treasury_reserve_cr", 200)
+            })
+            .max(0)
+            * 1_000;
+        let pol_acc = AccountId::Polity(polity_id.to_string());
+        let excess_mcr = (world.ledger.balance(&pol_acc).raw() - reserve_mcr).max(0);
+        let pay_mcr = receipt.freight_cost_mcr.min(excess_mcr / 10);
+        if pay_mcr > 0 {
+            world.ledger.transfer(
+                pol_acc,
+                AccountId::Households(polity_id.to_string()),
+                Milli(pay_mcr),
+                format!("跨星资源联合体原矿运费 {}", receipt.source_planet_id),
+                None,
+            )?;
         }
     }
 

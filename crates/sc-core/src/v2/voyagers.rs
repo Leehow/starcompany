@@ -4382,6 +4382,11 @@ pub fn dissolve_distressed_voyager_house(
             world
                 .assets
                 .transfer_ship_owner(&flagship_id, buyer_owner.clone())?;
+            crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+                world,
+                &flagship_id,
+                &buyer_owner,
+            );
             if let Some(gid) = nomad_gid_opt {
                 if let Some(g) = world.governance.voyager_book.nomad_guilds.get_mut(&gid) {
                     if !g.ship_ids.contains(&flagship_id) {

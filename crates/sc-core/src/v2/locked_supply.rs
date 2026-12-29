@@ -167,30 +167,49 @@ impl DailySupplyCache {
 
         if need_rebuild {
             let mut tracked: BTreeSet<String> = BTreeSet::new();
+            // Keep at most 1 inactive cancelled rep + 1 inactive fulfilled rep per `(job_id, resource_id)`
+            // so long-waiting jobs with thousands of fulfilled micro-replacements stay O(jobs * resources)!
+            let mut seen_cancelled_rep: BTreeSet<(&str, &str)> = BTreeSet::new();
+            let mut seen_any_rep: BTreeSet<(&str, &str)> = BTreeSet::new();
             for (po_id, po) in material_orders {
                 let is_active = material_order_is_active(po)
                     || po.pending_qty > Milli::ZERO
                     || po.in_transit_qty > Milli::ZERO;
                 let is_waiting_job = waiting_job_ids.contains(&po.job_id);
+                let keep_for_waiting = if is_waiting_job {
+                    if is_active {
+                        seen_any_rep.insert((po.job_id.as_str(), po.resource_id.as_str()));
+                        true
+                    } else if po.cancellation_processed {
+                        seen_cancelled_rep.insert((po.job_id.as_str(), po.resource_id.as_str()))
+                    } else {
+                        !seen_cancelled_rep.contains(&(po.job_id.as_str(), po.resource_id.as_str()))
+                            && seen_any_rep.insert((po.job_id.as_str(), po.resource_id.as_str()))
+                    }
+                } else {
+                    false
+                };
                 if is_active {
                     active_pos_by_corp
                         .entry(po.corp_id.clone())
                         .or_default()
                         .insert(po_id.clone());
                 }
-                if is_waiting_job {
+                if keep_for_waiting {
                     job_pos_by_job
                         .entry(po.job_id.clone())
                         .or_default()
                         .insert(po_id.clone());
                 }
-                if is_active || is_waiting_job {
+                if is_active || keep_for_waiting {
                     tracked.insert(po_id.clone());
                 }
             }
             cache.ids = Some(tracked);
             cache.synced_len = total_pos;
         } else if let Some(ref mut tracked) = cache.ids {
+            let mut seen_cancelled_rep: BTreeSet<(&str, &str)> = BTreeSet::new();
+            let mut seen_any_rep: BTreeSet<(&str, &str)> = BTreeSet::new();
             tracked.retain(|po_id| {
                 let Some(po) = material_orders.get(po_id) else {
                     return false;
@@ -199,19 +218,32 @@ impl DailySupplyCache {
                     || po.pending_qty > Milli::ZERO
                     || po.in_transit_qty > Milli::ZERO;
                 let is_waiting_job = waiting_job_ids.contains(&po.job_id);
+                let keep_for_waiting = if is_waiting_job {
+                    if is_active {
+                        seen_any_rep.insert((po.job_id.as_str(), po.resource_id.as_str()));
+                        true
+                    } else if po.cancellation_processed {
+                        seen_cancelled_rep.insert((po.job_id.as_str(), po.resource_id.as_str()))
+                    } else {
+                        !seen_cancelled_rep.contains(&(po.job_id.as_str(), po.resource_id.as_str()))
+                            && seen_any_rep.insert((po.job_id.as_str(), po.resource_id.as_str()))
+                    }
+                } else {
+                    false
+                };
                 if is_active {
                     active_pos_by_corp
                         .entry(po.corp_id.clone())
                         .or_default()
                         .insert(po_id.clone());
                 }
-                if is_waiting_job {
+                if keep_for_waiting {
                     job_pos_by_job
                         .entry(po.job_id.clone())
                         .or_default()
                         .insert(po_id.clone());
                 }
-                is_active || is_waiting_job
+                is_active || keep_for_waiting
             });
         }
 
@@ -3621,6 +3653,27 @@ pub(in crate::v2) fn auto_replace_missing_materials_with_cache(
                 },
             );
             continue;
+        }
+
+        // Fast path: if replacement budget is strictly 0 and this gap was already diagnosed as
+        // cash-insufficient, skip expensive daily galaxy-wide candidate discovery until cash returns!
+        let pre_avail_cash = {
+            let w_ro: &WorldV2 = &*w;
+            let corp_ref = &w_ro.corps[cid];
+            match corp_ref.shipyard_jobs.iter().find(|j| j.id == job_id) {
+                Some(j_ref) => cash_available_fn(w_ro, corp_ref, j_ref),
+                None => continue,
+            }
+        };
+        if pre_avail_cash <= Milli::ZERO {
+            if let Some(existing) = w.ledger.material_gaps.get_mut(&gap_key) {
+                if existing.reason.contains("可用现金不足") {
+                    existing.gap_qty = repl_qty;
+                    existing.available_cash = pre_avail_cash;
+                    existing.last_checked_day = w.clock.day;
+                    continue;
+                }
+            }
         }
 
         let mut freight_free = match host_freight_cap {

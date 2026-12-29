@@ -21,6 +21,9 @@
     "max_single_batch_equity_bp": 250,
     "max_total_consortium_equity_bp_per_firm": 3500,
     "freight_hop_cost_bp_per_hop": 650,
+    "freight_mcr_per_1000_milli_per_hop": 180,
+    "max_freight_mcr_per_batch": 6000,
+    "min_treasury_reserve_cr": 200,
     "min_delivery_milli_per_fief": 1000,
     "max_delivery_milli_per_fief": 12000,
     "buyout_premium_bp": 10800,
@@ -372,7 +375,7 @@
     "corporate_governance": {
       "label_zh": "企业治理与产权审计",
       "short_zh": "企业治理",
-      "phase": 3,
+      "phase": 1,
       "summary_zh": "决定本土十一大行业公司融资活力、内部人掏空风险与破产清算秩序",
       "primary_axes": ["ownership", "distribution", "liability", "information_flow"],
       "default_axes": {
@@ -414,7 +417,7 @@
     "military_organization": {
       "label_zh": "军队组织与征募体系",
       "short_zh": "军队组织",
-      "phase": 3,
+      "phase": 1,
       "summary_zh": "决定舰队与陆军如何从非冲突人口池征募、维持纪律或在自由文化下采用任务指挥",
       "primary_axes": ["talent_selection", "incentives", "org_structure", "decision_making"],
       "default_axes": {
@@ -456,7 +459,7 @@
     "fiscal_and_administration": {
       "label_zh": "地方行政与财政监督",
       "short_zh": "地方行政",
-      "phase": 3,
+      "phase": 1,
       "summary_zh": "与皇家议事厅宪章协同运行，决定总督抽成、奏报失真与政令落地的真实行政效率",
       "primary_axes": ["talent_selection", "information_flow", "org_structure", "liability"],
       "default_axes": {

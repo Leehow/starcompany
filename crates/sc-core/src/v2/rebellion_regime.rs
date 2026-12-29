@@ -2933,6 +2933,16 @@ pub fn execute_pact_secession(
             }
         }
     }
+    let new_pol_owner = OwnerId::Polity(new_polity_id.clone());
+    for flt in new_fleets.values() {
+        for sid in &flt.ship_ids {
+            crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+                world,
+                sid,
+                &new_pol_owner,
+            );
+        }
+    }
 
     // Transfer domestic market & polity depot stocks located inside `seceding_systems`.
     let stock_moves: Vec<(OwnerId, LocationId, ItemKey, Milli, OwnerId)> = world
@@ -5705,10 +5715,16 @@ fn reunify_civil_war_polity(
         .filter(|s| s.owner == OwnerId::Polity(rebel_polity_id.to_string()))
         .map(|s| s.id.clone())
         .collect();
+    let parent_owner = OwnerId::Polity(parent_polity_id.to_string());
     for sid in ship_ids {
         world
             .assets
-            .transfer_ship_owner(&sid, OwnerId::Polity(parent_polity_id.to_string()))?;
+            .transfer_ship_owner(&sid, parent_owner.clone())?;
+        crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+            world,
+            &sid,
+            &parent_owner,
+        );
     }
 
     let stock_moves: Vec<(OwnerId, LocationId, ItemKey, Milli, OwnerId)> = world
