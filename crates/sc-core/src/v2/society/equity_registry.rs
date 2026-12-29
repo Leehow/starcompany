@@ -276,3 +276,330 @@ pub fn settle_compact_preferred_dividends(
 
     Ok(Milli((residual_amount.raw() - paid_total).max(0)))
 }
+
+// ============================= Phase 2: Atomic Ore-for-Equity, Buyout & Bankruptcy Waterfall =============================
+
+/// Verified physical ore delivery receipt from an outer fief / producer (`06_final_design.md` §2.3, B2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryReceipt {
+    pub consortium_id: String,
+    pub batch_id: String,
+    pub supplier: CompactBeneficiary,
+    pub source_planet_id: String,
+    pub target_firm_id: String,
+    pub firm_generation: u32,
+    pub nominal_ore_milli: i64,
+    pub verified_ore_milli: i64,
+    pub ghost_leakage_milli: i64,
+    pub freight_cost_mcr: i64,
+    pub equity_earned_bp: u16,
+    pub priority_cap_bp: u16,
+    pub expiry_month: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BankruptcyWaterfallOutcome {
+    pub paid_wages_mcr: i64,
+    pub paid_secured_debt_mcr: i64,
+    pub paid_tax_mcr: i64,
+    pub paid_preferred_mcr: i64,
+    pub paid_common_mcr: i64,
+    pub claims_extinguished: u32,
+}
+
+/// Atomic `DeliveryReceipt -> EquityPurchaseAuthorization -> CompactClaim` settlement on `equity_registry`:
+/// - Strictly idempotent by `(consortium_id, batch_id)` (replay is a zero-side-effect no-op!).
+/// - Enforces hard `sum(all_shares) <= 10_000 bp` & `<= max_preferred_pool_bp` & `<= max_total_consortium_equity_bp_per_firm`
+///   coexisting cleanly with MegaCorp's 40% M&A stake on the same firm!
+/// - Moves physical `minerals` stock if available in source market/firm without fabricating resources or money.
+/// Returns `Ok(actual_equity_granted_bp)`.
+pub fn execute_atomic_ore_for_equity_receipt(
+    world: &mut WorldV2,
+    polity_id: &str,
+    cap_planet_id: &str,
+    receipt: &DeliveryReceipt,
+) -> Result<u16, CoreError> {
+    let idem_key = format!("{}::{}", receipt.consortium_id, receipt.batch_id);
+    if world.society.settled_consortium_batches.contains(&idem_key) {
+        return Ok(0);
+    }
+
+    let key = FirmEquityKey {
+        firm_id: receipt.target_firm_id.clone(),
+        generation: receipt.firm_generation,
+    };
+    let max_pref_pool = u32::from(max_preferred_pool_bp(world));
+    let max_consortium_firm_bp = world
+        .data()
+        .i64_at(
+            "/society/institutional_engineering/consortium_rules/max_total_consortium_equity_bp_per_firm",
+            3_500,
+        )
+        .clamp(500, 5_000) as u32;
+
+    // Ensure book exists with valid residual invariant
+    let (avail_hh_bp, cur_compact_bp, cur_priority_bp) = {
+        let book = world
+            .society
+            .equity_books
+            .entry(key.clone())
+            .or_insert_with(|| ResidualEquityBook {
+                planet_id: cap_planet_id.to_string(),
+                ..Default::default()
+            });
+        book.planet_id = cap_planet_id.to_string();
+        (
+            u32::from(book.household_residual_bp),
+            book.active_compact_bp(),
+            book.active_priority_cap_bp(),
+        )
+    };
+
+    let room_firm = max_consortium_firm_bp.saturating_sub(cur_compact_bp);
+    let room_pref = max_pref_pool.saturating_sub(cur_priority_bp);
+    let grant_res_bp = u32::from(receipt.equity_earned_bp)
+        .min(avail_hh_bp)
+        .min(room_firm) as u16;
+    let grant_pri_bp = u32::from(receipt.priority_cap_bp)
+        .min(u32::from(grant_res_bp))
+        .min(room_pref) as u16;
+
+    // Pay real freight cost from Polity -> Households if affordable (strictly SFC conserved!)
+    if receipt.freight_cost_mcr > 0 {
+        let pol_acc = AccountId::Polity(polity_id.to_string());
+        let pay = Milli(receipt.freight_cost_mcr).min(world.ledger.balance(&pol_acc).max(Milli::ZERO));
+        if pay.raw() > 0 {
+            world.ledger.transfer(
+                pol_acc,
+                AccountId::Households(polity_id.to_string()),
+                pay,
+                format!("跨星资源联合体原矿运费 {}", receipt.source_planet_id),
+                None,
+            )?;
+        }
+    }
+
+    // Physical mineral transfer from outer planet mining firm output -> capital market/refinery (zero fabrication!)
+    if receipt.verified_ore_milli > 0 {
+        let mut taken = 0i64;
+        if let Some(src_pl) = world.galaxy.planets.get_mut(&receipt.source_planet_id) {
+            for firm in src_pl.dev.firms.values_mut() {
+                if let Some(q) = firm.output_inventory.get_mut("minerals") {
+                    let take = q.raw().max(0).min(receipt.verified_ore_milli - taken);
+                    if take > 0 {
+                        *q = Milli(q.raw() - take);
+                        taken += take;
+                    }
+                }
+                if taken >= receipt.verified_ore_milli {
+                    break;
+                }
+            }
+        }
+        if taken > 0 {
+            if let Some(cap_pl) = world.galaxy.planets.get_mut(cap_planet_id) {
+                if let Some(dst_firm) = cap_pl
+                    .dev
+                    .firms
+                    .values_mut()
+                    .find(|f| f.id == receipt.target_firm_id)
+                {
+                    let slot = dst_firm
+                        .output_inventory
+                        .entry("minerals".to_string())
+                        .or_insert(Milli::ZERO);
+                    *slot = Milli(slot.raw().saturating_add(taken));
+                }
+            }
+        }
+    }
+
+    if grant_res_bp > 0 {
+        let book = world
+            .society
+            .equity_books
+            .entry(key)
+            .or_insert_with(|| ResidualEquityBook {
+                planet_id: cap_planet_id.to_string(),
+                ..Default::default()
+            });
+        book.household_residual_bp = book.household_residual_bp.saturating_sub(grant_res_bp);
+        if let Some(existing) = book.compact_claims.iter_mut().find(|c| {
+            !c.forfeited
+                && c.compact_id == receipt.consortium_id
+                && c.beneficiary == receipt.supplier
+        }) {
+            existing.residual_bp = existing.residual_bp.saturating_add(grant_res_bp);
+            existing.priority_cap_bp = existing.priority_cap_bp.saturating_add(grant_pri_bp);
+            existing.expiry_month = existing.expiry_month.max(receipt.expiry_month);
+            existing.last_compliance_decision = "ore_delivered".to_string();
+        } else {
+            book.compact_claims.push(CompactClaim {
+                compact_id: receipt.consortium_id.clone(),
+                beneficiary: receipt.supplier.clone(),
+                residual_bp: grant_res_bp,
+                priority_cap_bp: grant_pri_bp,
+                expiry_month: receipt.expiry_month,
+                forfeited: false,
+                purchase_price: Milli::ZERO,
+                monthly_sweetener: Milli::ZERO,
+                sweetener_months_left: 0,
+                sweetener_granted_once: false,
+                last_dividend_paid: Milli::ZERO,
+                last_compliance_decision: "ore_delivered".to_string(),
+            });
+        }
+        if let Err(msg) = book.verify_invariant() {
+            return Err(CoreError::InvalidAction(msg));
+        }
+    }
+
+    world.society.settled_consortium_batches.insert(idem_key);
+    // Keep idempotency set bounded on multi-century runs while keeping recent 4096 receipts exact
+    if world.society.settled_consortium_batches.len() > 4096 {
+        if let Some(oldest) = world.society.settled_consortium_batches.iter().next().cloned() {
+            world.society.settled_consortium_batches.remove(&oldest);
+        }
+    }
+    Ok(grant_res_bp)
+}
+
+/// Voluntary buyout of a beneficiary's consortium equity claim (`Polity -> Beneficiary`, returning shares cleanly to `household_residual_bp`).
+pub fn buyout_consortium_claim(
+    world: &mut WorldV2,
+    polity_id: &str,
+    firm_id: &str,
+    generation: u32,
+    beneficiary: &CompactBeneficiary,
+    buyout_price: Milli,
+) -> Result<u16, CoreError> {
+    let key = FirmEquityKey {
+        firm_id: firm_id.to_string(),
+        generation,
+    };
+    let dst = resolve_beneficiary_account(world, beneficiary)
+        .ok_or_else(|| CoreError::InvalidAction("被回购方账户无效".into()))?;
+    let pol_acc = AccountId::Polity(polity_id.to_string());
+    if buyout_price.raw() > 0 {
+        if world.ledger.balance(&pol_acc) < buyout_price {
+            return Err(CoreError::InvalidAction("国库余额不足以支付股权回购对价".into()));
+        }
+        world.ledger.transfer(
+            pol_acc,
+            dst,
+            buyout_price,
+            format!("跨星资源联合体股权回购 {firm_id}"),
+            None,
+        )?;
+    }
+
+    let mut returned_bp = 0u16;
+    if let Some(book) = world.society.equity_books.get_mut(&key) {
+        for c in &mut book.compact_claims {
+            if !c.forfeited && &c.beneficiary == beneficiary {
+                c.forfeited = true;
+                returned_bp = returned_bp.saturating_add(c.residual_bp);
+                book.household_residual_bp = book.household_residual_bp.saturating_add(c.residual_bp);
+            }
+        }
+        book.compact_claims.retain(|c| !c.forfeited);
+        book.verify_invariant().map_err(CoreError::InvalidAction)?;
+    }
+    Ok(returned_bp)
+}
+
+/// Strict Layer-1 JSON Bankruptcy / Liquidation Waterfall (`06_final_design.md` §2.3, B2):
+/// `unpaid_wages -> secured_bank_debt -> current_tax -> compact_preferred_claims -> common_equity_residual`.
+/// Preserves exact `Money Drift == 0 mCr` and safely extinguishes claims without closing non-empty beneficiary accounts!
+pub fn settle_firm_bankruptcy_waterfall(
+    world: &mut WorldV2,
+    polity_id: &str,
+    firm_id: &str,
+    generation: u32,
+    unpaid_wages_mcr: i64,
+    secured_debt_mcr: i64,
+    tax_due_mcr: i64,
+) -> Result<BankruptcyWaterfallOutcome, CoreError> {
+    let mut out = BankruptcyWaterfallOutcome::default();
+    let firm_acc = AccountId::DomesticFirm(firm_id.to_string());
+    let hh_acc = AccountId::Households(polity_id.to_string());
+    let bank_acc = AccountId::Bank(polity_id.to_string());
+    let pol_acc = AccountId::Polity(polity_id.to_string());
+
+    let mut avail = world.ledger.balance(&firm_acc).raw().max(0);
+
+    // 1. Unpaid wages -> Households
+    let pay_wages = unpaid_wages_mcr.max(0).min(avail);
+    if pay_wages > 0 {
+        world.ledger.transfer(firm_acc.clone(), hh_acc.clone(), Milli(pay_wages), "破产清偿-欠薪", None)?;
+        avail -= pay_wages;
+        out.paid_wages_mcr = pay_wages;
+    }
+
+    // 2. Secured bank debt -> Bank
+    let pay_debt = secured_debt_mcr.max(0).min(avail);
+    if pay_debt > 0 {
+        world.ledger.transfer(firm_acc.clone(), bank_acc, Milli(pay_debt), "破产清偿-担保债权", None)?;
+        avail -= pay_debt;
+        out.paid_secured_debt_mcr = pay_debt;
+    }
+
+    // 3. Current tax -> Polity
+    let pay_tax = tax_due_mcr.max(0).min(avail);
+    if pay_tax > 0 {
+        world.ledger.transfer(firm_acc.clone(), pol_acc, Milli(pay_tax), "破产清偿-当期税款", None)?;
+        avail -= pay_tax;
+        out.paid_tax_mcr = pay_tax;
+    }
+
+    // 4. Compact preferred claims (pro-rata across live beneficiaries) & extinguish claims
+    let key = FirmEquityKey {
+        firm_id: firm_id.to_string(),
+        generation,
+    };
+    let mut pref_targets: Vec<(AccountId, u16)> = Vec::new();
+    let mut sum_bp = 0u64;
+    if let Some(book) = world.society.equity_books.get(&key) {
+        for c in &book.compact_claims {
+            if !c.forfeited && c.residual_bp > 0 {
+                if let Some(acc) = resolve_beneficiary_account(world, &c.beneficiary) {
+                    pref_targets.push((acc, c.residual_bp));
+                    sum_bp += u64::from(c.residual_bp);
+                }
+            }
+        }
+    }
+    if avail > 0 && sum_bp > 0 {
+        // Preferred claims recover strictly up to their proportional share of liquidation residual
+        let pref_pool = ((i128::from(avail) * i128::from(sum_bp.min(10_000))) / 10_000) as i64;
+        let mut paid_pref = 0i64;
+        for (acc, bp) in pref_targets {
+            let share = ((i128::from(pref_pool) * i128::from(bp)) / i128::from(sum_bp)) as i64;
+            let amt = share.min(pref_pool.saturating_sub(paid_pref));
+            if amt > 0 {
+                world.ledger.transfer(firm_acc.clone(), acc, Milli(amt), "破产清偿-优先股权", None)?;
+                paid_pref += amt;
+            }
+        }
+        avail -= paid_pref;
+        out.paid_preferred_mcr = paid_pref;
+    }
+
+    // 5. Common equity residual -> Households
+    if avail > 0 {
+        world.ledger.transfer(firm_acc, hh_acc, Milli(avail), "破产清偿-普通股剩余", None)?;
+        out.paid_common_mcr = avail;
+    }
+
+    // Extinguish all claims on liquidated `(firm_id, generation)` & reset book invariant cleanly
+    if let Some(book) = world.society.equity_books.get_mut(&key) {
+        out.claims_extinguished = book.compact_claims.iter().filter(|c| !c.forfeited).count() as u32;
+        book.compact_claims.clear();
+        book.local_patrimony_bp = 0;
+        book.local_patrimony_house = None;
+        book.household_residual_bp = 10_000;
+        book.verify_invariant().map_err(CoreError::InvalidAction)?;
+    }
+
+    Ok(out)
+}

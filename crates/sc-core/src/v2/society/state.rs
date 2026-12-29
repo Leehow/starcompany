@@ -1245,6 +1245,7 @@ pub struct PolitySocietyState {
     pub enacted_by_domain: BTreeMap<super::institutions::InstitutionDomain, String>,
     pub version_link_exposures: BTreeMap<String, BTreeMap<String, i64>>,
     pub research_talent_telemetry: super::institutions::ResearchTalentTelemetry,
+    pub resource_consortium_telemetry: super::institutions::ResourceConsortiumTelemetry,
     pub seen_idempotency_keys: BTreeSet<String>,
 }
 
@@ -1280,6 +1281,8 @@ pub struct SocietyBook {
     /// Single authoritative residual equity registry across all `(FirmId, Generation)`.
     #[serde(with = "crate::v2::types::map_as_vec")]
     pub equity_books: BTreeMap<FirmEquityKey, ResidualEquityBook>,
+    /// Idempotency ledger for atomic `DeliveryReceipt -> EquityPurchaseAuthorization -> CompactClaim` batches.
+    pub settled_consortium_batches: BTreeSet<String>,
     /// Daily expiry-bucket index (`day -> vec of "survey:<polity>:<id>" or "pilot:<polity>:<id>"`).
     pub daily_expiry_buckets: BTreeMap<u64, Vec<String>>,
     /// Unified crisis intents emitted by Ascension blowback for `wild_director` + `crisis_budget`.

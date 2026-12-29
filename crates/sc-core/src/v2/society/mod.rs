@@ -392,6 +392,7 @@ pub fn settle_monthly_post_settlement(
     behavior::step_all_hidden_truth_drift_month(world);
     notes.extend(studies::settle_social_studies_and_disciplines_month(world)?);
     notes.extend(institutions::settle_research_and_talent_domain_month(world)?);
+    notes.extend(institutions::settle_resource_consortium_domain_month(world)?);
     Ok(notes)
 }
 

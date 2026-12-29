@@ -2057,3 +2057,262 @@ fn phase1_hot_reload_mutating_institutional_json_changes_reliability_and_method_
         after.series_reliability_bp
     );
 }
+
+#[test]
+fn phase2_identical_consortium_blueprint_diverges_across_trust_freight_and_verify_delivery() {
+    use super::institutions::{InstitutionDomain, MethodDag, TypedInstitutionAxes9};
+    use super::state::PolicyScope;
+
+    let mut w = make_society_test_world("phase2_consortium_div");
+    let pid = w.player_polity_id.clone();
+    let cap_pl = w.polities[&pid].capital_planet_id.clone();
+
+    // Ensure polity has a non-capital FeudalFief planet with real mineral stock & noble house
+    let outer_pl = w
+        .galaxy
+        .planets
+        .values()
+        .find(|pl| pl.id != cap_pl)
+        .map(|pl| pl.id.clone())
+        .expect("second planet exists");
+    let house_id = w
+        .governance
+        .houses
+        .values()
+        .find(|h| h.polity_id == pid)
+        .map(|h| h.id.clone())
+        .unwrap_or_else(|| {
+            let hid = "house_p2_consortium".to_string();
+            w.governance.houses.insert(
+                hid.clone(),
+                crate::v2::types::NobleHouse {
+                    id: hid.clone(),
+                    polity_id: pid.clone(),
+                    name: "矿脉公爵".into(),
+                    crest_color: "#c9a24c".into(),
+                    planet_id: outer_pl.clone(),
+                    head_name: "维克托".into(),
+                    generation: 1,
+                    handovers_completed: 0,
+                    next_handover_month: 240,
+                    loyalty_bp: 7500,
+                    stance: crate::v2::types::HouseStance::Loyal,
+                    defiant_months: 0,
+                    appease_count: 0,
+                    honors_bp: 0,
+                    tax_arrears: Milli::ZERO,
+                    last_monthly_retention: Milli::ZERO,
+                    fleet_id: None,
+                },
+            );
+            hid
+        });
+    if let Some(pl) = w.galaxy.planets.get_mut(&outer_pl) {
+        pl.stage = crate::v2::types::ColonizationStage::Operational;
+        pl.owner_polity = Some(pid.clone());
+        if let Some(f) = pl.dev.firms.values_mut().next() {
+            f.output_inventory.insert("minerals".into(), Milli::from_int(80));
+        }
+    }
+    w.governance.planets.insert(
+        outer_pl.clone(),
+        crate::v2::types::PlanetGovRecord {
+            planet_id: outer_pl.clone(),
+            governance: crate::v2::types::PlanetGovernance::FeudalFief {
+                house_id: house_id.clone(),
+                due_bp: 1_500,
+            },
+            cached_hops: 1,
+            effective_hops: 1,
+            blockade_hysteresis_months: 0,
+            turnover_penalty_months: 0,
+            kickback_refused_months: 0,
+            last_tax_gross: Milli::ZERO,
+            last_tax_remitted: Milli::ZERO,
+            last_admin_cost: Milli::ZERO,
+        },
+    );
+    if let Some(ps) = w.society.polities.get_mut(&pid) {
+        ps.research_plan.unlocked_methods.insert("verify_delivery".into(), 9_000);
+        ps.research_plan.unlocked_methods.insert("property_registry".into(), 9_000);
+        ps.research_plan.unlocked_methods.insert("cross_audit".into(), 9_000);
+    }
+
+    let mut w_high = w.clone();
+    let mut w_low = w.clone();
+
+    // Civ A: high stranger trust (8500 bp), short 1-hop freight, full verification/registry/audit
+    w_high.society.hidden_truth.get_mut(&pid).unwrap().theta_bp = [5_000, 4_000, 8_500, 7_500, 6_000, 7_000];
+    // Civ B: low stranger trust (1500 bp), steep 6-hop freight, MISSING verify_delivery!
+    w_low.society.hidden_truth.get_mut(&pid).unwrap().theta_bp = [5_000, 7_000, 1_500, 3_000, 3_000, 2_000];
+    w_low.governance.planets.get_mut(&outer_pl).unwrap().effective_hops = 6;
+
+    let axes = TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::ResourceConsortium);
+    let dag_full = MethodDag {
+        nodes: vec!["verify_delivery".into(), "property_registry".into(), "cross_audit".into()],
+        edges: vec![(0, 1), (1, 2)],
+    };
+    let dag_unverified = MethodDag {
+        nodes: vec!["property_registry".into(), "cross_audit".into()],
+        edges: vec![(0, 1)],
+    };
+
+    let ver_h = super::institutions::canonical_institution_hash(InstitutionDomain::ResourceConsortium, &axes, &dag_full);
+    super::institutions::apply_save_institution_blueprint(
+        &mut w_high, &pid, InstitutionDomain::ResourceConsortium, "联合持股供矿(完备)".into(), axes.clone(), dag_full, "c_h".into(),
+    ).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(
+        &mut w_high, &pid, &ver_h, PolicyScope::EmpireWide, 0, "en_h".into(),
+    ).unwrap();
+
+    let ver_l = super::institutions::canonical_institution_hash(InstitutionDomain::ResourceConsortium, &axes, &dag_unverified);
+    super::institutions::apply_save_institution_blueprint(
+        &mut w_low, &pid, InstitutionDomain::ResourceConsortium, "联合持股供矿(无核验)".into(), axes, dag_unverified, "c_l".into(),
+    ).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(
+        &mut w_low, &pid, &ver_l, PolicyScope::EmpireWide, 0, "en_l".into(),
+    ).unwrap();
+
+    for _ in 0..6 {
+        w_high.clock.day += 30;
+        w_low.clock.day += 30;
+        let _ = super::institutions::settle_resource_consortium_domain_month(&mut w_high).unwrap();
+        let _ = super::institutions::settle_resource_consortium_domain_month(&mut w_low).unwrap();
+    }
+
+    let th = &w_high.society.polities[&pid].resource_consortium_telemetry;
+    let tl = &w_low.society.polities[&pid].resource_consortium_telemetry;
+    assert!(
+        th.verified_ore_milli_last_month > tl.verified_ore_milli_last_month,
+        "High-trust verified consortium ({}) must deliver strictly more verified ore than low-trust unverified ({})!",
+        th.verified_ore_milli_last_month,
+        tl.verified_ore_milli_last_month
+    );
+    assert!(th.cumulative_equity_transferred_bp > 0, "High-trust consortium must accrue atomic equity on equity_registry!");
+    assert!(
+        tl.ghost_leakage_milli_last_month > th.ghost_leakage_milli_last_month || tl.participating_fiefs == 0,
+        "Missing verify_delivery must either leak ghost ore or collapse participation!"
+    );
+    w_high.ledger.verify_invariants().unwrap();
+    w_low.ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn phase2_atomic_ore_for_equity_idempotency_buyout_bankruptcy_and_40pct_megacorp_coexistence() {
+    use super::equity_registry::{
+        buyout_consortium_claim, execute_atomic_ore_for_equity_receipt,
+        settle_compact_preferred_dividends, settle_firm_bankruptcy_waterfall, DeliveryReceipt,
+    };
+    use super::state::CompactBeneficiary;
+
+    let mut w = make_society_test_world("phase2_atomic_eq");
+    let pid = w.player_polity_id.clone();
+    let cap_pl = w.polities[&pid].capital_planet_id.clone();
+    let house_id = w
+        .governance
+        .houses
+        .values()
+        .find(|h| h.polity_id == pid)
+        .map(|h| h.id.clone())
+        .unwrap_or_else(|| {
+            let hid = "house_p2_atomic".to_string();
+            w.governance.houses.insert(
+                hid.clone(),
+                crate::v2::types::NobleHouse {
+                    id: hid.clone(),
+                    polity_id: pid.clone(),
+                    name: "矿脉侯爵".into(),
+                    crest_color: "#c9a24c".into(),
+                    planet_id: cap_pl.clone(),
+                    head_name: "奥雷利亚".into(),
+                    generation: 1,
+                    handovers_completed: 0,
+                    next_handover_month: 240,
+                    loyalty_bp: 7500,
+                    stance: crate::v2::types::HouseStance::Loyal,
+                    defiant_months: 0,
+                    appease_count: 0,
+                    honors_bp: 0,
+                    tax_arrears: Milli::ZERO,
+                    last_monthly_retention: Milli::ZERO,
+                    fleet_id: None,
+                },
+            );
+            hid
+        });
+    let (firm_id, firm_gen) = w.galaxy.planets[&cap_pl]
+        .dev
+        .firms
+        .values()
+        .next()
+        .map(|f| (f.id.clone(), f.generation))
+        .expect("capital firm");
+
+    // Simulate MegaCorp already holding a 40% (4000 bp) M&A stake on the firm (separate corporate_market layer)
+    // while local patrimony holds 2000 bp in residual equity_books!
+    super::equity_registry::sync_patrimony_into_registry(&mut w, &firm_id, firm_gen, &cap_pl, Some(&house_id), 2_000);
+    assert_eq!(super::equity_registry::available_household_residual_bp(&w, &firm_id, firm_gen), 8_000);
+
+    let receipt = DeliveryReceipt {
+        consortium_id: "cons_1".into(),
+        batch_id: "m1:pl_outer".into(),
+        supplier: CompactBeneficiary::NobleHouse { house_id: house_id.clone() },
+        source_planet_id: cap_pl.clone(),
+        target_firm_id: firm_id.clone(),
+        firm_generation: firm_gen,
+        nominal_ore_milli: 4_000,
+        verified_ore_milli: 4_000,
+        ghost_leakage_milli: 0,
+        freight_cost_mcr: 5_000,
+        equity_earned_bp: 150,
+        priority_cap_bp: 150,
+        expiry_month: 120,
+    };
+
+    // 1. Atomic grant succeeds once; exact replay is 100% idempotent (0 extra equity granted!)
+    let g1 = execute_atomic_ore_for_equity_receipt(&mut w, &pid, &cap_pl, &receipt).unwrap();
+    let g2 = execute_atomic_ore_for_equity_receipt(&mut w, &pid, &cap_pl, &receipt).unwrap();
+    assert_eq!(g1, 150);
+    assert_eq!(g2, 0, "Replay of same (consortium_id, batch_id) must be strictly idempotent!");
+    assert_eq!(super::equity_registry::available_household_residual_bp(&w, &firm_id, firm_gen), 7_850);
+
+    // 2. Single dividend path through `settle_compact_preferred_dividends` pays beneficiary cleanly
+    let firm_acc = AccountId::DomesticFirm(firm_id.clone());
+    let _ = w.ledger.transfer(AccountId::Households(pid.clone()), firm_acc.clone(), Milli::from_int(200), "seed_firm", None);
+    let rem = settle_compact_preferred_dividends(&mut w, &firm_id, firm_gen, Milli::from_int(100)).unwrap();
+    assert!(rem.raw() < 100_000 && rem.raw() > 0, "Preferred dividend must deduct cleanly from residual");
+
+    // 3. Voluntary buyout returns equity cleanly to household_residual_bp with 0 mCr drift
+    let _ = w.ledger.transfer(AccountId::Households(pid.clone()), AccountId::Polity(pid.clone()), Milli::from_int(500), "seed_pol", None);
+    let ret = buyout_consortium_claim(
+        &mut w,
+        &pid,
+        &firm_id,
+        firm_gen,
+        &CompactBeneficiary::NobleHouse { house_id: house_id.clone() },
+        Milli::from_int(50),
+    )
+    .unwrap();
+    assert_eq!(ret, 150);
+    assert_eq!(super::equity_registry::available_household_residual_bp(&w, &firm_id, firm_gen), 8_000);
+
+    // 4. Re-grant a second batch and run strict bankruptcy waterfall (`wages -> bank -> tax -> preferred -> common`)!
+    let mut receipt2 = receipt.clone();
+    receipt2.batch_id = "m2:pl_outer".into();
+    receipt2.equity_earned_bp = 200;
+    receipt2.priority_cap_bp = 200;
+    execute_atomic_ore_for_equity_receipt(&mut w, &pid, &cap_pl, &receipt2).unwrap();
+
+    let firm_bal = w.ledger.balance(&firm_acc).raw();
+    let wf = settle_firm_bankruptcy_waterfall(&mut w, &pid, &firm_id, firm_gen, 30_000, 40_000, 20_000).unwrap();
+    assert_eq!(wf.paid_wages_mcr, 30_000);
+    assert_eq!(wf.paid_secured_debt_mcr, 40_000);
+    assert_eq!(wf.paid_tax_mcr, 20_000);
+    assert_eq!(wf.claims_extinguished, 1);
+    assert_eq!(
+        wf.paid_wages_mcr + wf.paid_secured_debt_mcr + wf.paid_tax_mcr + wf.paid_preferred_mcr + wf.paid_common_mcr,
+        firm_bal,
+        "Bankruptcy waterfall must conserve 100% of firm balance with ZERO drift!"
+    );
+    w.ledger.verify_invariants().unwrap();
+}

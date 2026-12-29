@@ -439,6 +439,20 @@ impl Default for ResearchTalentTelemetry {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResourceConsortiumTelemetry {
+    pub active_version_id: Option<String>,
+    pub participating_fiefs: u32,
+    pub verified_ore_milli_last_month: i64,
+    pub ghost_leakage_milli_last_month: i64,
+    pub cumulative_equity_transferred_bp: u32,
+    pub series_reliability_bp: u16,
+    pub active_failure_mode_id: Option<String>,
+    pub active_failure_zh: Option<String>,
+    pub months_operating: u32,
+}
+
 // ============================= 2. Compiled Domain Flow Graph & Preview Types =============================
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1150,6 +1164,8 @@ pub fn apply_submit_institution_for_enactment(
 
     if bp.domain == InstitutionDomain::ResearchAndTalent {
         world.society.migration_flags.research_and_talent_v2 = true;
+    } else if bp.domain == InstitutionDomain::ResourceConsortium {
+        world.society.migration_flags.resource_consortium_v2 = true;
     }
 
     Ok(format!(
@@ -1580,4 +1596,363 @@ pub fn host_polity_research_talent_eff_bp(world: &WorldV2, polity_id: &str) -> i
         return 10_000;
     }
     i64::from(ps.research_talent_telemetry.realized_research_talent_eff_bp).clamp(7_000, 15_500)
+}
+
+// ============================= 5. Vertical Slice #2: ResourceConsortium Atomic Ore-for-Equity =============================
+
+/// Authoritative 7-stage monthly execution of `ResourceConsortium` institutions (`06_final_design.md` §2.3, B2):
+/// Evaluates outer fief/governor voluntary ore supply via transient `SocialTruthHost` (genuine trust × hop freight ×
+/// capital dividend yield × mounted verification methods), executes atomic `DeliveryReceipt -> CompactClaim` on
+/// `equity_registry` (strictly idempotent, `sum <= 10_000 bp`), diagnoses ghost-delivery / title-dispute /
+/// insider-tunneling failures, and accumulates exposure-weighted per-link maturity!
+pub fn settle_resource_consortium_domain_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    let data = world.data_arc();
+    let bparams = BakedBehaviorParams::from_world(world);
+    let month = world.clock.month_index();
+
+    let lut_i = |k: &str, json_ptr: &str, fb: i64| -> i64 {
+        world
+            .try_luts()
+            .and_then(|l| l.rule_at(&format!("/society_inst/{k}")))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| data.i64_at(json_ptr, fb))
+    };
+    let m_floor = lut_i("m_floor_bp", "/society/institutional_engineering/reliability_rules/m_floor_bp", 6_800);
+    let m_ceil = lut_i("m_ceil_bp", "/society/institutional_engineering/reliability_rules/m_ceil_bp", 9_900);
+    let max_exp_per_mo = lut_i("max_monthly_exposure_per_counterparty", "/society/institutional_engineering/reliability_rules/max_monthly_exposure_per_counterparty", 240);
+    let base_q = lut_i("baseline_method_quality_bp", "/society/institutional_engineering/reliability_rules/baseline_method_quality_bp", 7_600);
+    let ore_eq_bp_per_k = data.i64_at("/society/institutional_engineering/consortium_rules/ore_unit_equity_bp_per_1000_milli", 25).max(5);
+    let max_batch_eq_bp = data.i64_at("/society/institutional_engineering/consortium_rules/max_single_batch_equity_bp", 250).max(20);
+    let hop_cost_bp = data.i64_at("/society/institutional_engineering/consortium_rules/freight_hop_cost_bp_per_hop", 650).max(100);
+    let min_deliv = data.i64_at("/society/institutional_engineering/consortium_rules/min_delivery_milli_per_fief", 1_000).max(100);
+    let max_deliv = data.i64_at("/society/institutional_engineering/consortium_rules/max_delivery_milli_per_fief", 12_000).max(min_deliv);
+
+    // Collect polities with enacted or piloting `ResourceConsortium`
+    let mut active_polities: Vec<(PolityId, String, InstitutionVersion, bool)> = Vec::new();
+    for (pid, ps) in &world.society.polities {
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+            continue;
+        }
+        if let Some(rt_id) = ps.enacted_by_domain.get(&InstitutionDomain::ResourceConsortium) {
+            if let Some(rt) = ps.institution_runtimes.get(rt_id) {
+                if rt.lifecycle == InstitutionLifecycle::Enacted {
+                    if let Some(bp) = ps.institution_blueprints.get(&rt.version_id) {
+                        active_polities.push((pid.clone(), rt_id.clone(), bp.clone(), false));
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some((rt_id, rt)) = ps.institution_runtimes.iter().find(|(_, r)| {
+            r.domain == InstitutionDomain::ResourceConsortium
+                && r.lifecycle == InstitutionLifecycle::Piloting
+        }) {
+            if let Some(bp) = ps.institution_blueprints.get(&rt.version_id) {
+                active_polities.push((pid.clone(), rt_id.clone(), bp.clone(), true));
+            }
+        }
+    }
+    if active_polities.is_empty() {
+        return Ok(notes);
+    }
+
+    for (pid, rt_id, bp, is_pilot) in active_polities {
+        let Ok(agg) = aggregate_axes_from_data(&data, &bp.axes) else {
+            continue;
+        };
+        let Some(cap_pl) = world.polities.get(&pid).map(|p| p.capital_planet_id.clone()) else {
+            continue;
+        };
+        // Find primary capital high-value refining/processing firm (HeavyAlloy / HiTech / MachineWorks)
+        let cap_firm = world.galaxy.planets.get(&cap_pl).and_then(|pl| {
+            [
+                crate::v2::types::FirmSector::HiTech,
+                crate::v2::types::FirmSector::HeavyAlloy,
+                crate::v2::types::FirmSector::MachineWorks,
+            ]
+            .into_iter()
+            .find_map(|sec| pl.dev.firms.get(&sec))
+            .or_else(|| pl.dev.firms.values().next())
+            .map(|f| (f.id.clone(), f.generation, f.last_net_profit.raw().max(15_000)))
+        });
+        let Some((target_firm_id, firm_gen, cap_profit_mcr)) = cap_firm else {
+            continue;
+        };
+
+        let has_verify = bp.method_dag.has_method("verify_delivery");
+        let has_registry = bp.method_dag.has_method("property_registry");
+        let has_audit = bp.method_dag.has_method("cross_audit");
+        let unlocked = world
+            .society
+            .polities
+            .get(&pid)
+            .map(|ps| ps.research_plan.unlocked_methods.clone())
+            .unwrap_or_default();
+        let verify_q = if has_verify { i64::from(unlocked.get("verify_delivery").copied().unwrap_or(base_q as u16)) } else { 4_200 };
+        let reg_q = if has_registry { i64::from(unlocked.get("property_registry").copied().unwrap_or(base_q as u16)) } else { 4_000 };
+        let audit_q = if has_audit { i64::from(unlocked.get("cross_audit").copied().unwrap_or(base_q as u16)) } else { 4_200 };
+
+        // Gather outer fiefs & provincial seats with hop distance and available ore
+        let mut suppliers: Vec<(crate::v2::society::state::CompactBeneficiary, String, i64, i64)> = Vec::new();
+        for pl in world.galaxy.planets.values() {
+            if pl.stage != ColonizationStage::Operational
+                || pl.owner_polity.as_deref() != Some(pid.as_str())
+                || pl.id == cap_pl
+            {
+                continue;
+            }
+            let hops = world
+                .governance
+                .planets
+                .get(&pl.id)
+                .map(|g| i64::from(g.effective_hops.max(1)))
+                .unwrap_or(1);
+            let beneficiary = match world.governance.planets.get(&pl.id).map(|g| &g.governance) {
+                Some(crate::v2::types::PlanetGovernance::FeudalFief { house_id, .. }) => {
+                    if world
+                        .governance
+                        .houses
+                        .get(house_id)
+                        .is_some_and(|h| h.stance != crate::v2::types::HouseStance::Revolting)
+                    {
+                        Some(crate::v2::society::state::CompactBeneficiary::NobleHouse {
+                            house_id: house_id.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Some(crate::v2::types::PlanetGovernance::AppointedGov { .. }) => {
+                    Some(crate::v2::society::state::CompactBeneficiary::ProvincialSeat {
+                        planet_id: pl.id.clone(),
+                    })
+                }
+                _ => None,
+            };
+            let Some(ben) = beneficiary else {
+                continue;
+            };
+            let ore_avail: i64 = pl
+                .dev
+                .firms
+                .values()
+                .filter_map(|f| f.output_inventory.get("minerals").map(|q| q.raw().max(0)))
+                .sum();
+            let base_capacity = ore_avail.max(min_deliv * 3).min(max_deliv);
+            suppliers.push((ben, pl.id.clone(), hops, base_capacity));
+        }
+
+        // Step 3: Open transient `SocialTruthHost` ONLY for voluntary supply share sampling!
+        let mut planned_deliveries: Vec<(crate::v2::society::state::CompactBeneficiary, String, i64, i64, i64)> = Vec::new();
+        {
+            if let Some(truth_host) = SocialTruthHost::open_for_settlement(world, &pid, &bparams) {
+                for (ben, src_pl, hops, cap_milli) in &suppliers {
+                    let freight_penalty = (hops * hop_cost_bp).clamp(0, 6_000) as i32;
+                    let dividend_pull = ((cap_profit_mcr / 80).clamp(400, 3_500)
+                        + if bp.axes.distribution.primary == "equity_dividend" { 1_400 } else { 400 }
+                        + if has_registry { 1_200 } else { -1_400 }
+                        + if has_audit { 900 } else { -900 }) as i32;
+                    let supply_act = ChoiceActionExposure {
+                        action_id: "supply_ore".to_string(),
+                        trait_exposures_bp: [
+                            0,
+                            0,
+                            (if has_registry { 2_800 } else { 3_600 }),
+                            (agg.curiosity_pull_bp / 3 + 800).clamp(-4_000, 4_000) as i32,
+                            0,
+                            (1_200 - freight_penalty / 3).clamp(-4_000, 4_000),
+                        ],
+                        material_payoff_bp: (dividend_pull - freight_penalty).clamp(-5_000, 6_000),
+                        switching_cost_bp: 600,
+                        is_high_order_incentive: bp.axes.incentives.primary == "honor",
+                    };
+                    let hold_act = ChoiceActionExposure {
+                        action_id: "withhold".to_string(),
+                        trait_exposures_bp: [0, 800, -1_200, 0, 0, -800],
+                        material_payoff_bp: 1_100,
+                        switching_cost_bp: 0,
+                        is_high_order_incentive: false,
+                    };
+                    let res = truth_host.sample_discrete_choice(10_000, &[0; HIDDEN_TRAIT_COUNT], false, &[supply_act, hold_act]);
+                    let share_bp = i64::from(res.shares_bp.get("supply_ore").copied().unwrap_or(1_000));
+                    if share_bp >= 1_200 {
+                        let nom = ((i128::from(*cap_milli) * i128::from(share_bp)) / BP_SCALE) as i64;
+                        let nom_clamped = nom.clamp(min_deliv, max_deliv);
+                        planned_deliveries.push((ben.clone(), src_pl.clone(), *hops, nom_clamped, share_bp));
+                    }
+                }
+            }
+        } // `SocialTruthHost` DROPPED HERE!
+
+        // Step 4–5: Verify delivery & execute atomic `DeliveryReceipt -> CompactClaim` on `equity_registry`!
+        let mut total_verified_milli = 0i64;
+        let mut total_ghost_milli = 0i64;
+        let mut total_eq_granted_bp = 0u32;
+        let mut total_freight_mcr = 0i64;
+
+        let cap_sv = world.society.strata.planet_civilians.get(&cap_pl).copied().unwrap_or_default();
+        let staff_adeq = (7_200 + i64::from(cap_sv.literate_plus_bp()) / 4).clamp(6_800, 9_800);
+        let admin_cap = world
+            .society
+            .polities
+            .get(&pid)
+            .map(|ps| 7_800 + i64::from(ps.runtime.crown_channels_total + ps.runtime.minister_channels_total) * 350)
+            .unwrap_or(8_200)
+            .clamp(7_500, 9_800);
+
+        // Compute current verify reliability `R_verify` from link maturity × capability
+        let cur_verify_exp = world
+            .society
+            .polities
+            .get(&pid)
+            .and_then(|ps| ps.version_link_exposures.get(&bp.version_id))
+            .and_then(|m| m.get("ore_delivery_verify").copied())
+            .unwrap_or(0);
+        let cur_verify_mat = i64::from(compute_link_maturity_bp(cur_verify_exp, 1_200, m_floor, m_ceil));
+        let cur_verify_cap = verify_q.min(staff_adeq).min(admin_cap);
+        let r_verify_bp = div_trunc_zero(i128::from(cur_verify_mat) * i128::from(cur_verify_cap), BP_SCALE) as i64;
+
+        for (ben, src_pl, hops, nominal_milli, _) in &planned_deliveries {
+            // Missing `verify_delivery` causes authentic ghost-delivery leakage proportional to `(1 - R_verify)`!
+            let verified_ratio_bp = if has_verify {
+                (8_200 + r_verify_bp * 18 / 100).clamp(8_000, 9_950)
+            } else {
+                (4_800 + r_verify_bp * 25 / 100).clamp(4_500, 7_200)
+            };
+            let verified_milli = div_trunc_zero(i128::from(*nominal_milli) * i128::from(verified_ratio_bp), BP_SCALE) as i64;
+            let ghost_milli = (*nominal_milli - verified_milli).max(0);
+            let freight_mcr = (*hops * 4_000).min(24_000);
+            // Pilot exposure cap check (B6)
+            if is_pilot {
+                if let Some(rt) = world
+                    .society
+                    .polities
+                    .get(&pid)
+                    .and_then(|ps| ps.institution_runtimes.get(&rt_id))
+                {
+                    let rem_cap = (rt.authorized_exposure_cap_cr * 1_000 - rt.spent_budget_mcr - total_freight_mcr).max(0);
+                    if freight_mcr > rem_cap {
+                        continue;
+                    }
+                }
+            }
+            // Equity earned is based on nominal claimed delivery (so ghost delivery leaks unearned equity if unverified!)
+            let raw_eq_bp = div_trunc_zero(i128::from(*nominal_milli) * i128::from(ore_eq_bp_per_k), 1_000)
+                .clamp(5, i128::from(max_batch_eq_bp)) as u16;
+            let receipt = crate::v2::society::equity_registry::DeliveryReceipt {
+                consortium_id: rt_id.clone(),
+                batch_id: format!("m{month}:{src_pl}"),
+                supplier: ben.clone(),
+                source_planet_id: src_pl.clone(),
+                target_firm_id: target_firm_id.clone(),
+                firm_generation: firm_gen,
+                nominal_ore_milli: *nominal_milli,
+                verified_ore_milli: verified_milli,
+                ghost_leakage_milli: ghost_milli,
+                freight_cost_mcr: freight_mcr,
+                equity_earned_bp: raw_eq_bp,
+                priority_cap_bp: raw_eq_bp,
+                expiry_month: month.saturating_add(60),
+            };
+            if let Ok(granted) = crate::v2::society::equity_registry::execute_atomic_ore_for_equity_receipt(
+                world, &pid, &cap_pl, &receipt,
+            ) {
+                total_verified_milli += verified_milli;
+                total_ghost_milli += ghost_milli;
+                total_eq_granted_bp += u32::from(granted);
+                total_freight_mcr += freight_mcr;
+            }
+        }
+
+        // Step 6–7: Exposure-weighted link maturity update, series reliability & failure mode diagnosis
+        let exp_add = ((total_verified_milli / 1_000).max(1) * 16).min(max_exp_per_mo);
+        let mut series_acc = BP_SCALE;
+        let mut active_failure_id: Option<String> = None;
+        let mut active_failure_zh: Option<String> = None;
+
+        if let Some(ps) = world.society.polities.get_mut(&pid) {
+            let ver_exp_map = ps.version_link_exposures.entry(bp.version_id.clone()).or_default();
+            let mut worst_rel = 10_001u16;
+            let mut worst_id = String::new();
+            let mut worst_zh = String::new();
+
+            if let Some(rt) = ps.institution_runtimes.get_mut(&rt_id) {
+                rt.spent_budget_mcr = rt.spent_budget_mcr.saturating_add(total_freight_mcr);
+                rt.realized_loss_cr = rt.spent_budget_mcr / 1_000;
+                if is_pilot {
+                    rt.unsettled_max_liability_cr = (rt.authorized_exposure_cap_cr - rt.realized_loss_cr).max(0);
+                }
+                for lk in &mut rt.links {
+                    let e_slot = ver_exp_map.entry(lk.link_id.clone()).or_insert(0);
+                    *e_slot = e_slot.saturating_add(exp_add);
+                    lk.exposure_accumulated = *e_slot;
+                    lk.verified_batches = lk.verified_batches.saturating_add(planned_deliveries.len() as u32);
+                    let m_q = match lk.required_method_id.as_str() {
+                        "verify_delivery" => verify_q,
+                        "property_registry" => reg_q,
+                        "cross_audit" => audit_q,
+                        other => if lk.method_mounted { i64::from(unlocked.get(other).copied().unwrap_or(base_q as u16)) } else { 4_200 },
+                    };
+                    lk.maturity_bp = compute_link_maturity_bp(*e_slot, 1_200, m_floor, m_ceil);
+                    lk.capability_bp = m_q.min(staff_adeq).min(admin_cap).clamp(1_500, 10_000) as u16;
+                    lk.reliability_bp = div_trunc_zero(i128::from(lk.maturity_bp) * i128::from(lk.capability_bp), BP_SCALE).clamp(0, BP_SCALE) as u16;
+                    series_acc = div_trunc_zero(series_acc * i128::from(lk.reliability_bp), BP_SCALE);
+                    if lk.reliability_bp < worst_rel {
+                        worst_rel = lk.reliability_bp;
+                        worst_id = lk.link_id.clone();
+                        worst_zh = if !lk.method_mounted {
+                            format!("缺配套方法（{}可靠度仅{}%）", lk.label_zh, lk.reliability_bp / 100)
+                        } else {
+                            format!("{}（可靠度{}%）", lk.label_zh, lk.reliability_bp / 100)
+                        };
+                    }
+                }
+                rt.series_reliability_bp = series_acc.clamp(0, BP_SCALE) as u16;
+                rt.bottleneck_link_id = worst_id;
+                rt.bottleneck_reason_zh = worst_zh;
+
+                if !has_verify && total_ghost_milli > 0 {
+                    active_failure_id = Some("ghost_delivery".to_string());
+                    active_failure_zh = Some(format!(
+                        "虚报交货警报：未挂载独立过磅核验，本月发生 {} 单位原矿虚报渗漏！",
+                        total_ghost_milli / 1_000
+                    ));
+                } else if !has_registry {
+                    active_failure_id = Some("title_dispute".to_string());
+                    active_failure_zh = Some("产权扯皮警报：缺少星际产权登记，外围贵族担忧股权违约而削减供矿。".to_string());
+                } else if !has_audit {
+                    active_failure_id = Some("insider_tunneling".to_string());
+                    active_failure_zh = Some("账目失信警报：缺少独立交叉审计，封地怀疑首都藏匿分红利润。".to_string());
+                }
+                rt.last_failure_diagnosis_zh = active_failure_zh.clone();
+
+                if is_pilot && world.clock.day >= rt.completes_day {
+                    rt.lifecycle = InstitutionLifecycle::Retired;
+                    rt.unsettled_max_liability_cr = 0;
+                    notes.push(format!(
+                        "跨星资源协作试点【{}】期满结项：串联可靠度 {}%，可决定正式颁布。",
+                        bp.name_zh,
+                        rt.series_reliability_bp / 100
+                    ));
+                }
+            }
+
+            let prev_cum = ps.resource_consortium_telemetry.cumulative_equity_transferred_bp;
+            let prev_mo = ps.resource_consortium_telemetry.months_operating;
+            ps.resource_consortium_telemetry = ResourceConsortiumTelemetry {
+                active_version_id: Some(bp.version_id.clone()),
+                participating_fiefs: planned_deliveries.len() as u32,
+                verified_ore_milli_last_month: total_verified_milli,
+                ghost_leakage_milli_last_month: total_ghost_milli,
+                cumulative_equity_transferred_bp: prev_cum.saturating_add(total_eq_granted_bp),
+                series_reliability_bp: series_acc.clamp(0, BP_SCALE) as u16,
+                active_failure_mode_id: active_failure_id,
+                active_failure_zh,
+                months_operating: prev_mo.saturating_add(1),
+            };
+        }
+    }
+
+    Ok(notes)
 }

@@ -16,8 +16,8 @@ use crate::v2::society::behavior::{effective_uncertainty_bp, BakedBehaviorParams
 use crate::v2::society::cohort::{AgeBand, BakedCohortParams, OccupationKind};
 use crate::v2::society::institutions::{
     compile_institution_from_obs, DomainFlowLinkView, InstitutionDomain, InstitutionRuntimeRecord,
-    InstitutionVersion, MethodDag, ResearchTalentTelemetry, SocialDiscipline,
-    TypedInstitutionAxes9,
+    InstitutionVersion, MethodDag, ResearchTalentTelemetry, ResourceConsortiumTelemetry,
+    SocialDiscipline, TypedInstitutionAxes9,
 };
 use crate::v2::society::studies::{ActiveCompetingStudy, CompletedCompetingStudy};
 use crate::v2::society::state::{
@@ -173,6 +173,7 @@ pub struct ViewSocietyEngineering {
     pub blueprints: Vec<InstitutionVersion>,
     pub runtimes: Vec<InstitutionRuntimeRecord>,
     pub research_talent_telemetry: ResearchTalentTelemetry,
+    pub resource_consortium_telemetry: ResourceConsortiumTelemetry,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1049,5 +1050,6 @@ fn build_society_engineering_view(
         blueprints: ps.institution_blueprints.values().cloned().collect(),
         runtimes: ps.institution_runtimes.values().cloned().collect(),
         research_talent_telemetry: ps.research_talent_telemetry.clone(),
+        resource_consortium_telemetry: ps.resource_consortium_telemetry.clone(),
     }
 }

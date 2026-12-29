@@ -3710,6 +3710,18 @@ fn render_society(out: &mut String, view: &Value) {
                 fmt_bp(i(tel, "/series_reliability_bp")),
             ));
         }
+        if let Some(ctel) = eng.get("resource_consortium_telemetry").filter(|v| v.is_object()) {
+            if ctel.get("months_operating").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                out.push_str(&format!(
+                    "    resource_consortium: fiefs={} verified_ore={} ghost_leak={} cum_eq={} rel={}\n",
+                    i(ctel, "/participating_fiefs"),
+                    i(ctel, "/verified_ore_milli_last_month") / 1000,
+                    i(ctel, "/ghost_leakage_milli_last_month") / 1000,
+                    fmt_bp(i(ctel, "/cumulative_equity_transferred_bp")),
+                    fmt_bp(i(ctel, "/series_reliability_bp")),
+                ));
+            }
+        }
     }
 }
 

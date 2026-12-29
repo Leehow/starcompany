@@ -16,6 +16,22 @@
     "research_talent_min_eff_bp": 7000,
     "research_talent_max_eff_bp": 15500
   },
+  "consortium_rules": {
+    "ore_unit_equity_bp_per_1000_milli": 25,
+    "max_single_batch_equity_bp": 250,
+    "max_total_consortium_equity_bp_per_firm": 3500,
+    "freight_hop_cost_bp_per_hop": 650,
+    "min_delivery_milli_per_fief": 1000,
+    "max_delivery_milli_per_fief": 12000,
+    "buyout_premium_bp": 10800,
+    "bankruptcy_waterfall_order": [
+      "unpaid_wages",
+      "secured_bank_debt",
+      "current_tax",
+      "compact_preferred_claims",
+      "common_equity_residual"
+    ]
+  },
   "disciplines": {
     "psychology": {
       "label_zh": "心理学",
@@ -303,7 +319,7 @@
     "resource_consortium": {
       "label_zh": "跨星资源与封地协作",
       "short_zh": "封地协作",
-      "phase": 2,
+      "phase": 1,
       "summary_zh": "以矿石交割换取首都精密产业股权与分红，让贵族出于家族利益主动长期供矿",
       "primary_axes": ["ownership", "distribution", "incentives", "risk_bearing", "information_flow"],
       "default_axes": {
