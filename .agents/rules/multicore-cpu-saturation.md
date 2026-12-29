@@ -1,25 +1,30 @@
 ---
 trigger: always_on
-description: "Mandatory multi-core CPU saturation check: measure real core utilization on benchmarks/workloads, and whenever CPU cores are under-utilized, sys kernel spin spikes, or wall-clock regresses, immediately profile and parallelize serial bottlenecks."
+description: "Mandatory performance & multi-core rules: use unified zero-swtch_pri daily_pool (never rayon::par_iter in sim paths), avoid hot allocations/Value::pointer, keep DailyLuaCalls==0, never fake CPU with busy-spin, and immediately profile any regression or sys/real >= 0.20."
 ---
 
-# Mandatory Multi-Core CPU Saturation & Bottleneck Investigation Rule
+# Mandatory Performance, Multi-Core & Bottleneck Investigation Rules
 
-Never accept single-core / low-CPU execution on multi-entity simulation workloads when multiple independent polities, corporations, nobles, governors, planets, regional shipyards, fleets, or ships exist.
+## 1. Unified Zero-`swtch_pri` Thread Pool (`daily_pool`)
 
-1. **Always Measure Real Multi-Core Utilization on Benchmarks**:
-   - Run benchmarks under `/usr/bin/time -p` (recording `real`, `user`, `sys`, `user / real`, and `sys / real`) and/or inspect live per-thread CPU usage (`ps -M -o pid,%cpu,state -p <pid>`).
-   - **Hybrid-Core Thread Budget (`P-cores only`)**: On Apple Silicon (`8P + 2E`, e.g. M1 Max) when interactive IDE/daemon processes share 1–2 P-cores, set `RAYON_NUM_THREADS=6` (`P_cores - 2`, or `6–8` on an idle headless host) so Rayon workers never spill onto slower E-cores and drag P-core workers into `swtch_pri` barrier spin (`sys / real` MUST stay `< 0.20`).
+- **One Simulation Pool Everywhere**: Parallelize all independent daily and monthly simulation workloads (polities, corporations, nobles, governors, planets, regional shipyards, fleets, ships, active battles/boardings, space-city connected components, and monthly thread-local Lua batches) through `crate::v2::daily_pool::{daily_par_map, daily_par_try_map, daily_par_filter_map, daily_par_for_each, daily_par_for_each_mut, daily_par_try_for_each_mut}`.
+- **No Rayon Inside Simulation Ticks**: Do not use `rayon::par_iter()`, `into_par_iter()`, `par_iter_mut()`, or `rayon::join()` inside `step_day_v2` or any daily/monthly simulation module. On macOS, Rayon's `WorkerThread::wait_until_cold` invokes `32 × yield_now()` (`swtch_pri`) at every short barrier, creating severe kernel spin storms and dual-pool P-core contention.
+- **Coarse-Grained Read-Gather → Deterministic Sorted-ID Commit**: Workers compute read-only plans against `&WorldV2` + baked LUTs (daily) or thread-local `V2LuaRuntime` via `eval_data_lua_policy` (monthly), or mutate strictly disjoint shards (`daily_par_for_each_mut`), then commit on the main thread in strict ascending entity-ID order (`1T == NT` bit-exact, lowest-index error wins).
+- **Honest Compute Only**: Never insert user-space busy-spin loops or dummy work to artificially inflate `user / real`. `daily_pool` sleeps idle helpers strictly on `Condvar::wait`.
 
-2. **Mandatory Investigation Trigger ("跑不满 CPU 必须查清根因并解决")**:
-   - Whenever `user / real` shows low multi-core utilization (main thread near 100% while Rayon workers sit mostly idle), `sys / real >= 0.20` (kernel `swtch_pri` / `ulock_wake` storm), or wall-clock speed regresses (`> 15%`):
-   - **STOP and diagnose immediately**—never hand-wave or ship a single-core bottleneck:
-     1. Run `SC_PROFILE_PHASES=1` (`StepDayPhaseTimings`) and OS call-stack sampling (`sample <pid> 5 1` on macOS / `perf` on Linux) across **both early years and combat-heavy mid-game (`Years 13–25+`)** to pinpoint exact per-phase microseconds and top call-stack hotspots.
-     2. Check for accidental single-thread heap/tree deep clones or per-call string allocations (e.g., cloning `BakedLutBank`, `CompiledV2Data`, `WorldV2`, `Ledger`, or calling `serde_json::Value::pointer` / `String::clone` inside daily entity loops instead of `&T`, `Arc::clone`, `DerivedRules`, and `fast_json_pointer`).
-     3. Audit `PAR_*_THRESHOLD` / `.len() >= N` guards and `.with_max_len(1)` grain sizes:
-        - Heavy per-entity phases (`>= 50 µs` total work, e.g., per-polity economy/market/logistics, active multi-system battles/boardings, monthly thread-local Lua policy/AI batches) MUST parallelize at real game cardinalities (`>= 2..7` entities) with `.with_max_len(1)` so skewed entities cannot straggle one thread.
-        - Ultra-tiny sub-20 µs daily scan loops MUST stay sequential or use amortized thresholds (`>= 128..256` items) so Rayon wakeup latency does not exceed useful work.
-     4. Parallelize serial daily and monthly bottlenecks across independent entities using **Coarse-Grained Parallel Read-Gather (`&WorldV2` + baked LUTs in daily ticks, or thread-local `V2LuaRuntime` via `PolicyHost::supports_parallel_data_lua` in monthly ticks) → Deterministic Sorted ID Commit** on the main thread.
+## 2. Hot-Path Zero-Allocation & Caching Discipline
 
-3. **Bit-Exact Multi-Core Parity Gate**:
-   - Every parallel optimization MUST preserve `100%` bit-exact simulation state parity between `RAYON_NUM_THREADS=1` and multi-thread (`RAYON_NUM_THREADS=6` / `8`) plus `DailyLuaCalls == 0` and zero SFC / `OriginCohort` drift.
+- **Daily Tick Zero-Lua Invariant**: Keep `DailyLuaCalls == 0` across every ordinary day (enforced under `SC_TRACE_DAILY_LUA=1`).
+- **Zero `serde_json::Value::pointer` in Hot Loops**: Never call `Value::pointer(&format!(...))` inside daily or per-entity monthly loops. Cache parsed structs per `(Weak<CompiledV2Data>, Weak<BakedLutBank>)` via `policy_host::DerivedRules` or per `data.bundle_hash` in a thread-local cache, or use zero-allocation `sc_v2_data::types::fast_json_pointer` / direct `.get(...)` chaining.
+- **Zero Unnecessary Deep Clones & Repeated Scans**: Borrow `&ShipInstance`, `&WorldV2`, `&Ledger`, and `Arc<CompiledV2Data>` instead of cloning per day; memoize expensive pure deterministic computations (such as Q30 `estimated_best_operating_point_with_cfg`) with exact-verified bounded caches; batch monthly Lua calls per polity/chunk rather than per ship/planet/item; avoid `O(N²)` scans or growing historical tables in daily loops so Y400 per-day latency does not degrade versus Y100.
+- **Granularity Guard**: Parallelize heavy per-entity phases (`>= 50 µs` total work) at real game cardinalities (`>= 2..7` entities); keep ultra-tiny `< 20 µs` daily scan loops sequential so Condvar wakeup never outweighs compute.
+
+## 3. Hybrid-Core Thread Budget & Mandatory Profiling Trigger
+
+- **Measurement Command**: Always benchmark with `/usr/bin/time -p` recording `real`, `user`, `sys`, `user / real`, `sys / real`, and `SC_PROFILE_PHASES=1`. On Apple Silicon (`8P + 2E`, e.g., M1 Max with IDE active), default to **`RAYON_NUM_THREADS=5`** (or `5–6` on an idle host) so all simulation threads stay pinned to P-cores without spilling onto E-cores.
+- **Immediate Investigation Trigger ("跑不满、变慢或内核飘高必须立刻查清解决")**: STOP and profile immediately whenever any of the following occurs:
+  1. `sys / real >= 0.20` (kernel synchronization / `swtch_pri` storm),
+  2. Benchmark wall-clock regresses `> 10%` versus the accepted baseline (`82.8s` for 100y / `336.4s` for 400y at `5T`),
+  3. Monthly heavy phases (`plan_ai`, `planetary`, `corp_mkt`, `vic3`, `reg_rebel`) lose multi-core scaling or workers sit idle in `ps -M -o pid,%cpu,state -p <pid>`, or
+  4. Late-century ordinary-day latency (`Y300–Y400`) drifts upward noticeably above `Y050–Y100`.
+- **Required Diagnostic Workflow**: Run `SC_PROFILE_PHASES=1` (`StepDayPhaseTimings`) plus OS stack sampling (`sample <pid> 5 1` on macOS / `perf` on Linux) during both peacetime and combat-heavy years, identify exact microsecond/symbol hotspots, fix root causes, and re-verify `1T == 5T` bit-exact parity.

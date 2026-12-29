@@ -19,18 +19,14 @@ When adding or modifying any gameplay command, rule, resource, or panel, complet
 3. **Projection & Headless Readability**: Expose new read fields in `SeatView` (`crates/sc-core/src/v2/projection.rs`) and surface actionable fields/IDs in `crates/sc-cli/src/render.rs` so an Agent playing purely via `sc-cli state` has full decision parity with a browser player.
 4. **Web UI**: Render the feature in `web/js/` strictly from `SeatView` without duplicating server logic.
 
-## 2. Core Simulation & Performance Invariants
+## 2. Core Simulation, 3-Layer Architecture & Performance Invariants
 
-- **Zero JS gameplay math**: Frontend JS (`web/js/`) is a pure view and input layer. Compute all physics, component & ship specs (`/api/v2/component.preview`, `/api/v2/blueprint.preview`, `/api/v2/ship_deck.preview`, `/api/v2/ship_refit.preview`), live JIT build quotes (`/api/v2/order.quote`, `sc-cli order-quote`), costs, recipes, GDP, tax efficiency, tariffs, Voronoi territory geometry, and tutorial completion in Rust.
-- **Deterministic multi-core Rust & CPU saturation discipline (`.agents/rules/multicore-cpu-saturation.md`)**: Use pure-integer fixed-point `Milli(i64)` / `i128` / basis points (`bp`) and ordered `BTreeMap` / `BTreeSet` in `sc-core`. Parallelize independent workloads (polities, corporations, nobles/governors, planets, regional shipyards, fleets, ships, active battles/boardings, and monthly thread-local Lua evaluations) across performance cores via coarse-grained `rayon` read-gather + deterministic sorted-ID commit (`1T == 8T` bit-exact). Whenever a benchmark under-utilizes multi-core CPU (`user / real` low or workers idle in `ps -M`) or regresses in wall-clock speed, immediately profile with `SC_PROFILE_PHASES=1` and `sample <pid> 2` to find and fix the serial bottleneck or accidental deep clone before finishing. Keep `world.ledger.verify_invariants()` passing after every command and monthly tick.
-- **Strict 3-Layer Formula & Logic Split (NO Hardcoded Gameplay Formulas in Rust — MANDATORY)**:
-  - **Layer 1 (`data/v2/**/*.json`)**: ALL gameplay numeric parameters, tables, weights, curves, matrices, pricing coefficients, and thresholds MUST live in pure-integer JSON validated by `parse_strict_integer_json` (`sc-v2-data`). NEVER hardcode gameplay balance numbers inside Rust `.rs` files.
-  - **Layer 2 (`scripts/v2/**/*.lua`)**: ALL tunable gameplay formulas, pricing rules, combat/intel/siege rules, maintenance rationing algorithms, shipbuilding revisions/refits, procedural future physics, crisis directors, and monthly AI strategies MUST live in pure-integer Lua 5.4.7 scripts (`sc-v2-lua`).
-    - High-frequency daily formulas (`scripts/v2/formulas/daily_curves.lua`) MUST be authored in Lua `FormulaExprDag` and batch-baked into Rust L2 `BakedLutBank` once at startup / `lua-reload` (`DailyLuaCalls == 0`).
-    - Monthly settlements, command handlers, quotes, and AI strategy rules MUST directly invoke the resident deterministic Lua 5.4.7 VM (`PolicyHost` / `policy_host::eval_world_lua_policy`) rather than duplicating parallel Rust formulas!
-  - **Layer 3 (`crates/sc-core/src/v2/`)**: Rust is strictly limited to deterministic state containers, SFC ledger & `OriginCohort` conservation, Rayon multi-core scheduling, graph pathfinding / 3D grid geometry / Q30 fitting operators, LUT evaluation, and network/SQLite protocols.
-  - **Mandatory Hot-Reload Override Proof**: Every newly added or migrated gameplay formula MUST include a unit test that mutates the JSON/Lua bundle and proves the runtime simulation output immediately changes without recompiling Rust.
-- **Live persistence**: Persist live world state and `v2_cmd_log` continuously in SQLite (`crates/sc-storage`) so server restarts restore mid-month state cleanly.
+Detailed mandatory standards live in three always-on project rules (single source of truth):
+- **Development & 3-Layer Split**: [`.agents/rules/three-layer-dev-standards.md`](.agents/rules/three-layer-dev-standards.md) — pure-integer JSON (`data/v2/`) + Lua 5.4.7 (`scripts/v2/`, auto-baked daily LUTs/rules + live monthly/command/AI VM) + Rust operator kernel (`crates/sc-core/src/v2/`), zero silent `official_base` fallbacks, zero dead/duplicate Lua scripts, and mandatory hot-reload override tests.
+- **Performance & Multi-Core Concurrency**: [`.agents/rules/multicore-cpu-saturation.md`](.agents/rules/multicore-cpu-saturation.md) — pure-integer `Milli(i64)` / `i128` / `bp` and `BTreeMap` / `BTreeSet`, unified zero-`swtch_pri` `crate::v2::daily_pool` (never `rayon::par_iter()` in simulation ticks), `DailyLuaCalls == 0`, zero hot `Value::pointer` / deep clones, and immediate profiling on `sys / real >= 0.20` or `> 10%` regression.
+- **Acceptance Standards & Gates**: [`.agents/rules/acceptance-gates.md`](.agents/rules/acceptance-gates.md) — exact pass/fail thresholds for static checks, workspace tests, uncontended `p0_gate`, 100-year (`<= 95s`, `P95 <= 2.20ms`, `1T == 5T`) and 400-year (`<= 390s`, `P95 <= 2.50ms`, multi-cycle Swarm closure) benchmarks, and live E2E sync.
+- **Zero JS gameplay math**: Frontend JS (`web/js/`) is a pure view and input layer; compute all specs, previews (`/api/v2/component.preview`, `/api/v2/blueprint.preview`, `/api/v2/ship_deck.preview`, `/api/v2/ship_refit.preview`), JIT quotes (`/api/v2/order.quote`, `sc-cli order-quote`), economy, geometry, and tutorials on the Rust/Lua backend using the active room bundle.
+- **Live persistence**: Persist live world state and `v2_cmd_log` continuously in SQLite (`crates/sc-storage`) with `world.ledger.verify_invariants()` passing after every command and monthly tick.
 
 ## 3. UI & Copy Standards
 
@@ -40,15 +36,19 @@ When adding or modifying any gameplay command, rule, resource, or panel, complet
 
 ## 4. Verification Gate (Run Before Finishing)
 
-Every change is done only when all applicable checks pass:
+Every change must pass all applicable checks and quantitative thresholds defined in [`.agents/rules/acceptance-gates.md`](.agents/rules/acceptance-gates.md):
 
 ```bash
-rg -n "\b(HashMap|HashSet)\b" crates/sc-core/src/v2/ | rg -v "//"   # must return 0 matches (0 floats in sim logic; only galaxy_gen/territory_geom/log-format may use f64)
-cargo test --release --workspace
-cargo build --release -p sc-server -p sc-cli
-node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_client.js web/js/corp_v2_ui.js web/js/corp_art.js web/js/corp_v2_scene.js web/js/corp_tutorial.js web/js/galaxy_v2_map.js web/js/lord_tutorial.js web/js/market_prices_panel.js web/js/corp_lego_ui.js web/js/pitch_negotiation_ui.js web/js/space_city_ui.js web/js/patent_exchange_ui.js web/js/voyager_charter_ui.js web/js/ship_cutaway_tabs_ui.js web/js/blind_box_ui.js web/js/regional_shipyards_ui.js web/js/parliament_rebellion_ui.js web/js/void_swarm_ui.js web/js/ground_wild_ui.js web/js/ship_deck_svg.js web/js/ship_multideck_designer_ui.js
-# For balance / AI / economy / combat / R&D / performance changes, run the multi-core 100-year 7-civ benchmark with timing (`sys / real < 0.20`):
-cargo build --release -p sc-core --example two_century_7civ_swarm_bench && /usr/bin/time -p env SC_TRACE_DAILY_LUA=1 RAYON_NUM_THREADS=6 ./target/release/examples/two_century_7civ_swarm_bench 100 45
+rg -n "\b(HashMap|HashSet)\b" crates/sc-core/src/v2/ | rg -v "//"   # 0 matches
+CARGO_TARGET_DIR="$(pwd)/target" cargo test --release --workspace
+RAYON_NUM_THREADS=5 CARGO_TARGET_DIR="$(pwd)/target" cargo test --release -p sc-core p0_gate_60_month_continuous_vs_30_month_reload_fresh_vm_is_bit_identical -- --nocapture
+CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-server -p sc-cli
+./target/release/sc-cli mod-check
+node --check web/js/*.js
+# 100-year & 400-year benchmarks (required for sim/balance/AI/economy/combat/R&D/society/perf changes):
+CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_century_7civ_swarm_bench
+/usr/bin/time -p env SC_TRACE_DAILY_LUA=1 SC_PROFILE_PHASES=1 RAYON_NUM_THREADS=5 ./target/release/examples/two_century_7civ_swarm_bench 100 45
+/usr/bin/time -p env SC_TRACE_DAILY_LUA=1 SC_PROFILE_PHASES=1 RAYON_NUM_THREADS=5 ./target/release/examples/two_century_7civ_swarm_bench 400 75
 ```
 
 When modifying live gameplay commands, server sync, or V2 UI, additionally verify end-to-end against a running `sc-server` that:
