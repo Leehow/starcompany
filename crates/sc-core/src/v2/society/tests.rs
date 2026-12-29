@@ -1473,3 +1473,259 @@ fn day_zero_horizon_and_practice_cards_are_lord_only() {
     let public = project_society_view(&w, &Seat::Corp { corp_id: w.player_corp_id.clone() });
     assert!(public.practice_catalog.is_empty() && public.ascension_routes.is_empty());
 }
+
+#[test]
+fn phase0_twin_world_hidden_truth_zero_leak_across_view_preview_and_ai() {
+    let mut w_a = make_society_test_world("phase0_twin_leak");
+    let mut w_b = w_a.clone();
+    let pid = w_a.player_polity_id.clone();
+
+    // Inject radically opposite private HiddenSocietyTruth on every polity in twin worlds!
+    for truth in w_a.society.hidden_truth.values_mut() {
+        truth.theta_bp = [1_000, 1_200, 1_500, 1_800, 1_100, 1_400];
+        truth.money_vs_honor_bias_bp = -3_000;
+    }
+    for truth in w_b.society.hidden_truth.values_mut() {
+        truth.theta_bp = [9_000, 8_800, 8_500, 8_200, 8_900, 8_600];
+        truth.money_vs_honor_bias_bp = 3_000;
+    }
+    assert_ne!(w_a.society.hidden_truth, w_b.society.hidden_truth);
+
+    // 1. SeatView (Lord & Corp) must be byte-identical JSON
+    let lord_a = serde_json::to_string(&project_society_view(&w_a, &Seat::Lord { polity_id: pid.clone() })).unwrap();
+    let lord_b = serde_json::to_string(&project_society_view(&w_b, &Seat::Lord { polity_id: pid.clone() })).unwrap();
+    assert_eq!(lord_a, lord_b, "HiddenSocietyTruth leaked into Lord SeatView!");
+
+    let corp_a = serde_json::to_string(&project_society_view(&w_a, &Seat::Corp { corp_id: w_a.player_corp_id.clone() })).unwrap();
+    let corp_b = serde_json::to_string(&project_society_view(&w_b, &Seat::Corp { corp_id: w_b.player_corp_id.clone() })).unwrap();
+    assert_eq!(corp_a, corp_b, "HiddenSocietyTruth leaked into Corp SeatView!");
+
+    // 2. Public SeatObservation must be byte-identical
+    let obs_a = academy::build_seat_observation(&w_a, &pid);
+    let obs_b = academy::build_seat_observation(&w_b, &pid);
+    assert_eq!(obs_a, obs_b, "HiddenSocietyTruth leaked into SeatObservation!");
+
+    // 3. Society preview must be byte-identical
+    let cmd = SeatCommand::AmendCouncilCharter {
+        charter: w_a.society.polities[&pid].charter.clone(),
+        force_override: false,
+    };
+    let prev_a = academy::preview_society(&w_a.data_arc(), &obs_a, &cmd, 6).unwrap();
+    let prev_b = academy::preview_society(&w_b.data_arc(), &obs_b, &cmd, 6).unwrap();
+    assert_eq!(prev_a, prev_b, "HiddenSocietyTruth leaked into preview_society!");
+
+    // 4. Quarterly AI commands must be identical across opposite hidden truths!
+    w_a.clock.day = 90;
+    w_b.clock.day = 90;
+    let ai_a = super::plan_quarterly_society_ai_cmds(&mut w_a);
+    let ai_b = super::plan_quarterly_society_ai_cmds(&mut w_b);
+    assert_eq!(
+        serde_json::to_string(&ai_a).unwrap(),
+        serde_json::to_string(&ai_b).unwrap(),
+        "HiddenSocietyTruth leaked into quarterly AI command planning!"
+    );
+}
+
+#[test]
+fn phase0_closed_population_50y_age_ring_zero_drift_and_no_newborn_leak() {
+    let w = make_society_test_world("phase0_age_ring");
+    let params = super::cohort::BakedCohortParams::from_world(&w);
+
+    // Pure newborn cohort test: start with ONLY 1000 newborns in Child, 0 in Youth..Elder
+    let mut ring = super::cohort::AgeYearRing::default();
+    ring.seed_from_band_totals([0, 0, 0, 0, 0], [12, 8, 15, 20]);
+    ring.add_births(1_000);
+    assert_eq!(ring.band_total(super::cohort::AgeBand::Child), 1_000);
+
+    // For 11 full years + 11 months (143 months), ZERO newborns may leak into Youth!
+    for m in 1..144 {
+        let grads = ring.step_month();
+        assert_eq!(
+            ring.band_total(super::cohort::AgeBand::Youth),
+            0,
+            "Newborn leaked early into Youth at month {m} (grads={grads:?})"
+        );
+        assert_eq!(ring.total(), 1_000);
+    }
+    // At exact Month 144 (12th full year roll), all 1000 graduate cleanly from Child -> Youth!
+    let grads_144 = ring.step_month();
+    assert_eq!(grads_144[0], 1_000);
+    assert_eq!(ring.band_total(super::cohort::AgeBand::Child), 0);
+    assert_eq!(ring.band_total(super::cohort::AgeBand::Youth), 1_000);
+    assert_eq!(ring.total(), 1_000);
+
+    // 50-year (600-month) full-planet ledger check: exact zero-drift & bounded cumulative shift
+    let strata = StratumVector {
+        unskilled: 60_000,
+        literate: 25_000,
+        skilled: 12_000,
+        researcher: 3_000,
+    };
+    let uniform = vec![1_000i64; params.active_k as usize];
+    let mut ledger = super::cohort::seed_planet_cohort_ledger(strata, &params, &uniform);
+    for _ in 0..600 {
+        super::cohort::step_planet_cohort_month(&mut ledger);
+        super::cohort::reconcile_planet_cohort_with_strata(&mut ledger, strata, &params);
+        assert_eq!(ledger.total_persons(), 100_000);
+        assert_eq!(ledger.age_ring.total(), 100_000);
+        for s in CivilStratum::ALL {
+            assert_eq!(ledger.skill_total(s), strata.get(s));
+        }
+        // Attempt aggressive monthly vocational indoctrination for 50 straight years
+        ledger.apply_bounded_vocational_shift(
+            super::cohort::OccupationKind::MilitaryReserve,
+            [9_000, -9_000, 9_000],
+            params.plasticity_bp[super::cohort::AgeBand::YoungAdult.idx()],
+            params.max_cum_vocational_shift_bp,
+            params.monthly_training_step_cap_bp,
+        );
+    }
+    // Cumulative shift MUST stay strictly capped at plasticity(YoungAdult=3000) * 1500 / 10000 = 450 bp!
+    let shift = ledger.occ_cumulative_shift_bp[&super::cohort::OccupationKind::MilitaryReserve];
+    assert_eq!(shift, [450, -450, 450], "Vocational shift must never compound past plasticity cap!");
+    super::cohort::verify_all_cohort_invariants(&w).expect("all operational planet cohorts conserved");
+}
+
+#[test]
+fn phase0_mutually_exclusive_occupation_transfer_prevents_double_count() {
+    use super::cohort::{AgeBand, CohortKey, OccupationKind, PlanetCohortLedger};
+    let mut ledger = PlanetCohortLedger {
+        initialized: true,
+        archetype_k: 4,
+        ..Default::default()
+    };
+    // 100 curious YoungAdult Literate civilians in GeneralCivilian
+    ledger.partitions.insert(
+        CohortKey {
+            occupation: OccupationKind::GeneralCivilian,
+            skill: CivilStratum::Literate,
+            age: AgeBand::YoungAdult,
+            archetype: 3,
+        },
+        100,
+    );
+    ledger.age_ring.seed_from_band_totals([0, 0, 100, 0, 0], [12, 8, 15, 20]);
+
+    // Academy hires 80 curious youth -> immediately deducted from GeneralCivilian!
+    let moved_acad = ledger.atomic_transfer_occupation(
+        OccupationKind::GeneralCivilian,
+        OccupationKind::AcademyResearch,
+        Some(CivilStratum::Literate),
+        &[AgeBand::YoungAdult],
+        &[100, 100, 100, 10_000],
+        80,
+    );
+    assert_eq!(moved_acad, 80);
+    assert_eq!(ledger.occupation_total(OccupationKind::AcademyResearch), 80);
+    assert_eq!(ledger.occupation_total(OccupationKind::GeneralCivilian), 20);
+
+    // Military attempts to draft 50 from GeneralCivilian -> only 20 remain, ZERO double-counting!
+    let moved_mil = ledger.atomic_transfer_occupation(
+        OccupationKind::GeneralCivilian,
+        OccupationKind::MilitaryReserve,
+        Some(CivilStratum::Literate),
+        &[AgeBand::YoungAdult],
+        &[1_000, 1_000, 1_000, 1_000],
+        50,
+    );
+    assert_eq!(moved_mil, 20);
+    assert_eq!(ledger.occupation_total(OccupationKind::GeneralCivilian), 0);
+    assert_eq!(ledger.occupation_total(OccupationKind::AcademyResearch), 80);
+    assert_eq!(ledger.occupation_total(OccupationKind::MilitaryReserve), 20);
+    assert_eq!(ledger.total_persons(), 100);
+}
+
+#[test]
+fn phase0_exp_lut_and_archetype_k_4_8_16_calibration_check() {
+    let w = make_society_test_world("phase0_calib");
+    let bparams = super::behavior::BakedBehaviorParams::from_world(&w);
+
+    // 1. Baked pure-integer exp_lut_bp must match exact exp(-x) within <= 3 bp across [-8.0, 0.0]!
+    assert_eq!(bparams.exp_lut_bp.len(), 41);
+    assert_eq!(bparams.exp_lut_bp[40], 10_000); // exp(0.0) = 1.0000
+    assert!((bparams.exp_lut_bp[35] - 3_679).abs() <= 3, "exp(-1.0) got {}", bparams.exp_lut_bp[35]);
+    assert!((bparams.exp_lut_bp[30] - 1_353).abs() <= 3, "exp(-2.0) got {}", bparams.exp_lut_bp[30]);
+    assert!((bparams.exp_lut_bp[20] - 183).abs() <= 3, "exp(-4.0) got {}", bparams.exp_lut_bp[20]);
+    assert!((bparams.exp_lut_bp[0] - 3).abs() <= 2, "exp(-8.0) got {}", bparams.exp_lut_bp[0]);
+    for win in bparams.exp_lut_bp.windows(2) {
+        assert!(win[0] <= win[1], "exp_lut_bp must be monotonically non-decreasing: {:?}", win);
+    }
+
+    // 2. Signed truncation toward zero & empirical interval guard (< 2 blocks returns None)
+    assert_eq!(super::behavior::div_trunc_zero(-1, 360), 0);
+    assert_eq!(super::behavior::div_trunc_zero(-719, 360), -1);
+    assert_eq!(super::behavior::compute_empirical_interval_bp(&[1_000], 22_622), None);
+    let (mean, hw) = super::behavior::compute_empirical_interval_bp(
+        &[1_000, 1_200, 1_100, 1_300, 900, 1_100, 1_050, 1_150],
+        23_646,
+    )
+    .expect("8 blocks yield valid CI");
+    assert_eq!(mean, 1_100);
+    assert!(hw > 50 && hw < 300, "unexpected empirical half-width {hw}");
+
+    // 3. Offline K=4/8/16 hypercube calibration: all three preserve exact conservation and sort top talent!
+    let strata = StratumVector { unskilled: 50_000, literate: 20_000, skilled: 10_000, researcher: 2_000 };
+    for k in [4u8, 8u8, 16u8] {
+        let mut cparams = super::cohort::BakedCohortParams::from_world(&w);
+        cparams.active_k = k;
+        let uniform = vec![1_000i64; k as usize];
+        let mut led = super::cohort::seed_planet_cohort_ledger(strata, &cparams, &uniform);
+        assert_eq!(led.total_persons(), 82_000);
+        let weights: Vec<i64> = (0..k as i64).map(|i| 1_000 + i * 500).collect();
+        let moved = led.atomic_transfer_occupation(
+            super::cohort::OccupationKind::GeneralCivilian,
+            super::cohort::OccupationKind::AcademyResearch,
+            Some(CivilStratum::Literate),
+            &[super::cohort::AgeBand::YoungAdult],
+            &weights,
+            1_000,
+        );
+        assert_eq!(moved, 1_000);
+        assert_eq!(led.total_persons(), 82_000);
+    }
+}
+
+#[test]
+fn phase0_hot_reload_mutating_behavioral_json_changes_drift_and_plasticity() {
+    let mut w = make_society_test_world("phase0_hot_reload");
+    let pid = w.player_polity_id.clone();
+
+    let base_b = super::behavior::BakedBehaviorParams::from_world(&w);
+    let base_c = super::cohort::BakedCohortParams::from_world(&w);
+    assert_eq!(base_b.drift_tau_months, 420);
+    assert_eq!(base_c.max_cum_vocational_shift_bp, 1_500);
+
+    // Mutate Layer-1 behavioral JSON in-memory & re-bake Lua LUTs WITHOUT touching Rust!
+    let mut data = (*w.data_arc()).clone();
+    data.bundle_hash = "phase0_behavior_hot_reload_v2".to_string();
+    data.merged_json_root["society"]["behavioral_truth_and_cohorts"]["hidden_trait_rules"]
+        ["drift_tau_months"] = json!(24);
+    data.merged_json_root["society"]["behavioral_truth_and_cohorts"]["age_bands"]
+        ["max_cumulative_vocational_shift_bp"] = json!(2_400);
+    let data_arc = Arc::new(data);
+    let luts = V2LuaPolicyHost::compile_and_bake(data_arc.clone())
+        .expect("re-bake cohort LUTs")
+        .luts();
+    w.bundle_hash = data_arc.bundle_hash.clone();
+    w.bind_runtime(data_arc, luts);
+
+    let new_b = super::behavior::BakedBehaviorParams::from_world(&w);
+    let new_c = super::cohort::BakedCohortParams::from_world(&w);
+    assert_eq!(new_b.drift_tau_months, 24);
+    assert_eq!(new_c.max_cum_vocational_shift_bp, 2_400);
+
+    // Confirm live drift step moves noticeably faster under tau=24 than tau=420!
+    let mut t_slow = w.society.hidden_truth[&pid].clone();
+    t_slow.theta_bp = [2_000; 6];
+    t_slow.rem_theta = [0; 6];
+    let mut t_fast = t_slow.clone();
+    let target = [8_000; 6];
+    super::behavior::step_hidden_truth_drift(&mut t_slow, &target, &base_b);
+    super::behavior::step_hidden_truth_drift(&mut t_fast, &target, &new_b);
+    assert!(
+        t_fast.theta_bp[0] > t_slow.theta_bp[0] + 200,
+        "Hot-reloaded drift_tau_months=24 must accelerate drift: fast={} vs slow={}",
+        t_fast.theta_bp[0],
+        t_slow.theta_bp[0]
+    );
+}

@@ -1230,13 +1230,35 @@ pub struct PolitySocietyState {
     pub ascension_routes: BTreeMap<String, AscensionRouteState>,
 }
 
+/// Explicit per-domain sole-executor migration flags (`06_final_design.md` §3.7 — closes B6).
+/// When a domain's flag is `true`, the new Institutional Engineering blueprint executes that domain
+/// exclusively and legacy 30-practice direct effects for that domain are disabled (ZERO double-stacking!).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SocietyDomainMigrationFlags {
+    pub research_and_talent_v2: bool,
+    pub resource_consortium_v2: bool,
+    pub corporate_governance_v2: bool,
+    pub military_organization_v2: bool,
+    pub fiscal_administration_v2: bool,
+    pub ascension_label_free_v2: bool,
+}
+
 /// Root society state persisted on `WorldV2` (`#[serde(default)]` for zero-friction legacy load).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SocietyBook {
     pub initialized: bool,
+    pub migration_flags: SocietyDomainMigrationFlags,
     pub strata: StrataLedger,
     pub polities: BTreeMap<PolityId, PolitySocietyState>,
+    /// STRICTLY PRIVATE Layer-2 per-polity hidden civilizational behavioral truth.
+    /// NEVER projected to `SeatView`, `SeatObservation`, `preview_society`, or AI decision inputs!
+    pub hidden_truth: BTreeMap<PolityId, super::behavior::HiddenSocietyTruth>,
+    /// Publicly observable empirical study records & conditional behavior models per polity.
+    pub epistemic_books: BTreeMap<PolityId, super::behavior::SocialEpistemicBook>,
+    /// Conserved mutually-exclusive occupation × skill × age-ring × archetype demographic ledgers.
+    pub planet_cohorts: BTreeMap<PlanetId, super::cohort::PlanetCohortLedger>,
     /// Single authoritative residual equity registry across all `(FirmId, Generation)`.
     #[serde(with = "crate::v2::types::map_as_vec")]
     pub equity_books: BTreeMap<FirmEquityKey, ResidualEquityBook>,

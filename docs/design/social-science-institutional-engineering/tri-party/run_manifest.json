@@ -1,0 +1,41 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-29T16:36:18.600856+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/social-science-institutional-engineering/tri-party/01_draft_codex.md",
+      "attached_code_files": [
+        "crates/sc-core/src/v2/society/state.rs:L1-L260",
+        "crates/sc-core/src/v2/society/projection.rs:L1-L140",
+        "crates/sc-core/src/v2/corp_science.rs:L1-L110"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 133.7,
+      "output_bytes": 17004,
+      "stderr_tail": "实付费；控制实验的标称95%区间覆盖率≥95%；普通日 Lua 调用0 |\n| Phase 2 | 九轴蓝图、矿业股权、招募、失灵及议事厅 | 每轴至少一项真实领域差分测试；移除审计后侵占风险上升；运费足够高时自愿供矿下降 |\n| Phase 3 | 七国 AI、四路飞升、危机、完整 UI、旧实践退役 | 100y≤95s，400y≤390s；普通日 P95≤2.20/2.50ms；月结 P50≤42ms |\n\n所有阶段持续执行 `1T == 5T`、60月连续与30月存读新 VM 一致、同内容 `lua-reload` 一致、`p0_gate ord_p95 ≤1500µs`，每条命令及月结验证货币与人口漂移均为零。\n\n旧档新增字段统一 `#[serde(default)]`，首次加载按版本迁移，保留历史报告、权益、在途承诺及原实践 ID。逐业务域切换唯一执行者，禁止新旧效果叠加。\n\n双人节奏建议以至少20局配对试玩验收。领主首年可完成一次研究立项与一次试点；双方有效决策间隔中位数之比控制在 `0.5–2`，常规操作不超过两次主要点击。\n\n**最终验收场景**：同一份股权供矿蓝图放入两个文明，在不同信任、教育、运输成本与行政能力下形成不同结果。玩家能够凭已取得的证据解释差异、重新设计并改善结果，整个过程中没有任何“贵族必须服从首都”的规则。\ntokens used\n28,503\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-29T16:41:36.589820+00:00",
+      "party": "codex",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/social-science-institutional-engineering/tri-party/05_review_codex.md",
+      "attached_code_files": [
+        "crates/sc-core/src/v2/society/equity_registry.rs:L1-L140",
+        "crates/sc-core/src/v2/society/council.rs:L1-L140"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 149.47,
+      "output_bytes": 12769,
+      "stderr_tail": "费者清单、双世界隔离、同机性能基线 |\n| Phase 1 | 科研人才纵向闭环，逐来源人口零漂移，实验覆盖率与样本外预测验证 |\n| Phase 2 | 联合体真实交割，重复执行、破产及收购测试，资金漂移 `0 mCr` |\n| Phase 3 | 其余三域、四路飞升、七国 AI、双人 UI 与长期回归 |\n\n最终必须通过 `DailyLuaCalls == 0`、`1T == 5T`、60月连续与30月重载一致、热重载覆盖、100年 `≤95s`、400年 `≤390s`，以及既定日月延迟门槛。当前没有新系统满足这些指标的实测证据。\n\n## 五、最值得保护的核心设计 Top 3\n\n1. **`BehaviorModel / MethodSpec / InstitutionVersion` 三资产分离。** 保住发现规律、掌握方法、建立制度三个不同的成长过程。\n2. **`SocialTruthHost` 与公开观测隔离。** 让玩家和 AI 共同承担认识社会的成本，并允许旧知识随时代变化失效。\n3. **制度编译为真实业务操作，业务域保留资产主权。** 让贵族供矿、科研人才流动和组织失灵从利益与能力中产生，彻底避免重新退化为换了图标的制度卡牌。\n\n**最终放行条件：B1–B6 全部形成可执行契约与反例验收标准后，才进入首个业务域实施。**\ntokens used\n57,755\n",
+      "attempts": 1
+    }
+  ]
+}

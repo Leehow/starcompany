@@ -4,6 +4,8 @@
 
 pub mod academy;
 pub mod ascension_crisis;
+pub mod behavior;
+pub mod cohort;
 pub mod compact;
 pub mod council;
 pub mod ecology;
@@ -135,6 +137,8 @@ pub fn ensure_society_initialized(world: &mut WorldV2) {
     }
 
     strata::reconcile_all_planet_strata(world);
+    behavior::ensure_hidden_truth_initialized(world);
+    cohort::ensure_cohorts_initialized_and_reconciled(world);
     world.society.initialized = true;
 }
 
@@ -151,6 +155,7 @@ pub fn step_society_day(world: &mut WorldV2) -> Vec<String> {
 pub fn freeze_monthly_policy_and_demand(world: &mut WorldV2) {
     ensure_society_initialized(world);
     strata::reconcile_all_planet_strata(world);
+    cohort::ensure_cohorts_initialized_and_reconciled(world);
 }
 
 /// Phase S3–S4 (after ALL ownership, rebellion, ground-warfare, and wild-faction mutations,
@@ -380,6 +385,8 @@ pub fn settle_monthly_post_settlement(
         world,
         &mach_k_by_pl,
     ));
+    cohort::step_all_cohorts_month(world);
+    behavior::step_all_hidden_truth_drift_month(world);
     Ok(notes)
 }
 

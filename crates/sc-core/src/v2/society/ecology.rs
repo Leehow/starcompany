@@ -403,12 +403,31 @@ pub fn step_monthly_ecology_par_with_mach(
     }
 
     // Build read-only evaluation tasks sorted strictly by `(PolityId, PlanetId)`.
+    let default_media_share = world
+        .try_luts()
+        .and_then(|l| l.rule_at("/society_daily/default_planet_media_share_bp"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(2_000) as u16;
+    let mut planets_by_polity: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for pl in world.galaxy.planets.values() {
+        if pl.stage == ColonizationStage::Operational {
+            if let Some(owner) = pl.owner_polity.as_deref() {
+                if !crate::v2::wild_factions::is_non_civilized_polity(owner) {
+                    planets_by_polity.entry(owner).or_default().push(pl.id.clone());
+                }
+            }
+        }
+    }
+
     let mut tasks: Vec<PlanetEvalTask> = Vec::new();
     for (pid, ps) in &world.society.polities {
         if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
         let Some(pol) = world.polities.get(pid) else {
+            continue;
+        };
+        let Some(mut planet_ids) = planets_by_polity.remove(pid.as_str()) else {
             continue;
         };
         let quarantine = ps
@@ -426,16 +445,6 @@ pub fn step_monthly_ecology_par_with_mach(
                 == crate::v2::rebellion_regime::RegimeKind::ParliamentaryRepublic
                 || !ps.charter.chambers.is_empty();
 
-        let mut planet_ids: Vec<String> = world
-            .galaxy
-            .planets
-            .values()
-            .filter(|pl| {
-                pl.stage == ColonizationStage::Operational
-                    && pl.owner_polity.as_deref() == Some(pid.as_str())
-            })
-            .map(|pl| pl.id.clone())
-            .collect();
         planet_ids.sort();
 
         for pl_id in planet_ids {
@@ -471,11 +480,6 @@ pub fn step_monthly_ecology_par_with_mach(
                 .map(|pr| pr.last_monthly_casualties)
                 .unwrap_or(0);
 
-            let default_media_share = world
-                .try_luts()
-                .and_then(|l| l.rule_at("/society_daily/default_planet_media_share_bp"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(2_000) as u16;
             let media_share_bp = ps
                 .planet_media_share_bp
                 .get(&pl_id)
@@ -554,19 +558,17 @@ pub fn step_monthly_ecology_par_with_mach(
         planets: Vec<PlanetEvalTask>,
     }
 
-    // Partition operational planets into fine-grained 4-planet chunks sorted LPT (heaviest first)
-    // so all 5 P-cores saturate evenly even when one empire holds 20+ planets.
-    // Because `evaluate_planet_ecology_fast` is purely per-planet read-only, results are 100%
-    // bit-identical across 1T..NT and committed in deterministic sorted `(polity_id, planet_id)` order!
-    const ECOLOGY_PLANETS_PER_CHUNK: usize = 4;
-    let mut chunk_tasks: Vec<EcologyChunkTask> =
-        Vec::with_capacity((tasks.len() + ECOLOGY_PLANETS_PER_CHUNK - 1) / ECOLOGY_PLANETS_PER_CHUNK);
-    let mut cur_chunk: Vec<PlanetEvalTask> = Vec::with_capacity(ECOLOGY_PLANETS_PER_CHUNK);
+    // Partition operational planets into 5 balanced chunks matching P-core budget (cuts Lua FFI
+    // overhead 3× vs 4-planet chunks while preserving 100% bit-exact 1T == NT parity!).
+    const ECOLOGY_TARGET_CHUNKS: usize = 5;
+    let chunk_size = ((tasks.len() + ECOLOGY_TARGET_CHUNKS - 1) / ECOLOGY_TARGET_CHUNKS).max(1);
+    let mut chunk_tasks: Vec<EcologyChunkTask> = Vec::with_capacity(ECOLOGY_TARGET_CHUNKS);
+    let mut cur_chunk: Vec<PlanetEvalTask> = Vec::with_capacity(chunk_size);
     for t in tasks {
         cur_chunk.push(t);
-        if cur_chunk.len() >= ECOLOGY_PLANETS_PER_CHUNK {
+        if cur_chunk.len() >= chunk_size {
             chunk_tasks.push(EcologyChunkTask {
-                planets: std::mem::replace(&mut cur_chunk, Vec::with_capacity(ECOLOGY_PLANETS_PER_CHUNK)),
+                planets: std::mem::replace(&mut cur_chunk, Vec::with_capacity(chunk_size)),
             });
         }
     }

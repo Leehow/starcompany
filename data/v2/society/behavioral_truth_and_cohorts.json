@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "human_invariants": {
+    "scale_bp": 10000,
+    "survival_food_shortage_bp": 1800,
+    "survival_cg_shortage_bp": 2200,
+    "survival_honor_attenuation_bp": 2500,
+    "loss_aversion_mult_bp": 16500,
+    "attention_cap_actions": 4,
+    "value_inertia_bp": 7500
+  },
+  "hidden_trait_rules": {
+    "min_trait_bp": 500,
+    "max_trait_bp": 9500,
+    "drift_tau_months": 420,
+    "baseline_mean_bp": 5000,
+    "init_spread_bp": 2600,
+    "slope_min_bp": -3500,
+    "slope_max_bp": 3500,
+    "era_staleness_start_months": 240,
+    "era_staleness_rate_bp_per_decade": 450,
+    "era_staleness_max_add_bp": 2500
+  },
+  "age_bands": {
+    "band_years": [12, 8, 15, 20, 0],
+    "plasticity_bp": [9000, 6500, 3000, 1200, 300],
+    "initial_share_bp": [1800, 1400, 2600, 2600, 1600],
+    "death_weight_bp": [400, 300, 900, 2200, 6200],
+    "max_cumulative_vocational_shift_bp": 1500,
+    "monthly_training_step_cap_bp": 120,
+    "parent_cohort_weights_bp": {
+      "young_adult": 5500,
+      "mid_adult": 4500
+    }
+  },
+  "archetypes": {
+    "active_k": 8,
+    "axis_labels_zh": [
+      "权威顺从与自主独立",
+      "物质进取与荣誉稳健",
+      "开放探索与宗族保守"
+    ],
+    "k4_corners_bp": [
+      [2500, 2500, 2500],
+      [2500, 7500, 7500],
+      [7500, 2500, 7500],
+      [7500, 7500, 2500]
+    ],
+    "k8_corners_bp": [
+      [2000, 2000, 2000],
+      [2000, 2000, 8000],
+      [2000, 8000, 2000],
+      [2000, 8000, 8000],
+      [8000, 2000, 2000],
+      [8000, 2000, 8000],
+      [8000, 8000, 2000],
+      [8000, 8000, 8000]
+    ],
+    "k16_corners_bp": [
+      [1500, 1500, 1500],
+      [1500, 1500, 5000],
+      [1500, 1500, 8500],
+      [1500, 5000, 3000],
+      [1500, 5000, 7000],
+      [1500, 8500, 1500],
+      [1500, 8500, 5000],
+      [1500, 8500, 8500],
+      [8500, 1500, 1500],
+      [8500, 1500, 5000],
+      [8500, 1500, 8500],
+      [8500, 5000, 3000],
+      [8500, 5000, 7000],
+      [8500, 8500, 1500],
+      [8500, 8500, 5000],
+      [8500, 8500, 8500]
+    ]
+  },
+  "discrete_choice": {
+    "exp_lut_min_bp": -80000,
+    "exp_lut_step_bp": 2000,
+    "exp_lut_count": 41,
+    "temperature_bp": 1400
+  },
+  "statistics": {
+    "t_crit_k1_bp": [0, 127062, 43027, 31824, 27764, 25706, 24469, 23646, 23060, 22622, 22281, 21314, 19600],
+    "t_crit_k2_bp": [0, 254517, 62053, 41765, 34954, 31634, 29687, 28412, 27515, 26850, 26338, 24899, 22414],
+    "t_crit_k4_bp": [0, 509230, 88459, 53408, 43141, 38100, 35212, 33353, 32060, 31107, 30380, 28366, 24977]
+  }
+}
