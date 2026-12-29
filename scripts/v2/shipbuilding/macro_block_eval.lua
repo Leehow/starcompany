@@ -345,6 +345,9 @@ function H.compute_bom_and_cost(mb, ch_cfg, cfg, shells_cfg, fitouts_cfg, ctx, c
   local armor_m = cfg.bom_base_armor * mass_scale
   local comp_m = cfg.bom_base_composites * mass_scale
   local sc_m = cfg.bom_base_sc * mass_scale
+  local mach_m = (cfg.bom_base_machinery or 4000) * mass_scale
+  local fitout_mach_cell = cfg.bom_fitout_machinery_per_cell or 450
+  local ai_m = (cfg.bom_base_ai_cores or 2000) * mass_scale
   local energy_m = cfg.bom_base_energy * mass_scale
   local cg_m = 0
   local labor_h = ch_cfg.base_labor_hours
@@ -371,6 +374,8 @@ function H.compute_bom_and_cost(mb, ch_cfg, cfg, shells_cfg, fitouts_cfg, ctx, c
         armor_m = armor_m + bw.armor * mass_scale
         comp_m = comp_m + bw.composites * mass_scale
         sc_m = sc_m + bw.superconductors * mass_scale
+        mach_m = mach_m + fitout_mach_cell * mass_scale
+        ai_m = ai_m + (bw.ai_cores or 0) * mass_scale
         energy_m = energy_m + bw.energy * mass_scale
         cg_m = cg_m + bw.consumer_goods * mass_scale
         labor_h = labor_h + bw.labor * labor_scale
@@ -390,6 +395,8 @@ function H.compute_bom_and_cost(mb, ch_cfg, cfg, shells_cfg, fitouts_cfg, ctx, c
   local ar_q = math.max((((((armor_m * p_bp) // 10000) * k_bp) // 10000) * h_bp) // 10000, 1000)
   local co_q = math.max((((((comp_m * p_bp) // 10000) * k_bp) // 10000) * h_bp) // 10000, 1000)
   local sc_q = math.max((((((sc_m * p_bp) // 10000) * k_bp) // 10000) * h_bp) // 10000, 1000)
+  local ma_q = math.max((((((mach_m * p_bp) // 10000) * k_bp) // 10000) * h_bp) // 10000, 1000)
+  local ai_q = 0
   local en_q = math.max((((((energy_m * p_bp) // 10000) * k_bp) // 10000) * h_bp) // 10000, 1000)
   local cg_q = 0
   local bom_milli = {
@@ -397,8 +404,13 @@ function H.compute_bom_and_cost(mb, ch_cfg, cfg, shells_cfg, fitouts_cfg, ctx, c
     armor_plate = ar_q,
     composites = co_q,
     superconductors = sc_q,
+    machinery = ma_q,
     energy = en_q,
   }
+  if ai_m > 0 then
+    ai_q = math.max((((((ai_m * p_bp) // 10000) * k_bp) // 10000) * h_bp) // 10000, 1000)
+    bom_milli.ai_cores = ai_q
+  end
   if cg_m > 0 then
     cg_q = math.max((((((cg_m * p_bp) // 10000) * k_bp) // 10000) * h_bp) // 10000, 1000)
     bom_milli.consumer_goods = cg_q
@@ -409,6 +421,8 @@ function H.compute_bom_and_cost(mb, ch_cfg, cfg, shells_cfg, fitouts_cfg, ctx, c
     + ar_q * cfg.price_armor_plate
     + co_q * cfg.price_composites
     + sc_q * cfg.price_superconductors
+    + ma_q * (cfg.price_machinery or 10)
+    + ai_q * (cfg.price_ai_cores or 12)
     + en_q * cfg.price_energy
     + cg_q * cfg.price_consumer_goods
   local estimated_cost_milli = math.max(bom_cost_raw + final_labor * cfg.price_labor_hour, cfg.min_estimated_cost_milli)

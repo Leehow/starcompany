@@ -291,8 +291,9 @@ function M.compute_program_build_schedule_core(ctx)
 
   local den = math.max(1, sc.tech_premium_den)
   local monopoly_markup_bp = sc.base_markup_bp + (tech_premium_bp * sc.tech_premium_num) // den
+  local min_margin_cr = sc.min_series_margin_cr or sp.min_series_margin_cr
   local series_price = math.max(
-    direct_cost + sp.min_series_margin_cr * 1000,
+    direct_cost + min_margin_cr * 1000,
     CTX.mul_bp(direct_cost, monopoly_markup_bp)
   )
   local series_profit = math.max(0, series_price - direct_cost)

@@ -506,43 +506,49 @@ pub fn homeland_threatened(w: &WorldV2, id: &str) -> bool {
     let Some(p) = w.polities.get(id) else {
         return false;
     };
-    let war_enemies: BTreeSet<&str> = p
-        .diplomacy
-        .iter()
-        .filter_map(|(enemy, rel)| {
-            matches!(rel, DiplomaticState::War { .. }).then_some(enemy.as_str())
-        })
-        .collect();
-    for sys in w
-        .galaxy
-        .systems
-        .values()
-        .filter(|sys| sys.owner_polity.as_deref() == Some(id))
-    {
-        if sys.occupied_by.as_deref().is_some_and(|occ| occ != id) {
+    let mut has_owned_sys = false;
+    for sys in w.galaxy.systems.values() {
+        if sys.owner_polity.as_deref() != Some(id) {
+            continue;
+        }
+        has_owned_sys = true;
+        if sys.occupied_by.as_deref().is_some_and(|occ| occ != id) || sys.blockaded_days > 0 {
             return true;
         }
-        if sys.blockaded_days > 0 {
+    }
+    if !has_owned_sys {
+        return false;
+    }
+    for b in &w.battles {
+        if (b.attacker_polity == id || b.defender_polity == id)
+            && w.galaxy
+                .systems
+                .get(&b.system_id)
+                .is_some_and(|s| s.owner_polity.as_deref() == Some(id))
+        {
             return true;
         }
-        if w.battles.iter().any(|b| {
-            b.system_id == sys.id && (b.attacker_polity == id || b.defender_polity == id)
-        }) {
-            return true;
+    }
+    for (enemy, rel) in &p.diplomacy {
+        if !matches!(rel, DiplomaticState::War { .. }) {
+            continue;
         }
-        if war_enemies.iter().any(|enemy| {
-            w.polities.get(*enemy).is_some_and(|e| {
-                e.fleets.values().any(|f| {
-                    f.system_id == sys.id
-                        && f.ship_ids.iter().any(|ship| {
-                            w.assets.ships.get(ship).is_some_and(|h| {
-                                h.hp_milli > 0 && super::military::is_warship(h.specs.hull_class)
-                            })
-                        })
+        let Some(e) = w.polities.get(enemy) else {
+            continue;
+        };
+        for f in e.fleets.values() {
+            if w.galaxy
+                .systems
+                .get(&f.system_id)
+                .is_some_and(|s| s.owner_polity.as_deref() == Some(id))
+                && f.ship_ids.iter().any(|ship| {
+                    w.assets.ships.get(ship).is_some_and(|h| {
+                        h.hp_milli > 0 && super::military::is_warship(h.specs.hull_class)
+                    })
                 })
-            })
-        }) {
-            return true;
+            {
+                return true;
+            }
         }
     }
     false

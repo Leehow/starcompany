@@ -1071,6 +1071,114 @@ pub fn respond_survey_ship_order(
             "勘探公司余额不足以全额支付探测船订单".into(),
         ));
     }
+    // Zero-clone preflight check BEFORE `world.clone()`: verify blueprint, berth & JIT quote
+    // (with upfront survey payment) so rejected daily AI attempts never pay full `WorldV2::clone()` cost!
+    let clean_bp_req = blueprint_id.map(str::trim).filter(|s| !s.is_empty());
+    let preflight_bp: Option<(String, HullClass)> = if let Some(req_bid) = clean_bp_req {
+        let bp = world
+            .corps
+            .get(corp_id)
+            .and_then(|c| c.blueprints.get(req_bid))
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到蓝图: {req_bid}")))?;
+        if !bp.specs.valid {
+            return Err(CoreError::InvalidAction(format!(
+                "蓝图「{}」物理校验未通过，不可用于承造探测船",
+                bp.name
+            )));
+        }
+        if bp.hull_class != offer.hull_class
+            && !crate::v2::ship_blocks::blueprint_capabilities(bp).can_survey
+            && !matches!(
+                bp.hull_class,
+                HullClass::Survey | HullClass::Corvette | HullClass::Freighter | HullClass::Mining
+            )
+        {
+            return Err(CoreError::InvalidAction(format!(
+                "蓝图「{}」缺少深空勘探模块或高 Δv 机动能力，不适用于探测船采购单",
+                bp.name
+            )));
+        }
+        Some((bp.id.clone(), bp.hull_class))
+    } else {
+        world.corps.get(corp_id).and_then(|c| {
+            c.blueprints
+                .values()
+                .filter(|b| {
+                    b.specs.valid
+                        && (b.hull_class == offer.hull_class
+                            || crate::v2::ship_blocks::blueprint_capabilities(b).can_survey)
+                })
+                .min_by(|a, b| {
+                    a.specs
+                        .estimated_cost
+                        .cmp(&b.specs.estimated_cost)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .or_else(|| {
+                    c.blueprints
+                        .values()
+                        .filter(|b| {
+                            matches!(
+                                b.hull_class,
+                                HullClass::Survey
+                                    | HullClass::Corvette
+                                    | HullClass::Freighter
+                                    | HullClass::Mining
+                            ) && b.specs.valid
+                        })
+                        .min_by(|a, b| {
+                            a.specs
+                                .estimated_cost
+                                .cmp(&b.specs.estimated_cost)
+                                .then_with(|| a.id.cmp(&b.id))
+                        })
+                })
+                .map(|b| (b.id.clone(), b.hull_class))
+        })
+    };
+    let check_hull = preflight_bp
+        .as_ref()
+        .map(|(_, h)| *h)
+        .unwrap_or(HullClass::Survey);
+    let check_scale = check_hull.yard_scale();
+    let (berths, busy) = world
+        .corps
+        .get(corp_id)
+        .map(|c| {
+            let b = c.assembly_yards.get(&check_scale).map(|y| y.berths).unwrap_or(0);
+            let u = c
+                .shipyard_jobs
+                .iter()
+                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(check_scale) == check_scale)
+                .count() as u32;
+            (b, u)
+        })
+        .unwrap_or((0, 0));
+    if busy >= berths {
+        return Err(CoreError::InvalidAction(format!(
+            "承接探测船采购单需占用「{}」泊位，当前已满 ({busy}/{berths})",
+            check_scale.label_zh()
+        )));
+    }
+    if let Some((ref pre_bp_id, _)) = preflight_bp {
+        let q = corp_industry::quote_with_advance(
+            world,
+            corp_id,
+            pre_bp_id,
+            None,
+            Some("survey_ship"),
+            JitProcurementChannel::AutoCheapest,
+            offer.reward_trade,
+        );
+        if !q.valid && !q.can_stage {
+            return Err(CoreError::InvalidAction(format!(
+                "无法开造探测船「{}」：{}",
+                q.blueprint_name,
+                q.errors.join("；")
+            )));
+        }
+    }
+
     // JIT startup can touch suppliers, inventories, employees, IDs and the
     // shipyard. A failed build must roll all of them back, including the offer.
     let mut staged = world.clone();

@@ -2297,8 +2297,12 @@ fn compute_program_build_schedule_core_baked(
     let den = json_i64(sc, "tech_premium_den", 10).max(1);
     let monopoly_markup_bp = json_i64(sc, "base_markup_bp", 11_600)
         + (tech_premium_bp * json_i64(sc, "tech_premium_num", 1)).div_euclid(den);
-    let series_price = (direct_cost + json_i64(sp, "min_series_margin_cr", 110) * 1_000)
-        .max(mul_bp(direct_cost, monopoly_markup_bp));
+    let min_margin_cr = sc
+        .and_then(|v| v.get("min_series_margin_cr"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| json_i64(sp, "min_series_margin_cr", 110));
+    let series_price =
+        (direct_cost + min_margin_cr * 1_000).max(mul_bp(direct_cost, monopoly_markup_bp));
     let series_profit = (series_price - direct_cost).max(0);
     let profit_per_day = series_profit / series_slipway_days.max(1);
 

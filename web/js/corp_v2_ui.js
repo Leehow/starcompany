@@ -64,6 +64,8 @@ import {
 import { renderCorpRegionalCompetitorsHtml } from './regional_shipyards_ui.js';
 // --- [p4c-rebellion-parliament] ---
 import { renderCorpRegimeBannerHtml } from './parliament_rebellion_ui.js';
+// --- [lord-social-science] ---
+import { renderCorpSovereignTitleBannerHtml } from './lord_society_ui.js';
 // --- [p5a-swarm-multicorp] ---
 import {
   handleVoidSwarmUiClick,
@@ -124,6 +126,9 @@ const COMMODITY_META = [
   { id: 'consumer_goods', name: '民用消费品', kind: '民用制品' },
   { id: 'luxury_goods', name: '贵族奢侈品', kind: '奢侈制品' },
   { id: 'superconductors', name: '高温超导元件', kind: '精密电子' },
+  { id: 'machinery', name: '重型机械装备', kind: '工业母机' },
+  { id: 'armaments', name: '军工制式武备', kind: '军工装备' },
+  { id: 'cultural_media', name: '典籍与星媒', kind: '文化传媒' },
 ];
 
 const LOT_STATUS_ZH = {
@@ -2097,6 +2102,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
       ${renderVoidSwarmMapAlertHtml(ctx.raw)}
       ${renderWildFactionsHtml(ctx.raw, 'corp')}
+      ${renderCorpSovereignTitleBannerHtml(ctx.raw)}
       ${renderCorpRegimeBannerHtml(ctx.raw)}
       ${renderCorpPitchNegotiationHtml(ctx.raw)}
       ${renderCorpVoyagerCommissionsHtml(ctx.raw)}

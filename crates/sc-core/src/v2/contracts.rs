@@ -142,48 +142,25 @@ pub(super) fn build_npc_anchor_quote(
     let luts = world.try_luts();
     let hkey = hull_class_key(spec.hull_class);
 
+    // Zero-alloc nested JSON lookup helper (eliminates 13+ `format!()` heap strings per call!).
+    let lut_hulls = luts.and_then(|l| l.rule_at("/contracts_daily/npc_anchor_hulls"));
+    let data_hulls = d.section("/economy/finance_contracts_supply/npc_anchor_hulls");
+    let hull_node = lut_hulls
+        .and_then(|m| m.get(hkey))
+        .or_else(|| data_hulls.and_then(|m| m.get(hkey)));
+    let fallback_hull_node = lut_hulls
+        .and_then(|m| m.get("corvette"))
+        .or_else(|| data_hulls.and_then(|m| m.get("corvette")));
     let hull_i64 = |field: &str, fb: i64| -> i64 {
-        let lp = format!("/contracts_daily/npc_anchor_hulls/{hkey}/{field}");
-        let dp = format!("/economy/finance_contracts_supply/npc_anchor_hulls/{hkey}/{field}");
-        luts.and_then(|l| l.rule_at(&lp))
-            .or_else(|| d.section(&dp))
-            .or_else(|| {
-                luts.and_then(|l| {
-                    l.rule_at(&format!("/contracts_daily/npc_anchor_hulls/corvette/{field}"))
-                })
-            })
-            .or_else(|| {
-                d.section(&format!(
-                    "/economy/finance_contracts_supply/npc_anchor_hulls/corvette/{field}"
-                ))
-            })
+        hull_node
+            .and_then(|n| n.get(field))
+            .or_else(|| fallback_hull_node.and_then(|n| n.get(field)))
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(fb)
-    };
-    let com_i64 = |field: &str, fb: i64| -> i64 {
-        contracts_rule_i64(
-            d,
-            luts,
-            &format!("/contracts_daily/npc_anchor_common/{field}"),
-            &format!("/economy/finance_contracts_supply/npc_anchor_common/{field}"),
-            fb,
-        )
     };
 
     let base_armor = hull_i64("base_armor_milli", 35_000);
     let base_fire = hull_i64("base_fire_milli", 45_000);
-    let base_pen = hull_i64("base_pen_milli", 32_000);
-    let base_hp = hull_i64("base_hp_milli", 180_000);
-    let base_dv = hull_i64("base_dv_milli", 4_800);
-    let base_accel_h = hull_i64("base_accel_milli", 1_800);
-    let raw_days_per_ship = hull_i64("raw_days_per_ship", 135);
-    let raw_labor_hours = hull_i64("raw_labor_hours", 4_050);
-    let base_price_cr = hull_i64("base_price_cr", 950);
-    let alloys_cr = hull_i64("alloys_cr", 45);
-    let energy_cr = hull_i64("energy_cr", 25);
-    let armor_plate_cr = hull_i64("armor_plate_cr", 20);
-    let composites_cr = hull_i64("composites_cr", 15);
-
     let eff_armor = base_armor.max(spec.min_armor_milli);
     let eff_fire = base_fire.max(spec.min_firepower_milli);
 
@@ -227,7 +204,8 @@ pub(super) fn build_npc_anchor_quote(
         .unwrap_or(0);
 
     if !crate::v2::policy_host::is_in_daily_sim_phase() {
-        let mut price_keys: BTreeSet<String> = [
+        let mut prices_obj = serde_json::Map::new();
+        for r in [
             "alloys",
             "energy",
             "armor_plate",
@@ -236,21 +214,21 @@ pub(super) fn build_npc_anchor_quote(
             "food",
             "consumer_goods",
             "superconductors",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+        ] {
+            prices_obj.insert(
+                r.to_owned(),
+                serde_json::json!(market_price_for(world, polity_id, r).raw()),
+            );
+        }
         if let Some(ref drv) = drive {
             for r in drv.material_bom.keys() {
-                price_keys.insert(r.clone());
+                if !prices_obj.contains_key(r) {
+                    prices_obj.insert(
+                        r.clone(),
+                        serde_json::json!(market_price_for(world, polity_id, r).raw()),
+                    );
+                }
             }
-        }
-        let mut prices_obj = serde_json::Map::new();
-        for r in price_keys {
-            prices_obj.insert(
-                r.clone(),
-                serde_json::json!(market_price_for(world, polity_id, &r).raw()),
-            );
         }
         let drive_bom_json: Vec<serde_json::Value> = drive
             .as_ref()
@@ -372,6 +350,28 @@ pub(super) fn build_npc_anchor_quote(
             };
         }
     }
+
+    let base_pen = hull_i64("base_pen_milli", 32_000);
+    let base_hp = hull_i64("base_hp_milli", 180_000);
+    let base_dv = hull_i64("base_dv_milli", 4_800);
+    let base_accel_h = hull_i64("base_accel_milli", 1_800);
+    let raw_days_per_ship = hull_i64("raw_days_per_ship", 135);
+    let raw_labor_hours = hull_i64("raw_labor_hours", 4_050);
+    let base_price_cr = hull_i64("base_price_cr", 950);
+    let alloys_cr = hull_i64("alloys_cr", 45);
+    let energy_cr = hull_i64("energy_cr", 25);
+    let armor_plate_cr = hull_i64("armor_plate_cr", 20);
+    let composites_cr = hull_i64("composites_cr", 15);
+
+    let lut_com = luts.and_then(|l| l.rule_at("/contracts_daily/npc_anchor_common"));
+    let data_com = d.section("/economy/finance_contracts_supply/npc_anchor_common");
+    let com_i64 = |field: &str, fb: i64| -> i64 {
+        lut_com
+            .and_then(|m| m.get(field))
+            .or_else(|| data_com.and_then(|m| m.get(field)))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(fb)
+    };
 
     let min_time_scale_bp = com_i64("min_time_scale_bp", 500);
     let max_time_scale_bp = com_i64("max_time_scale_bp", 30_000);
@@ -4025,6 +4025,7 @@ mod tests {
             daily_lua_calls: 0,
             total_months_settled: 0,
             lord_tutorial: Default::default(),
+            society: Default::default(),
             runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
             runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         };

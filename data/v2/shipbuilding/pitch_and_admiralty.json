@@ -114,6 +114,7 @@
         "floor_days": 12,
         "structural_sections": 1,
         "base_markup_bp": 11600,
+        "min_series_margin_cr": 60,
         "tech_premium_num": 1,
         "tech_premium_den": 10
       },
@@ -122,6 +123,7 @@
         "floor_days": 45,
         "structural_sections": 3,
         "base_markup_bp": 19500,
+        "min_series_margin_cr": 110,
         "tech_premium_num": 1,
         "tech_premium_den": 2
       },
@@ -130,6 +132,7 @@
         "floor_days": 120,
         "structural_sections": 4,
         "base_markup_bp": 23500,
+        "min_series_margin_cr": 220,
         "tech_premium_num": 2,
         "tech_premium_den": 3
       },
@@ -138,6 +141,7 @@
         "floor_days": 120,
         "structural_sections": 6,
         "base_markup_bp": 28500,
+        "min_series_margin_cr": 400,
         "tech_premium_num": 4,
         "tech_premium_den": 5
       }

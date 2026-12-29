@@ -469,10 +469,14 @@ pub enum FirmSector {
     HiTech,
     LightConsumer,
     LuxuryAtelier,
+    MachineWorks,
+    OrdnanceWorks,
+    AiCompute,
 }
 
 impl FirmSector {
-    pub const ALL: [Self; 8] = [
+    pub const COUNT: usize = Self::ALL.len();
+    pub const ALL: [Self; 11] = [
         Self::Mining,
         Self::EnergyGrid,
         Self::AgriFood,
@@ -481,6 +485,9 @@ impl FirmSector {
         Self::HiTech,
         Self::LightConsumer,
         Self::LuxuryAtelier,
+        Self::MachineWorks,
+        Self::OrdnanceWorks,
+        Self::AiCompute,
     ];
 
     pub fn zh_name(self) -> &'static str {
@@ -493,6 +500,9 @@ impl FirmSector {
             Self::HiTech => "精密高科",
             Self::LightConsumer => "轻工民生",
             Self::LuxuryAtelier => "奢华精品",
+            Self::MachineWorks => "机械制造",
+            Self::OrdnanceWorks => "军工武备",
+            Self::AiCompute => "智脑算力",
         }
     }
 
@@ -506,6 +516,9 @@ impl FirmSector {
             Self::HiTech => "精密高科",
             Self::LightConsumer => "轻工民生",
             Self::LuxuryAtelier => "奢华精品",
+            Self::MachineWorks => "机械制造",
+            Self::OrdnanceWorks => "军工武备",
+            Self::AiCompute => "智脑算力",
         }
     }
 
@@ -519,6 +532,9 @@ impl FirmSector {
             Self::HiTech => "precision_electronics",
             Self::LightConsumer => "civilian_mfg",
             Self::LuxuryAtelier => "luxury_guild",
+            Self::MachineWorks => "machine_works",
+            Self::OrdnanceWorks => "ordnance_works",
+            Self::AiCompute => "ai_compute",
         };
         data.u16_at(
             &format!("/rules/genesis_and_engine/firm_sector_default_tax_bp/{json_key}"),
@@ -540,6 +556,9 @@ impl FirmSector {
             Self::HiTech => "hi_tech",
             Self::LightConsumer => "light_consumer",
             Self::LuxuryAtelier => "luxury_atelier",
+            Self::MachineWorks => "machine_works",
+            Self::OrdnanceWorks => "ordnance_works",
+            Self::AiCompute => "ai_compute",
         }
     }
 }
@@ -4597,6 +4616,75 @@ pub enum SeatCommand {
         grant_amount: Milli,
     },
 
+    // --- [lord-social-science] Living 4-Layer Ideology, Social Academy, Capital Compact & Composable Council ---
+    LaunchSocialSurvey {
+        target_kind: String,
+        target_id: String,
+        #[serde(default)]
+        focus_strata: Vec<String>,
+        budget_cr: i64,
+    },
+    RegisterPracticeVersion {
+        base_practice_id: String,
+        #[serde(default)]
+        amendments: Vec<String>,
+    },
+    StartSocialPilot {
+        version_id: String,
+        treatment_planet_id: String,
+        mode: String,
+        #[serde(default)]
+        control_planet_id: Option<String>,
+        budget_cr: i64,
+        months: u8,
+    },
+    CancelSocialPilot {
+        pilot_id: String,
+    },
+    SetSocialSteering {
+        version_id: String,
+        posture: String,
+        scope_kind: String,
+        #[serde(default)]
+        scope_planet_id: Option<String>,
+        monthly_budget_cap_cr: i64,
+    },
+    SetCivicLineDirective {
+        planet_id: String,
+        cultural_media_share_bp: u16,
+    },
+    OfferCapitalCompact {
+        monopoly_sectors: Vec<FirmSector>,
+        preferred_pool_cap_bp: u16,
+        governor_rebate_bp: u16,
+        periphery_labor_attachment: bool,
+        customs_ideology_quarantine: bool,
+        invites: Vec<super::society::CompactInviteSpec>,
+        expiry_months: u16,
+    },
+    TerminateCapitalCompact {
+        compact_id: String,
+    },
+    AmendCouncilCharter {
+        charter: super::society::CouncilCharter,
+        #[serde(default)]
+        force_override: bool,
+    },
+    AppointCouncilSeat {
+        seat_kind: String,
+        seat_id: String,
+        holder_kind: String,
+        #[serde(default)]
+        holder_id: Option<String>,
+    },
+    SetContingencyRule {
+        rule_index: u8,
+        commodity_id: String,
+        threshold_shortage_bp: u16,
+        max_monthly_spend_cr: i64,
+        enabled: bool,
+    },
+
     // --- Shared Bilateral Charter ---
     ProposeCharter {
         corp_tax_bp: u16,
@@ -4701,7 +4789,19 @@ impl SeatCommand {
             | SeatCommand::EmbarkGroundForces { .. }
             | SeatCommand::LaunchPlanetaryInvasion { .. }
             // --- [wild-deep-space-factions] ---
-            | SeatCommand::PurgeRiftCorruption { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::PurgeRiftCorruption { .. }
+            // --- [lord-social-science] ---
+            | SeatCommand::LaunchSocialSurvey { .. }
+            | SeatCommand::RegisterPracticeVersion { .. }
+            | SeatCommand::StartSocialPilot { .. }
+            | SeatCommand::CancelSocialPilot { .. }
+            | SeatCommand::SetSocialSteering { .. }
+            | SeatCommand::SetCivicLineDirective { .. }
+            | SeatCommand::OfferCapitalCompact { .. }
+            | SeatCommand::TerminateCapitalCompact { .. }
+            | SeatCommand::AmendCouncilCharter { .. }
+            | SeatCommand::AppointCouncilSeat { .. }
+            | SeatCommand::SetContingencyRule { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -4955,6 +5055,18 @@ impl SeatCommand {
             SeatCommand::RespondPeacePetition { .. } => "respond_peace_petition",
             SeatCommand::ProposeParliamentBill { .. } => "propose_parliament_bill",
             SeatCommand::WhipParliamentVote { .. } => "whip_parliament_vote",
+            // --- [lord-social-science] ---
+            SeatCommand::LaunchSocialSurvey { .. } => "launch_social_survey",
+            SeatCommand::RegisterPracticeVersion { .. } => "register_practice_version",
+            SeatCommand::StartSocialPilot { .. } => "start_social_pilot",
+            SeatCommand::CancelSocialPilot { .. } => "cancel_social_pilot",
+            SeatCommand::SetSocialSteering { .. } => "set_social_steering",
+            SeatCommand::SetCivicLineDirective { .. } => "set_civic_line_directive",
+            SeatCommand::OfferCapitalCompact { .. } => "offer_capital_compact",
+            SeatCommand::TerminateCapitalCompact { .. } => "terminate_capital_compact",
+            SeatCommand::AmendCouncilCharter { .. } => "amend_council_charter",
+            SeatCommand::AppointCouncilSeat { .. } => "appoint_council_seat",
+            SeatCommand::SetContingencyRule { .. } => "set_contingency_rule",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::CustomAction { .. } => "custom_action",
@@ -5861,6 +5973,85 @@ impl SeatCommand {
                   f("stance", "enum(blockade_only|selective_bombard|heavy_siege)", true, "轨道行动姿态"),
               ],
               r#"{"type":"set_orbital_operation","system_id":"sys_1","stance":"selective_bombard"}"#),
+            c("launch_social_survey", "lord", "society", "派遣社会科学院调查团对国内星球或通商邻国进行田野调研，发掘自发涌现的社会思潮火种",
+              vec![
+                  f("target_kind", "enum(domestic_planet|foreign_trade_partner)", true, "调研对象类型"),
+                  f("target_id", "string", true, "目标星球 ID 或通商邻国 ID"),
+                  f("focus_strata", "array(string)", false, "重点访谈阶层（unskilled/literate/skilled/researcher）"),
+                  f("budget_cr", "i64", true, "调研经费（Cr，20..=2000）"),
+              ],
+              r#"{"type":"launch_social_survey","target_kind":"domestic_planet","target_id":"pl_0","focus_strata":["unskilled","skilled"],"budget_cr":80}"#),
+            c("register_practice_version", "lord", "society", "登记不可变社会实践版本（可附带具体条款修订，实现因果嫁接并自动规避旧试点污染）",
+              vec![
+                  f("base_practice_id", "string", true, "基础社会实践 ID（如 l2_night_school_craft）"),
+                  f("amendments", "array(string)", false, "附加条款 ID 列表（如 employer_night_shift_stipend）"),
+              ],
+              r#"{"type":"register_practice_version","base_practice_id":"l2_night_school_craft","amendments":["employer_night_shift_stipend"]}"#),
+            c("start_social_pilot", "lord", "society", "在指定星球开展社会实践实验试点（支持同星群组分层/跨星匹配双重差分/单星描述三档证据），产出四色诊断卡",
+              vec![
+                  f("version_id", "string", true, "不可变实践版本 ID"),
+                  f("treatment_planet_id", "string", true, "实验组星球 ID"),
+                  f("mode", "enum(within_planet_cohort_split|cross_planet_matched|single_planet_descriptive)", true, "实验设计档位"),
+                  f("control_planet_id", "string", false, "跨星匹配对照组星球 ID"),
+                  f("budget_cr", "i64", true, "托管实验经费（Cr）"),
+                  f("months", "u8", true, "实验周期（3..=12 月）"),
+              ],
+              r#"{"type":"start_social_pilot","version_id":"l2_night_school_craft","treatment_planet_id":"pl_0","mode":"within_planet_cohort_split","budget_cr":150,"months":6}"#),
+            c("cancel_social_pilot", "lord", "society", "中止进行中的社会试点并保留未拨付预算",
+              vec![f("pilot_id", "string", true, "试点 ID")],
+              r#"{"type":"cancel_social_pilot","pilot_id":"pilot_1"}"#),
+            c("set_social_steering", "lord", "society", "通过物质土壤引导社会实践（催化/中立/压制/颁行 L4 政令/暂缓），支持全国/首都核心/边疆封地/单星范围",
+              vec![
+                  f("version_id", "string", true, "实践版本 ID"),
+                  f("posture", "enum(catalyze|neutral|suppress|enact_decree|suspend)", true, "引导姿态"),
+                  f("scope_kind", "enum(empire_wide|capital_core|periphery_fiefs|planet)", true, "作用范围"),
+                  f("scope_planet_id", "string", false, "单星模式时的目标星球 ID"),
+                  f("monthly_budget_cap_cr", "i64", true, "每月引导经费上限（Cr）"),
+              ],
+              r#"{"type":"set_social_steering","version_id":"l2_night_school_craft","posture":"catalyze","scope_kind":"empire_wide","monthly_budget_cap_cr":40}"#),
+            c("set_civic_line_directive", "lord", "society", "调整星球轻工民生企业的典籍印务产线排产占比（严格切分产能，首都契约边疆受印务上限约束）",
+              vec![
+                  f("planet_id", "string", true, "目标运营星球 ID"),
+                  f("cultural_media_share_bp", "u16", true, "典籍印务占比（0..=8000 bp）"),
+              ],
+              r#"{"type":"set_civic_line_directive","planet_id":"pl_0","cultural_media_share_bp":2500}"#),
+            c("offer_capital_compact", "lord", "society", "发起凡尔赛式《首都特许与封地专营契约》：邀请贵族家族与行省总督按自利贴现 NPV 评估，以首都高附加值优先股分红换取边疆原料与血汗分工",
+              vec![
+                  f("monopoly_sectors", "array(FirmSector)", true, "首都专营行业列表"),
+                  f("preferred_pool_cap_bp", "u16", true, "优先股分红池上限（<=4500 bp）"),
+                  f("governor_rebate_bp", "u16", true, "总督原料外运回扣比例（<=2500 bp）"),
+                  f("periphery_labor_attachment", "bool", true, "是否锁定边疆劳工迁徙"),
+                  f("customs_ideology_quarantine", "bool", true, "是否对边疆实施典籍思潮隔离"),
+                  f("invites", "array(CompactInviteSpec)", true, "邀请名单与股权/补贴报价"),
+                  f("expiry_months", "u16", true, "契约有效期（24..=120 月）"),
+              ],
+              r#"{"type":"offer_capital_compact","monopoly_sectors":["hi_tech"],"preferred_pool_cap_bp":3000,"governor_rebate_bp":1200,"periphery_labor_attachment":true,"customs_ideology_quarantine":false,"invites":[{"beneficiary_kind":"noble_house","target_id":"house_1","residual_bp":1000,"priority_cap_bp":1000,"sweetener_cr":120}],"expiry_months":60}"#),
+            c("terminate_capital_compact", "lord", "society", "提前解除生效中的首都特许契约并归还剩余权益份额",
+              vec![f("compact_id", "string", true, "契约 ID")],
+              r#"{"type":"terminate_capital_compact","compact_id":"compact_1"}"#),
+            c("amend_council_charter", "lord", "society", "解构重组皇家商议厅宪章（行政中枢、内阁席位、议会结构、议长角色与分域权责矩阵），由组合自然涌现任意政体形态",
+              vec![
+                  f("charter", "object(CouncilCharter)", true, "完整商议厅宪章配置"),
+                  f("force_override", "bool", false, "绕过旧宪章议会批准强行改制（高叛乱反制风险）"),
+              ],
+              r#"{"type":"amend_council_charter","charter":{"revision":1,"executive_source":"crown","minister_seats":[],"chambers":[],"speaker_role":"crown","authority_rules":[]},"force_override":false}"#),
+            c("appoint_council_seat", "lord", "society", "任命皇家商议厅大臣席位、神殿教宗（或宣称朕即活神）以及桂冠荣誉殿堂名人（或《大独裁者》式朕亲自兼任）",
+              vec![
+                  f("seat_kind", "enum(minister|prelate|laureate)", true, "任命殿堂类别"),
+                  f("seat_id", "string", true, "席位 ID（大臣 seat_id / prelate / grand_philosopher|laureate_of_letters|chief_savant|master_artisan）"),
+                  f("holder_kind", "enum(noble_house|governor|notable|crown|machine_node|vacant)", true, "任职主体类型"),
+                  f("holder_id", "string", false, "具体人选 ID（crown/vacant 可省略）"),
+              ],
+              r#"{"type":"appoint_council_seat","seat_kind":"laureate","seat_id":"grand_philosopher","holder_kind":"crown"}"#),
+            c("set_contingency_rule", "lord", "society", "配置独裁/集权制下的常备物资短缺应急处置规则（零弹窗自动托底，降低并发通道占用）",
+              vec![
+                  f("rule_index", "u8", true, "应急规则槽位（0..=5）"),
+                  f("commodity_id", "string", true, "监控商品 ID（如 food/energy/machinery）"),
+                  f("threshold_shortage_bp", "u16", true, "触发短缺阈值（bp）"),
+                  f("max_monthly_spend_cr", "i64", true, "单月自动托底支出上限（Cr）"),
+                  f("enabled", "bool", true, "是否启用"),
+              ],
+              r#"{"type":"set_contingency_rule","rule_index":0,"commodity_id":"food","threshold_shortage_bp":1500,"max_monthly_spend_cr":100,"enabled":true}"#),
             c("custom_action", "shared", "ux_custom", "零重编译动态脚本指令通用信封（配合 data/v2/commands/custom_commands.json 与 scripts/v2/commands/custom_actions.lua 热生效）",
               vec![
                   f("action_id", "string", true, "动态命令标识符"),
@@ -6052,6 +6243,9 @@ pub struct WorldV2 {
     pub lord_tutorial: LordTutorialState,
     #[serde(default)]
     pub survey_agencies: BTreeMap<PolityId, SurveyAgencyState>,
+    // --- [lord-social-science] Living 4-Layer Ideology, Academy, Compact & Composable Council ---
+    #[serde(default)]
+    pub society: super::society::SocietyBook,
     /// Controlled non-defaultable runtime handle to compiled Layer-1 JSON truth (Fail-Closed!).
     #[serde(skip)]
     pub runtime_data: Option<std::sync::Arc<sc_v2_data::types::CompiledV2Data>>,
@@ -6826,6 +7020,74 @@ mod schema_tests {
                 bill_id: "bill_1".into(),
                 tactic: "infra_grant".into(),
                 grant_amount: Milli::from_int(800),
+            },
+            // --- [lord-social-science] ---
+            SeatCommand::LaunchSocialSurvey {
+                target_kind: "domestic_planet".into(),
+                target_id: "pl_0".into(),
+                focus_strata: vec!["unskilled".into(), "skilled".into()],
+                budget_cr: 80,
+            },
+            SeatCommand::RegisterPracticeVersion {
+                base_practice_id: "l2_night_school_craft".into(),
+                amendments: vec!["employer_night_shift_stipend".into()],
+            },
+            SeatCommand::StartSocialPilot {
+                version_id: "l2_night_school_craft".into(),
+                treatment_planet_id: "pl_0".into(),
+                mode: "within_planet_cohort_split".into(),
+                control_planet_id: None,
+                budget_cr: 150,
+                months: 6,
+            },
+            SeatCommand::CancelSocialPilot {
+                pilot_id: "pilot_1".into(),
+            },
+            SeatCommand::SetSocialSteering {
+                version_id: "l2_night_school_craft".into(),
+                posture: "catalyze".into(),
+                scope_kind: "empire_wide".into(),
+                scope_planet_id: None,
+                monthly_budget_cap_cr: 40,
+            },
+            SeatCommand::SetCivicLineDirective {
+                planet_id: "pl_0".into(),
+                cultural_media_share_bp: 2500,
+            },
+            SeatCommand::OfferCapitalCompact {
+                monopoly_sectors: vec![FirmSector::HiTech],
+                preferred_pool_cap_bp: 3000,
+                governor_rebate_bp: 1200,
+                periphery_labor_attachment: true,
+                customs_ideology_quarantine: false,
+                invites: vec![crate::v2::society::CompactInviteSpec {
+                    beneficiary_kind: "noble_house".into(),
+                    target_id: "house_1".into(),
+                    residual_bp: 1000,
+                    priority_cap_bp: 1000,
+                    sweetener_cr: 120,
+                }],
+                expiry_months: 60,
+            },
+            SeatCommand::TerminateCapitalCompact {
+                compact_id: "compact_1".into(),
+            },
+            SeatCommand::AmendCouncilCharter {
+                charter: crate::v2::society::CouncilCharter::default(),
+                force_override: false,
+            },
+            SeatCommand::AppointCouncilSeat {
+                seat_kind: "laureate".into(),
+                seat_id: "grand_philosopher".into(),
+                holder_kind: "crown".into(),
+                holder_id: None,
+            },
+            SeatCommand::SetContingencyRule {
+                rule_index: 0,
+                commodity_id: "food".into(),
+                threshold_shortage_bp: 1500,
+                max_monthly_spend_cr: 100,
+                enabled: true,
             },
             SeatCommand::CustomAction {
                 action_id: "set_seat_custom_note".into(),

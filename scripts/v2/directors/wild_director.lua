@@ -73,19 +73,46 @@ function M.evaluate_month(ctx)
     end
   end
 
-  -- 2. Rotation queue selection: pick the FIRST ready non-purged faction in `rotation_order`
-  --    so the 4 wild factions genuinely take turns invading as Minor Crises!
-  if ctx.swarm_active_or_tremors and (DATA.rules.core_rules.crisis_mode or "staggered") == "staggered" then
-    return decisions
-  end
-
+  -- 2. Respect early-game expedition start month and staggered Swarm peak gate
   local start_m = DATA.rules.core_rules.wild_expedition_start_month or 96
   if now_m < start_m then
     return decisions
   end
+  if ctx.swarm_active_or_tremors and (DATA.rules.core_rules.crisis_mode or "staggered") == "staggered" then
+    return decisions
+  end
 
+  -- 3. Ascension blowback crisis intents (strictly governed by unified `crisis_budget` half-slots!)
   local max_slots = ctx.max_half_slots or 4
   local used_slots = ctx.used_half_slots or 0
+  if ctx.ascension_intents and ctx.factions then
+    for i = 1, #ctx.ascension_intents do
+      local intent = ctx.ascension_intents[i]
+      local fid = intent.faction_id
+      local f = ctx.factions[fid]
+      if f and not f.purged and (intent.pressure_bp or 0) >= 3500 then
+        local localized = (ctx.swarm_active_or_tremors == true)
+        local cost = localized and 1 or (f.half_slot_cost or 2)
+        if used_slots + cost <= max_slots then
+          n_dec = n_dec + 1
+          decisions[n_dec] = {
+            action = "authorize_ascension_outbreak",
+            faction_id = fid,
+            route_id = intent.route_id or "",
+            target_polity_id = intent.source_polity_id or "",
+            target_system_id = intent.target_system_id or "",
+            wild_power_scale_bp = scale_bp,
+            localized = localized,
+          }
+          used_slots = used_slots + cost
+          return decisions
+        end
+      end
+    end
+  end
+
+  -- 4. Rotation queue selection: pick the FIRST ready non-purged faction in `rotation_order`
+  --    so the 4 wild factions genuinely take turns invading as Minor Crises!
   if ctx.rotation_queue and ctx.factions then
     for i = 1, #ctx.rotation_queue do
       local fid = ctx.rotation_queue[i]

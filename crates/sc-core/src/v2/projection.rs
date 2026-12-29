@@ -83,6 +83,9 @@ pub struct SeatView {
     // --- [wild-deep-space-factions] ---
     #[serde(default)]
     pub wild_factions: crate::v2::wild_factions::ViewWildFactionsSummary,
+    // --- [lord-social-science] ---
+    #[serde(default)]
+    pub society: crate::v2::society::ViewSociety,
     // --- [multideck-ship-v2] Shared static chassis deck geometries (sent ONCE per SeatView, zero fleet duplication!) ---
     #[serde(default)]
     pub deck_geometries: BTreeMap<String, crate::v2::ship::DeckGeometryCanvas>,
@@ -5910,6 +5913,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         void_swarm: crate::v2::void_swarm::project_void_swarm_crisis(world, seat),
         // --- [wild-deep-space-factions] ---
         wild_factions: crate::v2::wild_factions::project_wild_factions_summary(world, viewer_polity_id),
+        // --- [lord-social-science] ---
+        society: crate::v2::society::project_society_view(world, seat),
         // --- [multideck-ship-v2] ---
         deck_geometries: BTreeMap::from([
             (
@@ -6029,6 +6034,10 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     // --- [wild-deep-space-factions] ---
     if prev.wild_factions != next.wild_factions {
         dirty.push("wild_factions".to_string());
+    }
+    // --- [lord-social-science] ---
+    if prev.society != next.society {
+        dirty.push("society".to_string());
     }
     if prev.deck_geometries != next.deck_geometries {
         dirty.push("deck_geometries".to_string());
@@ -6362,6 +6371,7 @@ mod tests {
             total_months_settled: 5,
             lord_tutorial: Default::default(),
             survey_agencies: Default::default(),
+            society: Default::default(),
             runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
             runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         }

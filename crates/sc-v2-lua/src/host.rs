@@ -108,6 +108,16 @@ pub struct WildDirectorFactionFact {
     pub resurgence_roll_bp: i64,
 }
 
+/// Aggregated Ascension blowback intent passed into `scripts/v2/directors/wild_director.lua`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WildDirectorAscensionIntent {
+    pub faction_id: String,
+    pub route_id: String,
+    pub source_polity_id: String,
+    pub target_system_id: String,
+    pub pressure_bp: u16,
+}
+
 /// Read-only monthly fact slice passed into `scripts/v2/directors/wild_director.lua`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WildDirectorInput {
@@ -121,6 +131,8 @@ pub struct WildDirectorInput {
     pub used_half_slots: u8,
     pub rotation_queue: Vec<String>,
     pub factions: BTreeMap<String, WildDirectorFactionFact>,
+    #[serde(default)]
+    pub ascension_intents: Vec<WildDirectorAscensionIntent>,
 }
 
 /// Typed action emitted by `scripts/v2/directors/wild_director.lua` and committed via Rust `ValidatedAction`.
@@ -141,6 +153,14 @@ pub enum WildDirectorDecision {
     AuthorizeRotationCrusade {
         faction_id: String,
         wild_power_scale_bp: i64,
+    },
+    AuthorizeAscensionOutbreak {
+        faction_id: String,
+        route_id: String,
+        target_polity_id: String,
+        target_system_id: String,
+        wild_power_scale_bp: i64,
+        localized: bool,
     },
 }
 
@@ -332,6 +352,7 @@ impl V2LuaRuntime {
             used_half_slots: 0,
             rotation_queue: vec!["ironfang_holds".to_string()],
             factions: BTreeMap::new(),
+            ascension_intents: Vec::new(),
         })?;
         // Smoke-test Layer-B procedural cosmos scripts on a transient `TruthHost` whenever bundled.
         if runtime.verified_chunks.contains_key(COSMOS_GENERATE_SCRIPT)
@@ -827,6 +848,24 @@ impl V2LuaRuntime {
             fac_tbl.raw_set(fid.as_str(), row).map_err(|e| LuaHostError::Lua(e.to_string()))?;
         }
         ctx_tbl.raw_set("factions", fac_tbl).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+
+        let asc_tbl = self
+            .seat_vm
+            .create_table_with_capacity(input.ascension_intents.len(), 0)
+            .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        for (i, intent) in input.ascension_intents.iter().enumerate() {
+            let row = self
+                .seat_vm
+                .create_table_with_capacity(0, 5)
+                .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("faction_id", intent.faction_id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("route_id", intent.route_id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("source_polity_id", intent.source_polity_id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("target_system_id", intent.target_system_id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.raw_set("pressure_bp", i64::from(intent.pressure_bp)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            asc_tbl.raw_set((i + 1) as i64, row).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        }
+        ctx_tbl.raw_set("ascension_intents", asc_tbl).map_err(|e| LuaHostError::Lua(e.to_string()))?;
 
         self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
         let raw: Value = eval_fn.call(ctx_tbl).map_err(|e| {

@@ -1,6 +1,8 @@
 //! Clear prepaid input deliveries before opening new keels. Manual and
 //! automatic builds use the same binding price and construction checks.
-use super::{quote_ship_build_jit_daily, start_ship_build_v2_daily};
+use super::{
+    quote_ship_build_jit_daily, quote_ship_build_jit_daily_with_plan_ctx, start_ship_build_v2_daily,
+};
 use crate::v2::{locked_supply, types::*, vic3_economy as market};
 use crate::{hooks::CoreError, milli::Milli};
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,7 +83,7 @@ fn yard_scale_idx(sc: YardScale) -> usize {
 }
 
 fn compute_protected_cash_with_cfg(w: &WorldV2, c: &CorpState, opex_months: i64, cfg: YardCashReserveCfg) -> Milli {
-    let fixed = crate::v2::vic3_economy::fixed_operating_costs_with_data(w.data(), c, false).2;
+    let fixed = crate::v2::vic3_economy::fixed_operating_costs_for_world(w, c, false).2;
     let mut protected = Milli(fixed.raw().saturating_mul(opex_months));
     if cfg.include_wages_payable {
         protected += c.wages_payable;
@@ -118,10 +120,8 @@ fn replacement_cash_budget(w: &WorldV2, c: &CorpState, job: &ShipyardJobV2) -> M
 
 struct Order {
     id: String,
-    blueprint: String,
     count: i64,
     months: i64,
-    lots: Vec<String>,
     quote: ShipBuildQuoteV2,
 }
 
@@ -190,9 +190,7 @@ fn backlog(
             }
             Some(Order {
                 id: p.id.clone(),
-                blueprint: bp.id.clone(),
                 count,
-                lots,
                 months: (p.deadline_day - w.clock.day)
                     .div_ceil(DAYS_PER_MONTH_V2)
                     .max(1) as i64,
@@ -703,30 +701,131 @@ fn stage_inner(
         return Ok(());
     }
 
+    // Collect eligible open contracts sorted by deadline WITHOUT eagerly calling JIT quotes up front;
+    // quote lazily per order ONLY while `free_berths_by_scale[sc_idx] > 0` (100% bit-exact, zero wasted quotes!).
+    struct StageCandidate {
+        id: String,
+        blueprint: String,
+        scale: YardScale,
+        lots: Vec<String>,
+    }
+    let mut candidates: Vec<(u64, StageCandidate)> = {
+        let c = &w.corps[cid];
+        let iter_contracts: Vec<&ProcurementContract> = match active_corp_procurements {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| w.contracts.procurements.get(id))
+                .filter(|p| {
+                    p.seller_is_player_corp
+                        && p.seller_id == c.id
+                        && p.status == ProcurementStatus::Active
+                        && p.deadline_day >= w.clock.day
+                })
+                .collect(),
+            None => w
+                .contracts
+                .procurements
+                .values()
+                .filter(|p| {
+                    p.seller_is_player_corp
+                        && p.seller_id == c.id
+                        && p.status == ProcurementStatus::Active
+                        && p.deadline_day >= w.clock.day
+                })
+                .collect(),
+        };
+        iter_contracts
+            .into_iter()
+            .filter_map(|p| {
+                let scale = p.hull_class.yard_scale();
+                if free_berths_by_scale[yard_scale_idx(scale)] == 0 {
+                    return None;
+                }
+                let lots: Vec<_> = p
+                    .lots
+                    .iter()
+                    .filter(|l| {
+                        l.status == DeliveryLotStatus::Queued
+                            && l.build_job_id.is_none()
+                            && l.delivered_ship_id.is_none()
+                            && l.advance_released
+                    })
+                    .map(|l| l.lot_id.clone())
+                    .collect();
+                if lots.is_empty() {
+                    return None;
+                }
+                let bp = c.blueprints.get(p.blueprint_id.as_ref()?)?;
+                let berths = c.assembly_yards.get(&scale)?.berths;
+                if bp.hull_class != p.hull_class || !bp.specs.valid || berths == 0 {
+                    return None;
+                }
+                Some((
+                    p.deadline_day,
+                    StageCandidate {
+                        id: p.id.clone(),
+                        blueprint: bp.id.clone(),
+                        scale,
+                        lots,
+                    },
+                ))
+            })
+            .collect()
+    };
+    candidates.sort_by_key(|(deadline, _)| *deadline);
+
     let buyer = AccountId::Corp(cid.into());
-    let mut any_keel_laid = false;
-    for order in backlog(
-        w,
-        &w.corps[cid],
-        Some(&free_berths_by_scale),
-        active_corp_procurements,
-    ) {
-        let scale = order.quote.yard_scale;
-        let sc_idx = yard_scale_idx(scale);
+    let (host_pid_owned, hq_sys_owned) = {
+        let c = &w.corps[cid];
+        (c.host_polity_id.clone(), c.hq_system_id.clone())
+    };
+    let mut shared_plan_ctx: Option<crate::v2::mobilization::OwnedDomesticPlanCtx> = None;
+    for (_, order) in candidates {
+        let sc_idx = yard_scale_idx(order.scale);
         if free_berths_by_scale[sc_idx] == 0 {
             continue;
         }
-        let mut first_quote = (!any_keel_laid).then_some(order.quote);
+        let ctx_ref = shared_plan_ctx.get_or_insert_with(|| {
+            crate::v2::mobilization::OwnedDomesticPlanCtx::build(w, &host_pid_owned, &hq_sys_owned)
+        });
+        let mut first_quote = Some(quote_ship_build_jit_daily_with_plan_ctx(
+            w,
+            cid,
+            &order.blueprint,
+            Some(&order.id),
+            None,
+            DOMESTIC,
+            Some(ctx_ref),
+        ));
+        if first_quote
+            .as_ref()
+            .is_some_and(|q| q.hq_blockaded || q.material_lines.is_empty())
+        {
+            continue;
+        }
         for lot in &order.lots {
             if free_berths_by_scale[sc_idx] == 0 {
                 break;
             }
-            // Reuse `order.quote` only before any keel has been laid in this `stage` pass;
-            // once any keel starts, requote so stock, workshop backlog, and berths match `quote_hash`.
             let quote = match first_quote.take() {
                 Some(q) => q,
                 None => {
-                    quote_ship_build_jit_daily(w, cid, &order.blueprint, Some(&order.id), None, DOMESTIC)
+                    let ctx_ref = shared_plan_ctx.get_or_insert_with(|| {
+                        crate::v2::mobilization::OwnedDomesticPlanCtx::build(
+                            w,
+                            &host_pid_owned,
+                            &hq_sys_owned,
+                        )
+                    });
+                    quote_ship_build_jit_daily_with_plan_ctx(
+                        w,
+                        cid,
+                        &order.blueprint,
+                        Some(&order.id),
+                        None,
+                        DOMESTIC,
+                        Some(ctx_ref),
+                    )
                 }
             };
             let limit = committed_cash(w, &w.corps[cid]);
@@ -734,6 +833,7 @@ fn stage_inner(
                 break;
             }
             let before = w.ledger.balance(&buyer);
+            let expected_hash = quote.quote_hash.clone();
             let receipt = start_ship_build_v2_daily(
                 w,
                 cid,
@@ -745,9 +845,10 @@ fn stage_inner(
                 None,
                 Some(DOMESTIC),
                 Some(limit),
-                Some(&quote.quote_hash),
+                Some(&expected_hash),
+                Some(quote),
             )?;
-            any_keel_laid = true;
+            shared_plan_ctx = None;
             free_berths_by_scale[sc_idx] = free_berths_by_scale[sc_idx].saturating_sub(1);
             first_quote = None;
             let paid = before - w.ledger.balance(&buyer);

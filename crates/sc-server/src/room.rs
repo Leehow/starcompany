@@ -555,6 +555,12 @@ pub enum RoomMsg {
         preset_id: Option<String>,
         reply: oneshot::Sender<sc_core::v2::ship_blocks::ShipInteriorRefitPreviewResponse>,
     },
+    PreviewSociety {
+        seat: Seat,
+        cmd: SeatCommand,
+        horizon_months: u16,
+        reply: oneshot::Sender<Result<sc_core::v2::society::SocietyPreview, String>>,
+    },
     RollbackLastVerified {
         reason: String,
     },
@@ -1542,6 +1548,29 @@ impl RoomManager {
         })?;
         rx.await
             .map_err(|_| "房间协程未响应内饰改装预演请求".to_string())
+    }
+
+    /// Authoritative Pure-Rust `vtruth`-isolated Social Academy & Council Preview
+    /// (`POST /api/v2/society.preview`, strictly read-only, Lord seat only!).
+    pub async fn preview_society(
+        &self,
+        room_id: &str,
+        token: &str,
+        cmd: SeatCommand,
+        horizon_months: u16,
+    ) -> Result<sc_core::v2::society::SocietyPreview, String> {
+        let auth = self
+            .resolve_token(room_id, token)
+            .ok_or_else(|| "无效的房间或席位访问令牌".to_string())?;
+        let (tx, rx) = oneshot::channel();
+        auth.handle.send(RoomMsg::PreviewSociety {
+            seat: auth.seat,
+            cmd,
+            horizon_months,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间协程未响应社会预演请求".to_string())?
     }
 
     /// Trigger manual rollback to last verified monthly snapshot (e.g. after fault freeze).
@@ -3165,6 +3194,32 @@ impl RoomActor {
                     preset_id.as_deref(),
                 );
                 let _ = reply.send(resp);
+            }
+
+            RoomMsg::PreviewSociety {
+                seat,
+                cmd,
+                horizon_months,
+                reply,
+            } => {
+                let res = match seat {
+                    Seat::Lord { polity_id } => {
+                        let obs = sc_core::v2::society::academy::build_seat_observation(
+                            &self.world,
+                            &polity_id,
+                        );
+                        let data = self.world.data_arc();
+                        sc_core::v2::society::academy::preview_society(
+                            &data,
+                            &obs,
+                            &cmd,
+                            horizon_months,
+                        )
+                        .map_err(|e| e.to_string())
+                    }
+                    _ => Err("仅领主席位可调用社会科学院预演接口".to_string()),
+                };
+                let _ = reply.send(res);
             }
 
             RoomMsg::RollbackLastVerified { reason } => {

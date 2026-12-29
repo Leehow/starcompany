@@ -736,7 +736,8 @@ fn joint_escort_with_cache(
     if !is_reachable {
         return Ok(false);
     }
-    let busy = super::mobilization::capacity(w, pol) - super::mobilization::free(w, pol);
+    let pol_cap = super::mobilization::capacity(w, pol);
+    let busy = pol_cap - super::mobilization::free_with_cap(w, pol, pol_cap);
     let Some(cap) = yard
         .blueprints
         .values()

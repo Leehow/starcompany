@@ -116,6 +116,27 @@ function M.build_econ_promenade_rent_elasticity_1d()
   }
 end
 
+-- 曲线 7: 行星工厂物理机械资本 K 自动化增产饱和曲线 (`econ_machinery_k_automation_1d`)
+-- 输入 x = mach_k_raw * 10000 // max(1, half_mach) ∈ [0, 80000]，输出 bonus_bp = max_bonus * x // (x + 10000)
+function M.build_econ_machinery_k_automation_1d()
+  local pp = DATA.economy.macro_and_sectors.production_and_pricing
+  local max_bonus = pp.machinery_k_automation_max_bonus_bp or 1500
+  local spec = DATA.formulas.luts_economy.luts_1d.econ_machinery_k_automation_1d
+  local half_ratio = (spec and spec.params and spec.params.half_ratio_bp) or 10000
+  local g = EXPR.new()
+  local x = g:max(g:input_x(), g:const(0))
+  local num = g:mul(g:const(max_bonus), x)
+  local den = g:add(x, g:const(half_ratio))
+  local raw = g:div_round(num, den)
+  local out = g:clamp(raw, g:const(0), g:const(max_bonus))
+  return {
+    name = "econ_machinery_k_automation_1d",
+    root = out,
+    nodes = g:finish(),
+    breakpoints = {},
+  }
+end
+
 function M.build_all()
   return {
     M.build_econ_wright_learning_vol_1d(),
@@ -124,6 +145,7 @@ function M.build_all()
     M.build_econ_mm_depletion_1d(),
     M.build_econ_endogenous_wage_target_1d(),
     M.build_econ_promenade_rent_elasticity_1d(),
+    M.build_econ_machinery_k_automation_1d(),
   }
 end
 

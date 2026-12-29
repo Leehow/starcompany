@@ -15,7 +15,7 @@
     "entropy_immune": false,
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
-    "batch_bom": { "alloys": 1 },
+    "batch_bom": { "armaments": 2 },
     "theater_adaptability_bp": {
       "ship_corridor_zero_g": 7500,
       "urban_metropolis": 11500,
@@ -46,7 +46,7 @@
     "entropy_immune": false,
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
-    "batch_bom": { "alloys": 2, "armor_plate": 1 },
+    "batch_bom": { "armaments": 3, "armor_plate": 1 },
     "theater_adaptability_bp": {
       "ship_corridor_zero_g": 15000,
       "urban_metropolis": 11000,
@@ -80,7 +80,7 @@
     "entropy_immune": false,
     "inflicts_entropy_dread": false,
     "corridor_deployable": false,
-    "batch_bom": { "alloys": 4, "armor_plate": 3 },
+    "batch_bom": { "alloys": 2, "armor_plate": 2, "armaments": 3, "machinery": 1 },
     "theater_adaptability_bp": {
       "ship_corridor_zero_g": 0,
       "urban_metropolis": 10500,
@@ -114,7 +114,7 @@
     "entropy_immune": false,
     "inflicts_entropy_dread": false,
     "corridor_deployable": false,
-    "batch_bom": { "alloys": 3, "armor_plate": 1, "rare_gas": 2 },
+    "batch_bom": { "alloys": 1, "armor_plate": 1, "rare_gas": 2, "armaments": 4, "machinery": 1 },
     "theater_adaptability_bp": {
       "ship_corridor_zero_g": 0,
       "urban_metropolis": 10500,
@@ -152,7 +152,7 @@
     "entropy_immune": false,
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
-    "batch_bom": { "alloys": 2, "armor_plate": 1 },
+    "batch_bom": { "alloys": 1, "armor_plate": 1, "armaments": 2 },
     "theater_adaptability_bp": {
       "ship_corridor_zero_g": 11500,
       "urban_metropolis": 11500,
@@ -184,7 +184,7 @@
     "entropy_immune": false,
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
-    "batch_bom": { "alloys": 2, "armor_plate": 1, "superconductors": 1 },
+    "batch_bom": { "alloys": 1, "armor_plate": 1, "superconductors": 1, "armaments": 2 },
     "theater_adaptability_bp": {
       "ship_corridor_zero_g": 12000,
       "urban_metropolis": 8800,
@@ -216,7 +216,7 @@
     "entropy_immune": true,
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
-    "batch_bom": { "alloys": 3, "armor_plate": 2, "superconductors": 2, "rare_gas": 1 },
+    "batch_bom": { "alloys": 2, "armor_plate": 2, "superconductors": 2, "rare_gas": 1, "armaments": 3 },
     "theater_adaptability_bp": {
       "ship_corridor_zero_g": 15500,
       "urban_metropolis": 12500,

@@ -79,6 +79,8 @@ pub mod rebellion_regime;
 pub mod void_swarm;
 // --- [p5b-sovereign-game-ai] ---
 pub mod ai_sovereign_game;
+// --- [lord-social-science] ---
+pub mod society;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

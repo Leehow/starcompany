@@ -607,21 +607,19 @@ function M.evaluate_prm_plus_epochs(ctx)
   return state
 end
 
--- 7. 蓝图克制效用与 RFQ 排序评分 (`evaluate_blueprint_counter_utility`)
-function M.evaluate_blueprint_counter_utility(ctx)
-  local pcfg = DATA.ai.prm_and_pricing.prm_regret_config
-  if ctx.valid ~= true then
-    return { utility_bp = pcfg.invalid_specs_utility_bp }
+-- 7. 蓝图克制效用与 RFQ 排序评分 (`evaluate_blueprint_counter_utility` & 批量版)
+local function eval_single_blueprint_counter_utility_with_payoffs(pcfg, payoffs_nano, item)
+  if item.valid ~= true then
+    return pcfg.invalid_specs_utility_bp, 0, 0, 0
   end
-  local payoffs_nano = eval_payoffs_nano_from_threat(ctx.threat or {}, ctx.own_tech_bonuses_bp or { 0, 0, 0, 0, 0 })
-  local d_idx = (ctx.doctrine_index or 0) + 1
+  local d_idx = (item.doctrine_index or 0) + 1
   if d_idx < 1 then d_idx = 1 end
   if d_idx > 5 then d_idx = 5 end
   local doc_payoff = trunc_div(payoffs_nano[d_idx], NANO_PER_BP)
 
-  local cap_raw = ctx.capability_score or 1
+  local cap_raw = item.capability_score or 1
   if cap_raw < 1 then cap_raw = 1 end
-  local cost_raw = ctx.estimated_cost_milli or 1000
+  local cost_raw = item.estimated_cost_milli or 1000
   if cost_raw < 1000 then cost_raw = 1000 end
 
   local ratio = CTX.mul_div_round(cap_raw, 10000, cost_raw)
@@ -635,21 +633,44 @@ function M.evaluate_blueprint_counter_utility(ctx)
   )
 
   local duty_bonus_bp = 0
-  if ctx.has_block_eval == true then
-    local duty_term = trunc_div((ctx.duty_cycle_bp or 7500) - pcfg.duty_cycle_baseline_bp, pcfg.duty_cycle_div)
-    local edge_rem = 10000 - (ctx.max_edge_util_bp or 10000)
+  if item.has_block_eval == true then
+    local duty_term = trunc_div((item.duty_cycle_bp or 7500) - pcfg.duty_cycle_baseline_bp, pcfg.duty_cycle_div)
+    local edge_rem = 10000 - (item.max_edge_util_bp or 10000)
     if edge_rem < 0 then edge_rem = 0 end
     local edge_term = edge_rem // pcfg.edge_headroom_div
     duty_bonus_bp = duty_term + edge_term
   end
 
   local util = doc_payoff * pcfg.doc_payoff_mult + eff_ratio_bp + duty_bonus_bp
+  return util, doc_payoff, eff_ratio_bp, duty_bonus_bp
+end
+
+function M.evaluate_blueprint_counter_utility(ctx)
+  local pcfg = DATA.ai.prm_and_pricing.prm_regret_config
+  if ctx.valid ~= true then
+    return { utility_bp = pcfg.invalid_specs_utility_bp }
+  end
+  local payoffs_nano = eval_payoffs_nano_from_threat(ctx.threat or {}, ctx.own_tech_bonuses_bp or { 0, 0, 0, 0, 0 })
+  local util, doc_payoff, eff_ratio_bp, duty_bonus_bp =
+    eval_single_blueprint_counter_utility_with_payoffs(pcfg, payoffs_nano, ctx)
   return {
     utility_bp = util,
     doc_payoff_bp = doc_payoff,
     eff_ratio_bp = eff_ratio_bp,
     duty_bonus_bp = duty_bonus_bp,
   }
+end
+
+function M.evaluate_blueprint_counter_utilities_batch(ctx)
+  local pcfg = DATA.ai.prm_and_pricing.prm_regret_config
+  local payoffs_nano = eval_payoffs_nano_from_threat(ctx.threat or {}, ctx.own_tech_bonuses_bp or { 0, 0, 0, 0, 0 })
+  local items = ctx.items or {}
+  local out = {}
+  for i = 1, #items do
+    local u = eval_single_blueprint_counter_utility_with_payoffs(pcfg, payoffs_nano, items[i])
+    out[i] = u
+  end
+  return { utilities_bp = out }
 end
 
 -- 8. PRM+ 月度舰船目标尺度排序、蓝图上新、海军部主动推销、远洋方舟接单与在港换装 (`plan_prm_ship_design_and_sales`)

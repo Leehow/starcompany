@@ -37,7 +37,7 @@ use crate::v2::regional_shipyards::{
     imperial_corp_proficiency_bp, RegionalYardSponsorKind,
 };
 use crate::v2::ship_blocks::{
-    resolve_ship_macro_state, BlockChassisTier, FitOutKind, HullShellKind,
+    with_ship_macro_layout, BlockChassisTier, FitOutKind, HullShellKind,
 };
 use crate::v2::ship_cohorts::ShipCohortRole;
 use crate::v2::ship_pitch::{
@@ -136,6 +136,8 @@ impl WarshipPowerFactors {
 #[derive(Debug, Clone)]
 pub struct SovereignRouteTable {
     sys_ids: Vec<String>,
+    adj: Vec<Vec<u16>>,
+    rev_adj: Vec<Vec<u16>>,
     n: usize,
     dist: Vec<u16>,
     parent: Vec<u16>,
@@ -233,6 +235,8 @@ impl SovereignRouteTable {
         if n == 0 {
             return Self {
                 sys_ids,
+                adj: Vec::new(),
+                rev_adj: Vec::new(),
                 n: 0,
                 dist: Vec::new(),
                 parent: Vec::new(),
@@ -255,6 +259,14 @@ impl SovereignRouteTable {
             nbr_idx.sort_unstable();
             nbr_idx.dedup();
             adj.push(nbr_idx);
+        }
+
+        let mut rev_adj: Vec<Vec<u16>> = vec![Vec::new(); n];
+        for (u, nbrs) in adj.iter().enumerate() {
+            let u_u16 = u as u16;
+            for &v in nbrs {
+                rev_adj[v as usize].push(u_u16);
+            }
         }
 
         let mut dist = vec![u16::MAX; n * n];
@@ -284,10 +296,27 @@ impl SovereignRouteTable {
 
         Self {
             sys_ids,
+            adj,
+            rev_adj,
             n,
             dist,
             parent,
         }
+    }
+
+    #[inline]
+    pub(crate) fn sys_ids(&self) -> &[String] {
+        &self.sys_ids
+    }
+
+    #[inline]
+    pub(crate) fn adj(&self) -> &[Vec<u16>] {
+        &self.adj
+    }
+
+    #[inline]
+    pub(crate) fn rev_adj(&self) -> &[Vec<u16>] {
+        &self.rev_adj
     }
 
     #[inline]
@@ -1185,6 +1214,78 @@ pub(crate) fn evaluate_geopolitical_and_tactical_daily_baked<'a>(
     evaluate_geopolitical_and_tactical_daily_baked_inner(world, routes, true, collect_warship_sys)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GeoCompositePowerCfg {
+    uncrewed_bp_i64: i64,
+    hp_div_i64: i64,
+    arm_div_i64: i64,
+    dist_w: i64,
+    fh_w: i64,
+    fort_w: i64,
+    gdp_div: i64,
+    pop_mult: i64,
+    infra_min: i64,
+    infra_max: i64,
+    cb_small: i64,
+    cb_med: i64,
+    cb_cap: i64,
+    rb_small: i64,
+    rb_med: i64,
+    rb_cap: i64,
+    rprof_min: i64,
+    rprof_max: i64,
+}
+
+impl GeoCompositePowerCfg {
+    fn from_world(world: &WorldV2) -> Self {
+        thread_local! {
+            static GEO_CFG_CACHE: std::cell::RefCell<
+                Option<(String, usize, GeoCompositePowerCfg)>,
+            > = const { std::cell::RefCell::new(None) };
+        }
+        let data = world.data();
+        let luts = world.luts();
+        let luts_ptr = luts as *const sc_v2_data::ops::lut::BakedLutBank as usize;
+        if let Some(hit) = GEO_CFG_CACHE.with(|c| {
+            let b = c.borrow();
+            if let Some((ref bh, lp, cfg)) = *b {
+                if bh == &data.bundle_hash && lp == luts_ptr {
+                    return Some(cfg);
+                }
+            }
+            None
+        }) {
+            return hit;
+        }
+        let geo_cfg = luts.rule_at("/daily_polity/geopolitics");
+        let cp_cfg = geo_cfg.and_then(|v| v.get("composite_power"));
+        let cfg = Self {
+            uncrewed_bp_i64: baked_cfg_i64(cp_cfg, "uncrewed_warship_factor_bp", 2_000),
+            hp_div_i64: baked_cfg_i64(cp_cfg, "warship_hp_div", 5).max(1),
+            arm_div_i64: baked_cfg_i64(cp_cfg, "warship_armor_div", 4).max(1),
+            dist_w: baked_cfg_i64(cp_cfg, "planet_district_weight", 16_000),
+            fh_w: baked_cfg_i64(cp_cfg, "planet_foundry_hitech_weight", 48_000),
+            fort_w: baked_cfg_i64(cp_cfg, "planet_fortress_weight", 24_000),
+            gdp_div: baked_cfg_i64(cp_cfg, "planet_gdp_div", 8).max(1),
+            pop_mult: baked_cfg_i64(cp_cfg, "planet_pop_mult", 18),
+            infra_min: baked_cfg_i64(cp_cfg, "planet_infra_min_bp", 3_000),
+            infra_max: baked_cfg_i64(cp_cfg, "planet_infra_max_bp", 14_000),
+            cb_small: baked_cfg_i64(cp_cfg, "corp_berth_small", 32_000),
+            cb_med: baked_cfg_i64(cp_cfg, "corp_berth_medium", 78_000),
+            cb_cap: baked_cfg_i64(cp_cfg, "corp_berth_capital", 165_000),
+            rb_small: baked_cfg_i64(cp_cfg, "regional_bay_small", 24_000),
+            rb_med: baked_cfg_i64(cp_cfg, "regional_bay_medium", 58_000),
+            rb_cap: baked_cfg_i64(cp_cfg, "regional_bay_capital", 125_000),
+            rprof_min: baked_cfg_i64(cp_cfg, "regional_prof_min_bp", 3_000),
+            rprof_max: baked_cfg_i64(cp_cfg, "regional_prof_max_bp", 13_000),
+        };
+        GEO_CFG_CACHE.with(|c| {
+            *c.borrow_mut() = Some((data.bundle_hash.clone(), luts_ptr, cfg));
+        });
+        cfg
+    }
+}
+
 fn evaluate_geopolitical_and_tactical_daily_baked_inner<'a>(
     world: &'a WorldV2,
     routes: &SovereignRouteTable,
@@ -1193,28 +1294,28 @@ fn evaluate_geopolitical_and_tactical_daily_baked_inner<'a>(
 ) -> (GeopoliticalSystemEvaluation, DailyTacticalShipIndex<'a>) {
     let luts = world.luts();
     let geo_cfg = luts.rule_at("/daily_polity/geopolitics");
-    let cp_cfg = geo_cfg.and_then(|v| v.get("composite_power"));
     let thr_cfg = geo_cfg.and_then(|v| v.get("thresholds"));
     let prox_cfg = geo_cfg.and_then(|v| v.get("swarm_proximity_decay_bp"));
-
-    let uncrewed_bp_i64 = baked_cfg_i64(cp_cfg, "uncrewed_warship_factor_bp", 2_000);
-    let hp_div_i64 = baked_cfg_i64(cp_cfg, "warship_hp_div", 5).max(1);
-    let arm_div_i64 = baked_cfg_i64(cp_cfg, "warship_armor_div", 4).max(1);
-    let dist_w = baked_cfg_i64(cp_cfg, "planet_district_weight", 16_000);
-    let fh_w = baked_cfg_i64(cp_cfg, "planet_foundry_hitech_weight", 48_000);
-    let fort_w = baked_cfg_i64(cp_cfg, "planet_fortress_weight", 24_000);
-    let gdp_div = baked_cfg_i64(cp_cfg, "planet_gdp_div", 8).max(1);
-    let pop_mult = baked_cfg_i64(cp_cfg, "planet_pop_mult", 18);
-    let infra_min = baked_cfg_i64(cp_cfg, "planet_infra_min_bp", 3_000);
-    let infra_max = baked_cfg_i64(cp_cfg, "planet_infra_max_bp", 14_000);
-    let cb_small = baked_cfg_i64(cp_cfg, "corp_berth_small", 32_000);
-    let cb_med = baked_cfg_i64(cp_cfg, "corp_berth_medium", 78_000);
-    let cb_cap = baked_cfg_i64(cp_cfg, "corp_berth_capital", 165_000);
-    let rb_small = baked_cfg_i64(cp_cfg, "regional_bay_small", 24_000);
-    let rb_med = baked_cfg_i64(cp_cfg, "regional_bay_medium", 58_000);
-    let rb_cap = baked_cfg_i64(cp_cfg, "regional_bay_capital", 125_000);
-    let rprof_min = baked_cfg_i64(cp_cfg, "regional_prof_min_bp", 3_000);
-    let rprof_max = baked_cfg_i64(cp_cfg, "regional_prof_max_bp", 13_000);
+    let GeoCompositePowerCfg {
+        uncrewed_bp_i64,
+        hp_div_i64,
+        arm_div_i64,
+        dist_w,
+        fh_w,
+        fort_w,
+        gdp_div,
+        pop_mult,
+        infra_min,
+        infra_max,
+        cb_small,
+        cb_med,
+        cb_cap,
+        rb_small,
+        rb_med,
+        rb_cap,
+        rprof_min,
+        rprof_max,
+    } = GeoCompositePowerCfg::from_world(world);
 
     let n_pol = world.polities.len();
     let mut pol_keys: Vec<&'a str> = Vec::with_capacity(n_pol);
@@ -2663,6 +2764,7 @@ pub fn plan_geopolitical_diplomacy_and_charter(
         "polity_id": polity.id,
         "equilibrium": equilibrium_to_slug(eq),
         "is_republic": regime == RegimeKind::ParliamentaryRepublic,
+        "war_requires_assembly": crate::v2::rebellion_regime::polity_war_requires_assembly(world, &polity.id),
         "now_month": now_month,
         "own_power": own_power,
         "war_support_bp": war_support_bp,
@@ -4098,7 +4200,7 @@ fn plan_parliament_prime_minister_whip_inner(
     if polity.defeated
         || is_crisis_polity(world, &polity.id)
         || crate::v2::wild_factions::is_wild_faction_polity(&polity.id)
-        || polity_regime(world, &polity.id) != RegimeKind::ParliamentaryRepublic
+        || !crate::v2::rebellion_regime::polity_has_assembly(world, &polity.id)
     {
         return cmds;
     }
@@ -4431,7 +4533,9 @@ fn build_stationary_bandit_ctx(
         "at_war": at_war,
         "homeland_threatened": homeland_threatened,
         "is_republic": regime == RegimeKind::ParliamentaryRepublic,
-        "is_feudal": regime == RegimeKind::FeudalEmpire,
+        "tax_requires_assembly": crate::v2::rebellion_regime::polity_tax_requires_assembly(world, &polity.id),
+        "is_feudal": regime == RegimeKind::FeudalEmpire
+            && !crate::v2::rebellion_regime::polity_has_assembly(world, &polity.id),
         "max_fatigue_bp": max_fatigue,
         "max_pp_loss_bp": max_pp_loss_bp,
         "any_warning_or_worse": any_warning_or_worse,
@@ -4452,7 +4556,7 @@ fn build_stationary_bandit_ctx(
         "last_monthly_tax_revenue_milli": polity.last_monthly_tax_revenue.raw(),
         "default_rates": base_preset.rates,
         "bundle_previews": bundle_previews,
-        "avail_bond_limit_milli": crate::v2::mobilization::report(world, &polity.id).available.raw(),
+        "avail_bond_limit_milli": crate::v2::mobilization::limit(world, &polity.id).raw(),
         "subsistence_tariffs": subs_tariffs,
         "industrial_tariffs": ind_tariffs,
         "tariff_protect_ratio_bp": tariff_protect_ratio_bp,
@@ -5105,15 +5209,17 @@ fn fleet_has_boarding_capability(world: &WorldV2, fleet: &FleetV2, spare_crew_mi
         if marines > 0 {
             return true;
         }
-        if let Some((layout, _)) = resolve_ship_macro_state(world, sid) {
-            if layout.blocks.iter().any(|b| {
+        if with_ship_macro_layout(world, sid, |layout| {
+            layout.blocks.iter().any(|b| {
                 matches!(
                     b.fitout,
                     Some(FitOutKind::AssaultShuttleHangar | FitOutKind::HeavyMarineBarracks)
                 )
-            }) {
-                return true;
-            }
+            })
+        })
+        .unwrap_or(false)
+        {
+            return true;
         }
         if let Some(sh) = world.assets.ships.get(sid) {
             if sh.hp_milli > 0 && sh.crew_assigned > sh.specs.crew_min.saturating_add(spare_crew_min) {
@@ -5128,17 +5234,18 @@ fn ship_is_high_value_boarding_prize(world: &WorldV2, ship: &ShipInstance) -> bo
     if matches!(ship.specs.hull_class, HullClass::Battleship | HullClass::Cruiser) {
         return true;
     }
-    if let Some((layout, _)) = resolve_ship_macro_state(world, &ship.id) {
-        if matches!(
+    if with_ship_macro_layout(world, &ship.id, |layout| {
+        matches!(
             layout.chassis,
             BlockChassisTier::Capital | BlockChassisTier::Titan
         ) || layout
             .blocks
             .iter()
             .any(|b| b.shell == HullShellKind::OpenMegaBay)
-        {
-            return true;
-        }
+    })
+    .unwrap_or(false)
+    {
+        return true;
     }
     false
 }

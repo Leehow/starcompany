@@ -173,9 +173,20 @@ end
 -- 3. 月度各封地与行省不满度演化 (`evaluate_monthly_grievances`)
 function M.evaluate_monthly_grievances(ctx)
   local mg = rp_root().monthly_grievance or {}
+  local mt = rp_root().magnate_turmoil or {}
   local is_feudal_regime = ctx.is_feudal_regime == true
   local at_war = ctx.at_external_war == true
   local leg_crisis = ctx.legitimacy_crisis == true
+  local turmoil_stage = ctx.turmoil_stage or "stable"
+  local regent_hid = ctx.regent_house_id or ""
+  local ally_map = {}
+  local allies = ctx.regent_ally_houses or {}
+  for i = 1, #allies do
+    ally_map[allies[i]] = true
+  end
+  if regent_hid ~= "" then
+    ally_map[regent_hid] = true
+  end
   local items = ctx.planets or {}
   local out = {}
 
@@ -247,6 +258,8 @@ function M.evaluate_monthly_grievances(ctx)
 
     local delta = tax_delta
     if it.gov_kind == "feudal_fief" then
+      local hid = it.house_id or ""
+      local is_regent_ally = ally_map[hid] == true
       local due = it.due_bp or 3000
       if due > (mg.fief_due_high_cutoff_bp or 3800) then
         delta = delta
@@ -260,6 +273,23 @@ function M.evaluate_monthly_grievances(ctx)
         and fat < (mg.fief_due_mid_max_fatigue_bp or 3500)
       then
         delta = delta - (mg.fief_due_mid_relief_bp or 80)
+      end
+      if turmoil_stage == "regent_terror" then
+        if is_regent_ally then
+          delta = delta - (mt.ally_monthly_grievance_relief_bp or 80)
+        else
+          delta = delta + (mt.terror_monthly_grievance_add_bp or 140)
+          reason = "权臣摄政恐怖清洗与高压盘剥"
+        end
+      elseif turmoil_stage == "puppet_regency" then
+        if is_regent_ally then
+          delta = delta - (mt.ally_monthly_grievance_relief_bp or 80)
+        else
+          delta = delta + (mt.puppet_monthly_grievance_add_bp or 65)
+          if reason == "" then
+            reason = "摄政权臣挟天子偏私本族"
+          end
+        end
       end
     elseif it.gov_kind == "appointed_gov" then
       local ret = it.local_retention_bp or 3500
@@ -298,6 +328,10 @@ function M.evaluate_monthly_grievances(ctx)
       if yard_shut then
         delta = delta + (mg.yard_shutdown_add_bp or 350)
         reason = "地方总督船厂遭皇室持续查封关停"
+      end
+      if turmoil_stage == "regent_terror" then
+        delta = delta + (mt.terror_monthly_grievance_add_bp or 140)
+        reason = "摄政权臣加税镇压与搜刮行省"
       end
     end
 
@@ -343,6 +377,9 @@ function M.evaluate_closed_loop_and_pact(ctx)
     local yards = ctx.active_shipyards or 0
     local personnel = ctx.trained_personnel or 0
     local ships = ctx.combat_ships or 0
+    local ord_u = ctx.ordnance_units or 0
+    local stk_arms = ctx.stock_armaments_milli or 0
+    local disarmed = (ctx.compact_disarms_pact == true) and ord_u == 0 and stk_arms < stk_min
 
     return {
       mining_units = min_u,
@@ -356,7 +393,7 @@ function M.evaluate_closed_loop_and_pact(ctx)
       has_raw_subsistence = (min_u > 0 and en_u > 0 and ag_u > 0),
       has_refined_industry = (al_u > 0 and pr_u > 0),
       has_shipbuilding_capacity = (yards > 0),
-      has_armed_forces = (personnel >= (cl.min_trained_personnel or 160) and ships >= (cl.min_combat_ships or 1)),
+      has_armed_forces = (not disarmed) and (personnel >= (cl.min_trained_personnel or 160) and ships >= (cl.min_combat_ships or 1)),
     }
   elseif op == "pact_solve" then
     local members = ctx.members or {}
@@ -455,6 +492,9 @@ function M.evaluate_closed_loop_and_pact(ctx)
       end
       if ctx.ai_governor_pact then return { action = "transition" } end
     else
+      if ctx.coup_reorg_active == true then
+        return { action = "defer" }
+      end
       local function power(ships)
         local total = 0
         for i = 1, #ships do
@@ -845,6 +885,117 @@ function M.evaluate_whip_vote(ctx)
     terms = mandate_terms(ctx),
     mandate_expiry_days = pm.mandate_expiry_days,
     yard_max_pref_cap_bp = pm.yard_max_pref_cap_bp,
+  }
+end
+
+-- 6. 贵族造王拥立傀儡、权臣恐怖清算与乱世强人/宪政收束决策 (`evaluate_noble_coup_outcome`)
+function M.evaluate_noble_coup_outcome(ctx)
+  local mt = rp_root().magnate_turmoil or {}
+  local rivals = ctx.rival_houses or {}
+  local rival_cnt = #rivals
+  local prior_coups = ctx.current_turmoil_coups or 0
+  local gov_cnt = ctx.governor_count or 0
+  local treas_cr = (ctx.treasury_milli or 0) // 1000
+  local cap_pow = math.max(1, ctx.capital_power or 1)
+  local coal_pow = ctx.coalition_power or 0
+  local lit_bp = ctx.literate_plus_bp or 3000
+
+  local min_rivals = mt.kingmaker_min_rival_houses or 1
+  local terror_coups = mt.terror_min_prior_coups or 1
+  local terror_rivals = mt.terror_min_rival_houses or 2
+  local low_treas = mt.terror_low_treasury_cr or 1200
+  local sm_min_coups = mt.strongman_min_coups or 3
+  local sm_max_rivals = mt.strongman_max_rival_houses or 1
+  local sm_ratio_bp = mt.strongman_fleet_ratio_bp or 15000
+  local sm_const_lit = mt.strongman_constitutional_min_lit_bp or 5500
+  local sm_const_govs = mt.strongman_constitutional_min_govs or 2
+
+  -- Pick wealthiest non-voyager rival house deterministically for confiscation/purge if needed
+  local purge_hid = ""
+  local best_cash = -1
+  for i = 1, rival_cnt do
+    local rv = rivals[i]
+    if rv.has_voyager ~= true then
+      local c = rv.cash_milli or 0
+      if purge_hid == "" or c > best_cash or (c == best_cash and (rv.house_id or "") < purge_hid) then
+        best_cash = c
+        purge_hid = rv.house_id or ""
+      end
+    end
+  end
+
+  local mode = "dynastic_replacement"
+  local next_stage = "stable"
+  local puppet_active = false
+  local set_crisis = false
+  local hike_poll_high = false
+  local reset_poll_medium = false
+  local calm_governors = false
+  local strongman_charter = ""
+  local do_purge_hid = ""
+
+  local strongman_ready = (prior_coups >= sm_min_coups and (rival_cnt <= sm_max_rivals or (coal_pow * 10000 >= cap_pow * sm_ratio_bp)))
+    or (prior_coups >= 2 and rival_cnt == 0)
+
+  if strongman_ready then
+    mode = "strongman_consolidation"
+    next_stage = "consolidated"
+    puppet_active = false
+    set_crisis = false
+    reset_poll_medium = true
+    calm_governors = true
+    do_purge_hid = purge_hid
+    if lit_bp >= sm_const_lit and gov_cnt >= sm_const_govs then
+      strongman_charter = "constitutional_bicameral"
+    else
+      strongman_charter = "crown_responsible_cabinet"
+    end
+  elseif rival_cnt >= min_rivals then
+    puppet_active = true
+    if prior_coups >= terror_coups or rival_cnt >= terror_rivals or treas_cr < low_treas then
+      mode = "puppet_regent_terror"
+      next_stage = "regent_terror"
+      set_crisis = true
+      hike_poll_high = (treas_cr < low_treas)
+      do_purge_hid = purge_hid
+    else
+      mode = "puppet_regent_oligarchy"
+      next_stage = "puppet_regency"
+      set_crisis = false
+    end
+  else
+    -- Sole surviving magnate with no prior turmoil: clean dynastic replacement
+    mode = "dynastic_replacement"
+    next_stage = "stable"
+    puppet_active = false
+    calm_governors = true
+    reset_poll_medium = true
+  end
+
+  return {
+    mode = mode,
+    next_turmoil_stage = next_stage,
+    puppet_monarch_active = puppet_active,
+    legitimacy_crisis = set_crisis,
+    hike_poll_high = hike_poll_high,
+    reset_poll_medium = reset_poll_medium,
+    calm_governors = calm_governors,
+    purge_house_id = do_purge_hid,
+    strongman_charter = strongman_charter,
+    ally_due_cut_bp = mt.ally_due_cut_bp or 800,
+    ally_min_due_bp = mt.ally_min_due_bp or 1200,
+    ally_loyalty_bp = mt.ally_loyalty_bp or 8800,
+    ally_grievance_bp = mt.ally_grievance_bp or 400,
+    rival_due_hike_bp = mt.rival_due_hike_bp or 600,
+    rival_max_due_bp = mt.rival_max_due_bp or 4800,
+    rival_grievance_add_bp = (mode == "puppet_regent_terror")
+      and (mt.rival_terror_grievance_add_bp or 1400)
+      or (mt.rival_puppet_grievance_add_bp or 500),
+    terror_gov_retention_cut_bp = (mode == "puppet_regent_terror") and (mt.terror_gov_retention_cut_bp or 500) or 0,
+    terror_gov_min_retention_bp = mt.terror_gov_min_retention_bp or 1200,
+    terror_gov_grievance_add_bp = (mode == "puppet_regent_terror") and (mt.terror_gov_grievance_add_bp or 900) or 0,
+    confiscate_crown_share_bp = mt.confiscate_crown_share_bp or 6000,
+    coup_reorg_min_months = mt.coup_reorg_min_months or 12,
   }
 end
 

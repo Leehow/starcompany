@@ -204,6 +204,25 @@ pub struct PolityRegimeState {
     pub parliament: ParliamentState,
     #[serde(default)]
     pub last_secession_month: Option<u32>,
+    /// Historical magnate turmoil stage: `"stable"` | `"puppet_regency"` | `"regent_terror"` | `"consolidated"`.
+    #[serde(default)]
+    pub turmoil_stage: String,
+    #[serde(default)]
+    pub puppet_monarch_active: bool,
+    #[serde(default)]
+    pub regent_house_id: Option<HouseId>,
+    #[serde(default)]
+    pub regent_house_name: Option<String>,
+    #[serde(default)]
+    pub regent_ally_houses: BTreeSet<HouseId>,
+    #[serde(default)]
+    pub turmoil_coup_count: u16,
+    #[serde(default)]
+    pub purged_houses_count: u16,
+    #[serde(default)]
+    pub strongman_consolidations: u16,
+    #[serde(default)]
+    pub last_coup_month: Option<u32>,
 }
 
 impl Default for PolityRegimeState {
@@ -222,6 +241,15 @@ impl PolityRegimeState {
             last_transition_summary_zh: String::new(),
             parliament: ParliamentState::with_data(data),
             last_secession_month: None,
+            turmoil_stage: "stable".to_string(),
+            puppet_monarch_active: false,
+            regent_house_id: None,
+            regent_house_name: None,
+            regent_ally_houses: BTreeSet::new(),
+            turmoil_coup_count: 0,
+            purged_houses_count: 0,
+            strongman_consolidations: 0,
+            last_coup_month: None,
         }
     }
 }
@@ -373,6 +401,8 @@ pub struct ActiveCivilWarRecord {
     pub pact_id: String,
     pub leader_kind: PactLeaderKind,
     pub leader_house_name: Option<String>,
+    #[serde(default)]
+    pub ally_houses: BTreeSet<HouseId>,
     pub started_day: u64,
 }
 
@@ -484,6 +514,12 @@ pub struct ViewRegimeAndParliament {
     pub legitimacy_crisis: bool,
     pub transition_count: u16,
     pub last_transition_summary_zh: String,
+    pub turmoil_stage: String,
+    pub puppet_monarch_active: bool,
+    pub regent_house_name: Option<String>,
+    pub turmoil_coup_count: u16,
+    pub purged_houses_count: u16,
+    pub strongman_consolidations: u16,
     pub open_procurement_mandate: bool,
     pub imperial_yard_preference_cap_bp: u16,
     pub total_parliament_seats: u16,
@@ -530,6 +566,39 @@ pub fn polity_imperial_yard_preference_bp(world: &WorldV2, polity_id: &str) -> u
     } else {
         feudal_pref
     }
+}
+
+/// Returns `true` when `polity_id` operates a parliamentary/representative assembly
+/// (either a legacy `ParliamentaryRepublic` or a composable `CouncilCharter` with chambers).
+pub fn polity_has_assembly(world: &WorldV2, polity_id: &str) -> bool {
+    polity_regime(world, polity_id) == RegimeKind::ParliamentaryRepublic
+        || world
+            .society
+            .polities
+            .get(polity_id)
+            .is_some_and(|ps| !ps.charter.chambers.is_empty())
+}
+
+/// Returns `true` when tax/budget hikes require an approved Assembly mandate.
+pub fn polity_tax_requires_assembly(world: &WorldV2, polity_id: &str) -> bool {
+    polity_regime(world, polity_id) == RegimeKind::ParliamentaryRepublic
+        || world.society.polities.get(polity_id).is_some_and(|ps| {
+            !ps.charter.chambers.is_empty()
+                && ps
+                    .charter
+                    .domain_requires_assembly_approval(crate::v2::society::state::domain_bits::TAX_BUDGET)
+        })
+}
+
+/// Returns `true` when declaring war requires an approved Assembly mandate.
+pub fn polity_war_requires_assembly(world: &WorldV2, polity_id: &str) -> bool {
+    polity_regime(world, polity_id) == RegimeKind::ParliamentaryRepublic
+        || world.society.polities.get(polity_id).is_some_and(|ps| {
+            !ps.charter.chambers.is_empty()
+                && ps
+                    .charter
+                    .domain_requires_assembly_approval(crate::v2::society::state::domain_bits::WAR_PEACE)
+        })
 }
 
 /// Configured rebellion launch grievance threshold (`bp`) loaded from `world_systems.rebellion_parliament`.
@@ -1806,6 +1875,30 @@ fn build_closed_loop_ctx(
     let mut stock_energy = Milli::ZERO;
     let mut stock_food = Milli::ZERO;
     let mut stock_precision = Milli::ZERO;
+    let mut stock_armaments = Milli::ZERO;
+    let mut ordnance_units: u32 = 0;
+    for pl_id in member_planets {
+        if let Some(pl) = world.galaxy.planets.get(pl_id) {
+            if let Some(f) = pl.dev.firms.get(&FirmSector::OrdnanceWorks) {
+                if !f.suspended && f.installed_scale.raw() >= 500 {
+                    ordnance_units += 1;
+                }
+                if let Some(&q) = f.output_inventory.get("armaments") {
+                    stock_armaments += q.max(Milli::ZERO);
+                }
+            }
+        }
+    }
+    let compact_disarms_pact = world
+        .society
+        .polities
+        .get(polity_id)
+        .and_then(|ps| ps.active_compact.as_ref())
+        .is_some_and(|c| {
+            c.active
+                && c.monopoly_sectors.contains(&FirmSector::OrdnanceWorks)
+                && member_planets.iter().all(|pl_id| c.signatory_planets.contains(pl_id))
+        });
 
     for (k, &qty) in &world.assets.stocks {
         if k.lien.is_some() || qty.raw() <= 0 {
@@ -1829,6 +1922,7 @@ fn build_closed_loop_ctx(
             "energy" => stock_energy += qty,
             "food" => stock_food += qty,
             "superconductors" | "armor_plate" | "composites" => stock_precision += qty,
+            "armaments" => stock_armaments += qty,
             _ => {}
         }
     }
@@ -1879,7 +1973,10 @@ fn build_closed_loop_ctx(
         "stock_minerals_milli": stock_minerals.raw(),
         "stock_food_milli": stock_food.raw(),
         "stock_energy_milli": stock_energy.raw(),
-        "stock_precision_milli": stock_precision.raw()
+        "stock_precision_milli": stock_precision.raw(),
+        "stock_armaments_milli": stock_armaments.raw(),
+        "ordnance_units": ordnance_units,
+        "compact_disarms_pact": compact_disarms_pact
     })
 }
 
@@ -2353,8 +2450,11 @@ fn trigger_ready_underground_pacts_with_rules(
         .rebellion_parliament
         .rebellion_min_members
         .max(1);
-    let swarm_brood_active =
-        world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+    let swarm_brood_active = matches!(
+        world.governance.void_swarm.stage,
+        crate::v2::void_swarm::VoidSwarmStage::SubspaceTremors
+            | crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
+    );
     let now_month = world.clock.month_index();
     let mut notes = Vec::new();
     for pact_id in ready_ids {
@@ -2414,6 +2514,18 @@ fn trigger_ready_underground_pacts_with_rules(
             .get(polity_id)
             .and_then(|st| st.last_secession_month)
             .is_some_and(|last_m| now_month < last_m.saturating_add(cooldown));
+        let coup_reorg_months = regime_rules(world)
+            .get("magnate_turmoil")
+            .and_then(|m| m.get("coup_reorg_min_months"))
+            .and_then(Value::as_u64)
+            .unwrap_or(12) as u32;
+        let coup_reorg_active = world
+            .governance
+            .regime_book
+            .polities
+            .get(polity_id)
+            .and_then(|st| st.last_coup_month)
+            .is_some_and(|last_m| now_month < last_m.saturating_add(coup_reorg_months));
         let living_human_polities = world
             .polities
             .iter()
@@ -2438,6 +2550,7 @@ fn trigger_ready_underground_pacts_with_rules(
                 "ai_governor_pact": is_ai_feudal && matches!(leader_kind, PactLeaderKind::GovernorCoalition(_)),
                 "swarm_active": swarm_brood_active,
                 "cooldown_active": secession_cooldown_active,
+                "coup_reorg_active": coup_reorg_active,
                 "total_op_planets": op_planet_count,
                 "living_human_polities": living_human_polities,
                 "member_count": planets.len(),
@@ -2457,11 +2570,12 @@ fn trigger_ready_underground_pacts_with_rules(
                     pact.detected_by_lord = true;
                     pact.secrecy_bp = 0;
                 }
-                notes.push(execute_usurpation_regime_transition(
+                notes.push(execute_usurpation_regime_transition_with_allies(
                     world,
                     polity_id,
                     &leader_kind,
                     None,
+                    &houses,
                 )?);
             }
             Some("secede") => {
@@ -2973,6 +3087,15 @@ pub fn execute_pact_secession(
                 last_transition_summary_zh: "裂土自立开国".to_string(),
                 parliament,
                 last_secession_month: Some(secession_month),
+                turmoil_stage: "stable".to_string(),
+                puppet_monarch_active: false,
+                regent_house_id: None,
+                regent_house_name: None,
+                regent_ally_houses: BTreeSet::new(),
+                turmoil_coup_count: 0,
+                purged_houses_count: 0,
+                strongman_consolidations: 0,
+                last_coup_month: None,
             },
         );
     }
@@ -3003,6 +3126,7 @@ pub fn execute_pact_secession(
                 pact_id: pact_id.to_string(),
                 leader_kind: pact.leader_kind.clone(),
                 leader_house_name: leader_house_name_opt,
+                ally_houses: pact.member_houses.clone(),
                 started_day: world.clock.day,
             },
         );
@@ -3076,11 +3200,226 @@ pub fn execute_usurpation_regime_transition(
     leader_kind: &PactLeaderKind,
     override_house_name: Option<String>,
 ) -> Result<String, CoreError> {
-    let summary = apply_usurpation(world, polity_id, leader_kind, override_house_name)?;
-    if matches!(leader_kind, PactLeaderKind::GovernorCoalition(_)) {
+    let empty_allies = BTreeSet::new();
+    execute_usurpation_regime_transition_with_allies(
+        world,
+        polity_id,
+        leader_kind,
+        override_house_name,
+        &empty_allies,
+    )
+}
+
+pub fn execute_usurpation_regime_transition_with_allies(
+    world: &mut WorldV2,
+    polity_id: &str,
+    leader_kind: &PactLeaderKind,
+    override_house_name: Option<String>,
+    ally_houses: &BTreeSet<HouseId>,
+) -> Result<String, CoreError> {
+    let summary = apply_usurpation(
+        world,
+        polity_id,
+        leader_kind,
+        override_house_name,
+        ally_houses,
+    )?;
+    if matches!(leader_kind, PactLeaderKind::GovernorCoalition(_))
+        || polity_has_assembly(world, polity_id)
+    {
         recompute_parliament_apportionment(world, polity_id);
     }
     Ok(summary)
+}
+
+/// Proscribe & confiscate a defeated rival noble house during Regent Terror or Strongman
+/// Consolidation with 100% SFC conservation (I1–I4 account closure), compact claim forfeiture,
+/// ship cohort normalization, and clean fief conversion to Crown/AppointedGov.
+fn confiscate_rival_noble_house_sfc_clean(
+    world: &mut WorldV2,
+    polity_id: &str,
+    victim_house_id: &str,
+    regent_house_id: Option<&str>,
+    crown_share_bp: i64,
+    transition: &Value,
+) -> Result<Option<(String, PlanetId)>, CoreError> {
+    let Some(victim_snap) = world.governance.houses.get(victim_house_id).cloned() else {
+        return Ok(None);
+    };
+    if victim_snap.polity_id != polity_id
+        || world
+            .governance
+            .voyager_book
+            .charters
+            .contains_key(victim_house_id)
+    {
+        return Ok(None);
+    }
+    let _ = crate::v2::society::equity_registry::forfeit_beneficiary_claims(
+        world,
+        &crate::v2::society::CompactBeneficiary::NobleHouse {
+            house_id: victim_house_id.to_string(),
+        },
+    );
+
+    let victim_acc = AccountId::NobleHouse(victim_house_id.to_string());
+    let bal = world.ledger.balance(&victim_acc);
+    if bal.raw() > 0 {
+        let to_crown = bal.mul_bp_floor(crown_share_bp.clamp(0, 10_000));
+        let to_regent = bal - to_crown;
+        let mut postings = Vec::new();
+        if to_crown.raw() > 0 {
+            postings.push(Posting {
+                from: victim_acc.clone(),
+                to: AccountId::Polity(polity_id.to_string()),
+                amount: to_crown,
+                reason: format!("权臣清算抄家充公：{} 财货收归国库", victim_snap.name),
+                external_kind: None,
+            });
+        }
+        if to_regent.raw() > 0 {
+            let dst = regent_house_id
+                .filter(|rid| *rid != victim_house_id && world.governance.houses.contains_key(*rid))
+                .map(|rid| AccountId::NobleHouse(rid.to_string()))
+                .unwrap_or_else(|| AccountId::Polity(polity_id.to_string()));
+            postings.push(Posting {
+                from: victim_acc.clone(),
+                to: dst,
+                amount: to_regent,
+                reason: format!("权臣清算分赃：{} 抄没家产", victim_snap.name),
+                external_kind: None,
+            });
+        }
+        if !postings.is_empty() {
+            world.ledger.commit_batch(postings)?;
+        }
+    }
+    if world.ledger.balances.contains_key(&victim_acc) {
+        world.ledger.close_account(&victim_acc)?;
+    }
+
+    let victim_owner = OwnerId::NobleHouse(victim_house_id.to_string());
+    let pol_owner = OwnerId::Polity(polity_id.to_string());
+    let ship_ids: Vec<String> = world
+        .assets
+        .ships
+        .values()
+        .filter(|s| s.owner == victim_owner)
+        .map(|s| s.id.clone())
+        .collect();
+    for sid in ship_ids {
+        world.assets.transfer_ship_owner(&sid, pol_owner.clone())?;
+        crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(world, &sid, &pol_owner);
+    }
+    let stock_keys: Vec<(LocationId, ItemKey, Milli)> = world
+        .assets
+        .stocks
+        .iter()
+        .filter(|(k, _)| k.owner == victim_owner && k.lien.is_none())
+        .map(|(k, &v)| (k.location.clone(), k.item.clone(), v))
+        .collect();
+    for (loc, item, qty) in stock_keys {
+        world.assets.transfer_stock(
+            &victim_owner,
+            &loc,
+            None,
+            pol_owner.clone(),
+            loc.clone(),
+            None,
+            &item,
+            qty,
+        )?;
+    }
+    if let Some(pol) = world.polities.get_mut(polity_id) {
+        for fl in pol.fleets.values_mut() {
+            if fl.owner_house.as_deref() == Some(victim_house_id) {
+                fl.owner_house = None;
+                fl.name = format!("收编藩镇舰队·{}", fl.id);
+            }
+        }
+    }
+    super::exchange::retire(world, victim_house_id);
+    world.ledger.exchange.families.remove(victim_house_id);
+    world.governance.houses.remove(victim_house_id);
+    world
+        .governance
+        .active_house_deals
+        .retain(|d| d.house_id != victim_house_id);
+    world
+        .governance
+        .regime_book
+        .house_grievance_bp
+        .remove(victim_house_id);
+    world
+        .governance
+        .regime_book
+        .house_grievance_drivers
+        .remove(victim_house_id);
+
+    let holder_tag = format!("noble_house:{victim_house_id}");
+    if let Some(ps) = world.society.polities.get_mut(polity_id) {
+        for seat in &mut ps.charter.minister_seats {
+            if seat.holder_id.as_deref() == Some(holder_tag.as_str()) {
+                seat.holder_id = None;
+                seat.holder_name_zh = None;
+            }
+        }
+    }
+
+    let cap_planet_id = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_planet_id.clone())
+        .unwrap_or_default();
+    let now_month = world.clock.month_index();
+    let pl_id = victim_snap.planet_id.clone();
+    if let Some(rec) = world.governance.planets.get_mut(&pl_id) {
+        if matches!(
+            &rec.governance,
+            PlanetGovernance::FeudalFief { house_id, .. }
+                | PlanetGovernance::Revolt { house_id, .. }
+                if house_id == victim_house_id
+        ) {
+            if pl_id == cap_planet_id {
+                rec.governance = PlanetGovernance::DirectRule;
+            } else {
+                let gov_id = world.ids.alloc("gov");
+                let pl_name = world
+                    .galaxy
+                    .planets
+                    .get(&pl_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| pl_id.clone());
+                world.governance.governors.insert(
+                    gov_id.clone(),
+                    Governor {
+                        id: gov_id.clone(),
+                        polity_id: polity_id.to_string(),
+                        name: format!("{pl_name}抄没军管总督"),
+                        planet_id: pl_id.clone(),
+                        appointed_month: now_month,
+                        term_end_month: now_month + transition["term_months"].as_i64().unwrap_or(48) as u32,
+                        death_month: now_month + transition["death_months"].as_i64().unwrap_or(240) as u32,
+                        greed_bp: transition["greed_bp"].as_i64().unwrap_or(750) as u16,
+                        ability_bp: transition["ability_bp"].as_i64().unwrap_or(6800) as u16,
+                        loyalty_bp: transition["loyalty_bp"].as_i64().unwrap_or(8200) as i32,
+                        proven_illicit: Milli::ZERO,
+                        cumulative_skim: Milli::ZERO,
+                        last_month_skim: Milli::ZERO,
+                        audited_reveal_month: None,
+                    },
+                );
+                rec.governance = PlanetGovernance::AppointedGov {
+                    gov_id,
+                    salary: Milli::from_int(transition["salary_cr"].as_i64().unwrap_or(35)),
+                    local_retention_bp: transition["retention_reset_bp"].as_i64().unwrap_or(2800) as u16,
+                };
+                rec.turnover_penalty_months = 0;
+            }
+        }
+    }
+
+    Ok(Some((victim_snap.name, pl_id)))
 }
 
 fn apply_usurpation(
@@ -3088,13 +3427,8 @@ fn apply_usurpation(
     polity_id: &str,
     leader_kind: &PactLeaderKind,
     override_house_name: Option<String>,
+    ally_houses: &BTreeSet<HouseId>,
 ) -> Result<String, CoreError> {
-    let due_cut = world
-        .luts()
-        .rule_i64("/rebellion_daily/usurpation_due_concession_bp", 0) as u16;
-    let min_due = world
-        .luts()
-        .rule_i64("/rebellion_daily/usurpation_min_due_bp", 0) as u16;
     let transition = world
         .luts()
         .rule_at("/rebellion_daily/transition")
@@ -3113,9 +3447,146 @@ fn apply_usurpation(
                         .map(|h| h.name.clone())
                 })
                 .unwrap_or_else(|| "新朝藩王".to_string());
-            let new_dynasty = format!("{house_name}皇朝");
+            let mut allies: BTreeSet<HouseId> = ally_houses.clone();
+            if world.governance.houses.contains_key(house_id) {
+                allies.insert(house_id.clone());
+            }
 
-            // Grant feudal charter due_bp concessions (-800 bp down to min 1,500 bp) & calm noble grievances.
+            let mut rival_payload = Vec::new();
+            for h in world.governance.houses.values() {
+                if h.polity_id == polity_id && !allies.contains(&h.id) {
+                    let cash = world
+                        .ledger
+                        .balance(&AccountId::NobleHouse(h.id.clone()))
+                        .raw();
+                    let has_voy = world.governance.voyager_book.charters.contains_key(&h.id);
+                    rival_payload.push(json!({
+                        "house_id": h.id,
+                        "planet_id": h.planet_id,
+                        "cash_milli": cash,
+                        "has_voyager": has_voy,
+                    }));
+                }
+            }
+            let gov_cnt = world
+                .governance
+                .planets
+                .iter()
+                .filter(|(pl_id, rec)| {
+                    matches!(rec.governance, PlanetGovernance::AppointedGov { .. })
+                        && world
+                            .galaxy
+                            .planets
+                            .get(*pl_id)
+                            .is_some_and(|p| p.owner_polity.as_deref() == Some(polity_id))
+                })
+                .count();
+            let prior_coups = world
+                .governance
+                .regime_book
+                .polities
+                .get(polity_id)
+                .map(|s| s.turmoil_coup_count)
+                .unwrap_or(0);
+            let treasury_milli = world
+                .ledger
+                .balance(&AccountId::Polity(polity_id.to_string()))
+                .raw();
+            let mut tot_civ = 0i64;
+            let mut tot_lit = 0i64;
+            for pl in world.galaxy.planets.values() {
+                if pl.stage == ColonizationStage::Operational
+                    && pl.owner_polity.as_deref() == Some(polity_id)
+                {
+                    if let Some(sv) = world.society.strata.planet_civilians.get(&pl.id) {
+                        tot_civ += sv.total();
+                        tot_lit += sv.literate + sv.skilled + sv.researcher;
+                    }
+                }
+            }
+            let lit_bp = if tot_civ > 0 {
+                ((i128::from(tot_lit) * 10_000) / i128::from(tot_civ)).clamp(0, 10_000) as i64
+            } else {
+                3_000
+            };
+            let cap_sys = world
+                .polities
+                .get(polity_id)
+                .map(|p| p.capital_system_id.clone())
+                .unwrap_or_default();
+            let mut cap_pow = 0i64;
+            let mut coal_pow = 0i64;
+            if let Some(pol) = world.polities.get(polity_id) {
+                for fl in pol.fleets.values() {
+                    let fp: i64 = fl
+                        .ship_ids
+                        .iter()
+                        .filter_map(|sid| world.assets.ships.get(sid))
+                        .map(|s| s.hp_milli / 1_000 + s.specs.firepower_milli / 100)
+                        .sum();
+                    if fl.owner_house.as_ref().is_some_and(|h| allies.contains(h)) {
+                        coal_pow += fp;
+                    } else if fl.system_id == cap_sys {
+                        cap_pow += fp;
+                    }
+                }
+            }
+
+            let eval = eval_world_lua_policy(
+                world,
+                "world/parliament_rebellion.lua",
+                "evaluate_noble_coup_outcome",
+                &json!({
+                    "rival_houses": rival_payload,
+                    "current_turmoil_coups": prior_coups,
+                    "governor_count": gov_cnt,
+                    "treasury_milli": treasury_milli,
+                    "capital_power": cap_pow,
+                    "coalition_power": coal_pow,
+                    "literate_plus_bp": lit_bp,
+                }),
+            )?;
+
+            let mode = eval["mode"].as_str().unwrap_or("dynastic_replacement");
+            let next_stage = eval["next_turmoil_stage"].as_str().unwrap_or("stable");
+            let puppet_active = eval["puppet_monarch_active"].as_bool().unwrap_or(false);
+            let set_crisis = eval["legitimacy_crisis"].as_bool().unwrap_or(false);
+            let hike_poll_high = eval["hike_poll_high"].as_bool().unwrap_or(false);
+            let reset_poll_med = eval["reset_poll_medium"].as_bool().unwrap_or(false);
+            let calm_governors = eval["calm_governors"].as_bool().unwrap_or(false);
+            let purge_hid = eval["purge_house_id"].as_str().unwrap_or("").to_string();
+            let strongman_charter = eval["strongman_charter"].as_str().unwrap_or("").to_string();
+            let ally_due_cut = eval["ally_due_cut_bp"].as_u64().unwrap_or(800) as u16;
+            let ally_min_due = eval["ally_min_due_bp"].as_u64().unwrap_or(1200) as u16;
+            let ally_loyalty = eval["ally_loyalty_bp"].as_i64().unwrap_or(8800) as i32;
+            let ally_griev = eval["ally_grievance_bp"].as_u64().unwrap_or(400) as u16;
+            let rival_due_hike = eval["rival_due_hike_bp"].as_u64().unwrap_or(600) as u16;
+            let rival_max_due = eval["rival_max_due_bp"].as_u64().unwrap_or(4800) as u16;
+            let rival_griev_add = eval["rival_grievance_add_bp"].as_i64().unwrap_or(0) as i32;
+            let gov_ret_cut = eval["terror_gov_retention_cut_bp"].as_u64().unwrap_or(0) as u16;
+            let gov_ret_min = eval["terror_gov_min_retention_bp"].as_u64().unwrap_or(1200) as u16;
+            let gov_griev_add = eval["terror_gov_grievance_add_bp"].as_i64().unwrap_or(0) as i32;
+            let crown_share_bp = eval["confiscate_crown_share_bp"].as_i64().unwrap_or(6000);
+            let calm_planet_g = transition["grievance_bp"].as_u64().unwrap_or(600) as u16;
+
+            let mut purged_name_opt: Option<String> = None;
+            let mut confiscated_garrison_planet: Option<PlanetId> = None;
+            if !purge_hid.is_empty() {
+                if let Some((v_name, v_pl)) = confiscate_rival_noble_house_sfc_clean(
+                    world,
+                    polity_id,
+                    &purge_hid,
+                    Some(house_id.as_str()),
+                    crown_share_bp,
+                    &transition,
+                )? {
+                    purged_name_opt = Some(v_name);
+                    confiscated_garrison_planet = Some(v_pl);
+                }
+            }
+
+            let mut squeezed_gov_planets = Vec::new();
+            let mut calmed_gov_planets = Vec::new();
             for (pl_id, rec) in world.governance.planets.iter_mut() {
                 let owned = world
                     .galaxy
@@ -3125,10 +3596,68 @@ fn apply_usurpation(
                 if !owned {
                     continue;
                 }
-                if let PlanetGovernance::FeudalFief { due_bp, .. } = &mut rec.governance {
-                    *due_bp = due_bp.saturating_sub(due_cut).max(min_due);
+                match &mut rec.governance {
+                    PlanetGovernance::FeudalFief {
+                        house_id: fief_hid,
+                        due_bp,
+                    } => {
+                        if allies.contains(fief_hid) || calm_governors {
+                            *due_bp = due_bp.saturating_sub(ally_due_cut).max(ally_min_due);
+                        } else if mode == "puppet_regent_terror" {
+                            *due_bp = due_bp.saturating_add(rival_due_hike).min(rival_max_due);
+                        }
+                    }
+                    PlanetGovernance::AppointedGov {
+                        local_retention_bp, ..
+                    } => {
+                        if confiscated_garrison_planet.as_deref() == Some(pl_id.as_str()) {
+                            // Freshly installed military garrison loyal to the regent's purge
+                            calmed_gov_planets.push(pl_id.clone());
+                        } else if gov_ret_cut > 0 {
+                            *local_retention_bp =
+                                local_retention_bp.saturating_sub(gov_ret_cut).max(gov_ret_min);
+                            squeezed_gov_planets.push(pl_id.clone());
+                        } else if calm_governors {
+                            calmed_gov_planets.push(pl_id.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
+            for pl_id in squeezed_gov_planets {
+                bump_planet_grievance(world, &pl_id, gov_griev_add, "摄政权臣高压镇压与削减省库留存");
+            }
+            for pl_id in calmed_gov_planets {
+                world
+                    .governance
+                    .regime_book
+                    .planet_grievance_bp
+                    .insert(pl_id.clone(), calm_planet_g);
+                world
+                    .governance
+                    .regime_book
+                    .planet_grievance_drivers
+                    .remove(&pl_id);
+            }
+
+            if let Some(pol) = world.polities.get_mut(polity_id) {
+                if hike_poll_high
+                    && matches!(
+                        pol.fiscal.poll_tax_tier,
+                        PollTaxTier::VeryLow | PollTaxTier::Low | PollTaxTier::Medium
+                    )
+                {
+                    pol.fiscal.poll_tax_tier = PollTaxTier::High;
+                } else if reset_poll_med
+                    && matches!(
+                        pol.fiscal.poll_tax_tier,
+                        PollTaxTier::High | PollTaxTier::VeryHigh
+                    )
+                {
+                    pol.fiscal.poll_tax_tier = PollTaxTier::Medium;
+                }
+            }
+
             let hids: Vec<String> = world
                 .governance
                 .houses
@@ -3137,32 +3666,152 @@ fn apply_usurpation(
                 .map(|h| h.id.clone())
                 .collect();
             for hid in hids {
-                if let Some(h) = world.governance.houses.get_mut(&hid) {
-                    h.stance = HouseStance::Loyal;
-                    h.loyalty_bp = transition["loyalty_bp"].as_i64().unwrap() as i32;
+                if allies.contains(&hid) || calm_governors {
+                    if let Some(h) = world.governance.houses.get_mut(&hid) {
+                        h.stance = HouseStance::Loyal;
+                        h.loyalty_bp = ally_loyalty;
+                    }
+                    world
+                        .governance
+                        .regime_book
+                        .house_grievance_bp
+                        .insert(hid.clone(), ally_griev);
+                    world
+                        .governance
+                        .regime_book
+                        .house_grievance_drivers
+                        .remove(&hid);
+                } else if rival_griev_add > 0 {
+                    if let Some(h) = world.governance.houses.get_mut(&hid) {
+                        h.loyalty_bp = (h.loyalty_bp - (rival_griev_add / 2)).clamp(0, 10_000);
+                    }
+                    let rsn = if mode == "puppet_regent_terror" {
+                        "权臣恐怖清算与迫害异己"
+                    } else {
+                        "摄政权臣挟傀儡专权偏私"
+                    };
+                    bump_house_grievance(world, &hid, rival_griev_add, rsn);
                 }
-                world.governance.regime_book.house_grievance_bp.insert(
-                    hid,
-                    transition["house_grievance_bp"].as_u64().unwrap() as u16,
-                );
             }
 
-            let summary = format!(
-                "【逼宫易代】藩王盟主「{house_name}」入主帝都废黜旧主，登基开创「{new_dynasty}」！维持封建帝制并颁布减贡诏书，玩家继续执掌新朝皇权。"
-            );
+            for pact in world.governance.regime_book.underground_pacts.values_mut() {
+                if pact.polity_id == polity_id
+                    && matches!(
+                        pact.stage,
+                        UndergroundPactStage::Forming | UndergroundPactStage::ClosedLoopReady
+                    )
+                {
+                    pact.stage = UndergroundPactStage::Dismantled;
+                }
+            }
+
+            if puppet_active {
+                let tpl_ptr = "/society/compact_and_ascension/ai_strategy/charter_templates/noble_cabinet";
+                let mut regent_charter = world
+                    .data()
+                    .section(tpl_ptr)
+                    .and_then(|v| serde_json::from_value::<crate::v2::society::CouncilCharter>(v.clone()).ok())
+                    .unwrap_or_default();
+                if let Some(seat) = regent_charter.minister_seats.first_mut() {
+                    seat.title_zh = if mode == "puppet_regent_terror" {
+                        "铁血摄政大宰相".into()
+                    } else {
+                        "挟主摄政大宰相".into()
+                    };
+                    seat.source = crate::v2::society::MinisterSource::Hereditary;
+                    seat.holder_id = Some(format!("noble_house:{house_id}"));
+                    seat.holder_name_zh = Some(house_name.clone());
+                }
+                if let Some(ps) = world.society.polities.get_mut(polity_id) {
+                    regent_charter.revision = ps.charter.revision.saturating_add(1);
+                    ps.charter = regent_charter;
+                    ps.wings.living_deity_proclaimed = false;
+                }
+                crate::v2::society::council::refresh_council_channels(world, polity_id);
+            } else if !strongman_charter.is_empty() {
+                let tpl_ptr = format!(
+                    "/society/compact_and_ascension/ai_strategy/charter_templates/{strongman_charter}"
+                );
+                if let Some(ch) = world
+                    .data()
+                    .section(&tpl_ptr)
+                    .and_then(|v| serde_json::from_value::<crate::v2::society::CouncilCharter>(v.clone()).ok())
+                {
+                    if let Some(ps) = world.society.polities.get_mut(polity_id) {
+                        let mut next_ch = ch;
+                        next_ch.revision = ps.charter.revision.saturating_add(1);
+                        ps.charter = next_ch;
+                        ps.wings.living_deity_proclaimed = false;
+                    }
+                    crate::v2::society::council::refresh_council_channels(world, polity_id);
+                }
+            }
+
+            let purge_note = purged_name_opt
+                .as_deref()
+                .map(|nm| format!("并抄家除爵政敌「{nm}」"))
+                .unwrap_or_default();
+            let (new_dynasty, summary) = match mode {
+                "puppet_regent_terror" => (
+                    format!("傀儡虚君（{house_name}铁血摄政）"),
+                    format!(
+                        "【逼宫易代 · 拥立傀儡与恐怖清算】权臣「{house_name}」入主帝都拥立傀儡虚君、自任铁血摄政大宰相，仅厚赏同盟藩阀，对异己加贡镇压{purge_note}，朝野陷入动荡清洗！"
+                    ),
+                ),
+                "puppet_regent_oligarchy" => (
+                    format!("傀儡虚君（{house_name}摄政）"),
+                    format!(
+                        "【逼宫易代 · 造王拥立傀儡】大贵族「{house_name}」未敢贸然称帝，改立宗室傀儡并坐镇皇家商议厅出任摄政大宰相，仅减免本派同盟贡赋，其余藩镇与总督怨气未消。"
+                    ),
+                ),
+                "strongman_consolidation" => (
+                    format!("{house_name}中兴强权朝"),
+                    format!(
+                        "【逼宫易代 · 强人定鼎终结乱世】历次豪族混战清洗之后，强人「{house_name}」终结傀儡摄政{purge_note}，重整商议厅军政秩序并平复税负，乱世自此收束！"
+                    ),
+                ),
+                _ => (
+                    format!("{house_name}皇朝"),
+                    format!(
+                        "【逼宫易代】藩王盟主「{house_name}」入主帝都废黜旧主，登基开创「{house_name}皇朝」！维持封建帝制并颁布减贡诏书，玩家继续执掌新朝皇权。"
+                    ),
+                ),
+            };
+
             let feudal_pref = world
                 .data()
                 .world_systems
                 .rebellion_parliament
                 .feudal_imperial_yard_preference_bp;
+            let now_month = world.clock.month_index();
             if let Some(st) = world.governance.regime_book.polities.get_mut(polity_id) {
                 st.regime = RegimeKind::FeudalEmpire;
                 st.dynasty_name = new_dynasty;
-                st.legitimacy_crisis = false;
+                st.legitimacy_crisis = set_crisis;
+                st.last_coup_month = Some(now_month);
                 st.transition_count = st.transition_count.saturating_add(1);
                 st.last_transition_summary_zh = summary.clone();
                 st.parliament.open_procurement_mandate = false;
                 st.parliament.imperial_yard_preference_cap_bp = feudal_pref;
+                st.turmoil_stage = next_stage.to_string();
+                st.puppet_monarch_active = puppet_active;
+                if purged_name_opt.is_some() {
+                    st.purged_houses_count = st.purged_houses_count.saturating_add(1);
+                }
+                if puppet_active {
+                    st.regent_house_id = Some(house_id.clone());
+                    st.regent_house_name = Some(house_name);
+                    st.regent_ally_houses = allies;
+                    st.turmoil_coup_count = st.turmoil_coup_count.saturating_add(1);
+                } else {
+                    st.regent_house_id = None;
+                    st.regent_house_name = None;
+                    st.regent_ally_houses.clear();
+                    if mode == "strongman_consolidation" {
+                        st.turmoil_coup_count = 0;
+                        st.strongman_consolidations = st.strongman_consolidations.saturating_add(1);
+                    }
+                }
             }
             if polity_id == world.player_polity_id {
                 world.game_over_reason = None;
@@ -3446,11 +4095,28 @@ fn apply_republic(world: &mut WorldV2, polity_id: &str, summary_zh: &str) -> Res
         st.regime = RegimeKind::ParliamentaryRepublic;
         st.dynasty_name = format!("{pol_name}联省议会内阁");
         st.legitimacy_crisis = false;
+        st.turmoil_stage = "stable".to_string();
+        st.puppet_monarch_active = false;
+        st.regent_house_id = None;
+        st.regent_house_name = None;
+        st.regent_ally_houses.clear();
+        st.turmoil_coup_count = 0;
         st.transition_count = st.transition_count.saturating_add(1);
         st.last_transition_summary_zh = summary_zh.to_string();
         st.parliament.prime_minister_title = "议会内阁首辅".to_string();
         st.parliament.open_procurement_mandate = true;
         st.parliament.imperial_yard_preference_cap_bp = republic_pref;
+    }
+    if let Some(ps) = world.society.polities.get_mut(polity_id) {
+        ps.charter = crate::v2::society::CouncilCharter::parliamentary_republic_default();
+        ps.wings.living_deity_proclaimed = false;
+        if matches!(
+            ps.wings.ecclesiastical_seat,
+            crate::v2::society::CeremonialSeatState::SelfHeldCrown
+        ) {
+            ps.wings.ecclesiastical_seat = crate::v2::society::CeremonialSeatState::Vacant;
+        }
+        crate::v2::society::council::refresh_council_channels(world, polity_id);
     }
 
     Ok(())
@@ -3557,9 +4223,9 @@ pub fn propose_parliament_bill(
     target_id: Option<String>,
     param_bp: Option<u16>,
 ) -> Result<String, CoreError> {
-    if polity_regime(world, polity_id) != RegimeKind::ParliamentaryRepublic {
+    if !polity_has_assembly(world, polity_id) {
         return Err(CoreError::InvalidAction(
-            "当前政体为封建帝制，无需向联邦议会提交法案".into(),
+            "当前政体未设代议商议院，无需向议会提交法案".into(),
         ));
     }
     if !matches!(
@@ -3752,9 +4418,9 @@ pub fn whip_parliament_vote(
     tactic: &str,
     grant_amount: Milli,
 ) -> Result<String, CoreError> {
-    if polity_regime(world, polity_id) != RegimeKind::ParliamentaryRepublic {
+    if !polity_has_assembly(world, polity_id) {
         return Err(CoreError::InvalidAction(
-            "仅议会共和制政体可执行议会党鞭拉票与地方基建拨款".into(),
+            "仅设代议商议院的政体可执行议会党鞭拉票与地方基建拨款".into(),
         ));
     }
     if grant_amount.raw() <= 0 {
@@ -4228,7 +4894,10 @@ pub fn enforce_parliament_command_gate(
     polity_id: &str,
     cmd: &SeatCommand,
 ) -> Result<(), CoreError> {
-    if polity_regime(world, polity_id) != RegimeKind::ParliamentaryRepublic {
+    let is_republic = polity_regime(world, polity_id) == RegimeKind::ParliamentaryRepublic;
+    let charter_gated =
+        crate::v2::society::council::charter_requires_assembly_mandate(world, polity_id, cmd);
+    if !is_republic && charter_gated.is_none() {
         return Ok(());
     }
 
@@ -4649,7 +5318,57 @@ pub fn step_rebellion_regime_day(world: &mut WorldV2) -> Result<Vec<String>, Cor
         .cloned()
         .collect();
 
+    let swarm_existential =
+        world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
     for cw in cw_records {
+        if swarm_existential {
+            reunify_civil_war_polity(world, &cw.rebel_polity_id, &cw.parent_polity_id)?;
+            world
+                .governance
+                .regime_book
+                .active_civil_wars
+                .remove(&cw.rebel_polity_id);
+            let calm_g = world
+                .luts()
+                .rule_i64("/rebellion_daily/transition/grievance_bp", 600)
+                as u16;
+            let hids: Vec<String> = world
+                .governance
+                .houses
+                .values()
+                .filter(|h| h.polity_id == cw.parent_polity_id)
+                .map(|h| h.id.clone())
+                .collect();
+            for hid in hids {
+                if let Some(h) = world.governance.houses.get_mut(&hid) {
+                    h.stance = HouseStance::Loyal;
+                }
+                world
+                    .governance
+                    .regime_book
+                    .house_grievance_bp
+                    .insert(hid, calm_g);
+            }
+            let pids: Vec<String> = world
+                .galaxy
+                .planets
+                .values()
+                .filter(|p| p.owner_polity.as_deref() == Some(cw.parent_polity_id.as_str()))
+                .map(|p| p.id.clone())
+                .collect();
+            for pl_id in pids {
+                world
+                    .governance
+                    .regime_book
+                    .planet_grievance_bp
+                    .insert(pl_id, calm_g);
+            }
+            notes.push(format!(
+                "【共御虫潮 · 停止内战】深空噬星虫潮全面入侵，叛军派系 `{}` 与母国 `{}` 达成国难特赦停火，全军重新合流共抗母巢！",
+                cw.rebel_polity_id, cw.parent_polity_id
+            ));
+            continue;
+        }
         let parent_cap_occupied_by_rebel = world
             .polities
             .get(&cw.parent_polity_id)
@@ -4674,6 +5393,7 @@ pub fn step_rebellion_regime_day(world: &mut WorldV2) -> Result<Vec<String>, Cor
                 &cw.parent_polity_id,
                 &cw.leader_kind,
                 cw.leader_house_name,
+                &cw.ally_houses,
             )?;
             notes.push(msg);
         } else if rebel_cap_occupied_by_parent {
@@ -5180,7 +5900,7 @@ pub fn settle_rebellion_and_parliament_month(
         }
         ensure_polity_regime_initialized(world, &pid);
 
-        if polity_regime(world, &pid) == RegimeKind::ParliamentaryRepublic {
+        if polity_has_assembly(world, &pid) {
             recompute_parliament_apportionment(world, &pid);
         }
 
@@ -5253,6 +5973,8 @@ fn build_monthly_grievances_ctx(world: &WorldV2, polity_id: &str) -> Option<Valu
             .unwrap() as u16,
     );
     let regime = polity_regime(world, polity_id);
+    let has_assembly = polity_has_assembly(world, polity_id);
+    let is_autocratic_feudal = regime == RegimeKind::FeudalEmpire && !has_assembly;
     let at_external_war = active_external_war_target(world, polity_id).is_some();
     let legitimacy_crisis = world
         .governance
@@ -5326,7 +6048,7 @@ fn build_monthly_grievances_ctx(world: &WorldV2, polity_id: &str) -> Option<Valu
                     .regime_book
                     .shutdown_governor_shipyards
                     .contains(pl_id);
-                let is_industrial_burgher_prov = regime == RegimeKind::FeudalEmpire && {
+                let is_industrial_burgher_prov = is_autocratic_feudal && {
                     let has_ind = super::planetary::count_building(
                         &pl.dev,
                         PlanetBuildingKind::AlloyFoundry,
@@ -5364,10 +6086,30 @@ fn build_monthly_grievances_ctx(world: &WorldV2, polity_id: &str) -> Option<Valu
     if planets.is_empty() {
         return None;
     }
+    let (turmoil_stage, regent_house_id, regent_ally_houses) = world
+        .governance
+        .regime_book
+        .polities
+        .get(polity_id)
+        .map(|s| {
+            (
+                if s.turmoil_stage.is_empty() {
+                    "stable".to_string()
+                } else {
+                    s.turmoil_stage.clone()
+                },
+                s.regent_house_id.clone().unwrap_or_default(),
+                s.regent_ally_houses.iter().cloned().collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_else(|| ("stable".to_string(), String::new(), Vec::new()));
     Some(json!({
-        "is_feudal_regime": regime == RegimeKind::FeudalEmpire,
+        "is_feudal_regime": is_autocratic_feudal,
         "at_external_war": at_external_war,
         "legitimacy_crisis": legitimacy_crisis,
+        "turmoil_stage": turmoil_stage,
+        "regent_house_id": regent_house_id,
+        "regent_ally_houses": regent_ally_houses,
         "planets": planets
     }))
 }
@@ -6044,6 +6786,16 @@ pub fn project_regime_and_parliament(world: &WorldV2, seat: &Seat) -> ViewRegime
         legitimacy_crisis: st.legitimacy_crisis,
         transition_count: st.transition_count,
         last_transition_summary_zh: st.last_transition_summary_zh,
+        turmoil_stage: if st.turmoil_stage.is_empty() {
+            "stable".to_string()
+        } else {
+            st.turmoil_stage
+        },
+        puppet_monarch_active: st.puppet_monarch_active,
+        regent_house_name: st.regent_house_name,
+        turmoil_coup_count: st.turmoil_coup_count,
+        purged_houses_count: st.purged_houses_count,
+        strongman_consolidations: st.strongman_consolidations,
         open_procurement_mandate: st.parliament.open_procurement_mandate,
         imperial_yard_preference_cap_bp: pref_bp,
         total_parliament_seats: total_seats,
@@ -7429,6 +8181,118 @@ mod tests {
             Some(world.clock.month_index())
         );
 
+        world.ledger.verify_invariants().unwrap();
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+    }
+
+    #[test]
+    fn magnate_coup_crowns_puppet_regent_runs_terror_purge_and_converges_via_strongman() {
+        let (mut world, pid, planets) = setup_multi_province_world();
+        let p_a = planets[0].clone();
+        let p_b = planets[1].clone();
+        let p_c = planets[2].clone();
+
+        enfeoff_noble(&mut world, &pid, &p_a, "金狮公爵家族".into(), 3_500, Milli::from_int(800)).unwrap();
+        enfeoff_noble(&mut world, &pid, &p_b, "黑鹰侯爵家族".into(), 3_500, Milli::from_int(1_200)).unwrap();
+        enfeoff_noble(&mut world, &pid, &p_c, "赤狼伯爵家族".into(), 3_500, Milli::from_int(900)).unwrap();
+
+        let h_a = match &world.governance.planets[&p_a].governance {
+            PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
+            _ => unreachable!(),
+        };
+        let h_b = match &world.governance.planets[&p_b].governance {
+            PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
+            _ => unreachable!(),
+        };
+        let h_c = match &world.governance.planets[&p_c].governance {
+            PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
+            _ => unreachable!(),
+        };
+
+        // Wave 1: Magnate A coups with 2 rival houses (B & C) & solvent treasury -> Stage 1 Puppet Oligarchy!
+        let mut allies_1 = BTreeSet::new();
+        allies_1.insert(h_a.clone());
+        let msg1 = execute_usurpation_regime_transition_with_allies(
+            &mut world,
+            &pid,
+            &PactLeaderKind::NobleLeader(h_a.clone()),
+            None,
+            &allies_1,
+        )
+        .unwrap();
+        assert!(msg1.contains("傀儡"), "Expected puppet regency on magnate coup with rivals: {msg1}");
+        let st1 = &world.governance.regime_book.polities[&pid];
+        assert!(st1.puppet_monarch_active, "Puppet monarch must be active");
+        assert_eq!(st1.regent_house_id.as_deref(), Some(h_a.as_str()));
+        assert_eq!(st1.turmoil_stage, "puppet_regency");
+        assert_eq!(st1.purged_houses_count, 0, "Stage 1 oligarchy rewards allies without instant terror purge");
+        let due_a = match world.governance.planets[&p_a].governance {
+            PlanetGovernance::FeudalFief { due_bp, .. } => due_bp,
+            _ => unreachable!(),
+        };
+        let due_c_1 = match world.governance.planets[&p_c].governance {
+            PlanetGovernance::FeudalFief { due_bp, .. } => due_bp,
+            _ => unreachable!(),
+        };
+        assert!(due_a < 3_500 && due_c_1 == 3_500, "Allies get due cut ({due_a}), rivals left unappeased ({due_c_1})");
+        let soc_view1 = crate::v2::society::project_society_view(
+            &world,
+            &crate::v2::types::Seat::Lord { polity_id: pid.clone() },
+        );
+        assert_eq!(soc_view1.emergent_regime_zh, "权臣傀儡摄政制");
+        world.ledger.verify_invariants().unwrap();
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+
+        // Wave 2: Rival C strikes back (`prior_coups == 1`) -> escalates into Regent Terror & confiscates richest rival (B)!
+        let mut allies_2 = BTreeSet::new();
+        allies_2.insert(h_c.clone());
+        let msg2 = execute_usurpation_regime_transition_with_allies(
+            &mut world,
+            &pid,
+            &PactLeaderKind::NobleLeader(h_c.clone()),
+            None,
+            &allies_2,
+        )
+        .unwrap();
+        assert!(msg2.contains("恐怖清算"), "Wave 2 counter-coup escalates to terror purge: {msg2}");
+        let st2 = &world.governance.regime_book.polities[&pid];
+        assert_eq!(st2.turmoil_stage, "regent_terror");
+        assert_eq!(st2.purged_houses_count, 1, "Richest rival house B must be confiscated");
+        assert!(!world.governance.houses.contains_key(&h_b), "Confiscated house B must be eliminated cleanly");
+        assert!(world.governance.houses.contains_key(&h_a), "Former regent A survives and gets squeezed");
+        let soc_view2 = crate::v2::society::project_society_view(
+            &world,
+            &crate::v2::types::Seat::Lord { polity_id: pid.clone() },
+        );
+        assert_eq!(soc_view2.emergent_regime_zh, "权臣恐怖摄政制");
+        world.ledger.verify_invariants().unwrap();
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+
+        // Wave 3: Counter-coup after 2 prior turmoil waves with <= 1 rival -> Strongman consolidates & ends puppet farce!
+        let msg3 = execute_usurpation_regime_transition_with_allies(
+            &mut world,
+            &pid,
+            &PactLeaderKind::NobleLeader(h_c.clone()),
+            None,
+            &allies_2,
+        )
+        .unwrap();
+        assert!(msg3.contains("恐怖清算") || msg3.contains("强人定鼎"), "Wave 3 purges final rival or consolidates: {msg3}");
+        if world.governance.regime_book.polities[&pid].puppet_monarch_active {
+            let msg4 = execute_usurpation_regime_transition_with_allies(
+                &mut world,
+                &pid,
+                &PactLeaderKind::NobleLeader(h_c.clone()),
+                None,
+                &allies_2,
+            )
+            .unwrap();
+            assert!(msg4.contains("强人定鼎"), "Exhausted turmoil must converge via strongman: {msg4}");
+        }
+        let st3 = &world.governance.regime_book.polities[&pid];
+        assert!(!st3.puppet_monarch_active);
+        assert_eq!(st3.turmoil_stage, "consolidated");
+        assert_eq!(st3.strongman_consolidations, 1);
         world.ledger.verify_invariants().unwrap();
         verify_all_ship_cohorts_conserved(&world).unwrap();
     }

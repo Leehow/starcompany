@@ -765,6 +765,7 @@ pub fn new_world_v2_with_bundle(
         daily_lua_calls: 0,
         total_months_settled: 0,
         lord_tutorial: crate::v2::types::LordTutorialState::default(),
+        society: crate::v2::society::SocietyBook::default(),
         runtime_data: Some(base_data.clone()),
         runtime_luts: Some(base_luts),
     };
@@ -812,6 +813,8 @@ pub fn new_world_v2_with_bundle(
     crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&world)?;
     // --- [phase2-space-city] ---
     crate::v2::space_city::reconcile_space_cities(&mut world);
+    // --- [lord-social-science] ---
+    crate::v2::society::ensure_society_initialized(&mut world);
     world.ledger.seal();
     world.ledger.verify_invariants()?;
     Ok(world)
@@ -2747,6 +2750,22 @@ fn dispatch_command_inner(
             target_frontier,
         ),
 
+        // --- [lord-social-science] ---
+        (
+            Seat::Lord { polity_id },
+            cmd @ (SeatCommand::LaunchSocialSurvey { .. }
+            | SeatCommand::RegisterPracticeVersion { .. }
+            | SeatCommand::StartSocialPilot { .. }
+            | SeatCommand::CancelSocialPilot { .. }
+            | SeatCommand::SetSocialSteering { .. }
+            | SeatCommand::SetCivicLineDirective { .. }
+            | SeatCommand::OfferCapitalCompact { .. }
+            | SeatCommand::TerminateCapitalCompact { .. }
+            | SeatCommand::AmendCouncilCharter { .. }
+            | SeatCommand::AppointCouncilSeat { .. }
+            | SeatCommand::SetContingencyRule { .. }),
+        ) => super::society::apply_society_command(world, polity_id, cmd),
+
         (
             seat @ (Seat::Lord { .. } | Seat::Corp { .. }),
             SeatCommand::CustomAction { action_id, params },
@@ -3462,6 +3481,8 @@ fn step_day_v2_inner(
         notes.extend(super::regional_shipyards::step_regional_shipyards_day(world)?);
         // --- [p4c-rebellion-parliament] ---
         notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
+        // --- [lord-social-science] O(1) quiet-day expiry buckets (0 daily Lua calls!) ---
+        notes.extend(super::society::step_society_day(world));
         prof_add!(t0, world_systems_us);
         // --- [p5a-swarm-multicorp] ---
         let t0 = prof_mark!();
@@ -3530,6 +3551,8 @@ fn step_day_v2_inner(
         prof_add!(tm, m_pre_econ_us);
 
         let tm = prof_mark!();
+        // --- [lord-social-science] Phase S0: freeze policy & reconcile 4-stratum civilian ledgers ---
+        super::society::freeze_monthly_policy_and_demand(world);
         notes.extend(crate::v2::planetary::settle_planetary_economy_month(world)?);
         prof_add!(tm, m_planetary_us);
 
@@ -3592,6 +3615,8 @@ fn step_day_v2_inner(
         // --- [wild-deep-space-factions] Slot 11a: Rust ecology/purge + Slot 11b: Lua WildDirector ---
         notes.extend(super::wild_factions::settle_wild_factions_month_core(world)?);
         notes.extend(super::wild_factions::run_wild_director_month(world, host)?);
+        // --- [lord-social-science] Phase S3-S4: education, 4-layer ecology, pilots, compact, council & ascension ---
+        notes.extend(super::society::settle_monthly_post_settlement(world, host)?);
         prof_add!(tm, m_crises_us);
 
         let tm = prof_mark!();
@@ -3604,6 +3629,8 @@ fn step_day_v2_inner(
         let mut monthly_cmds = ai::plan_month_ai_with_host(world, ai_weights, host);
         // --- [p3-blindbox-century] ---
         monthly_cmds.extend(super::blind_box::plan_ai_blind_box_sample_redemptions(world));
+        // --- [lord-social-science] Quarterly 7-civ evolutionary social AI ---
+        monthly_cmds.extend(super::society::plan_quarterly_society_ai_cmds(world));
         prof_add!(tm, m_plan_ai_us);
 
         let tm = prof_mark!();

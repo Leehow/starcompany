@@ -443,15 +443,64 @@ pub fn compute_frozen_blueprint_specs_for_data(
     automation_tier: u8,
     process_id: &str,
 ) -> FrozenShipSpecs {
-    let t_thr = thruster_tier.clamp(1, 3) as i64;
-    let t_arm = armor_tier.clamp(1, 3) as i64;
-    let t_wpn = weapon_tier.clamp(1, 3) as i64;
-    let t_auto = automation_tier.clamp(0, 3) as i64;
-
-    let proc_key = match process_id {
-        "proc_budget_cast" | "proc_precision_light" | "proc_mil_spec" => process_id,
+    let t_thr_u = thruster_tier.clamp(1, 3);
+    let t_arm_u = armor_tier.clamp(1, 3);
+    let t_wpn_u = weapon_tier.clamp(1, 3);
+    let t_auto_u = automation_tier.clamp(0, 3);
+    let proc_key: &'static str = match process_id {
+        "proc_budget_cast" => "proc_budget_cast",
+        "proc_precision_light" => "proc_precision_light",
+        "proc_mil_spec" => "proc_mil_spec",
         _ => "proc_standard",
     };
+
+    type FrozenSpecCacheKey = (HullClass, u8, u8, u8, u8, &'static str);
+    thread_local! {
+        static FROZEN_SPEC_CACHE: std::cell::RefCell<(String, BTreeMap<FrozenSpecCacheKey, FrozenShipSpecs>)> =
+            const { std::cell::RefCell::new((String::new(), BTreeMap::new())) };
+    }
+    let key: FrozenSpecCacheKey = (hull_class, t_thr_u, t_arm_u, t_wpn_u, t_auto_u, proc_key);
+    if let Some(hit) = FROZEN_SPEC_CACHE.with(|c| {
+        let borrow = c.borrow();
+        if borrow.0 == data.bundle_hash {
+            borrow.1.get(&key).cloned()
+        } else {
+            None
+        }
+    }) {
+        return hit;
+    }
+
+    let specs = compute_frozen_blueprint_specs_for_data_uncached(
+        data, hull_class, t_thr_u, t_arm_u, t_wpn_u, t_auto_u, proc_key,
+    );
+    FROZEN_SPEC_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.0 != data.bundle_hash {
+            guard.0 = data.bundle_hash.clone();
+            guard.1.clear();
+        }
+        if guard.1.len() >= 512 {
+            guard.1.clear();
+        }
+        guard.1.insert(key, specs.clone());
+    });
+    specs
+}
+
+fn compute_frozen_blueprint_specs_for_data_uncached(
+    data: &sc_v2_data::types::CompiledV2Data,
+    hull_class: HullClass,
+    thruster_tier: u8,
+    armor_tier: u8,
+    weapon_tier: u8,
+    automation_tier: u8,
+    proc_key: &str,
+) -> FrozenShipSpecs {
+    let t_thr = thruster_tier as i64;
+    let t_arm = armor_tier as i64;
+    let t_wpn = weapon_tier as i64;
+    let t_auto = automation_tier as i64;
     let p_at = |field: &str, fb: i64| -> i64 {
         data.i64_at(
             &format!("/combat/naval_and_regional/blueprint_processes/{proc_key}/{field}"),
@@ -671,6 +720,17 @@ pub fn compute_frozen_blueprint_specs_for_data(
             * size_bp as i128,
         10_000,
     ) as i64;
+    let machinery_raw = round_div_i128(
+        (e_at("bom_machinery_base_coeff", 5_000)
+            + e_at("bom_machinery_auto_coeff", 2_000) * t_auto) as i128
+            * size_bp as i128,
+        10_000,
+    ) as i64;
+    let ai_raw = round_div_i128(
+        (e_at("bom_ai_base_coeff", 2_500) + e_at("bom_ai_auto_coeff", 3_000) * t_auto) as i128
+            * size_bp as i128,
+        10_000,
+    ) as i64;
     let energy_raw = round_div_i128(
         (e_at("bom_energy_base_coeff", 8_000)
             + e_at("bom_energy_auto_coeff", 3_000) * t_auto
@@ -684,18 +744,26 @@ pub fn compute_frozen_blueprint_specs_for_data(
     let armor_qty = scale_bom(armor_plate_raw);
     let comp_qty = scale_bom(composites_raw);
     let sc_qty = scale_bom(superconductors_raw);
+    let mach_qty = scale_bom(machinery_raw);
+    let ai_qty = if ai_raw > 0 { scale_bom(ai_raw) } else { Milli::ZERO };
     let energy_qty = scale_bom(energy_raw);
 
     material_bom.insert("alloys".to_string(), alloys_qty);
     material_bom.insert("armor_plate".to_string(), armor_qty);
     material_bom.insert("composites".to_string(), comp_qty);
     material_bom.insert("superconductors".to_string(), sc_qty);
+    material_bom.insert("machinery".to_string(), mach_qty);
+    if ai_qty.raw() > 0 {
+        material_bom.insert("ai_cores".to_string(), ai_qty);
+    }
     material_bom.insert("energy".to_string(), energy_qty);
 
     let bom_cost_raw: i128 = (alloys_qty.raw() as i128) * (e_at("ref_price_alloys", 5) as i128)
         + (armor_qty.raw() as i128) * (e_at("ref_price_armor_plate", 8) as i128)
         + (comp_qty.raw() as i128) * (e_at("ref_price_composites", 7) as i128)
         + (sc_qty.raw() as i128) * (e_at("ref_price_superconductors", 14) as i128)
+        + (mach_qty.raw() as i128) * (e_at("ref_price_machinery", 10) as i128)
+        + (ai_qty.raw() as i128) * (e_at("ref_price_ai_cores", 12) as i128)
         + (energy_qty.raw() as i128) * (e_at("ref_price_energy", 2) as i128);
     let labor_cost_raw: i128 = (labor_hours as i128) * (e_at("ref_labor_cost_milli", 16) as i128);
     let estimated_cost = Milli((bom_cost_raw + labor_cost_raw) as i64);
@@ -852,21 +920,37 @@ fn system_controller<'a>(world: &'a WorldV2, system_id: &str) -> Option<&'a str>
 /// Systems currently containing active hostile fleets relative to `polity_id`.
 pub(super) fn hostile_fleet_systems_for(world: &WorldV2, polity_id: &str) -> BTreeSet<String> {
     let mut blocked = BTreeSet::new();
+    let mut revolting_own_houses: Vec<&str> = Vec::new();
+    for h in world.governance.houses.values() {
+        if h.polity_id == polity_id && h.stance == HouseStance::Revolting {
+            revolting_own_houses.push(h.id.as_str());
+        }
+    }
     for (other_pid, other_pol) in &world.polities {
-        for fleet in other_pol.fleets.values() {
-            if fleet.ship_ids.is_empty() {
+        if other_pol.fleets.is_empty() {
+            continue;
+        }
+        if other_pid == polity_id {
+            if revolting_own_houses.is_empty() {
                 continue;
             }
-            let is_rebel_hostile = other_pid == polity_id
-                && fleet.owner_house.as_ref().is_some_and(|hid| {
-                    world
-                        .governance
-                        .houses
-                        .get(hid)
-                        .is_some_and(|h| h.stance == HouseStance::Revolting)
-                });
-            if is_rebel_hostile || polities_at_war(world, polity_id, other_pid) {
-                blocked.insert(fleet.system_id.clone());
+            for fleet in other_pol.fleets.values() {
+                if fleet.ship_ids.is_empty() {
+                    continue;
+                }
+                if fleet
+                    .owner_house
+                    .as_deref()
+                    .is_some_and(|hid| revolting_own_houses.contains(&hid))
+                {
+                    blocked.insert(fleet.system_id.clone());
+                }
+            }
+        } else if polities_at_war(world, polity_id, other_pid) {
+            for fleet in other_pol.fleets.values() {
+                if !fleet.ship_ids.is_empty() {
+                    blocked.insert(fleet.system_id.clone());
+                }
             }
         }
     }
@@ -1157,6 +1241,7 @@ pub fn draft_and_train_crew(
         days_left: train_days,
         target_training_bp: 10_000,
     });
+    super::society::strata::draft_civilian_to_military(world, polity_id, planet_id, actual_persons);
 
     Ok(format!(
         "{planet_name} 征召 {actual_persons} 名新兵进入 {train_days} 天训练营（花费 {} 贸易额）",
@@ -3887,6 +3972,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     // -------------------------------------------------------------------------
     let reset_monthly_draft = now_day > 0 && (now_day % DAYS_PER_MONTH_V2 == 0);
     let player_polity_id = world.player_polity_id.as_str();
+    let mut demob_strata_returns: Vec<(String, i64)> = Vec::new();
 
     for (pid, pol) in world.polities.iter_mut() {
         // Expire finished truces deterministically.
@@ -3940,6 +4026,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let actual = completed_demob.min(pool.demob_persons);
                 pool.demob_persons -= actual;
                 pool.civilian_persons += actual;
+                demob_strata_returns.push((planet_id.clone(), actual));
                 if is_player {
                     let pname = world
                         .galaxy
@@ -3953,6 +4040,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 }
             }
         }
+    }
+    for (pl_id, n) in demob_strata_returns {
+        super::society::strata::demobilize_military_to_civilian(world, &pl_id, n);
     }
 
     // -------------------------------------------------------------------------
@@ -4314,22 +4404,34 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     let polity_logistics_results: Vec<PolityLogisticsOutcome> = {
         let world_ref: &WorldV2 = &*world;
 
+        // Reuse cached static galaxy adjacency (`SovereignRouteTable::build_cached`, zero daily
+        // `BTreeMap`/`Vec<Vec>` rebuilds!) and capture only the flat per-system controller vector!
+        let cached_routes = crate::v2::ai_sovereign_game::SovereignRouteTable::build_cached(world_ref);
+        let day_controllers: Vec<Option<&str>> = world_ref
+            .galaxy
+            .systems
+            .values()
+            .map(system_controller_node)
+            .collect();
+
         struct PolityFleetSystems<'a> {
             pid: &'a str,
-            all_systems: Vec<&'a str>,
-            rebel_systems: Vec<&'a str>,
+            all_systems: Vec<usize>,
+            rebel_systems: Vec<usize>,
         }
         let mut fleet_presence_by_polity: Vec<PolityFleetSystems<'_>> =
             Vec::with_capacity(world_ref.polities.len());
         for (other_pid, other_pol) in &world_ref.polities {
-            let mut all_systems: Vec<&str> = Vec::new();
-            let mut rebel_systems: Vec<&str> = Vec::new();
+            let mut all_systems: Vec<usize> = Vec::new();
+            let mut rebel_systems: Vec<usize> = Vec::new();
             for fleet in other_pol.fleets.values() {
                 if fleet.ship_ids.is_empty() {
                     continue;
                 }
-                let fsys = fleet.system_id.as_str();
-                all_systems.push(fsys);
+                let Some(fsys_idx) = cached_routes.idx(fleet.system_id.as_str()) else {
+                    continue;
+                };
+                all_systems.push(fsys_idx);
                 let is_revolting_house = fleet.owner_house.as_ref().is_some_and(|hid| {
                     world_ref
                         .governance
@@ -4338,7 +4440,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         .is_some_and(|h| h.stance == HouseStance::Revolting)
                 });
                 if is_revolting_house {
-                    rebel_systems.push(fsys);
+                    rebel_systems.push(fsys_idx);
                 }
             }
             if !all_systems.is_empty() {
@@ -4349,11 +4451,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 });
             }
         }
-        let ai_treasury_floor = Milli(
-            sc_v2_data::types::CompiledV2Data::official_base_static()
-                .ai_weights
-                .lord_treasury_floor_milli,
-        );
+        let ai_treasury_floor = Milli(world_ref.data().ai_weights.lord_treasury_floor_milli);
 
         // Pre-scan any cross-polity TradePact coalition-port resupply conflicts BEFORE the fused
         // `par_iter()` so both the visiting polity `pid` and host port polity `apid` fall back to
@@ -4400,42 +4498,61 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
 
         fn compute_supply_core<'a>(
             world_ref: &'a WorldV2,
+            routes: &crate::v2::ai_sovereign_game::SovereignRouteTable,
+            controllers: &[Option<&'a str>],
             fleet_presence_by_polity: &[PolityFleetSystems<'a>],
-            pid: &str,
+            pid: &'a str,
             pol: &'a crate::v2::types::PolityState,
-        ) -> BTreeSet<&'a str> {
+        ) -> Vec<bool> {
             let cap_sys = pol.capital_system_id.as_str();
             let need_supply_bfs = pol.fleets.values().any(|f| f.system_id.as_str() != cap_sys);
             if !need_supply_bfs {
-                return BTreeSet::new();
+                return Vec::new();
             }
-            let mut hostile_blocked: BTreeSet<&'a str> = BTreeSet::new();
-            for pfs in fleet_presence_by_polity {
-                if pfs.pid == pid {
-                    hostile_blocked.extend(pfs.rebel_systems.iter().copied());
-                } else if polities_at_war(world_ref, pid, pfs.pid) {
-                    hostile_blocked.extend(pfs.all_systems.iter().copied());
+            let Some(cap_idx) = routes.idx(cap_sys) else {
+                return Vec::new();
+            };
+            let adj = routes.adj();
+            let n_sys = adj.len();
+            let mut friendly_pols: Vec<&str> = Vec::with_capacity(4);
+            friendly_pols.push(pid);
+            for (other, dip) in &pol.diplomacy {
+                if matches!(dip, DiplomaticState::TradePact)
+                    && polities_trade_pact(world_ref, pid, other)
+                {
+                    friendly_pols.push(other.as_str());
                 }
             }
-            let mut core: BTreeSet<&'a str> = BTreeSet::new();
-            if world_ref.galaxy.systems.contains_key(cap_sys)
-                && is_friendly_system(world_ref, cap_sys, pid)
-                && !hostile_blocked.contains(cap_sys)
-            {
-                let mut q: VecDeque<&'a str> = VecDeque::new();
-                core.insert(cap_sys);
-                q.push_back(cap_sys);
+            let is_friendly_idx = |idx: usize| -> bool {
+                controllers
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|ctrl| friendly_pols.contains(&ctrl))
+            };
+            let mut hostile_blocked = vec![false; n_sys];
+            for pfs in fleet_presence_by_polity {
+                if pfs.pid == pid {
+                    for &idx in &pfs.rebel_systems {
+                        hostile_blocked[idx] = true;
+                    }
+                } else if polities_at_war(world_ref, pid, pfs.pid) {
+                    for &idx in &pfs.all_systems {
+                        hostile_blocked[idx] = true;
+                    }
+                }
+            }
+            let mut core = vec![false; n_sys];
+            if is_friendly_idx(cap_idx) && !hostile_blocked[cap_idx] {
+                let mut q: VecDeque<usize> = VecDeque::with_capacity(16);
+                core[cap_idx] = true;
+                q.push_back(cap_idx);
                 while let Some(curr) = q.pop_front() {
-                    if let Some(sys) = world_ref.galaxy.systems.get(curr) {
-                        for nxt in &sys.neighbors {
-                            let nxt_s = nxt.as_str();
-                            if !core.contains(nxt_s)
-                                && is_friendly_system(world_ref, nxt_s, pid)
-                                && !hostile_blocked.contains(nxt_s)
-                            {
-                                core.insert(nxt_s);
-                                q.push_back(nxt_s);
-                            }
+                    for &nxt_u16 in &adj[curr] {
+                        let nxt = nxt_u16 as usize;
+                        if !core[nxt] && !hostile_blocked[nxt] && is_friendly_idx(nxt) {
+                            core[nxt] = true;
+                            q.push_back(nxt);
                         }
                     }
                 }
@@ -4473,8 +4590,14 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 return PolityLogisticsPlan::Empty;
             }
             let cap_sys = pol.capital_system_id.as_str();
-            let supply_good_core =
-                compute_supply_core(world_ref, &fleet_presence_by_polity, pid.as_str(), pol);
+            let supply_good_core = compute_supply_core(
+                world_ref,
+                &cached_routes,
+                &day_controllers,
+                &fleet_presence_by_polity,
+                pid.as_str(),
+                pol,
+            );
 
             let fighting_void_swarm = matches!(
                 pol.diplomacy
@@ -4501,11 +4624,12 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let sys_opt = world_ref.galaxy.systems.get(sys_id);
                 let is_in_transit = f.travel_days_left > 0 || !f.route.is_empty();
                 let has_supply_line = sys_id == cap_sys
-                    || sys_opt.is_some_and(|s| {
-                        s.neighbors
-                            .iter()
-                            .any(|nb| supply_good_core.contains(nb.as_str()))
-                    });
+                    || (!supply_good_core.is_empty()
+                        && cached_routes.idx(sys_id).is_some_and(|s_idx| {
+                            cached_routes.adj()[s_idx]
+                                .iter()
+                                .any(|&nb| supply_good_core[nb as usize])
+                        }));
                 let in_allied_coalition_port = fighting_void_swarm
                     && sys_opt.is_some_and(|s| {
                         s.occupied_by.is_none()
@@ -4606,8 +4730,14 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 }
                 let pol = world_ref.polities.get(pid)?;
                 let cap_sys = pol.capital_system_id.as_str();
-                let supply_good_core =
-                    compute_supply_core(world_ref, &fleet_presence_by_polity, pid.as_str(), pol);
+                let supply_good_core = compute_supply_core(
+                    world_ref,
+                    &cached_routes,
+                    &day_controllers,
+                    &fleet_presence_by_polity,
+                    pid.as_str(),
+                    pol,
+                );
                 let fighting_void_swarm = matches!(
                     pol.diplomacy
                         .get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID),
@@ -4677,11 +4807,12 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     let sys_opt = world_ref.galaxy.systems.get(sys_id);
                     let is_in_transit = f.travel_days_left > 0 || !f.route.is_empty();
                     let has_supply_line = sys_id == cap_sys
-                        || sys_opt.is_some_and(|s| {
-                            s.neighbors
-                                .iter()
-                                .any(|nb| supply_good_core.contains(nb.as_str()))
-                        });
+                        || (!supply_good_core.is_empty()
+                            && cached_routes.idx(sys_id).is_some_and(|s_idx| {
+                                cached_routes.adj()[s_idx]
+                                    .iter()
+                                    .any(|&nb| supply_good_core[nb as usize])
+                            }));
                     let in_allied_coalition_port = fighting_void_swarm
                         && sys_opt.is_some_and(|s| {
                             s.occupied_by.is_none()
@@ -7123,6 +7254,7 @@ mod tests {
             total_months_settled: 0,
             lord_tutorial: Default::default(),
             survey_agencies: Default::default(),
+            society: Default::default(),
             runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
             runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         }

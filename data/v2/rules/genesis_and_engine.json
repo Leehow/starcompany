@@ -44,7 +44,11 @@
     "luxury_goods": 60,
     "composites": 60,
     "superconductors": 40,
-    "armor_plate": 50
+    "armor_plate": 50,
+    "machinery": 180,
+    "armaments": 80,
+    "cultural_media": 80,
+    "ai_cores": 200
   },
   "starter_fleet": {
     "retreat_threshold_bp": 3500,
@@ -105,7 +109,10 @@
     "advanced_materials": 1800,
     "precision_electronics": 1800,
     "civilian_mfg": 1500,
-    "luxury_guild": 2200
+    "luxury_guild": 2200,
+    "machine_works": 1800,
+    "ordnance_works": 1800,
+    "ai_compute": 1800
   },
   "default_fiscal": {
     "city_consumption_tax_bp": 1000

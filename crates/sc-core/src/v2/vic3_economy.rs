@@ -39,6 +39,10 @@ pub const CORE_RESOURCES: &[(&str, i64)] = &[
     ("composites", 6_000),
     ("superconductors", 9_500),
     ("armor_plate", 7_500),
+    ("machinery", 8_200),
+    ("armaments", 6_200),
+    ("cultural_media", 2_800),
+    ("ai_cores", 11_500),
 ];
 
 pub fn commodity_ids_with_data(data: &sc_v2_data::types::CompiledV2Data) -> Vec<String> {
@@ -1180,6 +1184,22 @@ fn jit_quote_material_line_inner(
     let p_dom = domestic_price(world, &host_pid, res);
     let dom_total = mul_milli(order_qty, p_dom).max(Milli(1));
 
+    // Fast path: DomesticOnly NEVER queries foreign partners, tariffs, or import quotes (100% bit-exact)!
+    if channel_pref == JitProcurementChannel::DomesticOnly {
+        return MaterialQuoteLineV2 {
+            resource_id: res.to_string(),
+            required_qty: need,
+            concession_credit_qty: credit,
+            order_qty,
+            channel: "domestic".to_string(),
+            unit_price: p_dom,
+            tariff_or_subsidy_total: Milli::ZERO,
+            subtotal: dom_total,
+            embargo_blocked: false,
+            note: "国内 0 税即时订货".to_string(),
+        };
+    }
+
     let tariff_cfg = world
         .polities
         .get(&host_pid)
@@ -1342,13 +1362,34 @@ pub fn jit_quote_materials_batch(
     channel_pref: JitProcurementChannel,
     lien_contract_id: Option<&str>,
 ) -> Result<(Vec<MaterialQuoteLineV2>, Milli, Milli), CoreError> {
+    jit_quote_materials_batch_with_plan_ctx(
+        world,
+        corp_id,
+        demands,
+        channel_pref,
+        lien_contract_id,
+        None,
+    )
+}
+
+pub(in crate::v2) fn jit_quote_materials_batch_with_plan_ctx(
+    world: &WorldV2,
+    corp_id: &str,
+    demands: &BTreeMap<String, Milli>,
+    channel_pref: JitProcurementChannel,
+    lien_contract_id: Option<&str>,
+    pre_plan_ctx: Option<&super::mobilization::OwnedDomesticPlanCtx>,
+) -> Result<(Vec<MaterialQuoteLineV2>, Milli, Milli), CoreError> {
     let host_pid = world
         .corps
         .get(corp_id)
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?
         .host_polity_id
         .clone();
-    let mut space = super::mobilization::free(world, &host_pid);
+    let mut space = match pre_plan_ctx {
+        Some(ctx) => ctx.free_space,
+        None => super::mobilization::free(world, &host_pid),
+    };
     let mut remaining_subsidy_budget = world.ledger.balance(&AccountId::Polity(host_pid.clone()));
     let mut lines = Vec::new();
     let mut total_cash_due = Milli::ZERO;
@@ -1356,7 +1397,14 @@ pub fn jit_quote_materials_batch(
     if demands.values().all(|q| q.raw() <= 0) {
         return Ok((lines, total_cash_due, net_tariff_total));
     }
-    let partners_with_hops = open_market_partners_with_hops(world, &host_pid);
+    let partners_with_hops = if channel_pref == JitProcurementChannel::DomesticOnly {
+        Vec::new()
+    } else {
+        open_market_partners_with_hops(world, &host_pid)
+    };
+    let hq_sys = world.corps[corp_id].hq_system_id.as_str();
+    let mut plan_ctx: Option<super::mobilization::DomesticPlanCtx<'_>> =
+        pre_plan_ctx.map(|owned| super::mobilization::DomesticPlanCtx::from_owned(world, owned));
     for (res, &need) in demands {
         if need.raw() <= 0 {
             continue;
@@ -1372,14 +1420,16 @@ pub fn jit_quote_materials_batch(
             &mut remaining_subsidy_budget,
             Some(&partners_with_hops),
         );
+        let ctx_ref = if line.order_qty.raw() > 0 && line.channel != "blocked" {
+            Some(plan_ctx.get_or_insert_with(|| {
+                super::mobilization::DomesticPlanCtx::build(world, &host_pid, hq_sys)
+            }) as &super::mobilization::DomesticPlanCtx<'_>)
+        } else {
+            None
+        };
         let mut next = space;
-        match super::mobilization::plan(
-            world,
-            &host_pid,
-            &world.corps[corp_id].hq_system_id,
-            &line,
-            &mut next,
-        ) {
+        match super::mobilization::plan_with_ctx(world, &host_pid, hq_sys, &line, &mut next, ctx_ref)
+        {
             Ok(_) => space = next,
             Err(note) => {
                 if channel_pref == JitProcurementChannel::AutoCheapest
@@ -1396,13 +1446,24 @@ pub fn jit_quote_materials_batch(
                         &mut dom_budget,
                         Some(&partners_with_hops),
                     );
+                    let dom_ctx_ref =
+                        if dom_line.order_qty.raw() > 0 && dom_line.channel != "blocked" {
+                            Some(plan_ctx.get_or_insert_with(|| {
+                                super::mobilization::DomesticPlanCtx::build(
+                                    world, &host_pid, hq_sys,
+                                )
+                            }) as &super::mobilization::DomesticPlanCtx<'_>)
+                        } else {
+                            None
+                        };
                     let mut dom_next = space;
-                    if super::mobilization::plan(
+                    if super::mobilization::plan_with_ctx(
                         world,
                         &host_pid,
-                        &world.corps[corp_id].hq_system_id,
+                        hq_sys,
                         &dom_line,
                         &mut dom_next,
+                        dom_ctx_ref,
                     )
                     .is_ok()
                     {
@@ -1448,8 +1509,27 @@ pub fn ensure_jit_quote_lines_executable(
         }
     }
     let mut space = super::mobilization::free(world, &corp.host_polity_id);
+    let mut plan_ctx: Option<super::mobilization::DomesticPlanCtx<'_>> = None;
     for l in lines {
-        super::mobilization::plan(world, &corp.host_polity_id, &corp.hq_system_id, l, &mut space)
+        let ctx_ref = if l.order_qty.raw() > 0 && l.channel != "blocked" {
+            Some(plan_ctx.get_or_insert_with(|| {
+                super::mobilization::DomesticPlanCtx::build(
+                    world,
+                    &corp.host_polity_id,
+                    &corp.hq_system_id,
+                )
+            }) as &super::mobilization::DomesticPlanCtx<'_>)
+        } else {
+            None
+        };
+        super::mobilization::plan_with_ctx(
+            world,
+            &corp.host_polity_id,
+            &corp.hq_system_id,
+            l,
+            &mut space,
+            ctx_ref,
+        )
             .map_err(CoreError::InvalidAction)?;
     }
     Ok(())
@@ -2918,6 +2998,86 @@ fn evaluate_capital_siege_policy(
     })
 }
 
+#[derive(Clone, Copy)]
+struct CorpFixedOpexCfg {
+    fallback_bay_cr: i64,
+    oem_base: i64,
+    oem_extra: i64,
+    flex_base: i64,
+    flex_extra: i64,
+    flow_base: i64,
+    flow_extra: i64,
+    standby_bp: i64,
+    rd_team_cr: i64,
+    hq_base_cr: i64,
+    overtime_bp: i64,
+    yard_opex_per_berth: [i64; 3],
+}
+
+impl CorpFixedOpexCfg {
+    fn from_bundle(
+        data: &sc_v2_data::types::CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let opex_i64 = |field: &str, fb: i64| -> i64 {
+            let lp = format!("/vic3_daily/corp_fixed_opex/{field}");
+            let dp = format!("/economy/macro_and_sectors/corp_monthly_filing/{field}");
+            luts.and_then(|l| l.rule_at(&lp))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| data.i64_at(&dp, fb))
+        };
+        let berth_opex = |scale: super::types::YardScale, scale_key: &str| -> i64 {
+            luts.and_then(|l| {
+                l.rule_at(&format!(
+                    "/vic3_daily/yard_scale_monthly_opex_per_berth_cr/{scale_key}"
+                ))
+            })
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| scale.monthly_opex_per_berth_with_data(data))
+        };
+        Self {
+            fallback_bay_cr: opex_i64("fallback_bay_opex_cr", 110),
+            oem_base: opex_i64("oem_outsource_base_cr", 6),
+            oem_extra: opex_i64("oem_outsource_per_extra_lv_cr", 0),
+            flex_base: opex_i64("flexible_base_cr", 12),
+            flex_extra: opex_i64("flexible_per_extra_lv_cr", 24),
+            flow_base: opex_i64("flow_line_base_cr", 16),
+            flow_extra: opex_i64("flow_line_per_extra_lv_cr", 28),
+            standby_bp: opex_i64("standby_plant_mult_bp", 1_000),
+            rd_team_cr: opex_i64("rd_team_monthly_opex_cr", 60),
+            hq_base_cr: opex_i64("hq_base_opex_cr", 35),
+            overtime_bp: opex_i64("overtime_mult_bp", 14_500),
+            yard_opex_per_berth: [
+                berth_opex(super::types::YardScale::Small, "small"),
+                berth_opex(super::types::YardScale::Medium, "medium"),
+                berth_opex(super::types::YardScale::Capital, "capital"),
+            ],
+        }
+    }
+
+    #[inline]
+    fn load(
+        data: &sc_v2_data::types::CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let luts_ptr = luts.map(|l| l as *const _ as usize).unwrap_or(0);
+        thread_local! {
+            static CACHE: std::cell::RefCell<Option<(String, usize, CorpFixedOpexCfg)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        CACHE.with(|slot| {
+            if let Some((ref bh, lp, cfg)) = *slot.borrow() {
+                if lp == luts_ptr && bh == &data.bundle_hash {
+                    return cfg;
+                }
+            }
+            let cfg = Self::from_bundle(data, luts);
+            *slot.borrow_mut() = Some((data.bundle_hash.clone(), luts_ptr, cfg));
+            cfg
+        })
+    }
+}
+
 pub(crate) fn fixed_operating_costs_with_bundle(
     data: &sc_v2_data::types::CompiledV2Data,
     luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
@@ -2926,46 +3086,20 @@ pub(crate) fn fixed_operating_costs_with_bundle(
 ) -> (Milli, Milli, Milli) {
     use sc_v2_data::ops::math as v2math;
 
-    let opex_i64 = |field: &str, fb: i64| -> i64 {
-        let lp = format!("/vic3_daily/corp_fixed_opex/{field}");
-        let dp = format!("/economy/macro_and_sectors/corp_monthly_filing/{field}");
-        luts.and_then(|l| l.rule_at(&lp))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or_else(|| data.i64_at(&dp, fb))
-    };
-
-    let fallback_bay_cr = opex_i64("fallback_bay_opex_cr", 110);
-    let oem_base = opex_i64("oem_outsource_base_cr", 6);
-    let oem_extra = opex_i64("oem_outsource_per_extra_lv_cr", 0);
-    let flex_base = opex_i64("flexible_base_cr", 12);
-    let flex_extra = opex_i64("flexible_per_extra_lv_cr", 24);
-    let flow_base = opex_i64("flow_line_base_cr", 16);
-    let flow_extra = opex_i64("flow_line_per_extra_lv_cr", 28);
-    let standby_bp = opex_i64("standby_plant_mult_bp", 1_000);
-    let rd_team_cr = opex_i64("rd_team_monthly_opex_cr", 60);
-    let hq_base_cr = opex_i64("hq_base_opex_cr", 35);
-    let overtime_bp = opex_i64("overtime_mult_bp", 14_500);
+    let cfg = CorpFixedOpexCfg::load(data, luts);
 
     let rd_teams = c.rd_projects.iter().map(|p| p.assigned_teams).sum::<u32>();
     let y_opex: i64 = if c.assembly_yards.is_empty() {
-        (c.shipyard_bays.max(1) as i64) * fallback_bay_cr
+        (c.shipyard_bays.max(1) as i64) * cfg.fallback_bay_cr
     } else {
         c.assembly_yards
             .values()
             .map(|y| {
-                let scale_key = match y.scale {
-                    super::types::YardScale::Small => "small",
-                    super::types::YardScale::Medium => "medium",
-                    super::types::YardScale::Capital => "capital",
+                let per_berth = match y.scale {
+                    super::types::YardScale::Small => cfg.yard_opex_per_berth[0],
+                    super::types::YardScale::Medium => cfg.yard_opex_per_berth[1],
+                    super::types::YardScale::Capital => cfg.yard_opex_per_berth[2],
                 };
-                let per_berth = luts
-                    .and_then(|l| {
-                        l.rule_at(&format!(
-                            "/vic3_daily/yard_scale_monthly_opex_per_berth_cr/{scale_key}"
-                        ))
-                    })
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or_else(|| y.scale.monthly_opex_per_berth_with_data(data));
                 (y.berths as i64) * per_berth
             })
             .sum()
@@ -2976,19 +3110,20 @@ pub(crate) fn fixed_operating_costs_with_bundle(
         .map(|w| {
             let extra = (w.level.saturating_sub(1)) as i64;
             match w.line_mode {
-                ProductionLineMode::OemOutsource => oem_base + extra * oem_extra,
-                ProductionLineMode::FlexibleJobShop => flex_base + extra * flex_extra,
-                ProductionLineMode::DedicatedFlowLine => flow_base + extra * flow_extra,
+                ProductionLineMode::OemOutsource => cfg.oem_base + extra * cfg.oem_extra,
+                ProductionLineMode::FlexibleJobShop => cfg.flex_base + extra * cfg.flex_extra,
+                ProductionLineMode::DedicatedFlowLine => cfg.flow_base + extra * cfg.flow_extra,
             }
         })
         .sum();
     let mut plant_milli = (y_opex + w_opex) * 1_000;
     if standby {
-        plant_milli = v2math::mul_bp(plant_milli, standby_bp);
+        plant_milli = v2math::mul_bp(plant_milli, cfg.standby_bp);
     }
-    let base_opex_milli = plant_milli + ((rd_teams as i64) * rd_team_cr + hq_base_cr) * 1_000;
+    let base_opex_milli =
+        plant_milli + ((rd_teams as i64) * cfg.rd_team_cr + cfg.hq_base_cr) * 1_000;
     let monthly_fixed_opex_milli = if c.overtime_shift {
-        v2math::mul_bp(base_opex_milli, overtime_bp)
+        v2math::mul_bp(base_opex_milli, cfg.overtime_bp)
     } else {
         base_opex_milli
     };
@@ -4602,6 +4737,7 @@ mod tests {
             daily_lua_calls: 0,
             total_months_settled: 0,
             lord_tutorial: Default::default(),
+            society: Default::default(),
             runtime_data: Some(data),
             runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         }

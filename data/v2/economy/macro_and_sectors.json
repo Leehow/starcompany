@@ -9,7 +9,11 @@
     "luxury_goods",
     "composites",
     "superconductors",
-    "armor_plate"
+    "armor_plate",
+    "machinery",
+    "armaments",
+    "cultural_media",
+    "ai_cores"
   ],
   "commodities": {
     "minerals": {
@@ -70,6 +74,30 @@
       "label_zh": "舰用装甲板",
       "category": "industrial",
       "sector": "heavy_alloy",
+      "consumption_tax_allowed": false
+    },
+    "machinery": {
+      "label_zh": "重型机械装备",
+      "category": "industrial",
+      "sector": "machine_works",
+      "consumption_tax_allowed": false
+    },
+    "armaments": {
+      "label_zh": "军工制式武备",
+      "category": "industrial",
+      "sector": "ordnance_works",
+      "consumption_tax_allowed": false
+    },
+    "cultural_media": {
+      "label_zh": "典籍与星媒",
+      "category": "consumer",
+      "sector": "light_consumer",
+      "consumption_tax_allowed": true
+    },
+    "ai_cores": {
+      "label_zh": "智脑算力芯",
+      "category": "industrial",
+      "sector": "ai_compute",
       "consumption_tax_allowed": false
     }
   },
@@ -208,7 +236,8 @@
       ],
       "capex_materials_per_100cr": [
         { "resource": "alloys", "qty": 3 },
-        { "resource": "minerals", "qty": 4 }
+        { "resource": "minerals", "qty": 4 },
+        { "resource": "machinery", "qty": 1 }
       ]
     },
     "energy_grid": {
@@ -220,7 +249,8 @@
       ],
       "capex_materials_per_100cr": [
         { "resource": "alloys", "qty": 3 },
-        { "resource": "superconductors", "qty": 1 }
+        { "resource": "superconductors", "qty": 1 },
+        { "resource": "machinery", "qty": 1 }
       ]
     },
     "agri_food": {
@@ -234,7 +264,8 @@
       ],
       "capex_materials_per_100cr": [
         { "resource": "minerals", "qty": 4 },
-        { "resource": "composites", "qty": 1 }
+        { "resource": "composites", "qty": 1 },
+        { "resource": "machinery", "qty": 1 }
       ]
     },
     "rare_gas": {
@@ -248,7 +279,8 @@
       ],
       "capex_materials_per_100cr": [
         { "resource": "alloys", "qty": 3 },
-        { "resource": "composites", "qty": 2 }
+        { "resource": "composites", "qty": 2 },
+        { "resource": "machinery", "qty": 1 }
       ]
     },
     "heavy_alloy": {
@@ -265,7 +297,8 @@
       "capex_materials_per_100cr": [
         { "resource": "minerals", "qty": 5 },
         { "resource": "alloys", "qty": 2 },
-        { "resource": "armor_plate", "qty": 1 }
+        { "resource": "armor_plate", "qty": 1 },
+        { "resource": "machinery", "qty": 1 }
       ]
     },
     "hi_tech": {
@@ -283,7 +316,9 @@
       "capex_materials_per_100cr": [
         { "resource": "alloys", "qty": 3 },
         { "resource": "composites", "qty": 2 },
-        { "resource": "superconductors", "qty": 1 }
+        { "resource": "superconductors", "qty": 1 },
+        { "resource": "machinery", "qty": 1 },
+        { "resource": "ai_cores", "qty": 1 }
       ]
     },
     "light_consumer": {
@@ -299,7 +334,8 @@
       ],
       "capex_materials_per_100cr": [
         { "resource": "alloys", "qty": 2 },
-        { "resource": "composites", "qty": 2 }
+        { "resource": "composites", "qty": 2 },
+        { "resource": "machinery", "qty": 1 }
       ]
     },
     "luxury_atelier": {
@@ -317,9 +353,70 @@
       ],
       "capex_materials_per_100cr": [
         { "resource": "composites", "qty": 2 },
-        { "resource": "armor_plate", "qty": 1 }
+        { "resource": "armor_plate", "qty": 1 },
+        { "resource": "machinery", "qty": 1 }
+      ]
+    },
+    "machine_works": {
+      "jobs_per_scale": 320,
+      "half_cap_per_scale": 240,
+      "inputs_per_scale": [
+        { "resource": "alloys", "qty": 2 },
+        { "resource": "composites", "qty": 1 },
+        { "resource": "energy", "qty": 3 }
+      ],
+      "outputs_per_scale": [
+        { "resource": "machinery", "qty": 12 }
+      ],
+      "capex_materials_per_100cr": [
+        { "resource": "alloys", "qty": 2 },
+        { "resource": "composites", "qty": 1 },
+        { "resource": "minerals", "qty": 3 }
+      ]
+    },
+    "ordnance_works": {
+      "jobs_per_scale": 300,
+      "half_cap_per_scale": 220,
+      "inputs_per_scale": [
+        { "resource": "alloys", "qty": 2 },
+        { "resource": "minerals", "qty": 4 },
+        { "resource": "energy", "qty": 3 }
+      ],
+      "outputs_per_scale": [
+        { "resource": "armaments", "qty": 10 }
+      ],
+      "capex_materials_per_100cr": [
+        { "resource": "alloys", "qty": 2 },
+        { "resource": "minerals", "qty": 4 },
+        { "resource": "machinery", "qty": 1 }
+      ]
+    },
+    "ai_compute": {
+      "jobs_per_scale": 260,
+      "half_cap_per_scale": 280,
+      "inputs_per_scale": [
+        { "resource": "superconductors", "qty": 2 },
+        { "resource": "machinery", "qty": 2 },
+        { "resource": "energy", "qty": 8 }
+      ],
+      "outputs_per_scale": [
+        { "resource": "ai_cores", "qty": 11 }
+      ],
+      "capex_materials_per_100cr": [
+        { "resource": "superconductors", "qty": 1 },
+        { "resource": "machinery", "qty": 1 },
+        { "resource": "composites", "qty": 1 }
       ]
     }
+  },
+  "market_entry_rules": {
+    "min_colony_pop": 400,
+    "min_price_ratio_bp": 11500,
+    "min_capital_util_bp": 8800,
+    "min_households_cash_cr": 3200,
+    "entry_seed_cash_cr": 240,
+    "entry_starter_scale_milli": 1000,
+    "max_entries_per_polity_per_month": 1
   },
   "planet_endowment": {
     "default_min_grade_bp": 9500,
@@ -369,7 +466,10 @@
       "heavy_alloy": 1000,
       "hi_tech": 1000,
       "light_consumer": 1200,
-      "luxury_atelier": 1000
+      "luxury_atelier": 1000,
+      "machine_works": 0,
+      "ordnance_works": 0,
+      "ai_compute": 0
     },
     "colony_default_eff_bp": 10000,
     "specialize_grade_min_bp": 6500,
@@ -383,44 +483,44 @@
     "specialize_price_floor_milli": 500,
     "templates": {
       "0": {
-        "starter_scales_milli": { "mining": 3500, "energy_grid": 4500, "agri_food": 3200, "rare_gas": 1600, "heavy_alloy": 2500, "hi_tech": 1600, "light_consumer": 3500, "luxury_atelier": 2200 },
-        "sector_eff_bp": { "mining": 10000, "energy_grid": 10000, "agri_food": 10000, "rare_gas": 10000, "heavy_alloy": 10000, "hi_tech": 10000, "light_consumer": 10000, "luxury_atelier": 10000 },
+        "starter_scales_milli": { "mining": 3500, "energy_grid": 4500, "agri_food": 3200, "rare_gas": 1600, "heavy_alloy": 2500, "hi_tech": 1800, "light_consumer": 3500, "luxury_atelier": 2200, "machine_works": 2200, "ordnance_works": 700, "ai_compute": 1500 },
+        "sector_eff_bp": { "mining": 10000, "energy_grid": 10000, "agri_food": 10000, "rare_gas": 10000, "heavy_alloy": 10000, "hi_tech": 10000, "light_consumer": 10000, "luxury_atelier": 10000, "machine_works": 10000, "ordnance_works": 10000, "ai_compute": 10000 },
         "endowment_mults_bp": { "min_grade_bp": 10000, "gas_grade_bp": 10000, "en_grade_bp": 10000, "food_grade_bp": 10000, "min_cap_bp": 10000, "gas_cap_bp": 10000, "en_cap_bp": 10000, "food_cap_bp": 10000 },
         "day0_price_biases_bp": {}
       },
       "1": {
-        "starter_scales_milli": { "mining": 5600, "energy_grid": 5000, "agri_food": 2100, "rare_gas": 1300, "heavy_alloy": 4200, "hi_tech": 1100, "light_consumer": 2800, "luxury_atelier": 1500 },
-        "sector_eff_bp": { "mining": 11800, "energy_grid": 10000, "agri_food": 8800, "rare_gas": 10000, "heavy_alloy": 11800, "hi_tech": 8800, "light_consumer": 10000, "luxury_atelier": 8800 },
+        "starter_scales_milli": { "mining": 5600, "energy_grid": 5000, "agri_food": 2100, "rare_gas": 1300, "heavy_alloy": 4200, "hi_tech": 1600, "light_consumer": 2800, "luxury_atelier": 1500, "machine_works": 2500, "ordnance_works": 900, "ai_compute": 1400 },
+        "sector_eff_bp": { "mining": 11800, "energy_grid": 10000, "agri_food": 8800, "rare_gas": 10000, "heavy_alloy": 11800, "hi_tech": 8800, "light_consumer": 10000, "luxury_atelier": 8800, "machine_works": 11000, "ordnance_works": 11400, "ai_compute": 9600 },
         "endowment_mults_bp": { "min_grade_bp": 13200, "gas_grade_bp": 9400, "en_grade_bp": 11000, "food_grade_bp": 8200, "min_cap_bp": 14500, "gas_cap_bp": 9000, "en_cap_bp": 11500, "food_cap_bp": 7500 },
         "day0_price_biases_bp": { "minerals": 7800, "alloys": 8000, "armor_plate": 8200, "energy": 9300, "food": 12400, "superconductors": 11800, "composites": 11400, "luxury_goods": 11600 }
       },
       "2": {
-        "starter_scales_milli": { "mining": 2200, "energy_grid": 6200, "agri_food": 2600, "rare_gas": 3000, "heavy_alloy": 1700, "hi_tech": 3100, "light_consumer": 3200, "luxury_atelier": 3000 },
-        "sector_eff_bp": { "mining": 8800, "energy_grid": 11800, "agri_food": 10000, "rare_gas": 11800, "heavy_alloy": 8800, "hi_tech": 11800, "light_consumer": 10000, "luxury_atelier": 11800 },
+        "starter_scales_milli": { "mining": 2200, "energy_grid": 6200, "agri_food": 2600, "rare_gas": 3000, "heavy_alloy": 1700, "hi_tech": 3100, "light_consumer": 3200, "luxury_atelier": 3000, "machine_works": 2600, "ordnance_works": 600, "ai_compute": 2000 },
+        "sector_eff_bp": { "mining": 8800, "energy_grid": 11800, "agri_food": 10000, "rare_gas": 11800, "heavy_alloy": 8800, "hi_tech": 11800, "light_consumer": 10000, "luxury_atelier": 11800, "machine_works": 11500, "ordnance_works": 9400, "ai_compute": 11800 },
         "endowment_mults_bp": { "min_grade_bp": 8400, "gas_grade_bp": 13600, "en_grade_bp": 12800, "food_grade_bp": 9600, "min_cap_bp": 8000, "gas_cap_bp": 14500, "en_cap_bp": 13500, "food_cap_bp": 9500 },
         "day0_price_biases_bp": { "rare_gas": 7600, "energy": 7800, "composites": 8000, "superconductors": 7800, "luxury_goods": 8600, "minerals": 12200, "alloys": 11800, "armor_plate": 11600 }
       },
       "3": {
-        "starter_scales_milli": { "mining": 4200, "energy_grid": 4000, "agri_food": 5200, "rare_gas": 1200, "heavy_alloy": 1600, "hi_tech": 1000, "light_consumer": 5000, "luxury_atelier": 1300 },
-        "sector_eff_bp": { "mining": 11800, "energy_grid": 10000, "agri_food": 11800, "rare_gas": 10000, "heavy_alloy": 8700, "hi_tech": 8700, "light_consumer": 11800, "luxury_atelier": 8700 },
+        "starter_scales_milli": { "mining": 4200, "energy_grid": 4000, "agri_food": 5200, "rare_gas": 1200, "heavy_alloy": 1600, "hi_tech": 1500, "light_consumer": 5000, "luxury_atelier": 1300, "machine_works": 2000, "ordnance_works": 650, "ai_compute": 1300 },
+        "sector_eff_bp": { "mining": 11800, "energy_grid": 10000, "agri_food": 11800, "rare_gas": 10000, "heavy_alloy": 8700, "hi_tech": 8700, "light_consumer": 11800, "luxury_atelier": 8700, "machine_works": 9400, "ordnance_works": 10000, "ai_compute": 9200 },
         "endowment_mults_bp": { "min_grade_bp": 11600, "gas_grade_bp": 8500, "en_grade_bp": 10200, "food_grade_bp": 13600, "min_cap_bp": 12000, "gas_cap_bp": 8200, "en_cap_bp": 10000, "food_cap_bp": 15000 },
         "day0_price_biases_bp": { "food": 7500, "consumer_goods": 7800, "minerals": 9000, "composites": 12200, "superconductors": 12500, "armor_plate": 11800, "luxury_goods": 12000 }
       },
       "4": {
-        "starter_scales_milli": { "mining": 2100, "energy_grid": 4200, "agri_food": 4800, "rare_gas": 1800, "heavy_alloy": 1500, "hi_tech": 2600, "light_consumer": 4000, "luxury_atelier": 3800 },
-        "sector_eff_bp": { "mining": 8800, "energy_grid": 10000, "agri_food": 11800, "rare_gas": 10000, "heavy_alloy": 8800, "hi_tech": 11800, "light_consumer": 10000, "luxury_atelier": 11800 },
+        "starter_scales_milli": { "mining": 2100, "energy_grid": 4200, "agri_food": 4800, "rare_gas": 1800, "heavy_alloy": 1500, "hi_tech": 2600, "light_consumer": 4000, "luxury_atelier": 3800, "machine_works": 2200, "ordnance_works": 600, "ai_compute": 1600 },
+        "sector_eff_bp": { "mining": 8800, "energy_grid": 10000, "agri_food": 11800, "rare_gas": 10000, "heavy_alloy": 8800, "hi_tech": 11800, "light_consumer": 10000, "luxury_atelier": 11800, "machine_works": 10400, "ordnance_works": 9200, "ai_compute": 10600 },
         "endowment_mults_bp": { "min_grade_bp": 8400, "gas_grade_bp": 10800, "en_grade_bp": 10600, "food_grade_bp": 13400, "min_cap_bp": 8000, "gas_cap_bp": 11000, "en_cap_bp": 10500, "food_cap_bp": 14500 },
         "day0_price_biases_bp": { "food": 7800, "luxury_goods": 7600, "composites": 8200, "consumer_goods": 8600, "minerals": 12000, "alloys": 12200, "armor_plate": 12000 }
       },
       "5": {
-        "starter_scales_milli": { "mining": 3800, "energy_grid": 4600, "agri_food": 2000, "rare_gas": 2900, "heavy_alloy": 3900, "hi_tech": 2700, "light_consumer": 2200, "luxury_atelier": 1400 },
-        "sector_eff_bp": { "mining": 10000, "energy_grid": 10000, "agri_food": 8800, "rare_gas": 11600, "heavy_alloy": 11600, "hi_tech": 11600, "light_consumer": 8800, "luxury_atelier": 10000 },
+        "starter_scales_milli": { "mining": 3800, "energy_grid": 4600, "agri_food": 2000, "rare_gas": 2900, "heavy_alloy": 3900, "hi_tech": 2700, "light_consumer": 2200, "luxury_atelier": 1400, "machine_works": 2600, "ordnance_works": 900, "ai_compute": 1900 },
+        "sector_eff_bp": { "mining": 10000, "energy_grid": 10000, "agri_food": 8800, "rare_gas": 11600, "heavy_alloy": 11600, "hi_tech": 11600, "light_consumer": 8800, "luxury_atelier": 10000, "machine_works": 11400, "ordnance_works": 11600, "ai_compute": 11600 },
         "endowment_mults_bp": { "min_grade_bp": 11400, "gas_grade_bp": 13200, "en_grade_bp": 11200, "food_grade_bp": 8200, "min_cap_bp": 11800, "gas_cap_bp": 14000, "en_cap_bp": 11000, "food_cap_bp": 7800 },
         "day0_price_biases_bp": { "rare_gas": 8000, "armor_plate": 8000, "alloys": 8400, "superconductors": 8400, "food": 12200, "consumer_goods": 12000, "luxury_goods": 11500 }
       },
       "6": {
-        "starter_scales_milli": { "mining": 5200, "energy_grid": 6400, "agri_food": 2400, "rare_gas": 2500, "heavy_alloy": 3100, "hi_tech": 1300, "light_consumer": 2600, "luxury_atelier": 1400 },
-        "sector_eff_bp": { "mining": 11800, "energy_grid": 11800, "agri_food": 10000, "rare_gas": 11800, "heavy_alloy": 10000, "hi_tech": 8800, "light_consumer": 10000, "luxury_atelier": 8800 },
+        "starter_scales_milli": { "mining": 5200, "energy_grid": 6400, "agri_food": 2400, "rare_gas": 2500, "heavy_alloy": 3100, "hi_tech": 1800, "light_consumer": 2600, "luxury_atelier": 1400, "machine_works": 2300, "ordnance_works": 750, "ai_compute": 1500 },
+        "sector_eff_bp": { "mining": 11800, "energy_grid": 11800, "agri_food": 10000, "rare_gas": 11800, "heavy_alloy": 10000, "hi_tech": 8800, "light_consumer": 10000, "luxury_atelier": 8800, "machine_works": 10600, "ordnance_works": 10400, "ai_compute": 10200 },
         "endowment_mults_bp": { "min_grade_bp": 13000, "gas_grade_bp": 12200, "en_grade_bp": 13400, "food_grade_bp": 8800, "min_cap_bp": 14000, "gas_cap_bp": 12500, "en_cap_bp": 14500, "food_cap_bp": 8500 },
         "day0_price_biases_bp": { "energy": 7600, "minerals": 8000, "rare_gas": 8400, "superconductors": 12200, "composites": 11800, "luxury_goods": 12000 }
       }
@@ -506,7 +606,12 @@
     "markup_high_step_bp": 100,
     "markup_mid_floor_bp": 800,
     "markup_recover_target_bp": 1500,
-    "markup_recover_step_bp": 100
+    "markup_recover_step_bp": 100,
+    "light_consumer_media_qty_per_scale": 12,
+    "light_consumer_max_media_share_bp": 8000,
+    "machinery_k_automation_max_bonus_bp": 1500,
+    "machinery_k_half_sat_scale_mult": 12,
+    "machinery_k_half_sat_floor_milli": 20000
   },
   "domestic_clearing": {
     "fast_resupply_max_qty_milli": 50000,
@@ -544,7 +649,23 @@
     "tier3b_cg_budget_share_bp": 7000,
     "tier4_lux_per_pop_milli": 8,
     "tier4_lux_min_milli": 1500,
-    "tier4_lux_budget_share_bp": 10000
+    "tier4_lux_budget_share_bp": 10000,
+    "tier4b_cultural_media_per_pop_milli": 6,
+    "tier4b_cultural_media_min_milli": 500,
+    "tier4b_cultural_media_max_milli": 4000,
+    "tier4b_cultural_media_budget_share_bp": 400,
+    "tier4b_machinery_per_pop_milli": 3,
+    "tier4b_machinery_min_milli": 300,
+    "tier4b_machinery_max_milli": 2000,
+    "tier4b_machinery_budget_share_bp": 250,
+    "tier4b_armaments_per_pop_milli": 3,
+    "tier4b_armaments_min_milli": 300,
+    "tier4b_armaments_max_milli": 2000,
+    "tier4b_armaments_budget_share_bp": 200,
+    "tier4b_ai_cores_per_pop_milli": 2,
+    "tier4b_ai_cores_min_milli": 200,
+    "tier4b_ai_cores_max_milli": 1500,
+    "tier4b_ai_cores_budget_share_bp": 200
   },
   "open_market_spillover": {
     "surplus_monthly_budget_bp": 1200,

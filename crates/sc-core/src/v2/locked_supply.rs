@@ -139,7 +139,7 @@ pub(in crate::v2) struct DailySupplyCache {
     rev_structural_maps: BTreeMap<String, BTreeMap<usize, Option<Vec<bool>>>>,
     self_route_states: BTreeMap<String, BTreeMap<String, RouteState>>,
     freight_cap_by_polity: BTreeMap<String, Milli>,
-    op_planets_by_polity: Option<BTreeMap<String, Arc<[PlanetId]>>>,
+    op_planets_by_polity: BTreeMap<String, Arc<[PlanetId]>>,
 }
 
 impl DailySupplyCache {
@@ -228,7 +228,7 @@ impl DailySupplyCache {
             rev_structural_maps: BTreeMap::new(),
             self_route_states: BTreeMap::new(),
             freight_cap_by_polity: BTreeMap::new(),
-            op_planets_by_polity: None,
+            op_planets_by_polity: BTreeMap::new(),
         }
     }
 
@@ -260,20 +260,22 @@ impl DailySupplyCache {
     }
 
     fn op_planets_for_polity(&mut self, w: &WorldV2, polity_id: &str) -> Option<Arc<[PlanetId]>> {
-        let map = self.op_planets_by_polity.get_or_insert_with(|| {
-            let mut tmp: BTreeMap<String, Vec<PlanetId>> = BTreeMap::new();
-            for (pid, pl) in &w.galaxy.planets {
-                if pl.stage == ColonizationStage::Operational {
-                    if let Some(ref owner) = pl.owner_polity {
-                        tmp.entry(owner.clone()).or_default().push(pid.clone());
-                    }
-                }
+        if let Some(cached) = self.op_planets_by_polity.get(polity_id) {
+            return (!cached.is_empty()).then(|| Arc::clone(cached));
+        }
+        let mut list: Vec<PlanetId> = Vec::new();
+        for (pid, pl) in &w.galaxy.planets {
+            if pl.stage == ColonizationStage::Operational
+                && pl.owner_polity.as_deref() == Some(polity_id)
+            {
+                list.push(pid.clone());
             }
-            tmp.into_iter()
-                .map(|(k, v)| (k, Arc::<[PlanetId]>::from(v)))
-                .collect()
-        });
-        map.get(polity_id).cloned()
+        }
+        let arc = Arc::<[PlanetId]>::from(list);
+        let non_empty = !arc.is_empty();
+        self.op_planets_by_polity
+            .insert(polity_id.to_string(), Arc::clone(&arc));
+        non_empty.then_some(arc)
     }
 
     #[inline]
@@ -319,7 +321,11 @@ impl DailySupplyCache {
 
     fn hostile_systems(&mut self, w: &WorldV2, polity_id: &str) -> &BTreeSet<String> {
         if !self.hostile_by_polity.contains_key(polity_id) {
-            let set = military::hostile_fleet_systems_for(w, polity_id);
+            let set = if self.has_war_or_revolt(w, polity_id) {
+                military::hostile_fleet_systems_for(w, polity_id)
+            } else {
+                BTreeSet::new()
+            };
             self.hostile_by_polity.insert(polity_id.to_string(), set);
         }
         &self.hostile_by_polity[polity_id]

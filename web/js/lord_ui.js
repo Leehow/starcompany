@@ -86,6 +86,13 @@ import {
   renderLordSpaceBattlesHtml,
   renderWildFactionsHtml,
 } from './ground_wild_ui.js';
+// --- [lord-social-science] ---
+import {
+  createSocietyUiState,
+  handleLordSocietyUiClick,
+  handleLordSocietyUiSubmit,
+  renderLordSocietyTabHtml,
+} from './lord_society_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -100,8 +107,9 @@ const LORD_TABS = [
   { id: 'map', label: '星图疆域', title: '御前星图与疆域总览', icon: 'map' },
   { id: 'planets', label: '税政企业', title: '单星独立企业竞争、自然储量上限、城市消费税与地方产业保护', icon: 'planets' },
   { id: 'court', label: '宫廷封臣', title: '贵族世袭封臣与流官审计', icon: 'court' },
-  { id: 'treasury', label: '财政海关', title: '纯信用币帝国税政、8大行业税率与10种商品精细关税', icon: 'treasury' },
-  { id: 'prices', label: '物价行情', title: '国内与国际 10 种全产业链物资实时价格、涨跌幅、供需与跨文明比价', icon: 'prices' },
+  { id: 'society', label: '社科商议', title: '社会科学院、活态四层思潮、皇家商议厅宪章、首都特许契约与飞升征兆', icon: 'society' },
+  { id: 'treasury', label: '财政海关', title: '纯信用币帝国税政、10大行业税率与13种商品精细关税', icon: 'treasury' },
+  { id: 'prices', label: '物价行情', title: '国内与国际 13 种全产业链物资实时价格、涨跌幅、供需与跨文明比价', icon: 'prices' },
   { id: 'warroom', label: '军务战区', title: '兵员守恒、舰队护屏配员与实时战报', icon: 'warroom' },
   { id: 'charter', label: '宪章招标', title: '帝国宪章、战舰招标与破产裁决', icon: 'charter' },
   { id: 'diplomacy', label: '列强外交', title: '星区列强外交、互开市场条约与共同国运监视', icon: 'diplomacy' },
@@ -116,6 +124,9 @@ const SECTOR_ICONS = {
   hi_tech: '🔬',
   light_consumer: '🛍',
   luxury_atelier: '💎',
+  machine_works: '⚙',
+  ordnance_works: '🛡',
+  ai_compute: '🧠',
 };
 
 const CIVIC_ICONS = {
@@ -158,6 +169,9 @@ const COMMODITY_META = [
   { id: 'armor_plate', name: '舰用装甲板', short: '装甲', cat: 'industrial', icon: '🛡' },
   { id: 'consumer_goods', name: '民用消费品', short: '消费品', cat: 'consumer', icon: '🛍' },
   { id: 'luxury_goods', name: '贵族奢侈品', short: '奢侈品', cat: 'consumer', icon: '💎' },
+  { id: 'machinery', name: '重型机械装备', short: '机械', cat: 'industrial', icon: '⚙' },
+  { id: 'armaments', name: '军工制式武备', short: '武备', cat: 'industrial', icon: '🛡' },
+  { id: 'cultural_media', name: '典籍与星媒', short: '典籍', cat: 'consumer', icon: '📜' },
 ];
 
 function resShort(id) {
@@ -220,6 +234,7 @@ function lordDockIconSvg(kind) {
     map: '<circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="7" r="1.5"/><circle cx="19" cy="8" r="1.5"/><circle cx="17" cy="18" r="1.6"/><circle cx="6" cy="17" r="1.4"/><path d="M6.4 7.8 10.1 10.6M13.9 10.9 17.6 8.8M13.6 13.7 15.9 16.7M10.2 13.4 7.2 16"/>',
     planets: '<circle cx="12" cy="12" r="6.5"/><ellipse cx="12" cy="12" rx="10.5" ry="3.4" transform="rotate(-18 12 12)"/><path d="M9 14v-3h2v3M13 14v-5h2v5"/>',
     court: '<path d="M3 18h18l-1.5-9-4.5 3.5L12 5l-3 7.5L4.5 9 3 18Z"/><path d="M5 21h14"/>',
+    society: '<path d="M4 19h16M5 16h14M6 16V9M10 16V9M14 16V9M18 16V9M3 9l9-5 9 5H3Z"/>',
     treasury: '<path d="M12 3v18"/><path d="M5 7h14"/><path d="m7 7-3 6h6l-3-6Zm10 0-3 6h6l-3-6Z"/><path d="M8 21h8"/>',
     prices: '<path d="M3 19h18"/><path d="m4 15 5-5 4 3 7-7"/><path d="M16 6h4v4"/>',
     warroom: '<path d="M12 3 4.5 6v5.5c0 4.6 3.1 8.4 7.5 9.5 4.4-1.1 7.5-4.9 7.5-9.5V6L12 3Z"/><path d="m9 9 6 6M15 9l-6 6"/>',
@@ -591,6 +606,7 @@ function normalizeLordView(view) {
 }
 
 export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOtherRole, onOpenPlanetView, onOpenNobleRoll } = {}) {
+  const societyUiState = createSocietyUiState();
   let activeTab = 'map';
   let selectedSystemId = null;
   let drawerPlanetId = null;
@@ -3296,6 +3312,9 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     pendingRender = false;
     if (activeTab === 'planets') renderPlanetsTab(ctx);
     else if (activeTab === 'court') renderCourtTab(ctx);
+    else if (activeTab === 'society') {
+      morphHtml(stageEl, renderLordSocietyTabHtml(ctx.raw, societyUiState));
+    }
     else if (activeTab === 'treasury') renderTreasuryTab(ctx);
     else if (activeTab === 'prices') {
       morphHtml(stageEl, renderMarketPricesHtml({
@@ -4034,6 +4053,16 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     if (handleParliamentRebellionUiClick(btn, stageEl, sendCmd)) {
       return;
     }
+    // --- [lord-social-science] ---
+    if (handleLordSocietyUiClick(btn, stageEl, {
+      sendCmd,
+      getView: () => lastView || getView?.(),
+      getRoomAuth,
+      uiState: societyUiState,
+      rerender: () => renderCurrentTab(true),
+    })) {
+      return;
+    }
     // --- [p5a-swarm-multicorp] ---
     if (handleVoidSwarmUiClick(btn, stageEl, sendCmd, (sysId) => {
       selectedSystemId = sysId;
@@ -4072,6 +4101,13 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     }
     // --- [p4c-rebellion-parliament] ---
     if (handleParliamentRebellionUiSubmit(form, sendCmd)) {
+      return;
+    }
+    // --- [lord-social-science] ---
+    if (handleLordSocietyUiSubmit(form, {
+      sendCmd,
+      getView: () => lastView || getView?.(),
+    })) {
       return;
     }
     const fd = new FormData(form);

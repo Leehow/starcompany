@@ -105,6 +105,9 @@ fn firm_sector_idx(sector: FirmSector) -> usize {
         FirmSector::HiTech => 5,
         FirmSector::LightConsumer => 6,
         FirmSector::LuxuryAtelier => 7,
+        FirmSector::MachineWorks => 8,
+        FirmSector::OrdnanceWorks => 9,
+        FirmSector::AiCompute => 10,
     }
 }
 
@@ -133,7 +136,7 @@ struct PlanetaryCatalogCache {
     slot_rules: BTreeMap<String, i64>,
     districts: [DistrictSpec; 4],
     buildings: [BuildingSpec; 8],
-    firm_sectors: [FirmSectorSpec; 8],
+    firm_sectors: [FirmSectorSpec; FirmSector::COUNT],
     civic_projects: [ImperialProjectSpec; 5],
     civic_level_cost_steps: [i64; 5],
     empire_wonders: [EmpireWonderSpec; 4],
@@ -246,6 +249,9 @@ impl PlanetaryCatalogCache {
             parse_firm(FirmSector::HiTech),
             parse_firm(FirmSector::LightConsumer),
             parse_firm(FirmSector::LuxuryAtelier),
+            parse_firm(FirmSector::MachineWorks),
+            parse_firm(FirmSector::OrdnanceWorks),
+            parse_firm(FirmSector::AiCompute),
         ];
 
         let civic_obj = catalogs.and_then(|c| c.get("civic_projects"));
@@ -366,6 +372,9 @@ fn firm_sector_key(sector: FirmSector) -> &'static str {
         FirmSector::HiTech => "hi_tech",
         FirmSector::LightConsumer => "light_consumer",
         FirmSector::LuxuryAtelier => "luxury_atelier",
+        FirmSector::MachineWorks => "machine_works",
+        FirmSector::OrdnanceWorks => "ordnance_works",
+        FirmSector::AiCompute => "ai_compute",
     }
 }
 
@@ -566,23 +575,25 @@ pub fn ensure_planet_firms_with_data(
 ) {
     let prefix = planet_firm_prefix(&planet.name);
     for sector in FirmSector::ALL {
+        let level_key = if is_capital {
+            "capital_starter_level"
+        } else {
+            "colony_starter_level"
+        };
+        let level = data
+            .merged_json_root
+            .get("governance")
+            .and_then(|v| v.get("planetary_catalogs"))
+            .and_then(|v| v.get("firm_sectors"))
+            .and_then(|v| v.get(firm_sector_key(sector)))
+            .and_then(|v| v.get(level_key))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(if is_capital { 1 } else { 0 }) as u16;
+        if level == 0 {
+            continue;
+        }
         let fid = crate::v2::corporate_market::firm_id_for(&planet.id, sector);
         planet.dev.firms.entry(sector).or_insert_with(|| {
-            let level_key = if is_capital {
-                "capital_starter_level"
-            } else {
-                "colony_starter_level"
-            };
-            let level = data
-                .merged_json_root
-                .get("governance")
-                .and_then(|v| v.get("planetary_catalogs"))
-                .and_then(|v| v.get("firm_sectors"))
-                .and_then(|v| v.get(firm_sector_key(sector)))
-                .and_then(|v| v.get(level_key))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1)
-                .max(1) as u16;
             let scale = Milli::from_int(level as i64);
             let spec = &data.merged_json_root["economy"]["macro_and_sectors"]["sectors"][sector.key()];
             let jobs = spec["jobs_per_scale"].as_i64().expect("sector jobs per scale");
@@ -3721,7 +3732,7 @@ fn run_vassal_and_governor_planet_ai_inner(
                         .unwrap_or(false);
                     let pre_choices = if planet.owner_polity.as_deref()
                         == Some(house.polity_id.as_str())
-                        && planet.dev.firms.len() == FirmSector::ALL.len()
+                        && planet.dev.firms.len() >= 8
                         && planet.endowment != crate::v2::types::PlanetResourceEndowment::default()
                     {
                         let mut pl_sim = planet.clone();
@@ -4047,7 +4058,7 @@ fn run_vassal_and_governor_planet_ai_inner(
                         .unwrap_or(0);
                     let pre_choices = if planet.owner_polity.as_deref()
                         == Some(gov.polity_id.as_str())
-                        && planet.dev.firms.len() == FirmSector::ALL.len()
+                        && planet.dev.firms.len() >= 8
                         && planet.endowment != crate::v2::types::PlanetResourceEndowment::default()
                     {
                         let mut pl_sim = planet.clone();

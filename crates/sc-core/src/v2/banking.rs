@@ -449,7 +449,7 @@ fn defense_credit_eval(w: &WorldV2, id: &str) -> (Milli, String, u64) {
             default_days,
         );
     }
-    if super::mobilization::report(w, id).overdue > Milli::ZERO {
+    if super::mobilization::overdue_bonds(w, id) > Milli::ZERO {
         return (
             Milli::ZERO,
             "存在战争债券逾期，暂停新增卫国授信".into(),

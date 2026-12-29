@@ -2642,351 +2642,404 @@ pub fn clone_blueprint_block(
     ))
 }
 
-fn evaluate_ship_quote_terms_baked(
-    data: &CompiledV2Data,
-    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
-    ctx: &serde_json::Value,
-) -> serde_json::Value {
+#[derive(Clone, Copy)]
+struct BakedQuoteTermsCfg {
+    max_series_steps: i64,
+    small_surcharge_step_bp: i64,
+    min_ref_milli: i64,
+    min_shop_labor: i64,
+    flex_markup_bp: i64,
+    flex_labor_bp: i64,
+    flow_labor_bp: i64,
+    flow_mat_bp: i64,
+    oem_out_markup_bp: i64,
+    oem_prop_markup_bp: i64,
+    oem_prop_labor_bp: i64,
+    fb_daily: i64,
+    min_hits: i64,
+    proc_bonus_bp: i64,
+    jig_bp: i64,
+    doc_bp: i64,
+    time_scale_min_bp: i64,
+    time_scale_max_bp: i64,
+    min_scaled_labor: i64,
+    max_saved_div: i64,
+    min_eff_labor: i64,
+    min_asm_days: i64,
+    min_adj_bom_milli: i64,
+}
+
+impl BakedQuoteTermsCfg {
+    fn from_bundle(
+        data: &CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let qcfg = luts.and_then(|l| l.rule_at("/industry_daily/quote_terms"));
+        let gi = |k: &str, data_ptr: &str, fb: i64| -> i64 {
+            let df = data.i64_at(data_ptr, fb);
+            qcfg.and_then(|v| v.get(k))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(df)
+        };
+        Self {
+            max_series_steps: gi(
+                "max_series_steps",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/max_series_steps",
+                10,
+            ),
+            small_surcharge_step_bp: gi(
+                "small_series_surcharge_step_bp",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/small_series_surcharge_step_bp",
+                300,
+            ),
+            min_ref_milli: gi(
+                "component_min_ref_value_cr",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/component_min_ref_value_cr",
+                5,
+            )
+            .saturating_mul(1_000),
+            min_shop_labor: gi(
+                "min_component_shop_labor_hours",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/min_component_shop_labor_hours",
+                1,
+            ),
+            flex_markup_bp: gi(
+                "flexible_job_shop_markup_bp",
+                "/shipbuilding/workshops_and_yards/flexible_job_shop_markup_bp",
+                10_800,
+            ),
+            flex_labor_bp: gi(
+                "flexible_job_shop_labor_mult_bp",
+                "/shipbuilding/workshops_and_yards/flexible_job_shop_labor_mult_bp",
+                10_000,
+            ),
+            flow_labor_bp: gi(
+                "flow_line_labor_mult_bp",
+                "/shipbuilding/workshops_and_yards/flow_line_labor_mult_bp",
+                7_500,
+            ),
+            flow_mat_bp: gi(
+                "flow_line_material_mult_bp",
+                "/shipbuilding/workshops_and_yards/flow_line_material_mult_bp",
+                9_200,
+            ),
+            oem_out_markup_bp: gi(
+                "oem_outsource_markup_bp",
+                "/shipbuilding/workshops_and_yards/oem_outsource_markup_bp",
+                12_500,
+            ),
+            oem_prop_markup_bp: gi(
+                "oem_proprietary_markup_bp",
+                "/shipbuilding/workshops_and_yards/oem_proprietary_markup_bp",
+                14_500,
+            ),
+            oem_prop_labor_bp: gi(
+                "oem_proprietary_labor_mult_bp",
+                "/shipbuilding/workshops_and_yards/oem_proprietary_labor_mult_bp",
+                11_500,
+            ),
+            fb_daily: gi(
+                "fallback_workshop_daily_labor",
+                "/shipbuilding/workshops_and_yards/fallback_workshop_daily_labor",
+                10,
+            ),
+            min_hits: gi(
+                "process_match_min_hits",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/process_match_min_hits",
+                2,
+            ),
+            proc_bonus_bp: gi(
+                "process_match_labor_mult_bp",
+                "/shipbuilding/workshops_and_yards/process_match_labor_mult_bp",
+                9_000,
+            ),
+            jig_bp: gi(
+                "quick_jig_labor_mult_bp",
+                "/shipbuilding/workshops_and_yards/quick_jig_labor_mult_bp",
+                9_200,
+            ),
+            doc_bp: gi(
+                "defense_prime_labor_mult_bp",
+                "/shipbuilding/workshops_and_yards/defense_prime_labor_mult_bp",
+                9_000,
+            ),
+            time_scale_min_bp: gi(
+                "time_scale_min_bp",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/time_scale_min_bp",
+                500,
+            ),
+            time_scale_max_bp: gi(
+                "time_scale_max_bp",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/time_scale_max_bp",
+                30_000,
+            ),
+            min_scaled_labor: gi(
+                "min_scaled_bp_labor_hours",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/min_scaled_bp_labor_hours",
+                40,
+            ),
+            max_saved_div: gi(
+                "max_labor_saved_divisor",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/max_labor_saved_divisor",
+                3,
+            )
+            .max(1),
+            min_eff_labor: gi(
+                "min_effective_labor_hours",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/min_effective_labor_hours",
+                30,
+            ),
+            min_asm_days: gi(
+                "min_assembly_days",
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/min_assembly_days",
+                3,
+            ),
+            min_adj_bom_milli: data.i64_at(
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/min_adjusted_bom_qty_milli",
+                500,
+            ),
+        }
+    }
+
+    #[inline]
+    fn load(
+        data: &CompiledV2Data,
+        luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ) -> Self {
+        let luts_ptr = luts.map(|l| l as *const _ as usize).unwrap_or(0);
+        thread_local! {
+            static CACHE: std::cell::RefCell<Option<(String, usize, BakedQuoteTermsCfg)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        CACHE.with(|slot| {
+            if let Some((ref bh, lp, cfg)) = *slot.borrow() {
+                if lp == luts_ptr && bh == &data.bundle_hash {
+                    return cfg;
+                }
+            }
+            let cfg = Self::from_bundle(data, luts);
+            *slot.borrow_mut() = Some((data.bundle_hash.clone(), luts_ptr, cfg));
+            cfg
+        })
+    }
+}
+
+struct NativeQuoteCompInput<'a> {
+    comp_id: &'a str,
+    comp_name: &'a str,
+    cat: ComponentCategory,
+    shop_id: &'static str,
+    mode: ProductionLineMode,
+    locked_here: bool,
+    retool_active: bool,
+    proc_matches: bool,
+    is_baseline_gen0: bool,
+    comp_ref_val_milli: i64,
+    unit_labor_hours: i64,
+    quantity: u32,
+    unit_bom: &'a BTreeMap<String, Milli>,
+}
+
+struct NativeQuoteTermsOut {
+    component_lines: Vec<ComponentQuoteLineV2>,
+    total_oem_surcharge: Milli,
+    workshop_wait_days: u32,
+    bottleneck_workshop_id: Option<String>,
+    process_match_bonus: bool,
+    effective_labor_hours: u32,
+    assembly_days: u32,
+    estimated_build_days: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_ship_quote_terms_baked_native(
+    cfg: &BakedQuoteTermsCfg,
+    is_small: bool,
+    built_count: i64,
+    series_learning_bp: i64,
+    bp_labor_hours: i64,
+    ship_build_time_scale_bp: i64,
+    has_quick_jig: bool,
+    is_defense_prime_contract: bool,
+    yard_daily: i64,
+    comps: &[NativeQuoteCompInput<'_>],
+    shop_backlogs: &BTreeMap<&'static str, u32>,
+    shop_daily_labors: &BTreeMap<&'static str, i64>,
+    adjusted_bom: &mut BTreeMap<String, Milli>,
+) -> NativeQuoteTermsOut {
     use sc_v2_data::ops::math::{clamp_i64, mul_bp, mul_div_round};
 
-    let qcfg = luts.and_then(|l| l.rule_at("/industry_daily/quote_terms"));
-    let gi = |k: &str, data_ptr: &str, fb: i64| -> i64 {
-        let df = data.i64_at(data_ptr, fb);
-        qcfg.and_then(|v| v.get(k))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(df)
-    };
-
-    let is_small = ctx
-        .get("is_small_yard")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let built_count = ctx
-        .get("built_count")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let max_series_steps = gi(
-        "max_series_steps",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/max_series_steps",
-        10,
-    );
-    let small_surcharge_step_bp = gi(
-        "small_series_surcharge_step_bp",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/small_series_surcharge_step_bp",
-        300,
-    );
-    let capped_built = built_count.min(max_series_steps);
+    let capped_built = built_count.max(0).min(cfg.max_series_steps);
     let series_surcharge_mult_bp = if is_small {
-        10_000 - capped_built * small_surcharge_step_bp
+        10_000 - capped_built * cfg.small_surcharge_step_bp
     } else {
         10_000
     };
 
-    let min_ref_milli = gi(
-        "component_min_ref_value_cr",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/component_min_ref_value_cr",
-        5,
-    )
-    .saturating_mul(1_000);
-    let min_shop_labor = gi(
-        "min_component_shop_labor_hours",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_component_shop_labor_hours",
-        1,
-    );
-    let flex_markup_bp = gi(
-        "flexible_job_shop_markup_bp",
-        "/shipbuilding/workshops_and_yards/flexible_job_shop_markup_bp",
-        10_800,
-    );
-    let flex_labor_bp = gi(
-        "flexible_job_shop_labor_mult_bp",
-        "/shipbuilding/workshops_and_yards/flexible_job_shop_labor_mult_bp",
-        10_000,
-    );
-    let flow_labor_bp = gi(
-        "flow_line_labor_mult_bp",
-        "/shipbuilding/workshops_and_yards/flow_line_labor_mult_bp",
-        7_500,
-    );
-    let flow_mat_bp = gi(
-        "flow_line_material_mult_bp",
-        "/shipbuilding/workshops_and_yards/flow_line_material_mult_bp",
-        9_200,
-    );
-    let oem_out_markup_bp = gi(
-        "oem_outsource_markup_bp",
-        "/shipbuilding/workshops_and_yards/oem_outsource_markup_bp",
-        12_500,
-    );
-    let oem_prop_markup_bp = gi(
-        "oem_proprietary_markup_bp",
-        "/shipbuilding/workshops_and_yards/oem_proprietary_markup_bp",
-        14_500,
-    );
-    let oem_prop_labor_bp = gi(
-        "oem_proprietary_labor_mult_bp",
-        "/shipbuilding/workshops_and_yards/oem_proprietary_labor_mult_bp",
-        11_500,
-    );
-
-    let mut out_lines = Vec::new();
-    let mut new_shop_labor: BTreeMap<String, i64> = BTreeMap::new();
+    let mut new_shop_labor: BTreeMap<&'static str, i64> = BTreeMap::new();
     let mut total_oem_surcharge_milli = 0i64;
     let mut total_labor_saved = 0i64;
     let mut process_match_hits = 0i64;
+    let mut raw_lines: Vec<(&'static str, i64, i64, i64, i64)> = Vec::with_capacity(comps.len());
 
-    if let Some(comps) = ctx.get("components").and_then(serde_json::Value::as_array) {
-        for c in comps {
-            if c.get("proc_matches")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-            {
-                process_match_hits += 1;
-            }
-            let unit_ref = c
-                .get("comp_ref_val_milli")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0)
-                .max(min_ref_milli);
-            let mode = c
-                .get("mode")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("flexible_job_shop");
-            let locked_here = c
-                .get("locked_here")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let retool_active = c
-                .get("retool_active")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let is_gen0 = c
-                .get("is_baseline_gen0")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-
-            let (source_kind, surcharge_bp, labor_save_bp, mat_disc_bp, shop_labor_bp, uses_queue) =
-                if mode == "dedicated_flow_line" && locked_here && !retool_active {
-                    (
-                        "inhouse_dedicated_line",
-                        0,
-                        10_000 - flow_labor_bp,
-                        10_000 - flow_mat_bp,
-                        flow_labor_bp,
-                        true,
-                    )
-                } else if mode == "oem_outsource" && is_gen0 {
-                    (
-                        "external_oem",
-                        oem_out_markup_bp - 10_000,
-                        0,
-                        0,
-                        0,
-                        false,
-                    )
-                } else if mode == "oem_outsource" && !is_gen0 {
-                    (
-                        "artisan_prototype_batch",
-                        oem_prop_markup_bp - 10_000,
-                        0,
-                        0,
-                        oem_prop_labor_bp,
-                        true,
-                    )
-                } else {
-                    (
-                        "inhouse_flexible_line",
-                        flex_markup_bp - 10_000,
-                        10_000 - flex_labor_bp,
-                        0,
-                        flex_labor_bp,
-                        true,
-                    )
-                };
-
-            let qty = c
-                .get("quantity")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(1)
-                .max(1);
-            let unit_surcharge = mul_bp(mul_bp(unit_ref, surcharge_bp), series_surcharge_mult_bp);
-            let subtotal_surcharge = unit_surcharge * qty;
-            total_oem_surcharge_milli += subtotal_surcharge;
-
-            let raw_comp_labor = c
-                .get("unit_labor_hours")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0)
-                * qty;
-            let labor_saved = (raw_comp_labor * labor_save_bp) / 10_000;
-            total_labor_saved += labor_saved;
-
-            let mut shop_labor = 0i64;
-            if uses_queue {
-                shop_labor = ((raw_comp_labor * shop_labor_bp) / 10_000).max(min_shop_labor);
-                let sid = c
-                    .get("workshop_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                *new_shop_labor.entry(sid).or_insert(0) += shop_labor;
-            }
-
-            out_lines.push(serde_json::json!({
-                "source_kind": source_kind,
-                "unit_surcharge_milli": unit_surcharge,
-                "subtotal_surcharge_milli": subtotal_surcharge,
-                "labor_saved_hours": labor_saved,
-                "workshop_labor_hours": shop_labor,
-                "mat_disc_bp": mat_disc_bp,
-            }));
+    for c in comps {
+        if c.proc_matches {
+            process_match_hits += 1;
         }
+        let unit_ref = c.comp_ref_val_milli.max(cfg.min_ref_milli);
+        let (source_kind, surcharge_bp, labor_save_bp, mat_disc_bp, shop_labor_bp, uses_queue) =
+            match c.mode {
+                ProductionLineMode::DedicatedFlowLine if c.locked_here && !c.retool_active => (
+                    "inhouse_dedicated_line",
+                    0,
+                    10_000 - cfg.flow_labor_bp,
+                    10_000 - cfg.flow_mat_bp,
+                    cfg.flow_labor_bp,
+                    true,
+                ),
+                ProductionLineMode::OemOutsource if c.is_baseline_gen0 => (
+                    "external_oem",
+                    cfg.oem_out_markup_bp - 10_000,
+                    0,
+                    0,
+                    0,
+                    false,
+                ),
+                ProductionLineMode::OemOutsource => (
+                    "artisan_prototype_batch",
+                    cfg.oem_prop_markup_bp - 10_000,
+                    0,
+                    0,
+                    cfg.oem_prop_labor_bp,
+                    true,
+                ),
+                _ => (
+                    "inhouse_flexible_line",
+                    cfg.flex_markup_bp - 10_000,
+                    10_000 - cfg.flex_labor_bp,
+                    0,
+                    cfg.flex_labor_bp,
+                    true,
+                ),
+            };
+
+        let qty = i64::from(c.quantity).max(1);
+        let unit_surcharge = mul_bp(mul_bp(unit_ref, surcharge_bp), series_surcharge_mult_bp);
+        let subtotal_surcharge = unit_surcharge * qty;
+        total_oem_surcharge_milli += subtotal_surcharge;
+
+        let raw_comp_labor = c.unit_labor_hours * qty;
+        let labor_saved = (raw_comp_labor * labor_save_bp) / 10_000;
+        total_labor_saved += labor_saved;
+
+        let mut shop_labor = 0i64;
+        if uses_queue {
+            shop_labor = ((raw_comp_labor * shop_labor_bp) / 10_000).max(cfg.min_shop_labor);
+            *new_shop_labor.entry(c.shop_id).or_insert(0) += shop_labor;
+        }
+        if mat_disc_bp > 0 {
+            for (res, &u_q) in c.unit_bom {
+                if let Some(entry) = adjusted_bom.get_mut(res) {
+                    let disc = Milli(u_q.raw() * qty).mul_bp_floor(mat_disc_bp);
+                    *entry = (*entry - disc).max(Milli(cfg.min_adj_bom_milli));
+                }
+            }
+        }
+        raw_lines.push((
+            source_kind,
+            unit_surcharge,
+            subtotal_surcharge,
+            labor_saved,
+            shop_labor,
+        ));
     }
 
-    let fb_daily = gi(
-        "fallback_workshop_daily_labor",
-        "/shipbuilding/workshops_and_yards/fallback_workshop_daily_labor",
-        10,
-    );
-    let backlogs = ctx.get("shop_backlogs").and_then(serde_json::Value::as_object);
-    let dailies = ctx
-        .get("shop_daily_labors")
-        .and_then(serde_json::Value::as_object);
-    let mut shop_waits = serde_json::Map::new();
+    let mut shop_waits: BTreeMap<&'static str, u32> = BTreeMap::new();
     let mut workshop_wait_days = 0i64;
-    let mut bottleneck_workshop_id = String::new();
-    for (shop_id, add_labor) in &new_shop_labor {
-        let existing_q = backlogs
-            .and_then(|b| b.get(shop_id))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
-        let daily = dailies
-            .and_then(|d| d.get(shop_id))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(fb_daily)
+    let mut bottleneck_workshop_id: Option<String> = None;
+    for (&shop_id, &add_labor) in &new_shop_labor {
+        let existing_q = i64::from(shop_backlogs.get(shop_id).copied().unwrap_or(0));
+        let daily = shop_daily_labors
+            .get(shop_id)
+            .copied()
+            .unwrap_or(cfg.fb_daily)
             .max(1);
-        let wait_d = (existing_q + *add_labor + daily - 1) / daily;
-        shop_waits.insert(shop_id.clone(), serde_json::json!(wait_d));
+        let wait_d = (existing_q + add_labor + daily - 1) / daily;
+        shop_waits.insert(shop_id, wait_d.max(0) as u32);
         if wait_d > workshop_wait_days {
             workshop_wait_days = wait_d;
-            bottleneck_workshop_id = shop_id.clone();
+            bottleneck_workshop_id = Some(shop_id.to_string());
         }
     }
 
-    let min_hits = gi(
-        "process_match_min_hits",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/process_match_min_hits",
-        2,
-    );
-    let process_match_bonus = process_match_hits >= min_hits;
+    let mut component_lines = Vec::with_capacity(comps.len());
+    for (c, (source_kind, unit_surcharge, subtotal_surcharge, labor_saved, shop_labor)) in
+        comps.iter().zip(raw_lines.into_iter())
+    {
+        let queue_wait_days = if shop_labor > 0 {
+            shop_waits.get(c.shop_id).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        component_lines.push(ComponentQuoteLineV2 {
+            component_id: c.comp_id.to_string(),
+            component_name: c.comp_name.to_string(),
+            category: c.cat,
+            workshop_id: c.shop_id.to_string(),
+            quantity: c.quantity,
+            source_kind: source_kind.to_string(),
+            unit_surcharge: Milli(unit_surcharge),
+            subtotal_surcharge: Milli(subtotal_surcharge),
+            labor_saved_hours: labor_saved.max(0) as u32,
+            workshop_labor_hours: shop_labor.max(0) as u32,
+            queue_wait_days,
+        });
+    }
+
+    let process_match_bonus = process_match_hits >= cfg.min_hits;
     let proc_bonus_bp = if process_match_bonus {
-        gi(
-            "process_match_labor_mult_bp",
-            "/shipbuilding/workshops_and_yards/process_match_labor_mult_bp",
-            9_000,
-        )
+        cfg.proc_bonus_bp
     } else {
         10_000
     };
-    let jig_bp = if ctx
-        .get("has_quick_jig")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        gi(
-            "quick_jig_labor_mult_bp",
-            "/shipbuilding/workshops_and_yards/quick_jig_labor_mult_bp",
-            9_200,
-        )
-    } else {
-        10_000
-    };
-    let doc_bp = if ctx
-        .get("is_defense_prime_contract")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        gi(
-            "defense_prime_labor_mult_bp",
-            "/shipbuilding/workshops_and_yards/defense_prime_labor_mult_bp",
-            9_000,
-        )
+    let jig_bp = if has_quick_jig { cfg.jig_bp } else { 10_000 };
+    let doc_bp = if is_defense_prime_contract {
+        cfg.doc_bp
     } else {
         10_000
     };
 
     let time_scale_bp = clamp_i64(
-        ctx.get("ship_build_time_scale_bp")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(10_000),
-        gi(
-            "time_scale_min_bp",
-            "/shipbuilding/workshops_and_yards/maturity_and_quote/time_scale_min_bp",
-            500,
-        ),
-        gi(
-            "time_scale_max_bp",
-            "/shipbuilding/workshops_and_yards/maturity_and_quote/time_scale_max_bp",
-            30_000,
-        ),
+        ship_build_time_scale_bp,
+        cfg.time_scale_min_bp,
+        cfg.time_scale_max_bp,
     );
-    let min_scaled_labor = gi(
-        "min_scaled_bp_labor_hours",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_scaled_bp_labor_hours",
-        40,
-    );
-    let scaled_bp_labor = min_scaled_labor.max(mul_bp(
-        ctx.get("bp_labor_hours")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(40),
-        time_scale_bp,
-    ));
-    let max_saved_div = gi(
-        "max_labor_saved_divisor",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/max_labor_saved_divisor",
-        3,
-    )
-    .max(1);
-    let capped_saved = total_labor_saved.min(scaled_bp_labor / max_saved_div);
-    let net_base_labor = min_scaled_labor.max(scaled_bp_labor - capped_saved);
-    let step1 = mul_bp(
-        net_base_labor,
-        ctx.get("series_learning_bp")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(10_000),
-    );
+    let scaled_bp_labor = cfg
+        .min_scaled_labor
+        .max(mul_bp(bp_labor_hours, time_scale_bp));
+    let capped_saved = total_labor_saved.min(scaled_bp_labor / cfg.max_saved_div);
+    let net_base_labor = cfg.min_scaled_labor.max(scaled_bp_labor - capped_saved);
+    let step1 = mul_bp(net_base_labor, series_learning_bp);
     let mult_triple = proc_bonus_bp * jig_bp * doc_bp;
-    let min_eff_labor = gi(
-        "min_effective_labor_hours",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_effective_labor_hours",
-        30,
-    );
-    let effective_labor_hours =
-        min_eff_labor.max(mul_div_round(step1, mult_triple, 1_000_000_000_000));
-    let yard_daily = ctx
-        .get("yard_daily_labor")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(1)
-        .max(1);
-    let min_asm_days = gi(
-        "min_assembly_days",
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_assembly_days",
-        3,
-    );
-    let assembly_days = min_asm_days.max((effective_labor_hours + yard_daily - 1) / yard_daily);
+    let effective_labor_hours = cfg
+        .min_eff_labor
+        .max(mul_div_round(step1, mult_triple, 1_000_000_000_000));
+    let yard_daily = yard_daily.max(1);
+    let assembly_days = cfg
+        .min_asm_days
+        .max((effective_labor_hours + yard_daily - 1) / yard_daily);
+    let est_days = (workshop_wait_days + assembly_days).max(1) as u32;
 
-    serde_json::json!({
-        "lines": out_lines,
-        "shop_waits": shop_waits,
-        "workshop_wait_days": workshop_wait_days,
-        "bottleneck_workshop_id": bottleneck_workshop_id,
-        "components_oem_surcharge_milli": total_oem_surcharge_milli,
-        "process_match_bonus": process_match_bonus,
-        "effective_labor_hours": effective_labor_hours,
-        "assembly_days": assembly_days,
-        "estimated_build_days": workshop_wait_days + assembly_days,
-    })
+    NativeQuoteTermsOut {
+        component_lines,
+        total_oem_surcharge: Milli(total_oem_surcharge_milli),
+        workshop_wait_days: workshop_wait_days.max(0) as u32,
+        bottleneck_workshop_id,
+        process_match_bonus,
+        effective_labor_hours: effective_labor_hours.max(1) as u32,
+        assembly_days: assembly_days.max(1) as u32,
+        estimated_build_days: est_days,
+    }
 }
 
 fn compute_staging_deadline_day_baked(
@@ -3082,6 +3135,7 @@ pub fn quote_ship_build_jit(
         channel_pref,
         posted_stage0_advance,
         crate::v2::policy_host::is_in_daily_sim_phase(),
+        None,
     )
 }
 
@@ -3093,6 +3147,26 @@ pub(super) fn quote_ship_build_jit_daily(
     contract_id: Option<&str>,
     deployment_mode: Option<&str>,
     channel_pref: JitProcurementChannel,
+) -> ShipBuildQuoteV2 {
+    quote_ship_build_jit_daily_with_plan_ctx(
+        world,
+        corp_id,
+        blueprint_id,
+        contract_id,
+        deployment_mode,
+        channel_pref,
+        None,
+    )
+}
+
+pub(super) fn quote_ship_build_jit_daily_with_plan_ctx(
+    world: &WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    contract_id: Option<&str>,
+    deployment_mode: Option<&str>,
+    channel_pref: JitProcurementChannel,
+    pre_plan_ctx: Option<&super::mobilization::OwnedDomesticPlanCtx>,
 ) -> ShipBuildQuoteV2 {
     let posted_stage0_advance = contract_id
         .and_then(|cid| world.contracts.procurements.get(cid))
@@ -3129,6 +3203,7 @@ pub(super) fn quote_ship_build_jit_daily(
         channel_pref,
         posted_stage0_advance,
         true,
+        pre_plan_ctx,
     )
 }
 
@@ -3152,6 +3227,7 @@ pub(super) fn quote_with_advance(
         channel_pref,
         advance,
         crate::v2::policy_host::is_in_daily_sim_phase(),
+        None,
     )
 }
 
@@ -3173,6 +3249,7 @@ pub(super) fn quote_with_advance_daily(
         channel_pref,
         advance,
         true,
+        None,
     )
 }
 
@@ -3186,6 +3263,7 @@ fn quote_with_advance_ex(
     channel_pref: JitProcurementChannel,
     advance: Milli,
     force_baked: bool,
+    pre_plan_ctx: Option<&super::mobilization::OwnedDomesticPlanCtx>,
 ) -> ShipBuildQuoteV2 {
     let empty_err = |msg: String| ShipBuildQuoteV2 {
         blueprint_id: blueprint_id.to_string(),
@@ -3324,70 +3402,7 @@ fn quote_with_advance_ex(
         )
     };
 
-    // Evaluate every mounted component against its dedicated 1:1 Component Workshop via Layer-2 Lua!
     let mut adjusted_bom = bp.specs.material_bom.clone();
-    let mut comp_metas: Vec<(String, String, ComponentCategory, String, u32, BTreeMap<String, Milli>)> =
-        Vec::new();
-    let mut comps_ctx = Vec::new();
-
-    for (comp_id, &qty) in &bp.specs.part_bom {
-        let Some(comp) = corp.science.components.get(comp_id) else {
-            continue;
-        };
-        let cs = comp.measured_specs.as_ref().unwrap_or(&comp.predicted_specs);
-        let shop_id = comp.category.workshop_id();
-        let shop_opt = corp.workshops.get(shop_id);
-        let mode = shop_opt
-            .map(|w| w.line_mode)
-            .unwrap_or(ProductionLineMode::FlexibleJobShop);
-        let retool_active = shop_opt.is_some_and(|w| w.retool_days_left > 0);
-        let locked_here = shop_opt.is_some_and(|w| w.assigned_component_ids.contains(comp_id));
-        let proc_matches = shop_opt.is_some_and(|w| w.specialized_process == bp.process_id);
-
-        let mut comp_ref_val = Milli::ZERO;
-        for (res, &q) in &cs.unit_bom {
-            let p = vic3_economy::domestic_price(world, &corp.host_polity_id, res);
-            comp_ref_val += vic3_economy::mul_milli(q, p);
-        }
-
-        comps_ctx.push(serde_json::json!({
-            "workshop_id": shop_id,
-            "mode": production_line_mode_key(mode),
-            "locked_here": locked_here,
-            "retool_active": retool_active,
-            "proc_matches": proc_matches,
-            "is_baseline_gen0": comp.is_baseline_gen0,
-            "comp_ref_val_milli": comp_ref_val.raw(),
-            "unit_labor_hours": i64::from(cs.unit_labor_hours),
-            "quantity": i64::from(qty),
-        }));
-        comp_metas.push((
-            comp_id.clone(),
-            comp.name.clone(),
-            comp.category,
-            shop_id.to_string(),
-            qty,
-            cs.unit_bom.clone(),
-        ));
-    }
-
-    let mut shop_daily_map: BTreeMap<String, i64> = BTreeMap::new();
-    for (shop_id, w) in &corp.workshops {
-        shop_daily_map.insert(
-            shop_id.clone(),
-            i64::from(workshop_effective_daily_labor_with_bundle(
-                world.data(),
-                world.try_luts(),
-                corp,
-                w,
-                wf_eff_bp,
-            )),
-        );
-    }
-    let shop_backlogs_i64: BTreeMap<String, i64> = backlog_by_shop
-        .iter()
-        .map(|(k, &v)| (k.clone(), i64::from(v)))
-        .collect();
     let yard_daily = yard_effective_daily_labor_with_bundle(
         world.data(),
         world.try_luts(),
@@ -3396,147 +3411,320 @@ fn quote_with_advance_ex(
         wf_eff_bp,
     );
 
-    let quote_lua_ctx = serde_json::json!({
-        "is_small_yard": scale == YardScale::Small,
-        "built_count": i64::from(bp.built_count),
-        "series_learning_bp": series_learning_bp_i64,
-        "bp_labor_hours": i64::from(bp.specs.labor_hours),
-        "ship_build_time_scale_bp": i64::from(world.rules_cfg.ship_build_time_scale_bp),
-        "has_quick_jig": corp.unlocked_tooling.contains("imp_quick_jig"),
-        "is_defense_prime_contract": corp.doctrine == CorpDoctrine::DefensePrime && contract_id.is_some(),
-        "yard_daily_labor": i64::from(yard_daily),
-        "components": comps_ctx,
-        "shop_backlogs": shop_backlogs_i64,
-        "shop_daily_labors": shop_daily_map,
-    });
-    let quote_terms = if force_baked {
-        evaluate_ship_quote_terms_baked(world.data(), world.try_luts(), &quote_lua_ctx)
+    let (
+        component_lines,
+        total_oem_surcharge,
+        workshop_wait_days,
+        bottleneck_workshop_id,
+        process_match_bonus,
+        effective_labor_hours,
+        assembly_days,
+        estimated_build_days,
+    ) = if force_baked {
+        let qcfg = BakedQuoteTermsCfg::load(world.data(), world.try_luts());
+        let mut native_comps = Vec::with_capacity(bp.specs.part_bom.len());
+        for (comp_id, &qty) in &bp.specs.part_bom {
+            let Some(comp) = corp.science.components.get(comp_id) else {
+                continue;
+            };
+            let cs = comp.measured_specs.as_ref().unwrap_or(&comp.predicted_specs);
+            let shop_id = comp.category.workshop_id();
+            let shop_opt = corp.workshops.get(shop_id);
+            let mode = shop_opt
+                .map(|w| w.line_mode)
+                .unwrap_or(ProductionLineMode::FlexibleJobShop);
+            let retool_active = shop_opt.is_some_and(|w| w.retool_days_left > 0);
+            let locked_here = shop_opt.is_some_and(|w| w.assigned_component_ids.contains(comp_id));
+            let proc_matches = shop_opt.is_some_and(|w| w.specialized_process == bp.process_id);
+            let mut comp_ref_val = Milli::ZERO;
+            for (res, &q) in &cs.unit_bom {
+                let p = vic3_economy::domestic_price(world, &corp.host_polity_id, res);
+                comp_ref_val += vic3_economy::mul_milli(q, p);
+            }
+            native_comps.push(NativeQuoteCompInput {
+                comp_id: comp_id.as_str(),
+                comp_name: comp.name.as_str(),
+                cat: comp.category,
+                shop_id,
+                mode,
+                locked_here,
+                retool_active,
+                proc_matches,
+                is_baseline_gen0: comp.is_baseline_gen0,
+                comp_ref_val_milli: comp_ref_val.raw(),
+                unit_labor_hours: i64::from(cs.unit_labor_hours),
+                quantity: qty,
+                unit_bom: &cs.unit_bom,
+            });
+        }
+        let mut shop_backlogs_static: BTreeMap<&'static str, u32> = BTreeMap::new();
+        for (k, &v) in &backlog_by_shop {
+            for cat in ComponentCategory::ALL {
+                let sid = cat.workshop_id();
+                if sid == k.as_str() {
+                    shop_backlogs_static.insert(sid, v);
+                    break;
+                }
+            }
+        }
+        let mut shop_daily_static: BTreeMap<&'static str, i64> = BTreeMap::new();
+        for cat in ComponentCategory::ALL {
+            let sid = cat.workshop_id();
+            if let Some(w) = corp.workshops.get(sid) {
+                shop_daily_static.insert(
+                    sid,
+                    i64::from(workshop_effective_daily_labor_with_bundle(
+                        world.data(),
+                        world.try_luts(),
+                        corp,
+                        w,
+                        wf_eff_bp,
+                    )),
+                );
+            }
+        }
+        let out = evaluate_ship_quote_terms_baked_native(
+            &qcfg,
+            scale == YardScale::Small,
+            i64::from(bp.built_count),
+            series_learning_bp_i64,
+            i64::from(bp.specs.labor_hours),
+            i64::from(world.rules_cfg.ship_build_time_scale_bp),
+            corp.unlocked_tooling.contains("imp_quick_jig"),
+            corp.doctrine == CorpDoctrine::DefensePrime && contract_id.is_some(),
+            i64::from(yard_daily),
+            &native_comps,
+            &shop_backlogs_static,
+            &shop_daily_static,
+            &mut adjusted_bom,
+        );
+        (
+            out.component_lines,
+            out.total_oem_surcharge,
+            out.workshop_wait_days,
+            out.bottleneck_workshop_id,
+            out.process_match_bonus,
+            out.effective_labor_hours,
+            out.assembly_days,
+            out.estimated_build_days,
+        )
     } else {
-        crate::v2::policy_host::eval_world_lua_policy(
+        // Evaluate every mounted component against its dedicated 1:1 Component Workshop via Layer-2 Lua!
+        let mut comp_metas: Vec<(String, String, ComponentCategory, String, u32, BTreeMap<String, Milli>)> =
+            Vec::new();
+        let mut comps_ctx = Vec::new();
+
+        for (comp_id, &qty) in &bp.specs.part_bom {
+            let Some(comp) = corp.science.components.get(comp_id) else {
+                continue;
+            };
+            let cs = comp.measured_specs.as_ref().unwrap_or(&comp.predicted_specs);
+            let shop_id = comp.category.workshop_id();
+            let shop_opt = corp.workshops.get(shop_id);
+            let mode = shop_opt
+                .map(|w| w.line_mode)
+                .unwrap_or(ProductionLineMode::FlexibleJobShop);
+            let retool_active = shop_opt.is_some_and(|w| w.retool_days_left > 0);
+            let locked_here = shop_opt.is_some_and(|w| w.assigned_component_ids.contains(comp_id));
+            let proc_matches = shop_opt.is_some_and(|w| w.specialized_process == bp.process_id);
+
+            let mut comp_ref_val = Milli::ZERO;
+            for (res, &q) in &cs.unit_bom {
+                let p = vic3_economy::domestic_price(world, &corp.host_polity_id, res);
+                comp_ref_val += vic3_economy::mul_milli(q, p);
+            }
+
+            comps_ctx.push(serde_json::json!({
+                "workshop_id": shop_id,
+                "mode": production_line_mode_key(mode),
+                "locked_here": locked_here,
+                "retool_active": retool_active,
+                "proc_matches": proc_matches,
+                "is_baseline_gen0": comp.is_baseline_gen0,
+                "comp_ref_val_milli": comp_ref_val.raw(),
+                "unit_labor_hours": i64::from(cs.unit_labor_hours),
+                "quantity": i64::from(qty),
+            }));
+            comp_metas.push((
+                comp_id.clone(),
+                comp.name.clone(),
+                comp.category,
+                shop_id.to_string(),
+                qty,
+                cs.unit_bom.clone(),
+            ));
+        }
+
+        let mut shop_daily_map: BTreeMap<String, i64> = BTreeMap::new();
+        for (shop_id, w) in &corp.workshops {
+            shop_daily_map.insert(
+                shop_id.clone(),
+                i64::from(workshop_effective_daily_labor_with_bundle(
+                    world.data(),
+                    world.try_luts(),
+                    corp,
+                    w,
+                    wf_eff_bp,
+                )),
+            );
+        }
+        let shop_backlogs_i64: BTreeMap<String, i64> = backlog_by_shop
+            .iter()
+            .map(|(k, &v)| (k.clone(), i64::from(v)))
+            .collect();
+
+        let quote_lua_ctx = serde_json::json!({
+            "is_small_yard": scale == YardScale::Small,
+            "built_count": i64::from(bp.built_count),
+            "series_learning_bp": series_learning_bp_i64,
+            "bp_labor_hours": i64::from(bp.specs.labor_hours),
+            "ship_build_time_scale_bp": i64::from(world.rules_cfg.ship_build_time_scale_bp),
+            "has_quick_jig": corp.unlocked_tooling.contains("imp_quick_jig"),
+            "is_defense_prime_contract": corp.doctrine == CorpDoctrine::DefensePrime && contract_id.is_some(),
+            "yard_daily_labor": i64::from(yard_daily),
+            "components": comps_ctx,
+            "shop_backlogs": shop_backlogs_i64,
+            "shop_daily_labors": shop_daily_map,
+        });
+        let quote_terms = crate::v2::policy_host::eval_world_lua_policy(
             world,
             "shipbuilding/workshops_and_quotes.lua",
             "evaluate_ship_quote_terms",
             &quote_lua_ctx,
         )
-        .expect("shipbuilding/workshops_and_quotes.lua:evaluate_ship_quote_terms must evaluate")
-    };
+        .expect("shipbuilding/workshops_and_quotes.lua:evaluate_ship_quote_terms must evaluate");
 
-    let min_adj_bom_milli = world.data().i64_at(
-        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_adjusted_bom_qty_milli",
-        500,
-    );
-    let lua_lines = quote_terms["lines"].as_array().cloned().unwrap_or_default();
-    let shop_waits_obj = quote_terms["shop_waits"].as_object();
-    let mut component_lines = Vec::with_capacity(comp_metas.len());
-
-    for (idx, (comp_id, comp_name, cat, shop_id, qty, unit_bom)) in comp_metas.into_iter().enumerate() {
-        let lval = lua_lines.get(idx);
-        let source_kind = lval
-            .and_then(|v| v.get("source_kind"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("inhouse_flexible_line")
-            .to_string();
-        let unit_surcharge = Milli(
-            lval.and_then(|v| v.get("unit_surcharge_milli"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
+        let min_adj_bom_milli = world.data().i64_at(
+            "/shipbuilding/workshops_and_yards/maturity_and_quote/min_adjusted_bom_qty_milli",
+            500,
         );
-        let subtotal_surcharge = Milli(
-            lval.and_then(|v| v.get("subtotal_surcharge_milli"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
-        );
-        let labor_saved = lval
-            .and_then(|v| v.get("labor_saved_hours"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0) as u32;
-        let shop_labor = lval
-            .and_then(|v| v.get("workshop_labor_hours"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0) as u32;
-        let mat_disc_bp = lval
-            .and_then(|v| v.get("mat_disc_bp"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let lua_lines = quote_terms["lines"].as_array().cloned().unwrap_or_default();
+        let shop_waits_obj = quote_terms["shop_waits"].as_object();
+        let mut component_lines = Vec::with_capacity(comp_metas.len());
 
-        if mat_disc_bp > 0 {
-            for (res, &u_q) in &unit_bom {
-                if let Some(entry) = adjusted_bom.get_mut(res) {
-                    let disc = Milli(u_q.raw() * (qty as i64)).mul_bp_floor(mat_disc_bp);
-                    *entry = (*entry - disc).max(Milli(min_adj_bom_milli));
-                }
-            }
-        }
-
-        let queue_wait_days = if shop_labor > 0 {
-            shop_waits_obj
-                .and_then(|m| m.get(&shop_id))
+        for (idx, (comp_id, comp_name, cat, shop_id, qty, unit_bom)) in
+            comp_metas.into_iter().enumerate()
+        {
+            let lval = lua_lines.get(idx);
+            let source_kind = lval
+                .and_then(|v| v.get("source_kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("inhouse_flexible_line")
+                .to_string();
+            let unit_surcharge = Milli(
+                lval.and_then(|v| v.get("unit_surcharge_milli"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+            );
+            let subtotal_surcharge = Milli(
+                lval.and_then(|v| v.get("subtotal_surcharge_milli"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+            );
+            let labor_saved = lval
+                .and_then(|v| v.get("labor_saved_hours"))
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0)
-                .max(0) as u32
-        } else {
-            0
-        };
+                .max(0) as u32;
+            let shop_labor = lval
+                .and_then(|v| v.get("workshop_labor_hours"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(0) as u32;
+            let mat_disc_bp = lval
+                .and_then(|v| v.get("mat_disc_bp"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
 
-        component_lines.push(ComponentQuoteLineV2 {
-            component_id: comp_id,
-            component_name: comp_name,
-            category: cat,
-            workshop_id: shop_id,
-            quantity: qty,
-            source_kind,
-            unit_surcharge,
-            subtotal_surcharge,
-            labor_saved_hours: labor_saved,
-            workshop_labor_hours: shop_labor,
-            queue_wait_days,
-        });
-    }
+            if mat_disc_bp > 0 {
+                for (res, &u_q) in &unit_bom {
+                    if let Some(entry) = adjusted_bom.get_mut(res) {
+                        let disc = Milli(u_q.raw() * (qty as i64)).mul_bp_floor(mat_disc_bp);
+                        *entry = (*entry - disc).max(Milli(min_adj_bom_milli));
+                    }
+                }
+            }
 
-    let total_oem_surcharge = Milli(
-        quote_terms["components_oem_surcharge_milli"]
+            let queue_wait_days = if shop_labor > 0 {
+                shop_waits_obj
+                    .and_then(|m| m.get(&shop_id))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .max(0) as u32
+            } else {
+                0
+            };
+
+            component_lines.push(ComponentQuoteLineV2 {
+                component_id: comp_id,
+                component_name: comp_name,
+                category: cat,
+                workshop_id: shop_id,
+                quantity: qty,
+                source_kind,
+                unit_surcharge,
+                subtotal_surcharge,
+                labor_saved_hours: labor_saved,
+                workshop_labor_hours: shop_labor,
+                queue_wait_days,
+            });
+        }
+
+        let total_oem_surcharge = Milli(
+            quote_terms["components_oem_surcharge_milli"]
+                .as_i64()
+                .unwrap_or(0),
+        );
+        let workshop_wait_days = quote_terms["workshop_wait_days"]
             .as_i64()
-            .unwrap_or(0),
-    );
-    let workshop_wait_days = quote_terms["workshop_wait_days"]
-        .as_i64()
-        .unwrap_or(0)
-        .max(0) as u32;
-    let bottleneck_raw = quote_terms["bottleneck_workshop_id"]
-        .as_str()
-        .unwrap_or("");
-    let bottleneck_workshop_id = if bottleneck_raw.is_empty() {
-        None
-    } else {
-        Some(bottleneck_raw.to_string())
+            .unwrap_or(0)
+            .max(0) as u32;
+        let bottleneck_raw = quote_terms["bottleneck_workshop_id"]
+            .as_str()
+            .unwrap_or("");
+        let bottleneck_workshop_id = if bottleneck_raw.is_empty() {
+            None
+        } else {
+            Some(bottleneck_raw.to_string())
+        };
+        let process_match_bonus = quote_terms["process_match_bonus"]
+            .as_bool()
+            .unwrap_or(false);
+        let effective_labor_hours = quote_terms["effective_labor_hours"]
+            .as_i64()
+            .unwrap_or(30)
+            .max(1) as u32;
+        let assembly_days = quote_terms["assembly_days"]
+            .as_i64()
+            .unwrap_or(3)
+            .max(1) as u32;
+        let estimated_build_days = quote_terms["estimated_build_days"]
+            .as_i64()
+            .unwrap_or(i64::from(workshop_wait_days.saturating_add(assembly_days)))
+            .max(1) as u32;
+        (
+            component_lines,
+            total_oem_surcharge,
+            workshop_wait_days,
+            bottleneck_workshop_id,
+            process_match_bonus,
+            effective_labor_hours,
+            assembly_days,
+            estimated_build_days,
+        )
     };
-    let process_match_bonus = quote_terms["process_match_bonus"]
-        .as_bool()
-        .unwrap_or(false);
-    let effective_labor_hours = quote_terms["effective_labor_hours"]
-        .as_i64()
-        .unwrap_or(30)
-        .max(1) as u32;
-    let assembly_days = quote_terms["assembly_days"]
-        .as_i64()
-        .unwrap_or(3)
-        .max(1) as u32;
-    let estimated_build_days = quote_terms["estimated_build_days"]
-        .as_i64()
-        .unwrap_or(i64::from(workshop_wait_days.saturating_add(assembly_days)))
-        .max(1) as u32;
 
     // JIT live material quote with shared decreasing Polity subsidy budget (B3)!
-    let (material_lines, materials_total, tariff_net_total) = vic3_economy::jit_quote_materials_batch(
-        world,
-        corp_id,
-        &adjusted_bom,
-        channel_pref,
-        contract_id,
-    )
-    .unwrap_or_default();
+    let (material_lines, materials_total, tariff_net_total) =
+        vic3_economy::jit_quote_materials_batch_with_plan_ctx(
+            world,
+            corp_id,
+            &adjusted_bom,
+            channel_pref,
+            contract_id,
+            pre_plan_ctx,
+        )
+        .unwrap_or_default();
 
     let mut concession_savings = Milli::ZERO;
     for ml in &material_lines {
@@ -3561,7 +3749,10 @@ fn quote_with_advance_ex(
     }
 
     // Deterministic binding `quote_hash` covering every material & schedule commitment (B1)!
-    let mut sig = format!(
+    use std::fmt::Write as _;
+    let mut sig = String::with_capacity(256);
+    let _ = write!(
+        &mut sig,
         "v23|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}",
         corp_id,
         bp.id,
@@ -3575,20 +3766,22 @@ fn quote_with_advance_ex(
         grand_total_cash_due.raw(),
     );
     for cl in &component_lines {
-        sig.push_str(&format!(
+        let _ = write!(
+            &mut sig,
             "|C:{}:{}:{}:{}",
             cl.component_id, cl.source_kind, cl.subtotal_surcharge.raw(), cl.workshop_labor_hours
-        ));
+        );
     }
     for ml in &material_lines {
-        sig.push_str(&format!(
+        let _ = write!(
+            &mut sig,
             "|M:{}:{}:{}:{}:{}",
             ml.resource_id,
             ml.channel,
             ml.concession_credit_qty.raw(),
             ml.order_qty.raw(),
             ml.subtotal.raw()
-        ));
+        );
     }
     let quote_hash = format!("q{:016x}", fnv1a64(sig.as_bytes()));
 
@@ -3693,6 +3886,7 @@ pub fn start_ship_build_v2(
         max_quote_total,
         expected_quote_hash,
         crate::v2::policy_host::is_in_daily_sim_phase(),
+        None,
     )
 }
 
@@ -3709,6 +3903,7 @@ pub(super) fn start_ship_build_v2_daily(
     procurement_channel: Option<JitProcurementChannel>,
     max_quote_total: Option<Milli>,
     expected_quote_hash: Option<&str>,
+    precomputed_quote: Option<ShipBuildQuoteV2>,
 ) -> Result<String, CoreError> {
     start_ship_build_v2_ex(
         world,
@@ -3723,6 +3918,7 @@ pub(super) fn start_ship_build_v2_daily(
         max_quote_total,
         expected_quote_hash,
         true,
+        precomputed_quote,
     )
 }
 
@@ -3740,32 +3936,52 @@ fn start_ship_build_v2_ex(
     max_quote_total: Option<Milli>,
     expected_quote_hash: Option<&str>,
     force_baked: bool,
+    precomputed_quote: Option<ShipBuildQuoteV2>,
 ) -> Result<String, CoreError> {
-    let rng_secret = world.rng_secret.clone();
-    let migration_data = world.data_arc();
-    if let Some(c) = world.corps.get_mut(corp_id) {
-        migrate_corp_v23_with_data(&migration_data, c, &rng_secret);
+    let mut migrated_in_place = false;
+    if let Some(c) = world.corps.get(corp_id) {
+        if is_corp_migrated_v23_fast(c) {
+            let expected_bays: u32 = c.assembly_yards.values().map(|y| y.berths).sum();
+            if c.shipyard_bays != expected_bays {
+                if let Some(cm) = world.corps.get_mut(corp_id) {
+                    cm.shipyard_bays = expected_bays;
+                }
+            }
+            migrated_in_place = true;
+        }
+    }
+    if !migrated_in_place {
+        let rng_secret = world.rng_secret.clone();
+        let migration_data = world.data_arc();
+        if let Some(c) = world.corps.get_mut(corp_id) {
+            migrate_corp_v23_with_data(&migration_data, c, &rng_secret);
+        }
     }
 
     let channel_pref = procurement_channel.unwrap_or(JitProcurementChannel::AutoCheapest);
-    let quote = if force_baked {
-        quote_ship_build_jit_daily(
-            world,
-            corp_id,
-            blueprint_id,
-            contract_id,
-            deployment_mode,
-            channel_pref,
-        )
-    } else {
-        quote_ship_build_jit(
-            world,
-            corp_id,
-            blueprint_id,
-            contract_id,
-            deployment_mode,
-            channel_pref,
-        )
+    let quote = match precomputed_quote {
+        Some(q) if migrated_in_place => q,
+        _ => {
+            if force_baked {
+                quote_ship_build_jit_daily(
+                    world,
+                    corp_id,
+                    blueprint_id,
+                    contract_id,
+                    deployment_mode,
+                    channel_pref,
+                )
+            } else {
+                quote_ship_build_jit(
+                    world,
+                    corp_id,
+                    blueprint_id,
+                    contract_id,
+                    deployment_mode,
+                    channel_pref,
+                )
+            }
+        }
     };
 
     // B1: Strict QuoteHash binding check BEFORE any state mutation!
@@ -4210,6 +4426,40 @@ pub fn respond_house_deal_v2(
     let pay = deal.reward_trade;
     if pay <= Milli::ZERO || world.ledger.balance(&house_acc) < pay {
         return Err(CoreError::InvalidAction("贵族金库余额不足，无法一次付清订单".into()));
+    }
+
+    // Zero-clone preflight check BEFORE `world.clone()`: verify existing blueprint & JIT quote.
+    let preflight_bp = world.corps.get(corp_id).and_then(|c| {
+        if let Some(bid) = blueprint_id {
+            c.blueprints
+                .get(bid)
+                .filter(|b| b.hull_class == deal.hull_class && b.specs.valid)
+                .map(|b| b.id.clone())
+        } else {
+            c.blueprints
+                .values()
+                .filter(|b| b.hull_class == deal.hull_class && b.specs.valid)
+                .min_by(|a, b| a.specs.estimated_cost.cmp(&b.specs.estimated_cost))
+                .map(|b| b.id.clone())
+        }
+    });
+    if let Some(ref pre_bp_id) = preflight_bp {
+        let q = quote_with_advance(
+            world,
+            corp_id,
+            pre_bp_id,
+            None,
+            Some("house_deal"),
+            JitProcurementChannel::AutoCheapest,
+            pay,
+        );
+        if !q.valid && !q.can_stage {
+            return Err(CoreError::InvalidAction(format!(
+                "无法开造贵族订单「{}」：{}",
+                q.blueprint_name,
+                q.errors.join("；")
+            )));
+        }
     }
 
     // Accepting an offer is a single transaction, including any synthesized

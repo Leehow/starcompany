@@ -2600,7 +2600,7 @@ mod tests {
         assert_eq!(a.rules.procurement_horizon_days, 360);
         assert_eq!(a.ai_weights.corp_rfq_markup_bp, 12_200);
         assert_eq!(a.narrative_events.len(), 5);
-        assert_eq!(a.lut_registry.luts_1d.len(), 19);
+        assert_eq!(a.lut_registry.luts_1d.len(), 20);
         assert_eq!(a.combat_formulas.starbase_and_siege.swarm_capital_fall_months, 18);
         assert_eq!(a.maintenance_and_reliability.convex_rationing.step_bp, 500);
         assert_eq!(a.shipbuilding_formulas.targeted_revisions.len(), 4);

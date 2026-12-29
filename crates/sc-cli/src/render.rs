@@ -105,6 +105,7 @@ pub fn render_state(snap: &Value, section: &str) -> String {
         "map" | "galaxy" | "systems" => render_map(&mut out, view),
         "planets" => render_planets(&mut out, view),
         "court" | "parliament" | "regime" => render_court(&mut out, view),
+        "society" | "ideology" | "council" | "academy" => render_society(&mut out, view),
         "fiscal" | "markets" | "tariffs" => render_markets(&mut out, view),
         "fleets" | "military" => render_fleets(&mut out, view),
         "contracts" | "charter" => render_contracts(&mut out, view),
@@ -157,14 +158,34 @@ fn collect_all_planets(view: &Value) -> Vec<&Value> {
 }
 
 fn render_summary(out: &mut String, view: &Value, role: &str) {
+    // --- [lord-social-science] ---
+    if let Some(soc) = view.get("society").filter(|v| v.is_object()) {
+        let title = s(soc, "/sovereign_grand_title_zh");
+        let regime = s(soc, "/emergent_regime_zh");
+        if title != "-" && !title.is_empty() {
+            out.push_str(&format!(
+                "[SOVEREIGN] {title} | 涌现政体={regime} | 活神={} | 议会={} | {}\n",
+                b(soc, "/living_deity_proclaimed"),
+                b(soc, "/has_parliament"),
+                s(soc, "/active_compact_summary_zh"),
+            ));
+        }
+    }
     // --- [p4c-rebellion-parliament] ---
     if let Some(rp) = view.get("regime_and_parliament").filter(|v| v.is_object()) {
+        let regent = rp.get("regent_house_name").and_then(Value::as_str).unwrap_or("-");
         out.push_str(&format!(
-            "Regime {} ({}) | title={} | house={} | crisis={} | open_procurement={} (yard_pref_cap={})\n",
+            "Regime {} ({}) | title={} | house={} | turmoil={} puppet={} regent={} (coups={} purged={} strongman={}) | crisis={} | open_procurement={} (yard_pref_cap={})\n",
             s(rp, "/regime_label_zh"),
             s(rp, "/regime"),
             s(rp, "/ruler_title_zh"),
             s(rp, "/dynasty_name"),
+            s(rp, "/turmoil_stage"),
+            b(rp, "/puppet_monarch_active"),
+            regent,
+            i(rp, "/turmoil_coup_count"),
+            i(rp, "/purged_houses_count"),
+            i(rp, "/strongman_consolidations"),
             b(rp, "/legitimacy_crisis"),
             b(rp, "/open_procurement_mandate"),
             fmt_bp(i(rp, "/imperial_yard_preference_cap_bp")),
@@ -916,12 +937,19 @@ fn render_court(out: &mut String, view: &Value) {
     }
     // --- [p4c-rebellion-parliament] Regime, PeacePetitions, UndergroundPacts & 1A Parliament ---
     if let Some(rp) = view.get("regime_and_parliament").filter(|v| v.is_object()) {
+        let regent = rp.get("regent_house_name").and_then(Value::as_str).unwrap_or("-");
         out.push_str(&format!(
-            "  [政体宪制与朝野局势] regime={}({}) ruler={} dynasty={} crisis={} open_procurement={} pref_cap={}\n",
+            "  [政体宪制与朝野局势] regime={}({}) ruler={} dynasty={} turmoil={} puppet={} regent={} coups={} purged={} strongman={} crisis={} open_procurement={} pref_cap={}\n",
             s(rp, "/regime_label_zh"),
             s(rp, "/regime"),
             s(rp, "/ruler_title_zh"),
             s(rp, "/dynasty_name"),
+            s(rp, "/turmoil_stage"),
+            b(rp, "/puppet_monarch_active"),
+            regent,
+            i(rp, "/turmoil_coup_count"),
+            i(rp, "/purged_houses_count"),
+            i(rp, "/strongman_consolidations"),
             b(rp, "/legitimacy_crisis"),
             b(rp, "/open_procurement_mandate"),
             fmt_bp(i(rp, "/imperial_yard_preference_cap_bp")),
@@ -3322,6 +3350,109 @@ fn render_tutorial(out: &mut String, view: &Value) {
                 s(st, "/title"),
                 s(st, "/hint"),
             ));
+        }
+    }
+}
+
+fn render_society(out: &mut String, view: &Value) {
+    let Some(soc) = view.get("society").filter(|v| v.is_object()) else {
+        out.push_str("[SOCIETY] unavailable\n");
+        return;
+    };
+    out.push_str(&format!(
+        "[SOCIETY] {} | 涌现政体={} | 活神={} | 议会={} | {}\n",
+        s(soc, "/sovereign_grand_title_zh"),
+        s(soc, "/emergent_regime_zh"),
+        b(soc, "/living_deity_proclaimed"),
+        b(soc, "/has_parliament"),
+        s(soc, "/active_compact_summary_zh"),
+    ));
+    if !b(soc, "/is_lord_view") {
+        return;
+    }
+    if let Some(c) = soc.get("council").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "  [ROYAL COUNCIL] crown_channels={} minister_channels={} silicon_coproc={} tasks={} standing_cases={} rules={}\n",
+            i(c, "/crown_channels_total"),
+            i(c, "/minister_channels_total"),
+            b(c, "/silicon_coprocessor_online"),
+            c.get("active_tasks").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+            c.get("standing_cases").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+            c.get("contingency_rules").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+        ));
+    }
+    if let Some(w) = soc.get("wings").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "  [WINGS] sanctum={} laureate_hall={} self_held_titles={} mode={} brain_drain={} notables={}\n",
+            b(w, "/sanctum_unlocked"),
+            b(w, "/laureate_hall_unlocked"),
+            i(w, "/self_held_title_count"),
+            s(w, "/last_self_crown_mode"),
+            i(w, "/cumulative_brain_drain_persons"),
+            w.get("notable_pool").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+        ));
+    }
+    if let Some(pls) = soc.get("planets").and_then(Value::as_array) {
+        out.push_str("  [PLANET STRATA & IDEOLOGY]\n");
+        for pl in pls {
+            let st = pl.get("strata").unwrap_or(&Value::Null);
+            let adopts = pl
+                .get("adoptions")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    let mut pairs: Vec<(&String, i64)> = m
+                        .iter()
+                        .map(|(k, v)| (k, v.get("x_bp").and_then(Value::as_i64).unwrap_or(0)))
+                        .filter(|(_, x)| *x > 0)
+                        .collect();
+                    pairs.sort_by(|a, b| b.1.cmp(&a.1));
+                    pairs
+                        .into_iter()
+                        .take(4)
+                        .map(|(k, x)| format!("{k}:{}", fmt_bp(x)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    {} ({}{}) media={} | U={} L={} S={} R={} | {}\n",
+                s(pl, "/planet_id"),
+                s(pl, "/planet_name"),
+                if b(pl, "/is_capital") { " ★CAP" } else { "" },
+                fmt_bp(i(pl, "/cultural_media_share_bp")),
+                fmt_pop(i(st, "/unskilled")),
+                fmt_pop(i(st, "/literate")),
+                fmt_pop(i(st, "/skilled")),
+                fmt_pop(i(st, "/researcher")),
+                adopts,
+            ));
+        }
+    }
+    if let Some(eq) = soc.get("equity_summary").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "  [COMPACT & EQUITY] books={} active_claims={} residual_bp={} max_pref_pool={}\n",
+            i(eq, "/total_books"),
+            i(eq, "/active_compact_claims"),
+            i(eq, "/total_compact_residual_bp"),
+            fmt_bp(i(eq, "/max_preferred_pool_bp")),
+        ));
+    }
+    if let Some(asc) = soc.get("ascension_routes").and_then(Value::as_object) {
+        if !asc.is_empty() {
+            out.push_str("  [ASCENSION SIGNALS]\n");
+            for (rid, r) in asc {
+                out.push_str(&format!(
+                    "    {rid} ({}) layers={} tag_bp={} mat={} sustain={}m eligible={} blowback={} stage={}\n",
+                    s(r, "/label_zh"),
+                    i(r, "/covered_layers"),
+                    i(r, "/tag_coverage_bp"),
+                    fmt_bp(i(r, "/material_coverage_bp")),
+                    i(r, "/sustained_months"),
+                    b(r, "/eligible"),
+                    fmt_bp(i(r, "/blowback_pressure_bp")),
+                    s(r, "/crisis_stage"),
+                ));
+            }
         }
     }
 }

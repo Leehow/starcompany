@@ -297,8 +297,12 @@ pub(crate) fn classify_layout_doctrine_baked(
     layout: &MacroBlockLayout,
 ) -> AiShipDoctrine {
     let c = extract_layout_cell_counts(layout);
+    let cls_rules = luts.rule_at("/daily_corp/classification_rules");
     classify_counts_with_rule_lookup(&c, |key, fb| {
-        luts.rule_i64(&format!("/daily_corp/classification_rules/{key}"), fb)
+        cls_rules
+            .and_then(|m| m.get(key))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(fb)
     })
 }
 
@@ -2210,6 +2214,47 @@ pub fn synthesize_doctrine_macro_layout(
     let unlocked_carbon_nano = unlocked_keels.contains(&KeelMaterialTier::CarbonNanoKeel);
     let span2_ok = crate::v2::ship_blocks::is_multi_cell_span_unlocked_with_data(&data, corp, chassis, 2, 1);
 
+    let in_daily = crate::v2::policy_host::is_in_daily_sim_phase();
+    let corp_fp = crate::v2::ship_blocks::corp_macro_eval_fingerprint(&data, corp, chassis);
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct SynthLayoutCacheKey {
+        in_daily: bool,
+        chassis: BlockChassisTier,
+        doctrine: AiShipDoctrine,
+        unlocked_gravity_mesh: bool,
+        unlocked_carbon_nano: bool,
+        span2_ok: bool,
+        corp_fp: crate::v2::ship_blocks::CorpMacroEvalFingerprint,
+    }
+
+    thread_local! {
+        static SYNTH_LAYOUT_CACHE: std::cell::RefCell<
+            (String, BTreeMap<SynthLayoutCacheKey, (MacroBlockLayout, MacroBlockEvaluation)>),
+        > = const { std::cell::RefCell::new((String::new(), BTreeMap::new())) };
+    }
+
+    let cache_key = SynthLayoutCacheKey {
+        in_daily,
+        chassis,
+        doctrine,
+        unlocked_gravity_mesh,
+        unlocked_carbon_nano,
+        span2_ok,
+        corp_fp,
+    };
+
+    if let Some(hit) = SYNTH_LAYOUT_CACHE.with(|c| {
+        let borrow = c.borrow();
+        if borrow.0 == data.bundle_hash {
+            borrow.1.get(&cache_key).cloned()
+        } else {
+            None
+        }
+    }) {
+        return hit;
+    }
+
     let mut unlocked_processes = Vec::new();
     if let Some(c) = corp {
         for pid in [
@@ -2254,7 +2299,19 @@ pub fn synthesize_doctrine_macro_layout(
         )
     });
 
-    auto_repair_macro_block_layout_with_data(&data, corp, raw_layout)
+    let result = auto_repair_macro_block_layout_with_data(&data, corp, raw_layout);
+    SYNTH_LAYOUT_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.0 != data.bundle_hash {
+            guard.0 = data.bundle_hash.clone();
+            guard.1.clear();
+        }
+        if guard.1.len() >= 256 {
+            guard.1.clear();
+        }
+        guard.1.insert(cache_key, result.clone());
+    });
+    result
 }
 
 /// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout against `threat`
@@ -2293,6 +2350,70 @@ pub fn evaluate_blueprint_counter_utility_bp_with_luts(
         0
     };
     doc_payoff * doc_mult + eff_ratio_bp + duty_bonus_bp
+}
+
+/// Batched counter-utility evaluation via `corp_prm_and_capex_ai.lua::evaluate_blueprint_counter_utilities_batch`
+/// (evaluates every blueprint & tier candidate for a corp in ONE Lua call instead of 20–40!).
+fn evaluate_blueprint_counter_utilities_batch_with_bundle(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    items: &[(AiShipDoctrine, Option<&MacroBlockEvaluation>, &crate::v2::types::FrozenShipSpecs)],
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> Vec<i64> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let items_json: Vec<serde_json::Value> = items
+        .iter()
+        .map(|&(doctrine, eval_opt, specs)| {
+            let cap_raw =
+                ship_capability_score_with_data(data, specs).clamp(1, i64::MAX as i128) as i64;
+            serde_json::json!({
+                "valid": specs.valid,
+                "doctrine_index": doctrine.index(),
+                "capability_score": cap_raw,
+                "estimated_cost_milli": specs.estimated_cost.raw(),
+                "has_block_eval": eval_opt.is_some(),
+                "duty_cycle_bp": eval_opt.map(|e| i64::from(e.duty_cycle_bp)).unwrap_or(7_500),
+                "max_edge_util_bp": eval_opt.map(|e| i64::from(e.structural.max_edge_util_bp)).unwrap_or(10_000),
+            })
+        })
+        .collect();
+    let ctx = serde_json::json!({
+        "threat": threat,
+        "own_tech_bonuses_bp": own_tech_bonuses_bp,
+        "items": items_json,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        CORP_PRM_SCRIPT,
+        "evaluate_blueprint_counter_utilities_batch",
+        &ctx,
+    ) {
+        if let Some(arr) = val.get("utilities_bp").and_then(|v| v.as_array()) {
+            if arr.len() == items.len() {
+                return arr
+                    .iter()
+                    .map(|v| v.as_i64().unwrap_or(-50_000))
+                    .collect();
+            }
+        }
+    }
+    items
+        .iter()
+        .map(|&(doctrine, eval_opt, specs)| {
+            evaluate_blueprint_counter_utility_bp_with_bundle(
+                data,
+                luts,
+                doctrine,
+                eval_opt,
+                specs,
+                threat,
+                own_tech_bonuses_bp,
+            )
+        })
+        .collect()
 }
 
 /// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout via Layer-2 Lua
@@ -2566,6 +2687,7 @@ fn build_pitch_candidates_json(
     d_star: AiShipDoctrine,
     threat: &ObservedThreatVector,
     tech_bonuses: &[i64; 5],
+    precomputed_bp_utils: Option<&BTreeMap<&str, i64>>,
 ) -> Vec<serde_json::Value> {
     let mut target_polities: Vec<&PolityState> = Vec::new();
     if let Some(hp) = world
@@ -2596,6 +2718,52 @@ fn build_pitch_candidates_json(
         800_000,
     ));
 
+    // Pre-index active fleet best capability score & spendable cash ONCE per target polity!
+    let target_pol_ids: BTreeSet<&str> = target_polities.iter().map(|p| p.id.as_str()).collect();
+    let mut active_stats: BTreeMap<(&str, HullClass, bool), (u32, i128)> = BTreeMap::new();
+    for sh in world.assets.ships.values() {
+        if sh.hp_milli <= 0 {
+            continue;
+        }
+        let OwnerId::Polity(ref pid) = sh.owner else {
+            continue;
+        };
+        if !target_pol_ids.contains(pid.as_str()) {
+            continue;
+        }
+        let score = ship_capability_score_with_data(&data_arc, &sh.specs);
+        let e_any = active_stats
+            .entry((pid.as_str(), sh.specs.hull_class, false))
+            .or_insert((0, 0));
+        e_any.0 += 1;
+        if e_any.0 == 1 || score > e_any.1 {
+            e_any.1 = score;
+        }
+        if is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id) {
+            let e_ti = active_stats
+                .entry((pid.as_str(), sh.specs.hull_class, true))
+                .or_insert((0, 0));
+            e_ti.0 += 1;
+            if e_ti.0 == 1 || score > e_ti.1 {
+                e_ti.1 = score;
+            }
+        }
+    }
+    let pol_spendable_map: BTreeMap<&str, Milli> = target_polities
+        .iter()
+        .map(|tp| {
+            let pol_reserve = crate::v2::public_finance::reserve(world, tp) + pol_res_extra;
+            let spend = (world
+                .ledger
+                .balance(&AccountId::Polity(tp.id.clone()))
+                - pol_reserve)
+                .max(Milli::ZERO);
+            (tp.id.as_str(), spend)
+        })
+        .collect();
+    let mut sustain_cache: BTreeMap<(&str, crate::v2::types::YardScale, bool), bool> =
+        BTreeMap::new();
+
     let mut out = Vec::new();
     for bp in corp.blueprints.values() {
         if bp.prototype_tested || !bp.specs.valid || !is_warship(bp.hull_class) {
@@ -2611,52 +2779,57 @@ fn build_pitch_candidates_json(
             .as_ref()
             .is_some_and(|l| l.chassis == BlockChassisTier::Titan);
         let bp_doc = blueprint_doctrine_with_data(&data_arc, bp);
-        let counter_u = evaluate_blueprint_counter_utility_bp_with_bundle(
-            &data_arc,
-            world.try_luts(),
-            bp_doc,
-            bp.block_eval.as_ref(),
-            &bp.specs,
-            threat,
-            tech_bonuses,
-        );
+        let counter_u = precomputed_bp_utils
+            .and_then(|m| m.get(bp.id.as_str()).copied())
+            .unwrap_or_else(|| {
+                evaluate_blueprint_counter_utility_bp_with_bundle(
+                    &data_arc,
+                    world.try_luts(),
+                    bp_doc,
+                    bp.block_eval.as_ref(),
+                    &bp.specs,
+                    threat,
+                    tech_bonuses,
+                )
+            });
+        let bp_cap_score = ship_capability_score_with_data(&data_arc, &bp.specs);
+        let baseline_cap_score = {
+            let base_specs = compute_frozen_blueprint_specs_for_data(
+                world.data(),
+                bp.hull_class,
+                1,
+                1,
+                1,
+                0,
+                "proc_standard",
+            );
+            ship_capability_score_with_data(&data_arc, &base_specs)
+        };
 
         for target_pol in &target_polities {
-            let owner = OwnerId::Polity(target_pol.id.clone());
-            let mut active_same = 0u32;
-            let mut best_active_specs = None;
-            for sh in world.assets.ships.values() {
-                if sh.owner == owner && sh.hp_milli > 0 && sh.specs.hull_class == bp.hull_class {
-                    if is_titan && !is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id) {
-                        continue;
-                    }
-                    active_same += 1;
-                    let better = best_active_specs.as_ref().is_none_or(|prev| {
-                        ship_capability_score_with_data(&data_arc, &sh.specs) > ship_capability_score_with_data(&data_arc, prev)
-                    });
-                    if better {
-                        best_active_specs = Some(sh.specs.clone());
-                    }
-                }
-            }
-            let ref_specs = best_active_specs.unwrap_or_else(|| {
-                compute_frozen_blueprint_specs_for_data(world.data(), bp.hull_class, 1, 1, 1, 0, "proc_standard")
-            });
-            let gain_bp = (((ship_capability_score_with_data(&data_arc, &bp.specs)
-                - ship_capability_score_with_data(&data_arc, &ref_specs))
-                * 10_000)
-                / ship_capability_score_with_data(&data_arc, &ref_specs).max(1)) as i64;
+            let (active_same, ref_cap_score) = match active_stats
+                .get(&(target_pol.id.as_str(), bp.hull_class, is_titan))
+            {
+                Some(&(cnt, best_sc)) if cnt > 0 => (cnt, best_sc),
+                _ => (0, baseline_cap_score),
+            };
+            let gain_bp =
+                (((bp_cap_score - ref_cap_score) * 10_000) / ref_cap_score.max(1)) as i64;
 
-            let sustain =
-                evaluate_emergent_naval_sustainability(world, target_pol, scale, is_titan);
-            if is_titan && !sustain.can_sustain_additional_hull {
+            let can_sustain = *sustain_cache
+                .entry((target_pol.id.as_str(), scale, is_titan))
+                .or_insert_with(|| {
+                    evaluate_emergent_naval_sustainability(world, target_pol, scale, is_titan)
+                        .can_sustain_additional_hull
+                });
+            if is_titan && !can_sustain {
                 continue;
             }
-            let p_kind = if !is_titan && active_same > 0 && !sustain.can_sustain_additional_hull {
+            let p_kind = if !is_titan && active_same > 0 && !can_sustain {
                 PitchKind::FleetModernizationRefit
             } else if !is_titan && active_same >= 2 {
                 PitchKind::FleetModernizationRefit
-            } else if sustain.can_sustain_additional_hull {
+            } else if can_sustain {
                 PitchKind::NewHullProgram
             } else {
                 continue;
@@ -2664,13 +2837,10 @@ fn build_pitch_candidates_json(
 
             let sched =
                 compute_program_build_schedule(world, &corp.id, &target_pol.id, bp, p_kind);
-            let pol_reserve =
-                crate::v2::public_finance::reserve(world, target_pol) + pol_res_extra;
-            let pol_spendable = (world
-                .ledger
-                .balance(&AccountId::Polity(target_pol.id.clone()))
-                - pol_reserve)
-                .max(Milli::ZERO);
+            let pol_spendable = pol_spendable_map
+                .get(target_pol.id.as_str())
+                .copied()
+                .unwrap_or(Milli::ZERO);
 
             out.push(serde_json::json!({
                 "blueprint_id": bp.id,
@@ -2807,8 +2977,9 @@ pub(crate) fn plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
         450,
     );
 
-    let mut synthesized_by_tier: BTreeMap<BlockChassisTier, MacroBlockLayout> = BTreeMap::new();
-    let mut tier_candidates = serde_json::Map::new();
+    // 1. Synthesize available tier candidates and precompute ALL blueprint doctrines once.
+    let mut tier_synth_list: Vec<(BlockChassisTier, MacroBlockLayout, MacroBlockEvaluation, bool)> =
+        Vec::with_capacity(4);
     for tier in BlockChassisTier::ALL {
         let tier_avail = match tier {
             BlockChassisTier::Small => small_berths > 0,
@@ -2822,58 +2993,76 @@ pub(crate) fn plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
         let (cand_layout, cand_eval) =
             synthesize_doctrine_macro_layout(Some(world), Some(corp), tier, d_star);
         let valid = cand_eval.synthesized_specs.valid && cand_eval.structural.launch_safe;
-        let new_util = if valid {
-            evaluate_blueprint_counter_utility_bp_with_bundle(
-                &data_arc,
-                world.try_luts(),
-                d_star,
-                Some(&cand_eval),
-                &cand_eval.synthesized_specs,
-                threat,
-                &tech_bonuses,
-            )
-        } else {
-            -50_000
-        };
+        tier_synth_list.push((tier, cand_layout, cand_eval, valid));
+    }
 
-        let has_any_same_doc = corp.blueprints.values().any(|b| {
-            b.specs.valid
-                && b.block_layout.is_some()
-                && blueprint_chassis_tier(b) == tier
-                && blueprint_doctrine_with_data(&data_arc, b) == d_star
-        });
-        let already_has_close_same_doc = corp.blueprints.values().any(|b| {
-            b.specs.valid
-                && b.block_layout.is_some()
-                && blueprint_chassis_tier(b) == tier
-                && blueprint_doctrine_with_data(&data_arc, b) == d_star
-                && evaluate_blueprint_counter_utility_bp_with_bundle(
-                    &data_arc,
-                    world.try_luts(),
-                    d_star,
-                    b.block_eval.as_ref(),
-                    &b.specs,
-                    threat,
-                    &tech_bonuses,
-                ) + improve_margin_bp
-                    >= new_util
-        });
-        let best_existing = corp
-            .blueprints
-            .values()
-            .filter(|b| b.specs.valid && b.block_layout.is_some() && blueprint_chassis_tier(b) == tier)
-            .map(|b| {
-                evaluate_blueprint_counter_utility_bp_with_bundle(
-                    &data_arc,
-                    world.try_luts(),
-                    blueprint_doctrine_with_data(&data_arc, b),
-                    b.block_eval.as_ref(),
-                    &b.specs,
-                    threat,
-                    &tech_bonuses,
-                )
-            })
-            .max();
+    let bp_doctrines: Vec<_> = corp
+        .blueprints
+        .values()
+        .filter(|b| b.specs.valid)
+        .map(|b| (b.id.as_str(), blueprint_doctrine_with_data(&data_arc, b), b))
+        .collect();
+
+    // Batch-evaluate counter-utility for ALL valid tier candidates + ALL valid existing blueprints in ONE Lua call!
+    let mut batch_items: Vec<(
+        AiShipDoctrine,
+        Option<&MacroBlockEvaluation>,
+        &crate::v2::types::FrozenShipSpecs,
+    )> = Vec::with_capacity(tier_synth_list.len() + bp_doctrines.len());
+    let mut tier_batch_idx: Vec<Option<usize>> = Vec::with_capacity(tier_synth_list.len());
+    for (_, _, cand_eval, valid) in &tier_synth_list {
+        if *valid {
+            tier_batch_idx.push(Some(batch_items.len()));
+            batch_items.push((d_star, Some(cand_eval), &cand_eval.synthesized_specs));
+        } else {
+            tier_batch_idx.push(None);
+        }
+    }
+    let bp_batch_offset = batch_items.len();
+    for &(_, bp_doc, b) in &bp_doctrines {
+        batch_items.push((bp_doc, b.block_eval.as_ref(), &b.specs));
+    }
+    let batch_utils = evaluate_blueprint_counter_utilities_batch_with_bundle(
+        &data_arc,
+        world.try_luts(),
+        &batch_items,
+        threat,
+        &tech_bonuses,
+    );
+    let mut bp_util_map: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut bp_doc_map: BTreeMap<&str, AiShipDoctrine> = BTreeMap::new();
+    for (idx, &(bid, bp_doc, _)) in bp_doctrines.iter().enumerate() {
+        bp_util_map.insert(bid, batch_utils[bp_batch_offset + idx]);
+        bp_doc_map.insert(bid, bp_doc);
+    }
+
+    let mut synthesized_by_tier: BTreeMap<BlockChassisTier, MacroBlockLayout> = BTreeMap::new();
+    let mut tier_candidates = serde_json::Map::new();
+    for ((tier, cand_layout, _cand_eval, valid), b_idx_opt) in
+        tier_synth_list.into_iter().zip(tier_batch_idx)
+    {
+        let new_util = b_idx_opt.map(|i| batch_utils[i]).unwrap_or(-50_000);
+
+        let mut has_any_same_doc = false;
+        let mut already_has_close_same_doc = false;
+        let mut best_existing: Option<i64> = None;
+        for b in corp.blueprints.values() {
+            if !b.specs.valid || b.block_layout.is_none() || blueprint_chassis_tier(b) != tier {
+                continue;
+            }
+            let b_doc = bp_doc_map
+                .get(b.id.as_str())
+                .copied()
+                .unwrap_or_else(|| blueprint_doctrine_with_data(&data_arc, b));
+            let b_util = bp_util_map.get(b.id.as_str()).copied().unwrap_or(-50_000);
+            if b_doc == d_star {
+                has_any_same_doc = true;
+                if b_util + improve_margin_bp >= new_util {
+                    already_has_close_same_doc = true;
+                }
+            }
+            best_existing = Some(best_existing.map_or(b_util, |prev| prev.max(b_util)));
+        }
         let overwrite_bp_id = corp
             .blueprints
             .values()
@@ -2882,7 +3071,11 @@ pub(crate) fn plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
                     && !b.prototype_tested
                     && b.block_layout.is_some()
                     && blueprint_chassis_tier(b) == tier
-                    && blueprint_doctrine_with_data(&data_arc, b) != d_star
+                    && bp_doc_map
+                        .get(b.id.as_str())
+                        .copied()
+                        .unwrap_or_else(|| blueprint_doctrine_with_data(&data_arc, b))
+                        != d_star
                     && !referenced_bp_ids.contains(&b.id)
             })
             .map(|b| b.id.clone())
@@ -2920,7 +3113,11 @@ pub(crate) fn plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
     let has_anti_swarm_bp = corp.blueprints.values().any(|b| {
         b.specs.valid
             && b.block_layout.is_some()
-            && blueprint_doctrine_with_data(&data_arc, b) == AiShipDoctrine::AntiSwarmThermalSweeper
+            && bp_doc_map
+                .get(b.id.as_str())
+                .copied()
+                .unwrap_or_else(|| blueprint_doctrine_with_data(&data_arc, b))
+                == AiShipDoctrine::AntiSwarmThermalSweeper
     });
 
     let has_open_pitch = world
@@ -2932,7 +3129,14 @@ pub(crate) fn plan_corp_prm_plus_ship_design_and_sales_month_with_prm(
     let pitch_candidates = if has_open_pitch {
         Vec::new()
     } else {
-        build_pitch_candidates_json(world, corp, d_star, threat, &tech_bonuses)
+        build_pitch_candidates_json(
+            world,
+            corp,
+            d_star,
+            threat,
+            &tech_bonuses,
+            Some(&bp_util_map),
+        )
     };
     let commission_candidates = build_commission_candidates_json(world, corp);
     let host_at_war = world
@@ -3986,6 +4190,9 @@ fn build_frontier_scoring_ctx_json(
                 FirmSector::EnergyGrid => "energy_grid",
                 FirmSector::AgriFood => "agri_food",
                 FirmSector::LightConsumer => "light_consumer",
+                FirmSector::MachineWorks => "machine_works",
+                FirmSector::OrdnanceWorks => "ordnance_works",
+                FirmSector::AiCompute => "ai_compute",
             };
             firms_json.push(serde_json::json!({
                 "sector": sector_slug,

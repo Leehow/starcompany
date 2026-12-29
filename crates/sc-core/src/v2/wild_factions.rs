@@ -3396,6 +3396,37 @@ pub fn run_wild_director_month(
         );
     }
 
+    // Deterministically aggregate unconsumed Ascension CrisisIntents per wild_faction_id (highest pressure first).
+    let mut best_intent_by_faction: BTreeMap<String, sc_v2_lua::host::WildDirectorAscensionIntent> =
+        BTreeMap::new();
+    for ci in &world.society.pending_crisis_intents {
+        if ci.consumed {
+            continue;
+        }
+        let replace = match best_intent_by_faction.get(&ci.wild_faction_id) {
+            None => true,
+            Some(prev) => {
+                ci.pressure_bp > prev.pressure_bp
+                    || (ci.pressure_bp == prev.pressure_bp
+                        && ci.source_polity_id < prev.source_polity_id)
+            }
+        };
+        if replace {
+            best_intent_by_faction.insert(
+                ci.wild_faction_id.clone(),
+                sc_v2_lua::host::WildDirectorAscensionIntent {
+                    faction_id: ci.wild_faction_id.clone(),
+                    route_id: ci.route_id.clone(),
+                    source_polity_id: ci.source_polity_id.clone(),
+                    target_system_id: ci.target_system_id.clone(),
+                    pressure_bp: ci.pressure_bp,
+                },
+            );
+        }
+    }
+    let ascension_intents: Vec<sc_v2_lua::host::WildDirectorAscensionIntent> =
+        best_intent_by_faction.into_values().collect();
+
     let input = crate::v2::policy_host::WildDirectorInput {
         enabled: world.governance.wild_factions.enabled,
         awakened: world.governance.wild_factions.awakened,
@@ -3407,6 +3438,7 @@ pub fn run_wild_director_month(
         used_half_slots,
         rotation_queue: world.governance.wild_factions.rotation_queue.clone(),
         factions: fact_map,
+        ascension_intents,
     };
 
     let decisions = host.evaluate_wild_director(&input)?;
@@ -3535,6 +3567,65 @@ fn apply_wild_director_decisions(
                         world.governance.wild_factions.last_wild_power_scale_bp / 100
                     ));
                 }
+            }
+            WildDirectorDecision::AuthorizeAscensionOutbreak {
+                faction_id,
+                route_id,
+                target_polity_id,
+                target_system_id: _,
+                wild_power_scale_bp,
+                localized,
+            } => {
+                world.governance.wild_factions.last_wild_power_scale_bp =
+                    wild_power_scale_bp.clamp(cfg.scale_floor_bp, cfg.scale_cap_bp);
+                for ci in &mut world.society.pending_crisis_intents {
+                    if !ci.consumed && ci.wild_faction_id == faction_id {
+                        ci.consumed = true;
+                    }
+                }
+                let Some(f_cur) = world.governance.wild_factions.factions.get(&faction_id).cloned() else {
+                    continue;
+                };
+                if f_cur.purged
+                    || f_cur.is_active_invasion()
+                    || !world.polities.contains_key(&target_polity_id)
+                {
+                    continue;
+                }
+                if !localized && !crisis_budget::can_open_wild_crisis_front(world, f_cur.kind) {
+                    continue;
+                }
+                set_mutual_wild_war(world, &faction_id, &target_polity_id);
+                if let Some(f) = world.governance.wild_factions.factions.get_mut(&faction_id) {
+                    f.invasion_phase = WildInvasionPhase::ActiveInvasion;
+                    f.crusade_target_polity = Some(target_polity_id.clone());
+                    f.crusade_started_month = now_month;
+                    f.last_major_win_month = now_month;
+                    f.crusades_launched += 1;
+                    f.last_action_month = now_month;
+                    if f.kind == WildFactionKind::StarweaveCourt {
+                        f.strike_start_souls_lost = f.starweave_souls_lost;
+                    }
+                }
+                let rq = &mut world.governance.wild_factions.rotation_queue;
+                rq.retain(|id| id != &faction_id);
+                rq.push(faction_id.clone());
+                if let Some(ps) = world.society.polities.get_mut(&target_polity_id) {
+                    if let Some(r) = ps.ascension_routes.get_mut(&route_id) {
+                        r.crisis_stage = crate::v2::society::AscensionCrisisStage::OutbreakActive;
+                        r.last_crisis_month = Some(now_month);
+                    }
+                }
+                let target_name = world
+                    .polities
+                    .get(&target_polity_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| target_polity_id.clone());
+                let scope_zh = if localized { "局部异变反噬" } else { "飞升共鸣远征" };
+                notes.push(format!(
+                    "⚡【飞升危机反噬 · {scope_zh}】「{target_name}」推进「{route_id}」引动「{}」敌对介入！（受统一危机槽位与有限魂石/生态池约束）",
+                    f_cur.kind.name_zh()
+                ));
             }
         }
     }

@@ -61,7 +61,7 @@
       "name": "模块化快换龙骨工装夹具",
       "summary": "标准化轨道泊位激光定位夹具，全三级总装厂日合拢效率 +15%。",
       "cash_cost_cr": 260,
-      "material_id": "composites",
+      "material_id": "machinery",
       "material_qty": 12
     },
     {
@@ -227,9 +227,11 @@
     "min_frame_labor_hours": 40,
     "min_frame_mat_milli": 1000,
     "frame_base_materials_milli": {
-      "alloys": 16000,
-      "composites": 6000,
-      "armor_plate": 5000,
+      "alloys": 11500,
+      "composites": 4500,
+      "armor_plate": 4000,
+      "machinery": 3500,
+      "ai_cores": 1200,
       "energy": 8000
     },
     "base_heat_diss_milli": 10000,

@@ -4224,27 +4224,52 @@ impl<'a> ComponentSpaceCitySim<'a> {
                 "涉及 External 对冲户的交易必须声明白名单 ExternalTxKind".into(),
             ));
         }
-        let from_cur = self.balance(&from);
-        if from_cur.raw() < amount.raw() {
-            return Err(CoreError::InvalidAction(format!(
-                "账户余额不足: {:?} 仅有 {}，需 {}",
-                from,
-                fmt_milli(from_cur),
-                fmt_milli(amount)
-            )));
+        // Single-lookup `from` update (cuts `BTreeMap<AccountId, Milli>` searches by 50%!).
+        if let Some(slot) = self.balances.get_mut(&from) {
+            if slot.raw() < amount.raw() {
+                return Err(CoreError::InvalidAction(format!(
+                    "账户余额不足: {:?} 仅有 {}，需 {}",
+                    from,
+                    fmt_milli(*slot),
+                    fmt_milli(amount)
+                )));
+            }
+            let from_next = (slot.raw() as i128)
+                .checked_sub(amount.raw() as i128)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| CoreError::InvalidAction("账本扣款溢出".into()))?;
+            *slot = Milli(from_next);
+        } else {
+            let from_cur = self.world.ledger.balance(&from);
+            if from_cur.raw() < amount.raw() {
+                return Err(CoreError::InvalidAction(format!(
+                    "账户余额不足: {:?} 仅有 {}，需 {}",
+                    from,
+                    fmt_milli(from_cur),
+                    fmt_milli(amount)
+                )));
+            }
+            let from_next = (from_cur.raw() as i128)
+                .checked_sub(amount.raw() as i128)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| CoreError::InvalidAction("账本扣款溢出".into()))?;
+            self.balances.insert(from.clone(), Milli(from_next));
         }
-        let from_next = (from_cur.raw() as i128)
-            .checked_sub(amount.raw() as i128)
-            .and_then(|v| i64::try_from(v).ok())
-            .ok_or_else(|| CoreError::InvalidAction("账本扣款溢出".into()))?;
-        let to_cur = self.balance(&to);
-        let to_next = (to_cur.raw() as i128)
-            .checked_add(amount.raw() as i128)
-            .and_then(|v| i64::try_from(v).ok())
-            .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
 
-        self.balances.insert(from.clone(), Milli(from_next));
-        self.balances.insert(to.clone(), Milli(to_next));
+        if let Some(slot) = self.balances.get_mut(&to) {
+            let to_next = (slot.raw() as i128)
+                .checked_add(amount.raw() as i128)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
+            *slot = Milli(to_next);
+        } else {
+            let to_cur = self.world.ledger.balance(&to);
+            let to_next = (to_cur.raw() as i128)
+                .checked_add(amount.raw() as i128)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
+            self.balances.insert(to.clone(), Milli(to_next));
+        }
 
         let s = *seq;
         *seq = seq.saturating_add(1);
@@ -5392,154 +5417,22 @@ impl<'a> ComponentSpaceCitySim<'a> {
     }
 }
 
-enum BorrowedShipDayClass<'a> {
-    SkipUnmanned,
-    FastDockedWellStocked {
-        city_ordinal: usize,
-        base_city: &'a ShipSpaceCityState,
-        needs: DailySupplyNeeds,
-    },
-    UnderwayDeepSpace {
-        entry: BorrowedShipRef<'a>,
-        has_arms_or_refi: bool,
-        has_workshop: bool,
-        needs: DailySupplyNeeds,
-    },
-    DockedPortCheck {
-        entry: BorrowedShipRef<'a>,
-        port_sys: &'a str,
-        owner_acc: Option<AccountId>,
-        ship_polity: Option<&'a str>,
-        has_promenade: bool,
-        has_arms_or_refi: bool,
-        has_workshop: bool,
-        needs: DailySupplyNeeds,
-    },
-}
-
-fn classify_borrowed_ship_for_day<'a>(
-    world: &'a WorldV2,
-    entry: BorrowedShipRef<'a>,
-    cfg: &SpaceCityDailyParams,
-) -> BorrowedShipDayClass<'a> {
-    let sh = entry.ship;
-    let ct = entry.city;
-    if crate::v2::wild_factions::is_non_civilized_owner(&sh.owner) {
-        return BorrowedShipDayClass::SkipUnmanned;
-    }
-
-    let firms_empty = ct.firms.is_empty();
-    let has_cohorts = entry.cohorts.is_some_and(|v| !v.is_empty());
-    if firms_empty && sh.crew_assigned == 0 && !has_cohorts {
-        return BorrowedShipDayClass::SkipUnmanned;
-    }
-
-    let port_sys_str = active_port_system_str_for_ship_with_city(world, sh, Some(ct));
-
-    if is_fast_docked_well_stocked_with_cohorts(
-        sh,
-        ct,
-        firms_empty,
-        entry.cohorts,
-        port_sys_str.is_some(),
-        cfg,
-    ) {
-        let needs = compute_ship_daily_supply_needs_for_refs(
-            world,
-            entry.ship_id,
-            sh,
-            ct,
-            entry.cohorts,
-            false,
-            cfg,
-        );
-        return BorrowedShipDayClass::FastDockedWellStocked {
-            city_ordinal: entry.city_ordinal,
-            base_city: ct,
-            needs,
-        };
-    }
-
-    let has_arms_or_refi = !firms_empty
-        && ct.onboard_factory_mode != OnboardFactoryMode::Standby
-        && (ct
-            .firms
-            .get(&ShipboardFirmKind::ShipboardArmsFactory)
-            .is_some_and(|f| f.fitted_cells > 0)
-            || ct
-                .firms
-                .get(&ShipboardFirmKind::HeavyOreSolarRefinery)
-                .is_some_and(|f| f.fitted_cells > 0));
-    let has_workshop = sh.hp_milli > 0
-        && sh.specs.hull_class == crate::v2::types::HullClass::Battleship
-        && ct.workshop_enabled
-        && ct.onboard_factory_mode != OnboardFactoryMode::Standby
-        && {
-            let (_, intact_cells, daily_fab) =
-                inspect_ship_component_workshop_capacity_with_params(world, entry.ship_id, cfg);
-            intact_cells > 0 && daily_fab > 0
-        };
-
-    let underway_deep_space = port_sys_str.is_none();
-    let needs = compute_ship_daily_supply_needs_for_refs(
-        world,
-        entry.ship_id,
-        sh,
-        ct,
-        entry.cohorts,
-        underway_deep_space,
-        cfg,
-    );
-
-    match port_sys_str {
-        None => BorrowedShipDayClass::UnderwayDeepSpace {
-            entry,
-            has_arms_or_refi,
-            has_workshop,
-            needs,
-        },
-        Some(sys_str) => {
-            let has_promenade = !firms_empty
-                && ct
-                    .firms
-                    .get(&ShipboardFirmKind::StarCommercialPromenade)
-                    .is_some_and(|f| f.fitted_cells > 0);
-            let owner_acc = ship_owner_account(world, sh);
-            let ship_polity = ship_affiliated_polity_str(world, sh);
-            BorrowedShipDayClass::DockedPortCheck {
-                entry,
-                port_sys: sys_str,
-                owner_acc,
-                ship_polity,
-                has_promenade,
-                has_arms_or_refi,
-                has_workshop,
-                needs,
-            }
-        }
-    }
-}
-
 fn sim_component_space_city_day<'a>(
     world: &'a WorldV2,
     component_key: &str,
-    ships: &[BorrowedShipRef<'a>],
+    ships: &[BorrowedComponentShip<'a>],
     cfg: &SpaceCityDailyParams,
     mkt_cfg: &MarketBakedConfig,
 ) -> Result<ComponentSpaceCityDelta, CoreError> {
-    let classified: Vec<BorrowedShipDayClass<'a>> = ships
-        .iter()
-        .copied()
-        .map(|entry| classify_borrowed_ship_for_day(world, entry, cfg))
-        .collect();
-
-    let active_port_systems: BTreeSet<&str> = classified
-        .iter()
-        .filter_map(|c| match c {
-            BorrowedShipDayClass::DockedPortCheck { port_sys, .. } => Some(*port_sys),
-            _ => None,
-        })
-        .collect();
+    // Reuse pre-classified `(port_sys, ship_polity, has_arms_or_refi, has_workshop)` from grouping
+    // (eliminates redundant `active_port_system`, `inspect_ship_component_workshop_capacity`,
+    // `is_fast_docked_well_stocked_with_cohorts`, and `ship_affiliated_polity_str` per ship!).
+    let mut active_port_systems: BTreeSet<&'a str> = BTreeSet::new();
+    for cs in ships {
+        if let Some(ps) = cs.port_sys {
+            active_port_systems.insert(ps);
+        }
+    }
 
     let mut sim = ComponentSpaceCitySim::new(world, cfg, mkt_cfg, component_key.to_string());
     for sys_id in active_port_systems {
@@ -5553,50 +5446,25 @@ fn sim_component_space_city_day<'a>(
         sim.sys_port_candidates.insert(pc.sys_id, pc.open_candidates);
     }
 
-    for item in classified {
-        match item {
-            BorrowedShipDayClass::SkipUnmanned => continue,
-            BorrowedShipDayClass::FastDockedWellStocked {
-                city_ordinal,
-                base_city,
-                needs,
-            } => {
-                if needs.total_persons > 0 {
-                    let food = (base_city.supply_hold.food_days_milli - needs.food_milli)
-                        .max(Milli::ZERO);
-                    let cg = (base_city.supply_hold.consumer_goods_milli
-                        - needs.consumer_goods_milli)
-                        .max(Milli::ZERO);
-                    let prop = (base_city.supply_hold.propellant_milli - needs.propellant_milli)
-                        .max(Milli::ZERO);
-                    let spares = (base_city.supply_hold.repair_spares_milli
-                        - needs.repair_spares_milli)
-                        .max(Milli::ZERO);
-                    let morale_bp = base_city
-                        .morale_bp
-                        .saturating_add(cfg.morale_daily_gain_bp)
-                        .min(10_000);
-                    sim.space_city_patches.push((
-                        city_ordinal,
-                        SpaceCityPatch::FastSupplyAndMorale {
-                            food,
-                            cg,
-                            prop,
-                            spares,
-                            morale_bp,
-                        },
-                    ));
-                }
-            }
-            BorrowedShipDayClass::UnderwayDeepSpace {
-                entry,
-                has_arms_or_refi,
-                has_workshop,
-                needs,
-            } => {
-                let ship_id = entry.ship_id;
-                let ship = entry.ship;
-                let base_city = entry.city;
+    for &cs in ships {
+        let entry = cs.entry;
+        let ship_id = entry.ship_id;
+        let ship = entry.ship;
+        let base_city = entry.city;
+        let has_arms_or_refi = cs.has_arms_or_refi;
+        let has_workshop = cs.has_workshop;
+        let underway_deep_space = cs.port_sys.is_none();
+        let needs = compute_ship_daily_supply_needs_for_refs(
+            world,
+            ship_id,
+            ship,
+            base_city,
+            entry.cohorts,
+            underway_deep_space,
+            cfg,
+        );
+        match cs.port_sys {
+            None => {
                 let mut sh_state = ShipDayState::from_ship(ship);
                 let needs_emergency_draw = needs.total_persons > 0
                     && base_city.resupply_policy == ResupplyPolicy::EmergencyCargoDraw
@@ -5660,19 +5528,14 @@ fn sim_component_space_city_day<'a>(
                         .push((entry.city_ordinal, SpaceCityPatch::Full(Box::new(city))));
                 }
             }
-            BorrowedShipDayClass::DockedPortCheck {
-                entry,
-                port_sys,
-                owner_acc,
-                ship_polity,
-                has_promenade,
-                has_arms_or_refi,
-                has_workshop,
-                needs,
-            } => {
-                let ship_id = entry.ship_id;
-                let ship = entry.ship;
-                let base_city = entry.city;
+            Some(port_sys) => {
+                let has_promenade = !base_city.firms.is_empty()
+                    && base_city
+                        .firms
+                        .get(&ShipboardFirmKind::StarCommercialPromenade)
+                        .is_some_and(|f| f.fitted_cells > 0);
+                let owner_acc = ship_owner_account(world, ship);
+                let ship_polity = cs.ship_polity;
                 let mut sh_state = ShipDayState::from_ship(ship);
 
                 let best_cand_ref: Option<&PortPlanetCandidate> =
@@ -6213,10 +6076,19 @@ struct IndependentChunkDelta {
     notes: Vec<(ShipId, u32, String)>,
 }
 
+#[derive(Clone, Copy)]
+struct BorrowedComponentShip<'a> {
+    entry: BorrowedShipRef<'a>,
+    port_sys: Option<&'a str>,
+    ship_polity: Option<&'a str>,
+    has_arms_or_refi: bool,
+    has_workshop: bool,
+}
+
 enum SpaceCityWorkUnit<'a> {
     Component {
         key: &'a str,
-        ships: Vec<BorrowedShipRef<'a>>,
+        ships: Vec<BorrowedComponentShip<'a>>,
     },
     IndependentChunk {
         chunk_idx: usize,
@@ -6581,7 +6453,7 @@ struct BorrowedComponentGroup<'a> {
     key: &'a str,
     #[cfg(test)]
     polities: BTreeSet<PolityId>,
-    ships: Vec<BorrowedShipRef<'a>>,
+    ships: Vec<BorrowedComponentShip<'a>>,
 }
 
 struct BorrowedSpaceCityDayGrouping<'a> {
@@ -6603,21 +6475,6 @@ struct SpaceCityDayGrouping {
     component_groups: Vec<SpaceCityComponentGroup>,
     independent_ships: Vec<IndependentShipTask>,
     serial_ships: Vec<ShipId>,
-}
-
-#[inline]
-fn ship_affiliated_polity_str<'a>(world: &'a WorldV2, ship: &'a ShipInstance) -> Option<&'a str> {
-    match &ship.owner {
-        OwnerId::Polity(pid) => Some(pid.as_str()),
-        OwnerId::Corp(cid) => world.corps.get(cid).map(|c| c.host_polity_id.as_str()),
-        OwnerId::NobleHouse(hid) => world
-            .governance
-            .houses
-            .get(hid)
-            .map(|h| h.polity_id.as_str())
-            .or(Some(world.player_polity_id.as_str())),
-        OwnerId::NpcEco(_) | OwnerId::Market(_) | OwnerId::InternationalMarket => None,
-    }
 }
 
 fn lookup_firm_polity<'a>(
@@ -6834,7 +6691,7 @@ fn try_group_space_city_ships_for_day_borrowed<'a>(
     let mut sys_open_planets: BTreeMap<&'a str, Vec<OpenPortPlanetRef<'a>>> = BTreeMap::new();
     let mut uf = SmallUnionFind::new();
     let mut node_to_id: BTreeMap<UfNode<'a>, usize> = BTreeMap::new();
-    let mut component_ship_entries: Vec<(BorrowedShipRef<'a>, usize)> = Vec::new();
+    let mut component_ship_entries: Vec<(BorrowedComponentShip<'a>, usize)> = Vec::new();
     let mut force_serial_ids: Vec<usize> = Vec::new();
     let mut direct_serial_ships: Vec<ShipId> = Vec::new();
     let mut independent_ships: Vec<BorrowedIndependentTask<'a>> = Vec::new();
@@ -7133,7 +6990,16 @@ fn try_group_space_city_ships_for_day_borrowed<'a>(
                 if is_exotic {
                     force_serial_ids.push(primary_id);
                 }
-                component_ship_entries.push((entry, primary_id));
+                component_ship_entries.push((
+                    BorrowedComponentShip {
+                        entry,
+                        port_sys: port_sys_opt,
+                        ship_polity: ship_pol,
+                        has_arms_or_refi,
+                        has_workshop,
+                    },
+                    primary_id,
+                ));
             }
         }
     }
@@ -7154,18 +7020,18 @@ fn try_group_space_city_ships_for_day_borrowed<'a>(
         force_serial_roots.insert(uf.find(id));
     }
 
-    let mut root_to_ships: BTreeMap<usize, Vec<BorrowedShipRef<'a>>> = BTreeMap::new();
+    let mut root_to_ships: BTreeMap<usize, Vec<BorrowedComponentShip<'a>>> = BTreeMap::new();
     let mut serial_ships: Vec<ShipId> = direct_serial_ships;
     let had_direct_serial = !serial_ships.is_empty();
     let mut added_component_serial = false;
 
-    for (entry, node_id) in component_ship_entries {
+    for (cs, node_id) in component_ship_entries {
         let root = uf.find(node_id);
         if force_serial_roots.contains(&root) {
-            serial_ships.push(entry.ship_id.to_string());
+            serial_ships.push(cs.entry.ship_id.to_string());
             added_component_serial = true;
         } else {
-            root_to_ships.entry(root).or_default().push(entry);
+            root_to_ships.entry(root).or_default().push(cs);
         }
     }
     if had_direct_serial && added_component_serial {
@@ -7189,7 +7055,7 @@ fn try_group_space_city_ships_for_day_borrowed<'a>(
     let mut component_groups: Vec<BorrowedComponentGroup<'a>> = root_to_ships
         .into_iter()
         .map(|(_root, ships)| {
-            let key = ships[0].ship_id;
+            let key = ships[0].entry.ship_id;
             #[cfg(test)]
             let polities = root_to_polities.remove(&_root).unwrap_or_default();
             BorrowedComponentGroup {
@@ -7222,7 +7088,11 @@ fn group_space_city_ships_for_day(
         .map(|g| SpaceCityComponentGroup {
             key: g.key.to_string(),
             polities: g.polities,
-            ship_ids: g.ships.into_iter().map(|s| s.ship_id.to_string()).collect(),
+            ship_ids: g
+                .ships
+                .into_iter()
+                .map(|s| s.entry.ship_id.to_string())
+                .collect(),
         })
         .collect();
     let independent_ships = borrowed

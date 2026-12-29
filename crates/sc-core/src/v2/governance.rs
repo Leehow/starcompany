@@ -5695,6 +5695,7 @@ mod tests {
             total_months_settled: 0,
             lord_tutorial: Default::default(),
             survey_agencies: Default::default(),
+            society: Default::default(),
             runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
             runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         };

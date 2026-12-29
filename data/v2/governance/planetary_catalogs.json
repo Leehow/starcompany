@@ -107,6 +107,36 @@
       "inputs": [["rare_gas", 3], ["composites", 3], ["energy", 4]],
       "outputs": [["luxury_goods", 11]],
       "expand_materials": [["alloys", 6], ["composites", 4]]
+    },
+    "machine_works": {
+      "jobs_per_level": 180,
+      "wage_per_level": 24,
+      "expand_cost_credits": 380,
+      "capital_starter_level": 1,
+      "colony_starter_level": 0,
+      "inputs": [["alloys", 2], ["composites", 1], ["energy", 3]],
+      "outputs": [["machinery", 6]],
+      "expand_materials": [["alloys", 6], ["composites", 3]]
+    },
+    "ordnance_works": {
+      "jobs_per_level": 170,
+      "wage_per_level": 22,
+      "expand_cost_credits": 340,
+      "capital_starter_level": 1,
+      "colony_starter_level": 0,
+      "inputs": [["alloys", 2], ["minerals", 4], ["energy", 3]],
+      "outputs": [["armaments", 10]],
+      "expand_materials": [["alloys", 6], ["minerals", 6]]
+    },
+    "ai_compute": {
+      "jobs_per_level": 140,
+      "wage_per_level": 28,
+      "expand_cost_credits": 420,
+      "capital_starter_level": 1,
+      "colony_starter_level": 0,
+      "inputs": [["superconductors", 2], ["machinery", 2], ["energy", 8]],
+      "outputs": [["ai_cores", 10]],
+      "expand_materials": [["superconductors", 4], ["machinery", 4]]
     }
   },
   "districts": {

@@ -89,7 +89,7 @@ fn mob_rule_i64(w: &WorldV2, baked_ptr: &str, data_ptr: &str, fallback: i64) -> 
         .unwrap_or_else(|| w.data().i64_at(data_ptr, fallback))
 }
 
-fn limit(w: &WorldV2, id: &str) -> Milli {
+pub fn limit(w: &WorldV2, id: &str) -> Milli {
     let Some(p) = w.polities.get(id) else {
         return Milli::ZERO;
     };
@@ -121,6 +121,61 @@ fn limit(w: &WorldV2, id: &str) -> Milli {
     room.min(cash)
         .min((target - p.war_bonds_issued).max(Milli::ZERO))
 }
+/// Fast `O(lots)` overdue bond balance (avoids `banking::firm_stats` + `capacity` + `free` in `report`).
+pub fn overdue_bonds(w: &WorldV2, id: &str) -> Milli {
+    let Some(b) = w.ledger.mobilization.get(id) else {
+        return Milli::ZERO;
+    };
+    let now_m = w.clock.month_index();
+    let due_now = b
+        .lots
+        .iter()
+        .filter(|l| l.due <= now_m)
+        .fold(Milli::ZERO, |a, l| a + l.principal);
+    b.unpaid_interest + due_now
+}
+
+/// Fast `O(lots)` bond principal + overdue payable within the next month (bit-exact with `report`).
+pub fn bond_payable_soon(w: &WorldV2, id: &str) -> Milli {
+    let Some(b) = w.ledger.mobilization.get(id) else {
+        return Milli::ZERO;
+    };
+    let now_m = w.clock.month_index();
+    let sum = |m: u32| {
+        b.lots
+            .iter()
+            .filter(|l| l.due <= m)
+            .fold(Milli::ZERO, |a, l| a + l.principal)
+    };
+    let overdue = b.unpaid_interest + sum(now_m);
+    let due = b.lots.iter().map(|l| l.due).min();
+    if due.is_some_and(|m| m <= now_m + 1) {
+        due.map_or(Milli::ZERO, sum).max(overdue)
+    } else {
+        overdue
+    }
+}
+
+/// Fast `O(1)` last-month debt service paid (`report(w, id).debt_service`).
+#[inline]
+pub fn debt_service(w: &WorldV2, id: &str) -> Milli {
+    w.ledger
+        .mobilization
+        .get(id)
+        .map_or(Milli::ZERO, |b| b.paid)
+}
+
+/// Fast `O(1)` payroll fields `(tax_bp, monthly_offer, last_tax)` (matches `report(w, id)`).
+#[inline]
+pub fn payroll_fields(w: &WorldV2, id: &str) -> (u16, Milli, Milli) {
+    w.ledger
+        .mobilization
+        .get(id)
+        .map_or((0, Milli::ZERO, Milli::ZERO), |b| {
+            (b.tax_bp, b.monthly_offer, b.last_tax)
+        })
+}
+
 pub fn report(w: &WorldV2, id: &str) -> Report {
     let blank = book_from_data(w.data());
     let b = w.ledger.mobilization.get(id).unwrap_or(&blank);
@@ -765,6 +820,101 @@ pub struct Load {
     pub days: u64,
     pub seller: AccountId,
 }
+/// Owned reusable domestic sourcing context for one `(polity_id, hq_system_id)` that can be held
+/// across multiple unmutated JIT quotes (e.g. `yard_orders::stage_with_supply_cache`) without
+/// borrowing `WorldV2`, and invalidated whenever a ship build mutates `WorldV2`.
+pub(in crate::v2) struct OwnedDomesticPlanCtx {
+    pub(in crate::v2) cap_hops: Option<u32>,
+    pub(in crate::v2) days_per_hop: u64,
+    pub(in crate::v2) owned_planets: Vec<(PlanetId, u32)>,
+    pub(in crate::v2) free_space: Milli,
+}
+
+impl OwnedDomesticPlanCtx {
+    pub(in crate::v2) fn build(w: &WorldV2, id: &str, hq: &str) -> Self {
+        let hops = crate::v2::corporate_market::PolityTargetHopMap::build(w, id, hq);
+        let cap_hops = w
+            .polities
+            .get(id)
+            .and_then(|pol| hops.hop_from(&pol.capital_system_id));
+        let days_per_hop = mob_rule_i64(
+            w,
+            "/intel_mob/mobilization/freight_days_per_hop",
+            "/combat/intel_and_mobilization/mobilization/freight_days_per_hop",
+            8,
+        )
+        .max(1) as u64;
+        let mut owned_planets = Vec::new();
+        for (pid, p) in &w.galaxy.planets {
+            if p.owner_polity.as_deref() == Some(id) && p.stage == ColonizationStage::Operational {
+                if let Some(h) = hops.hop_from(&p.system_id) {
+                    owned_planets.push((pid.clone(), h));
+                }
+            }
+        }
+        let free_space = free(w, id);
+        Self {
+            cap_hops,
+            days_per_hop,
+            owned_planets,
+            free_space,
+        }
+    }
+}
+
+/// Reusable read-only domestic sourcing context for one `(polity_id, hq_system_id)` across a
+/// multi-resource JIT quote batch: runs ONE reverse BFS + ONE galaxy planet filter instead of
+/// O(resources × planets) full BFS + hostile-fleet scans (100% bit-exact with `plan`).
+pub(in crate::v2) struct DomesticPlanCtx<'a> {
+    cap_hops: Option<u32>,
+    days_per_hop: u64,
+    owned_planets: Vec<(&'a str, &'a crate::v2::types::PlanetNode, u32)>,
+}
+
+impl<'a> DomesticPlanCtx<'a> {
+    pub(in crate::v2) fn from_owned(w: &'a WorldV2, owned: &OwnedDomesticPlanCtx) -> Self {
+        let mut owned_planets = Vec::with_capacity(owned.owned_planets.len());
+        for (pid, h) in &owned.owned_planets {
+            if let Some(p) = w.galaxy.planets.get(pid.as_str()) {
+                owned_planets.push((p.id.as_str(), p, *h));
+            }
+        }
+        Self {
+            cap_hops: owned.cap_hops,
+            days_per_hop: owned.days_per_hop,
+            owned_planets,
+        }
+    }
+
+    pub(in crate::v2) fn build(w: &'a WorldV2, id: &str, hq: &str) -> Self {
+        let hops = crate::v2::corporate_market::PolityTargetHopMap::build(w, id, hq);
+        let cap_hops = w
+            .polities
+            .get(id)
+            .and_then(|pol| hops.hop_from(&pol.capital_system_id));
+        let days_per_hop = mob_rule_i64(
+            w,
+            "/intel_mob/mobilization/freight_days_per_hop",
+            "/combat/intel_and_mobilization/mobilization/freight_days_per_hop",
+            8,
+        )
+        .max(1) as u64;
+        let mut owned_planets = Vec::new();
+        for (pid, p) in &w.galaxy.planets {
+            if p.owner_polity.as_deref() == Some(id) && p.stage == ColonizationStage::Operational {
+                if let Some(h) = hops.hop_from(&p.system_id) {
+                    owned_planets.push((pid.as_str(), p, h));
+                }
+            }
+        }
+        Self {
+            cap_hops,
+            days_per_hop,
+            owned_planets,
+        }
+    }
+}
+
 // Plan the entire manifest without mutating inventories, cash or fleet reservations.
 pub fn plan(
     w: &WorldV2,
@@ -772,6 +922,17 @@ pub fn plan(
     hq: &str,
     line: &MaterialQuoteLineV2,
     space: &mut Milli,
+) -> Result<Vec<Load>, String> {
+    plan_with_ctx(w, id, hq, line, space, None)
+}
+
+pub(in crate::v2) fn plan_with_ctx<'a>(
+    w: &'a WorldV2,
+    id: &str,
+    hq: &str,
+    line: &MaterialQuoteLineV2,
+    space: &mut Milli,
+    ctx: Option<&DomesticPlanCtx<'a>>,
 ) -> Result<Vec<Load>, String> {
     use super::{corporate_market::system_hop_distance, vic3_economy::*};
     let left = line.order_qty;
@@ -785,8 +946,12 @@ pub fn plan(
             .into_iter()
             .min_by_key(|p| partner_import_quote(w, id, p, res).0)
             .ok_or("国际航道中断")?;
+        let cap_to_hq = match ctx {
+            Some(c) => c.cap_hops,
+            None => system_hop_distance(w, id, cap, hq),
+        };
         let hops = trade_hops(w, id, &partner).ok_or("国际航道中断")?
-            + system_hop_distance(w, id, cap, hq).ok_or("国内转运航道中断")?;
+            + cap_to_hq.ok_or("国内转运航道中断")?;
         if left > *space {
             return Err("进口舱位不足，等待商船返航".into());
         }
@@ -800,13 +965,16 @@ pub fn plan(
             return Err("贸易伙伴首都现货不足".into());
         }
         *space -= left;
-        let days_per_hop = mob_rule_i64(
-            w,
-            "/intel_mob/mobilization/freight_days_per_hop",
-            "/combat/intel_and_mobilization/mobilization/freight_days_per_hop",
-            8,
-        )
-        .max(1) as u64;
+        let days_per_hop = match ctx {
+            Some(c) => c.days_per_hop,
+            None => mob_rule_i64(
+                w,
+                "/intel_mob/mobilization/freight_days_per_hop",
+                "/combat/intel_and_mobilization/mobilization/freight_days_per_hop",
+                8,
+            )
+            .max(1) as u64,
+        };
         return Ok(vec![Load {
             planet: None,
             qty: left,
@@ -815,7 +983,7 @@ pub fn plan(
         }]);
     }
     let mut remaining = *space;
-    let (manifest, missing) = domestic_loads(w, id, hq, res, left, &mut remaining)?;
+    let (manifest, missing) = domestic_loads_with_ctx(w, id, hq, res, left, &mut remaining, ctx)?;
     if missing > Milli::ZERO {
         return Err(format!(
             "{}可达库存或舱位不足，缺 {} 毫单位",
@@ -879,55 +1047,95 @@ pub(super) fn domestic_batch(
     batch
 }
 
+#[cfg(test)]
 fn domestic_loads(
     w: &WorldV2,
     id: &str,
     hq: &str,
     res: &str,
-    mut left: Milli,
+    left: Milli,
     space: &mut Milli,
 ) -> Result<(Vec<Load>, Milli), String> {
-    use super::corporate_market::{system_hop_distance};
+    domestic_loads_with_ctx(w, id, hq, res, left, space, None)
+}
+
+fn domestic_loads_with_ctx<'a>(
+    w: &'a WorldV2,
+    id: &str,
+    hq: &str,
+    res: &str,
+    mut left: Milli,
+    space: &mut Milli,
+    ctx: Option<&DomesticPlanCtx<'a>>,
+) -> Result<(Vec<Load>, Milli), String> {
+    use super::corporate_market::system_hop_distance;
     let cap = &w.polities[id].capital_system_id;
-    let sector = crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res).ok_or("未知原料")?;
+    let sector =
+        crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res)
+            .ok_or("未知原料")?;
     let mut sources = vec![];
-    let stock = w.assets.stock(
-        &OwnerId::Market(id.into()),
-        &LocationId::System(cap.clone()),
-        &ItemKey::resource(res),
-        None,
-    );
-    if let Some(h) = system_hop_distance(w, id, cap, hq) {
+    let cap_h = match ctx {
+        Some(c) => c.cap_hops,
+        None => system_hop_distance(w, id, cap, hq),
+    };
+    if let Some(h) = cap_h {
+        let stock = w.assets.stock(
+            &OwnerId::Market(id.into()),
+            &LocationId::System(cap.clone()),
+            &ItemKey::resource(res),
+            None,
+        );
         sources.push((h, None, stock, AccountId::Households(id.into())))
     }
-    for (pid, p) in &w.galaxy.planets {
-        if p.owner_polity.as_deref() != Some(id) || p.stage != ColonizationStage::Operational {
-            continue;
-        }
-        let Some(f) = p.dev.firms.get(&sector) else {
-            continue;
-        };
-        let q = f.output_inventory.get(res).copied().unwrap_or_default();
-        if q.raw() <= 0 {
-            continue;
-        }
-        if let Some(h) = system_hop_distance(w, id, &p.system_id, hq) {
+    if let Some(c) = ctx {
+        for &(pid, p, h) in &c.owned_planets {
+            let Some(f) = p.dev.firms.get(&sector) else {
+                continue;
+            };
+            let q = f.output_inventory.get(res).copied().unwrap_or_default();
+            if q.raw() <= 0 {
+                continue;
+            }
             sources.push((
                 h,
-                Some(pid.clone()),
+                Some(pid.to_string()),
                 q,
                 AccountId::DomesticFirm(f.id.clone()),
-            ))
+            ));
+        }
+    } else {
+        for (pid, p) in &w.galaxy.planets {
+            if p.owner_polity.as_deref() != Some(id) || p.stage != ColonizationStage::Operational {
+                continue;
+            }
+            let Some(f) = p.dev.firms.get(&sector) else {
+                continue;
+            };
+            let q = f.output_inventory.get(res).copied().unwrap_or_default();
+            if q.raw() <= 0 {
+                continue;
+            }
+            if let Some(h) = system_hop_distance(w, id, &p.system_id, hq) {
+                sources.push((
+                    h,
+                    Some(pid.clone()),
+                    q,
+                    AccountId::DomesticFirm(f.id.clone()),
+                ))
+            }
         }
     }
     sources.sort_by_key(|s| s.0);
-    let days_per_hop = mob_rule_i64(
-        w,
-        "/intel_mob/mobilization/freight_days_per_hop",
-        "/combat/intel_and_mobilization/mobilization/freight_days_per_hop",
-        8,
-    )
-    .max(1) as u64;
+    let days_per_hop = match ctx {
+        Some(c) => c.days_per_hop,
+        None => mob_rule_i64(
+            w,
+            "/intel_mob/mobilization/freight_days_per_hop",
+            "/combat/intel_and_mobilization/mobilization/freight_days_per_hop",
+            8,
+        )
+        .max(1) as u64,
+    };
     let mut manifest = Vec::new();
     for (h, planet, have, seller) in sources {
         let mut qty = have.min(left);

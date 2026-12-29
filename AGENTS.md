@@ -21,7 +21,8 @@ When adding or modifying any gameplay command, rule, resource, or panel, complet
 
 ## 2. Core Simulation, 3-Layer Architecture & Performance Invariants
 
-Detailed mandatory standards live in three always-on project rules (single source of truth):
+Detailed mandatory standards live in four always-on project rules (single source of truth):
+- **Emergent Design & Anti-Hardcoding**: [`.agents/rules/emergent-design-no-hardcoding.md`](.agents/rules/emergent-design-no-hardcoding.md) — strictly forbid goal-seeking hardcoding, label/ID special-casing, conflated orthogonal axes, or artificial magic stabilizers; all social, economic, political, and military outcomes must emerge naturally from orthogonal modular architecture and genuine background/material differences.
 - **Development & 3-Layer Split**: [`.agents/rules/three-layer-dev-standards.md`](.agents/rules/three-layer-dev-standards.md) — pure-integer JSON (`data/v2/`) + Lua 5.4.7 (`scripts/v2/`, auto-baked daily LUTs/rules + live monthly/command/AI VM) + Rust operator kernel (`crates/sc-core/src/v2/`), zero silent `official_base` fallbacks, zero dead/duplicate Lua scripts, and mandatory hot-reload override tests.
 - **Performance & Multi-Core Concurrency**: [`.agents/rules/multicore-cpu-saturation.md`](.agents/rules/multicore-cpu-saturation.md) — pure-integer `Milli(i64)` / `i128` / `bp` and `BTreeMap` / `BTreeSet`, unified zero-`swtch_pri` `crate::v2::daily_pool` (never `rayon::par_iter()` in simulation ticks), `DailyLuaCalls == 0`, zero hot `Value::pointer` / deep clones, and immediate profiling on `sys / real >= 0.20` or `> 10%` regression.
 - **Acceptance Standards & Gates**: [`.agents/rules/acceptance-gates.md`](.agents/rules/acceptance-gates.md) — exact pass/fail thresholds for static checks, workspace tests, uncontended `p0_gate`, 100-year (`<= 95s`, `P95 <= 2.20ms`, `1T == 5T`) and 400-year (`<= 390s`, `P95 <= 2.50ms`, multi-cycle Swarm closure) benchmarks, and live E2E sync.

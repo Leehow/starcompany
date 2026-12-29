@@ -1,0 +1,962 @@
+//! StarCompany Lord Social Science, Living 4-Layer Ideology Ecosystem, Social Academy,
+//! Unified Residual Equity / Versailles Capital Compact, Composable Royal Council Chamber,
+//! Ceremonial Wings (*The Great Dictator* Self-Crowning), and Ascension-Crisis Intents.
+
+pub mod academy;
+pub mod ascension_crisis;
+pub mod compact;
+pub mod council;
+pub mod ecology;
+pub mod equity_registry;
+pub mod projection;
+pub mod state;
+pub mod strata;
+
+pub use projection::{project_society_view, ViewSociety};
+pub use state::*;
+
+#[cfg(test)]
+mod tests;
+
+use serde_json::json;
+
+use crate::hooks::CoreError;
+use crate::v2::daily_pool;
+use crate::v2::policy_host::{eval_data_lua_policy, PolicyHost};
+use crate::v2::types::{ColonizationStage, Seat, SeatCommand, WorldV2};
+
+/// Idempotently initialize society state, 4-stratum natural-person ledgers, starting L1–L3 baseline
+/// practices, and migrated `CouncilCharter`s for every civilized polity.
+pub fn ensure_society_initialized(world: &mut WorldV2) {
+    let polity_ids: Vec<String> = world
+        .polities
+        .keys()
+        .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid))
+        .cloned()
+        .collect();
+
+    let prefs: Vec<String> = world
+        .try_luts()
+        .and_then(|l| l.rule_at("/society_daily/dynasty_preference_cycle"))
+        .or_else(|| world.data().section("/society/practices_and_strata/ecology_rules/dynasty_preference_cycle"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["pragmatic".to_string()]);
+    let base_channels = world
+        .try_luts()
+        .and_then(|l| l.rule_at("/society_daily/autocrat_base_channels"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(2) as u8;
+    let init_media_bp = world
+        .try_luts()
+        .and_then(|l| l.rule_at("/society_daily/capital_initial_media_share_bp"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1_000) as u16;
+    let starter_defs: Vec<(String, u16, u16, u16)> = world
+        .try_luts()
+        .and_then(|l| l.rule_at("/society_daily/starter_practices"))
+        .or_else(|| world.data().section("/society/practices_and_strata/ecology_rules/starter_practices"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| {
+                    let id = row.get("practice_id")?.as_str()?.to_string();
+                    let x = row.get("x_bp").and_then(serde_json::Value::as_u64).unwrap_or(1_000) as u16;
+                    let r = row.get("r_bp").and_then(serde_json::Value::as_u64).unwrap_or(500) as u16;
+                    let f = row.get("f_bp").and_then(serde_json::Value::as_u64).unwrap_or(9_000) as u16;
+                    Some((id, x, r, f))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (idx, pid) in polity_ids.iter().enumerate() {
+        let regime_kind = crate::v2::rebellion_regime::polity_regime(world, pid);
+        let cap_planet = world
+            .polities
+            .get(pid)
+            .map(|p| p.capital_planet_id.clone())
+            .unwrap_or_default();
+
+        if !world.society.polities.contains_key(pid) {
+            let mut ps = PolitySocietyState {
+                polity_id: pid.clone(),
+                dynasty_preference: prefs[idx % prefs.len()].clone(),
+                charter: CouncilCharter::from_legacy_regime(regime_kind),
+                ..Default::default()
+            };
+            ps.runtime.crown_channels_total = base_channels;
+            ps.wings.sanctum_unlocked = true;
+            if !cap_planet.is_empty() {
+                ps.planet_media_share_bp.insert(cap_planet.clone(), init_media_bp);
+            }
+            world.society.polities.insert(pid.clone(), ps);
+
+            // Seed baseline organic grassroots practices strictly from Layer-1 JSON definitions!
+            for (base_id, init_x, init_r, init_f) in &starter_defs {
+                if let Ok(ver) = ecology::register_practice_version(world, pid, base_id, &[]) {
+                    if let Some(ps_mut) = world.society.polities.get_mut(pid) {
+                        let pl_ids: Vec<String> = world
+                            .galaxy
+                            .planets
+                            .values()
+                            .filter(|pl| {
+                                pl.stage == ColonizationStage::Operational
+                                    && pl.owner_polity.as_deref() == Some(pid.as_str())
+                            })
+                            .map(|pl| pl.id.clone())
+                            .collect();
+                        for pl_id in pl_ids {
+                            ps_mut
+                                .planet_adoptions
+                                .entry(pl_id)
+                                .or_default()
+                                .insert(
+                                    ver.version_id.clone(),
+                                    AdoptionEntry {
+                                        x_bp: *init_x,
+                                        r_bp: *init_r,
+                                        f_bp: *init_f,
+                                        ..Default::default()
+                                    },
+                                );
+                        }
+                    }
+                }
+            }
+            council::refresh_council_channels(world, pid);
+        }
+    }
+
+    strata::reconcile_all_planet_strata(world);
+    world.society.initialized = true;
+}
+
+/// Daily tick hook (strictly `DailyLuaCalls == 0`, `O(1)` quiet days via expiry-bucket index!).
+pub fn step_society_day(world: &mut WorldV2) -> Vec<String> {
+    if !world.society.initialized {
+        return Vec::new();
+    }
+    academy::step_day_expiry_buckets(world)
+}
+
+/// Phase S0 (before `planetary::settle_planetary_economy_month`): freeze policy/demand inputs and
+/// keep 4-stratum civilian ledgers reconciled.
+pub fn freeze_monthly_policy_and_demand(world: &mut WorldV2) {
+    ensure_society_initialized(world);
+    strata::reconcile_all_planet_strata(world);
+}
+
+/// Phase S3–S4 (after ALL ownership, rebellion, ground-warfare, and wild-faction mutations,
+/// and BEFORE `ai::plan_month_ai`):
+/// 1. Monthly education pipeline (`strata::settle_monthly_education`)
+/// 2. Parallel 4-layer living ecology evolution (`ecology::step_monthly_ecology_par`)
+/// 3. Active pilot DiD/split evaluation (`academy::evaluate_active_pilots_month`)
+/// 4. Compact compliance/forfeiture/rebates (`compact::settle_compacts_month`)
+/// 5. Council telemetry, notable pool & *Great Dictator* self-crowning (`council::settle_council_and_wings_month`)
+/// 6. Ascension signals & `CrisisIntent` emission (`ascension_crisis::evaluate_ascension_signals_and_intents`)
+pub fn settle_monthly_post_settlement(
+    world: &mut WorldV2,
+    _host: &mut dyn PolicyHost,
+) -> Result<Vec<String>, CoreError> {
+    ensure_society_initialized(world);
+    let mut notes = Vec::new();
+    strata::settle_monthly_machinery_stock_k(world);
+    // Aggregate physical machinery capital K ONCE across all operational planets and reuse across
+    // education, living ecology, and ascension signal evaluation (zero redundant scans!).
+    let mach_k_by_pl = strata::sum_machinery_k_by_planet_owned(world);
+    notes.extend(strata::settle_monthly_education_with_mach(world, &mach_k_by_pl)?);
+    ecology::step_monthly_ecology_par_with_mach(world, &mach_k_by_pl)?;
+    notes.extend(academy::evaluate_active_pilots_month(world)?);
+    notes.extend(compact::settle_compacts_month(world)?);
+    notes.extend(council::settle_council_and_wings_month(world)?);
+    notes.extend(ascension_crisis::evaluate_ascension_signals_and_intents_with_mach(
+        world,
+        &mach_k_by_pl,
+    ));
+    Ok(notes)
+}
+
+/// Quarterly 7-civ evolutionary social AI producing versioned `StrategicDirective`s and
+/// authoritative `SeatCommand`s strictly from public `SeatObservation` (ZERO `vtruth`!).
+pub fn plan_quarterly_society_ai_cmds(world: &mut WorldV2) -> Vec<(Seat, SeatCommand)> {
+    let month = world.clock.month_index();
+    let interval = world
+        .try_luts()
+        .and_then(|l| l.rule_at("/society_daily/re_eval_interval_months"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(3)
+        .max(1) as u32;
+    if month == 0 || month % interval != 0 {
+        return Vec::new();
+    }
+
+    let ai_polities: Vec<String> = world
+        .polities
+        .values()
+        .filter(|p| {
+            !crate::v2::wild_factions::is_non_civilized_polity(&p.id)
+                && matches!(p.controller, crate::v2::types::ControllerKind::Ai { .. })
+        })
+        .map(|p| p.id.clone())
+        .collect();
+
+    let data_arc = world.data_arc();
+    let world_ref: &WorldV2 = &*world;
+
+    struct QuarterlyAiEval {
+        pid: String,
+        noble_houses: Vec<String>,
+        appointed_gov_planets: Vec<String>,
+        res: serde_json::Value,
+    }
+
+    let eval_one = |pid: &String| -> Option<QuarterlyAiEval> {
+        let obs = academy::build_seat_observation(world_ref, pid);
+        if obs.operational_planets == 0 {
+            return None;
+        }
+        #[derive(Default)]
+        struct AiPolitySnap {
+            cur_focus: String,
+            pending_focus: String,
+            pending_wins: u8,
+            dynasty_pref: String,
+            last_charter_m: u32,
+            last_compact_m: u32,
+            has_active_compact: bool,
+            charter_has_chambers: bool,
+            charter_has_cabinet: bool,
+            charter_has_hereditary: bool,
+            charter_req_asm_amend: bool,
+            living_deity: bool,
+            prelate_appointed: bool,
+            laureate_unlocked: bool,
+            self_held_titles: u32,
+        }
+        let snap = world_ref
+            .society
+            .polities
+            .get(pid)
+            .map(|ps| AiPolitySnap {
+                cur_focus: ps.directive.focus.clone(),
+                pending_focus: ps.directive.pending_focus.clone(),
+                pending_wins: ps.directive.pending_wins,
+                dynasty_pref: ps.dynasty_preference.clone(),
+                last_charter_m: ps.directive.last_charter_amend_month,
+                last_compact_m: ps.directive.last_compact_offer_month,
+                has_active_compact: ps.active_compact.as_ref().is_some_and(|c| c.active),
+                charter_has_chambers: !ps.charter.chambers.is_empty(),
+                charter_has_cabinet: !ps.charter.minister_seats.is_empty(),
+                charter_has_hereditary: ps
+                    .charter
+                    .minister_seats
+                    .iter()
+                    .any(|s| s.source == MinisterSource::Hereditary),
+                charter_req_asm_amend: ps
+                    .charter
+                    .domain_requires_assembly_approval(domain_bits::CHARTER_AMEND),
+                living_deity: ps.wings.living_deity_proclaimed,
+                prelate_appointed: !matches!(
+                    ps.wings.ecclesiastical_seat,
+                    CeremonialSeatState::Vacant
+                ),
+                laureate_unlocked: ps.wings.laureate_hall_unlocked,
+                self_held_titles: ps.wings.self_held_title_count(),
+            })
+            .unwrap_or_default();
+        let AiPolitySnap {
+            cur_focus,
+            pending_focus,
+            pending_wins,
+            dynasty_pref,
+            last_charter_m,
+            last_compact_m,
+            has_active_compact,
+            charter_has_chambers,
+            charter_has_cabinet,
+            charter_has_hereditary,
+            charter_req_asm_amend,
+            living_deity,
+            prelate_appointed,
+            laureate_unlocked,
+            self_held_titles,
+        } = snap;
+
+        let is_republic = crate::v2::rebellion_regime::polity_regime(world_ref, pid)
+            == crate::v2::rebellion_regime::RegimeKind::ParliamentaryRepublic;
+        let noble_houses: Vec<String> = world_ref
+            .governance
+            .houses
+            .values()
+            .filter(|h| {
+                h.polity_id == *pid && h.stance != crate::v2::types::HouseStance::Revolting
+            })
+            .map(|h| h.id.clone())
+            .collect();
+        let appointed_gov_planets: Vec<String> = world_ref
+            .galaxy
+            .planets
+            .values()
+            .filter(|pl| {
+                pl.stage == ColonizationStage::Operational
+                    && pl.owner_polity.as_deref() == Some(pid.as_str())
+                    && world_ref
+                        .polities
+                        .get(pid)
+                        .is_some_and(|p| p.capital_planet_id != pl.id)
+                    && matches!(
+                        world_ref.governance.planets.get(&pl.id).map(|g| &g.governance),
+                        Some(crate::v2::types::PlanetGovernance::AppointedGov { .. })
+                    )
+            })
+            .map(|pl| pl.id.clone())
+            .collect();
+
+        let mut tot_civ = 0i64;
+        let mut tot_lit = 0i64;
+        let mut tot_short = 0i64;
+        let mut sum_mach = 0i64;
+        for pl in obs.planets.values() {
+            tot_civ += pl.strata.total();
+            tot_lit += pl.strata.literate + pl.strata.skilled + pl.strata.researcher;
+            tot_short += pl.skilled_shortage_persons;
+            sum_mach += i64::from(pl.machinery_intensity_bp);
+        }
+        let lit_bp = if tot_civ > 0 {
+            ((i128::from(tot_lit) * 10_000) / i128::from(tot_civ)).clamp(0, 10_000) as i64
+        } else {
+            3_000
+        };
+        let short_bp = if tot_civ > 0 {
+            ((i128::from(tot_short) * 10_000) / i128::from(tot_civ)).clamp(0, 10_000) as i64
+        } else {
+            0
+        };
+        let avg_mach = sum_mach / i64::from(obs.operational_planets.max(1));
+
+        // Pure modular aggregation of empire-wide ideological orthodoxy convergence (decoupled from literacy!)
+        let avg_convergence_bp: i64 = world_ref
+            .society
+            .polities
+            .get(pid)
+            .map(|ps| {
+                let practices_sec = world_ref.data().section("/society/practices_and_strata/practices");
+                let ld_conv = world_ref
+                    .data()
+                    .section("/society/practices_and_strata/ecology_rules/living_deity_convergence_bp")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(2_800);
+                let mut conv_sum = 0i64;
+                let mut conv_cnt = 0i64;
+                for pl_id in obs.planets.keys() {
+                    let mut c = if ps.wings.living_deity_proclaimed { ld_conv } else { 0 };
+                    if let Some(adopts) = ps.planet_adoptions.get(pl_id) {
+                        for (vid, entry) in adopts {
+                            if entry.x_bp == 0 {
+                                continue;
+                            }
+                            let base_id = ps
+                                .practice_versions
+                                .get(vid)
+                                .map(|v| v.base_practice_id.as_str())
+                                .unwrap_or(vid.as_str());
+                            let hook = practices_sec
+                                .and_then(|m| m.get(base_id))
+                                .and_then(|p| p.get("behavioral_hooks"))
+                                .and_then(|h| h.get("orthodoxy_convergence_bp"))
+                                .and_then(serde_json::Value::as_i64)
+                                .unwrap_or(0);
+                            c += (i128::from(hook) * i128::from(entry.x_bp) / 10_000) as i64;
+                        }
+                    }
+                    conv_sum += c.clamp(0, 9_000);
+                    conv_cnt += 1;
+                }
+                if conv_cnt > 0 {
+                    conv_sum / conv_cnt
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+
+        let res = eval_data_lua_policy(
+            &data_arc,
+            "society/strategy_ai.lua",
+            "plan_quarterly_directive",
+            &json!({
+                "month": month,
+                "avg_hops_milli": obs.avg_hops_milli,
+                "operational_planets": obs.operational_planets,
+                "skilled_shortage_bp": short_bp,
+                "literate_plus_bp": lit_bp,
+                "orthodoxy_convergence_bp": avg_convergence_bp,
+                "border_threat_bp": obs.border_threat_bp,
+                "machinery_intensity_bp": avg_mach,
+                "current_focus": if cur_focus.is_empty() { "balanced_feudal" } else { cur_focus.as_str() },
+                "pending_focus": pending_focus,
+                "pending_wins": pending_wins,
+                "at_war": obs.at_war,
+                "treasury_mcr": obs.treasury.raw(),
+                "dynasty_preference": dynasty_pref,
+                "noble_house_count": noble_houses.len(),
+                "appointed_gov_count": appointed_gov_planets.len(),
+                "has_active_compact": has_active_compact,
+                "is_republic": is_republic,
+                "charter_requires_assembly_amend": charter_req_asm_amend,
+                "current_charter_has_chambers": charter_has_chambers,
+                "current_charter_has_cabinet": charter_has_cabinet,
+                "current_charter_has_hereditary": charter_has_hereditary,
+                "last_charter_amend_month": last_charter_m,
+                "last_compact_offer_month": last_compact_m,
+                "living_deity_proclaimed": living_deity,
+                "prelate_appointed": prelate_appointed,
+                "laureate_hall_unlocked": laureate_unlocked,
+                "self_held_titles": self_held_titles,
+            }),
+        )
+        .ok()?;
+        Some(QuarterlyAiEval {
+            pid: pid.clone(),
+            noble_houses,
+            appointed_gov_planets,
+            res,
+        })
+    };
+
+    let evals: Vec<QuarterlyAiEval> = if ai_polities.len() >= 2 {
+        daily_pool::daily_par_filter_map(&ai_polities, eval_one)
+    } else {
+        ai_polities.iter().filter_map(eval_one).collect()
+    };
+
+    let mut out = Vec::new();
+    for QuarterlyAiEval {
+        pid,
+        noble_houses,
+        appointed_gov_planets,
+        res,
+    } in evals
+    {
+
+        let chosen_focus = res["chosen_focus"]
+            .as_str()
+            .unwrap_or("balanced_feudal")
+            .to_string();
+        let next_pending = res["pending_focus"].as_str().unwrap_or("").to_string();
+        let next_wins = res["pending_wins"].as_u64().unwrap_or(0) as u8;
+        let steer_practice = res["steer_practice"]
+            .as_str()
+            .unwrap_or("l2_night_school_craft")
+            .to_string();
+        let secondary_steer = res["secondary_steer_practice"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let tertiary_steer = res["tertiary_steer_practice"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let max_media_bp = world
+            .try_luts()
+            .and_then(|l| l.rule_at("/society_daily/max_media_share_bp"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(8_000);
+        let media_share_bp = res["media_share_bp"]
+            .as_u64()
+            .unwrap_or(1_200)
+            .min(max_media_bp) as u16;
+        let steer_budget_cr = res["steer_monthly_budget_cap_cr"]
+            .as_i64()
+            .unwrap_or(25)
+            .max(0);
+        let want_compact = res["want_compact"].as_bool().unwrap_or(false);
+        let want_charter_tpl = res["want_charter_template"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let should_offer_compact = res["should_offer_compact"].as_bool().unwrap_or(false);
+        let prelate_mode = res["prelate_mode"].as_str().unwrap_or("").to_string();
+        let laureate_mode = res["laureate_mode"].as_str().unwrap_or("").to_string();
+
+        if let Some(ps) = world.society.polities.get_mut(&pid) {
+            if ps.directive.focus != chosen_focus {
+                ps.directive.revision = ps.directive.revision.saturating_add(1);
+            }
+            ps.directive.focus = chosen_focus;
+            ps.directive.pending_focus = next_pending;
+            ps.directive.pending_wins = next_wins;
+            ps.directive.steer_practice_id = steer_practice.clone();
+            ps.directive.target_media_share_bp = media_share_bp;
+            ps.directive.prefer_capital_compact = want_compact;
+            ps.directive.last_eval_month = month;
+            if !want_charter_tpl.is_empty() {
+                ps.directive.last_charter_amend_month = month;
+            }
+            if should_offer_compact {
+                ps.directive.last_compact_offer_month = month;
+            }
+        }
+
+        let seat = Seat::Lord {
+            polity_id: pid.clone(),
+        };
+        // 1. Multi-layer social steering: suspend stale AI orders not in current focus, then apply active 3-layer bundle
+        let target_practices: Vec<String> = [steer_practice, secondary_steer, tertiary_steer]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect();
+        if let Some(ps) = world.society.polities.get(&pid) {
+            for existing_vid in ps.steer_orders.keys() {
+                if !target_practices.iter().any(|t| t == existing_vid) {
+                    out.push((
+                        seat.clone(),
+                        SeatCommand::SetSocialSteering {
+                            version_id: existing_vid.clone(),
+                            posture: "suspend".into(),
+                            scope_kind: "empire_wide".into(),
+                            scope_planet_id: None,
+                            monthly_budget_cap_cr: 0,
+                        },
+                    ));
+                }
+            }
+        }
+        for p_id in target_practices {
+            let posture = if p_id.starts_with("l4_") {
+                "enact_decree"
+            } else {
+                "catalyze"
+            };
+            out.push((
+                seat.clone(),
+                SeatCommand::SetSocialSteering {
+                    version_id: p_id,
+                    posture: posture.into(),
+                    scope_kind: "empire_wide".into(),
+                    scope_planet_id: None,
+                    monthly_budget_cap_cr: steer_budget_cr,
+                },
+            ));
+        }
+
+        // 2. Capital cultural media line directive
+        if let Some(cap_id) = world.polities.get(&pid).map(|p| p.capital_planet_id.clone()) {
+            out.push((
+                seat.clone(),
+                SeatCommand::SetCivicLineDirective {
+                    planet_id: cap_id,
+                    cultural_media_share_bp: media_share_bp,
+                },
+            ));
+        }
+
+        // 3. Autonomous Composable Royal Council Charter amendment (loaded strictly from Layer-1 JSON template!)
+        if !want_charter_tpl.is_empty() {
+            let tpl_ptr = format!(
+                "/society/compact_and_ascension/ai_strategy/charter_templates/{want_charter_tpl}"
+            );
+            if let Some(tpl_val) = world.data().section(&tpl_ptr) {
+                if let Ok(charter) = serde_json::from_value::<CouncilCharter>(tpl_val.clone()) {
+                    out.push((
+                        seat.clone(),
+                        SeatCommand::AmendCouncilCharter {
+                            charter,
+                            force_override: false,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // 4. Fill vacant cabinet minister seats from real noble houses or notable pool
+        if let Some(ps) = world.society.polities.get(&pid) {
+            let mut house_idx = 0usize;
+            let mut notable_idx = 0usize;
+            let active_notables: Vec<String> = ps
+                .wings
+                .notable_pool
+                .iter()
+                .filter(|n| n.emigrated_to.is_none())
+                .map(|n| n.id.clone())
+                .collect();
+            for mseat in &ps.charter.minister_seats {
+                if mseat.holder_id.is_some() {
+                    continue;
+                }
+                match mseat.source {
+                    MinisterSource::Hereditary => {
+                        if let Some(hid) = noble_houses.get(house_idx) {
+                            house_idx += 1;
+                            out.push((
+                                seat.clone(),
+                                SeatCommand::AppointCouncilSeat {
+                                    seat_kind: "minister".into(),
+                                    seat_id: mseat.seat_id.clone(),
+                                    holder_kind: "noble_house".into(),
+                                    holder_id: Some(hid.clone()),
+                                },
+                            ));
+                        }
+                    }
+                    MinisterSource::Merit | MinisterSource::Court | MinisterSource::Majority => {
+                        if let Some(nid) = active_notables.get(notable_idx) {
+                            notable_idx += 1;
+                            out.push((
+                                seat.clone(),
+                                SeatCommand::AppointCouncilSeat {
+                                    seat_kind: "minister".into(),
+                                    seat_id: mseat.seat_id.clone(),
+                                    holder_kind: "notable".into(),
+                                    holder_id: Some(nid.clone()),
+                                },
+                            ));
+                        }
+                    }
+                    MinisterSource::Machine => {
+                        out.push((
+                            seat.clone(),
+                            SeatCommand::AppointCouncilSeat {
+                                seat_kind: "minister".into(),
+                                seat_id: mseat.seat_id.clone(),
+                                holder_kind: "machine_node".into(),
+                                holder_id: None,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 5. Versailles Core-Periphery Capital Compact autonomous offer
+        if should_offer_compact {
+            let pref_cap = res["compact_preferred_pool_cap_bp"]
+                .as_u64()
+                .unwrap_or(3_200)
+                .min(4_500) as u16;
+            let gov_reb = res["compact_governor_rebate_bp"]
+                .as_u64()
+                .unwrap_or(900)
+                .min(2_500) as u16;
+            let inv_res = res["compact_invite_residual_bp"]
+                .as_u64()
+                .unwrap_or(900)
+                .min(2_000) as u16;
+            let inv_pri = res["compact_invite_priority_bp"]
+                .as_u64()
+                .unwrap_or(900)
+                .min(pref_cap as u64) as u16;
+            let inv_sw = res["compact_invite_sweetener_cr"].as_i64().unwrap_or(120);
+            let exp_m = res["compact_expiry_months"]
+                .as_u64()
+                .unwrap_or(96)
+                .clamp(24, 120) as u16;
+
+            let mut invites = Vec::new();
+            for hid in noble_houses.iter().take(2) {
+                invites.push(CompactInviteSpec {
+                    beneficiary_kind: "noble_house".into(),
+                    target_id: hid.clone(),
+                    residual_bp: inv_res,
+                    priority_cap_bp: inv_pri,
+                    sweetener_cr: inv_sw,
+                });
+            }
+            for gpl in appointed_gov_planets.iter().take(2) {
+                invites.push(CompactInviteSpec {
+                    beneficiary_kind: "provincial_seat".into(),
+                    target_id: gpl.clone(),
+                    residual_bp: inv_res,
+                    priority_cap_bp: inv_pri,
+                    sweetener_cr: inv_sw,
+                });
+            }
+            if !invites.is_empty() {
+                out.push((
+                    seat.clone(),
+                    SeatCommand::OfferCapitalCompact {
+                        monopoly_sectors: vec![
+                            crate::v2::types::FirmSector::HiTech,
+                            crate::v2::types::FirmSector::MachineWorks,
+                        ],
+                        preferred_pool_cap_bp: pref_cap,
+                        governor_rebate_bp: gov_reb,
+                        periphery_labor_attachment: true,
+                        customs_ideology_quarantine: true,
+                        invites,
+                        expiry_months: exp_m,
+                    },
+                ));
+            }
+        }
+
+        // 6. Ceremonial Wings (Sanctum Prelate / Living Deity / Hall of Laureates / Great Dictator)
+        if prelate_mode == "living_deity" {
+            out.push((
+                seat.clone(),
+                SeatCommand::AppointCouncilSeat {
+                    seat_kind: "prelate".into(),
+                    seat_id: "prelate".into(),
+                    holder_kind: "living_deity".into(),
+                    holder_id: None,
+                },
+            ));
+        } else if prelate_mode == "notable" {
+            let cand = world.society.polities.get(&pid).and_then(|ps| {
+                ps.wings
+                    .notable_pool
+                    .iter()
+                    .find(|n| {
+                        n.emigrated_to.is_none()
+                            && n.archetype == NotableArchetype::EcclesiasticalHead
+                    })
+                    .or_else(|| ps.wings.notable_pool.iter().find(|n| n.emigrated_to.is_none()))
+                    .map(|n| n.id.clone())
+            });
+            if let Some(cid) = cand {
+                out.push((
+                    seat.clone(),
+                    SeatCommand::AppointCouncilSeat {
+                        seat_kind: "prelate".into(),
+                        seat_id: "prelate".into(),
+                        holder_kind: "notable".into(),
+                        holder_id: Some(cid),
+                    },
+                ));
+            }
+        }
+
+        if laureate_mode == "self_crown_one" {
+            out.push((
+                seat.clone(),
+                SeatCommand::AppointCouncilSeat {
+                    seat_kind: "laureate".into(),
+                    seat_id: "grand_philosopher".into(),
+                    holder_kind: "crown".into(),
+                    holder_id: None,
+                },
+            ));
+        } else if laureate_mode == "appoint_notables" {
+            if let Some(ps) = world.society.polities.get(&pid) {
+                for arch in NotableArchetype::LAUREATES {
+                    let vacant = matches!(
+                        ps.wings.laureate_seats.get(&arch),
+                        None | Some(CeremonialSeatState::Vacant)
+                    );
+                    if !vacant {
+                        continue;
+                    }
+                    if let Some(cand) = ps
+                        .wings
+                        .notable_pool
+                        .iter()
+                        .find(|n| n.emigrated_to.is_none() && n.archetype == arch)
+                    {
+                        let sid = match arch {
+                            NotableArchetype::GrandPhilosopher => "grand_philosopher",
+                            NotableArchetype::LaureateOfLetters => "laureate_of_letters",
+                            NotableArchetype::ChiefSavant => "chief_savant",
+                            NotableArchetype::MasterArtisan => "master_artisan",
+                            NotableArchetype::EcclesiasticalHead => continue,
+                        };
+                        out.push((
+                            seat.clone(),
+                            SeatCommand::AppointCouncilSeat {
+                                seat_kind: "laureate".into(),
+                                seat_id: sid.into(),
+                                holder_kind: "notable".into(),
+                                holder_id: Some(cand.id.clone()),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Authoritative dispatcher for all 11 Lord Society & Royal Council `SeatCommand`s.
+pub fn apply_society_command(
+    world: &mut WorldV2,
+    polity_id: &str,
+    cmd: &SeatCommand,
+) -> Result<String, CoreError> {
+    ensure_society_initialized(world);
+    match cmd {
+        SeatCommand::LaunchSocialSurvey {
+            target_kind,
+            target_id,
+            focus_strata,
+            budget_cr,
+        } => academy::apply_launch_survey(
+            world,
+            polity_id,
+            target_kind,
+            target_id,
+            focus_strata,
+            *budget_cr,
+        ),
+        SeatCommand::RegisterPracticeVersion {
+            base_practice_id,
+            amendments,
+        } => {
+            let ver =
+                ecology::register_practice_version(world, polity_id, base_practice_id, amendments)?;
+            Ok(format!(
+                "已登记不可变实践版本 [{}]（{}）",
+                ver.version_id, ver.label_zh
+            ))
+        }
+        SeatCommand::StartSocialPilot {
+            version_id,
+            treatment_planet_id,
+            mode,
+            control_planet_id,
+            budget_cr,
+            months,
+        } => academy::apply_start_pilot(
+            world,
+            polity_id,
+            version_id,
+            treatment_planet_id,
+            mode,
+            control_planet_id.clone(),
+            *budget_cr,
+            *months,
+        ),
+        SeatCommand::CancelSocialPilot { pilot_id } => {
+            academy::apply_cancel_pilot(world, polity_id, pilot_id)
+        }
+        SeatCommand::SetSocialSteering {
+            version_id,
+            posture,
+            scope_kind,
+            scope_planet_id,
+            monthly_budget_cap_cr,
+        } => {
+            let p = SteerPosture::parse(posture).ok_or_else(|| {
+                CoreError::InvalidAction(format!("无效引导姿态 posture={posture}"))
+            })?;
+            let scope = PolicyScope::parse(scope_kind, scope_planet_id.clone()).ok_or_else(|| {
+                CoreError::InvalidAction(format!("无效作用范围 scope_kind={scope_kind}"))
+            })?;
+            ecology::apply_set_social_steering(
+                world,
+                polity_id,
+                version_id,
+                p,
+                scope,
+                *monthly_budget_cap_cr,
+            )
+        }
+        SeatCommand::SetCivicLineDirective {
+            planet_id,
+            cultural_media_share_bp,
+        } => {
+            let owned = world.galaxy.planets.get(planet_id).is_some_and(|p| {
+                p.stage == ColonizationStage::Operational
+                    && p.owner_polity.as_deref() == Some(polity_id)
+            });
+            if !owned {
+                return Err(CoreError::InvalidAction(format!(
+                    "星球 {planet_id} 不属于本国运营领土"
+                )));
+            }
+            let cap_id = world
+                .polities
+                .get(polity_id)
+                .map(|p| p.capital_planet_id.clone())
+                .unwrap_or_default();
+            let in_compact_fief = planet_id != &cap_id
+                && world
+                    .society
+                    .polities
+                    .get(polity_id)
+                    .and_then(|ps| ps.active_compact.as_ref())
+                    .is_some_and(|c| c.active && c.signatory_planets.contains(planet_id));
+            let max_bp = if in_compact_fief {
+                world
+                    .try_luts()
+                    .and_then(|l| l.rule_at("/society_daily/max_media_share_on_compact_fief_bp"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1_500) as u16
+            } else {
+                world
+                    .try_luts()
+                    .and_then(|l| l.rule_at("/society_daily/max_media_share_bp"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(8_000) as u16
+            };
+            let clamped = (*cultural_media_share_bp).min(max_bp);
+            if let Some(ps) = world.society.polities.get_mut(polity_id) {
+                ps.planet_media_share_bp.insert(planet_id.clone(), clamped);
+            }
+            Ok(format!(
+                "星球 {planet_id} 轻工典籍印务产线占比已设为 {clamped} bp（上限 {max_bp} bp）"
+            ))
+        }
+        SeatCommand::OfferCapitalCompact {
+            monopoly_sectors,
+            preferred_pool_cap_bp,
+            governor_rebate_bp,
+            periphery_labor_attachment,
+            customs_ideology_quarantine,
+            invites,
+            expiry_months,
+        } => compact::apply_offer_capital_compact(
+            world,
+            polity_id,
+            monopoly_sectors.clone(),
+            *preferred_pool_cap_bp,
+            *governor_rebate_bp,
+            *periphery_labor_attachment,
+            *customs_ideology_quarantine,
+            invites.clone(),
+            *expiry_months,
+        ),
+        SeatCommand::TerminateCapitalCompact { compact_id } => {
+            compact::apply_terminate_capital_compact(world, polity_id, compact_id)
+        }
+        SeatCommand::AmendCouncilCharter {
+            charter,
+            force_override,
+        } => council::apply_amend_council_charter(world, polity_id, charter.clone(), *force_override),
+        SeatCommand::AppointCouncilSeat {
+            seat_kind,
+            seat_id,
+            holder_kind,
+            holder_id,
+        } => council::apply_appoint_council_seat(
+            world,
+            polity_id,
+            seat_kind,
+            seat_id,
+            holder_kind,
+            holder_id.as_deref(),
+        ),
+        SeatCommand::SetContingencyRule {
+            rule_index,
+            commodity_id,
+            threshold_shortage_bp,
+            max_monthly_spend_cr,
+            enabled,
+        } => council::apply_set_contingency_rule(
+            world,
+            polity_id,
+            *rule_index,
+            commodity_id.clone(),
+            *threshold_shortage_bp,
+            *max_monthly_spend_cr,
+            *enabled,
+        ),
+        _ => Err(CoreError::InvalidAction("非社会科学指令".into())),
+    }
+}

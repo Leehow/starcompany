@@ -183,6 +183,7 @@ async fn v2_schema(State(st): State<ServerState>) -> impl IntoResponse {
             "ship_layout_preview": "POST /api/v2/ship_layout.preview",
             "ship_deck_preview": "POST /api/v2/ship_deck.preview",
             "ship_refit_preview": "POST /api/v2/ship_refit.preview",
+            "society_preview": "POST /api/v2/society.preview",
             "order_quote": "POST /api/v2/order.quote",
             "ws_stream": "GET /ws/rooms/{room_id}"
         },
@@ -615,6 +616,38 @@ async fn v2_order_quote(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct SocietyPreviewReq {
+    room_id: String,
+    token: String,
+    cmd: sc_core::v2::types::SeatCommand,
+    #[serde(default = "default_society_horizon")]
+    horizon_months: u16,
+}
+
+fn default_society_horizon() -> u16 {
+    6
+}
+
+/// Authoritative Pure-Rust `vtruth`-isolated Social Academy & Royal Council Preview (`POST /api/v2/society.preview`).
+async fn v2_society_preview(
+    State(st): State<ServerState>,
+    Json(req): Json<SocietyPreviewReq>,
+) -> Response {
+    match st
+        .rooms
+        .preview_society(&req.room_id, &req.token, req.cmd, req.horizon_months)
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error_zh": msg })),
+        )
+            .into_response(),
+    }
+}
+
 async fn room_rollback(
     State(st): State<ServerState>,
     Json(arg): Json<TokenRoomArg>,
@@ -758,6 +791,7 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/v2/ship_layout.preview", post(v2_ship_layout_preview))
         .route("/api/v2/ship_deck.preview", post(v2_ship_deck_preview))
         .route("/api/v2/ship_refit.preview", post(v2_ship_refit_preview))
+        .route("/api/v2/society.preview", post(v2_society_preview))
         .route("/api/v2/order.quote", post(v2_order_quote))
         .route("/ws/rooms/{room_id}", get(ws_room_route))
         .route("/api/{method}", post(rpc_dispatch))

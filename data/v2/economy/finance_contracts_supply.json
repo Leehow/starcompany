@@ -11,6 +11,10 @@
     "composites": 6000,
     "superconductors": 9500,
     "armor_plate": 7500,
+    "machinery": 8200,
+    "armaments": 6200,
+    "cultural_media": 2800,
+    "ai_cores": 11500,
     "fallback": 3000
   },
   "npc_anchor_common": {

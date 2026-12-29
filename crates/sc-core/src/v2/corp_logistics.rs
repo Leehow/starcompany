@@ -3344,6 +3344,16 @@ pub fn settle_fleet_and_component_maintenance_month(
                         None
                     }
                 }
+                OwnerId::NpcEco(nid) => {
+                    let n_acc = AccountId::NpcEco(nid.clone());
+                    if world_ref.governance.voyager_book.nomad_guilds.contains_key(nid)
+                        && world_ref.ledger.balances.contains_key(&n_acc)
+                    {
+                        Some(n_acc)
+                    } else {
+                        None
+                    }
+                }
                 OwnerId::Corp(other_cid)
                     if other_cid != &builder_corp_id && world_ref.corps.contains_key(other_cid) =>
                 {
@@ -3541,7 +3551,7 @@ pub fn settle_fleet_and_component_maintenance_month(
         s.paid_wear_rec = hs.paid_wear_rec;
 
         s.predicted_sla_paid = match &s.buyer_acc {
-            Some(acc @ (AccountId::Polity(_) | AccountId::NobleHouse(_))) => {
+            Some(acc @ (AccountId::Polity(_) | AccountId::NobleHouse(_) | AccountId::NpcEco(_))) => {
                 let bal = virtual_buyer_bal
                     .entry(acc.clone())
                     .or_insert_with(|| world.ledger.balance(acc).max(Milli::ZERO));
@@ -3554,7 +3564,8 @@ pub fn settle_fleet_and_component_maintenance_month(
             Some(AccountId::Corp(_)) => s.sla_due,
             _ => Milli::ZERO,
         };
-        s.predicted_underpaid = s.buyer_acc.is_some() && s.predicted_sla_paid < s.sla_due;
+        s.predicted_underpaid =
+            !s.is_own_builder_hull && (s.buyer_acc.is_none() || s.predicted_sla_paid < s.sla_due);
 
         if !s.is_own_builder_hull {
             for part in &s.rec.active_parts {
@@ -3621,8 +3632,10 @@ pub fn settle_fleet_and_component_maintenance_month(
             total_cost += fee;
             fees.push(fee);
         }
-        let budget_cap = if s.is_own_builder_hull || s.buyer_acc.is_none() {
+        let budget_cap = if s.is_own_builder_hull {
             total_cost
+        } else if s.buyer_acc.is_none() {
+            Milli::ZERO
         } else {
             total_cost.min(s.predicted_sla_paid.mul_bp(corp_part_budget_share_bp))
         };
@@ -3842,7 +3855,7 @@ pub fn settle_fleet_and_component_maintenance_month(
             rec.last_month_sla_paid = Milli::ZERO;
         }
 
-        let sla_underpaid = buyer_acc.is_some() && sla_paid < sla_due;
+        let sla_underpaid = !is_own_builder_hull && (buyer_acc.is_none() || sla_paid < sla_due);
         if sla_underpaid {
             rec.deferred_months = rec.deferred_months.saturating_add(1);
             for p in &mut rec.active_parts {
@@ -3902,8 +3915,10 @@ pub fn settle_fleet_and_component_maintenance_month(
         // - Full normal SLA (`>= 1.35x` part base) funds 100% (`10_000 bp`) of every part & yields healthy net margin!
         // - Reduced peacetime/mothball SLA or buyer cash shortfall executes Layer-2 Lua
         //   `shipbuilding/maintenance_and_trials.lua::allocate_convex_maintenance_rationing`!
-        let part_budget_cap = if is_own_builder_hull || buyer_acc.is_none() {
+        let part_budget_cap = if is_own_builder_hull {
             total_full_part_cost
+        } else if buyer_acc.is_none() {
+            Milli::ZERO
         } else {
             total_full_part_cost.min(sla_paid.mul_bp(corp_part_budget_share_bp))
         };
@@ -4797,6 +4812,74 @@ mod tests {
             compute_hull_deferred_maint_perf_bp_with_data(&mod_data, &applied_parts),
             mod_hull,
             "Hull deferred perf from Rust Layer-1 weights must match Lua hull_deferred_maint_perf_bp"
+        );
+    }
+
+    #[test]
+    fn uncontracted_or_captured_hulls_do_not_drain_builder_corp_upkeep() {
+        let mut w = new_world_v2(
+            "room_sla_uncontracted".into(),
+            &GalaxySpec {
+                map_seed: "sla_uncontracted_guard".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "天枢帝国".into(),
+            "星工巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+        let builder_cid = w.player_corp_id.clone();
+        // Pick an existing player polity ship, register maintenance under `builder_cid`,
+        // then simulate Void Swarm capture (`OwnerId::Polity("void_swarm")` -> `buyer_acc == None`).
+        let ship_id = w
+            .assets
+            .ships
+            .values()
+            .find(|s| s.owner == OwnerId::Polity(pid.clone()))
+            .expect("starter ship")
+            .id
+            .clone();
+        register_or_refresh_ship_maintenance_ledger(&mut w, &ship_id, &builder_cid);
+        assert!(w.assets.ship_maintenance.contains_key(&ship_id));
+        if let Some(sh) = w.assets.ships.get_mut(&ship_id) {
+            sh.owner = OwnerId::Polity("void_swarm".into());
+        }
+        // Give builder corp ample liquidity so any free-upkeep leak would immediately show up.
+        let corp_acc = AccountId::Corp(builder_cid.clone());
+        let _ = w.ledger.transfer(
+            AccountId::External,
+            corp_acc,
+            Milli::from_int(50_000),
+            "test_seed_corp",
+            Some(crate::v2::types::ExternalTxKind::Genesis),
+        );
+        // Clear all other ships from maintenance ledger so we isolate this captured hull cleanly.
+        w.assets.ship_maintenance.retain(|sid, _| sid == &ship_id);
+        let ms_before = w.corps[&builder_cid].science.maintenance_summary.clone();
+        let _ = settle_fleet_and_component_maintenance_month(&mut w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+        let ms_after = &w.corps[&builder_cid].science.maintenance_summary;
+        assert_eq!(
+            ms_after.cumulative_sla_revenue, ms_before.cumulative_sla_revenue,
+            "Captured Void Swarm hull must not bill SLA revenue"
+        );
+        assert_eq!(
+            ms_after.cumulative_vendor_part_upkeep, ms_before.cumulative_vendor_part_upkeep,
+            "Builder corp must NOT pay vendor part upkeep for an uncontracted/captured hull with zero SLA!"
+        );
+        assert_eq!(
+            ms_after.cumulative_inhouse_service_cost, ms_before.cumulative_inhouse_service_cost,
+            "Builder corp must NOT pay inhouse service upkeep for an uncontracted/captured hull with zero SLA!"
+        );
+        let rec = &w.assets.ship_maintenance[&ship_id];
+        assert!(
+            rec.deferred_months >= 1 && rec.part_maint_budget_ratio_bp == 0,
+            "Uncontracted/captured hull must accumulate deferred maintenance with 0% budget ratio"
         );
     }
 }

@@ -73,6 +73,32 @@ pub fn invest(w: &mut WorldV2) -> Result<(), CoreError> {
     let mut positions = std::mem::take(&mut w.ledger.holdings.by_firm);
     positions.retain(|fid, pos| current(w, fid, pos).is_some());
     w.ledger.holdings.by_firm = positions;
+    // Sync active local patrimony stakes into the unified ResidualEquityBook registry.
+    let sync_rows: Vec<(String, u32, String, String, u16)> = w
+        .ledger
+        .holdings
+        .by_firm
+        .iter()
+        .map(|(fid, pos)| {
+            (
+                fid.clone(),
+                pos.generation,
+                pos.planet.clone(),
+                pos.house.clone(),
+                pos.residual_bp.clamp(0, 10_000) as u16,
+            )
+        })
+        .collect();
+    for (fid, generation, planet, house, local_bp) in sync_rows {
+        super::society::equity_registry::sync_patrimony_into_registry(
+            w,
+            &fid,
+            generation,
+            &planet,
+            Some(&house),
+            local_bp,
+        );
+    }
     let house_ids: Vec<String> = w.governance.houses.keys().cloned().collect();
     for hid in house_ids {
         let (planet_id, polity_id, last_ret, tax_arr) = {
@@ -133,8 +159,17 @@ pub fn invest(w: &mut WorldV2) -> Result<(), CoreError> {
         if lua_out["has_target"].as_bool() == Some(true) {
             let fid = lua_out["firm_id"].as_str().unwrap_or_default().to_string();
             let generation = lua_out["generation"].as_u64().unwrap_or(0) as u32;
-            let bp = lua_out["buy_bp"].as_i64().unwrap_or(0);
-            let cost = Milli(lua_out["cost_milli"].as_i64().unwrap_or(0));
+            let raw_bp = lua_out["buy_bp"].as_i64().unwrap_or(0);
+            let avail_bp = super::society::equity_registry::available_household_residual_bp(
+                w, &fid, generation,
+            ) as i64;
+            let bp = raw_bp.min(avail_bp);
+            let raw_cost = Milli(lua_out["cost_milli"].as_i64().unwrap_or(0));
+            let cost = if raw_bp > 0 && bp < raw_bp {
+                Milli(((i128::from(raw_cost.raw()) * i128::from(bp)) / i128::from(raw_bp)) as i64)
+            } else {
+                raw_cost
+            };
             if !fid.is_empty() && bp > 0 && cost > Milli::ZERO {
                 w.ledger.transfer(
                     from,
@@ -147,16 +182,25 @@ pub fn invest(w: &mut WorldV2) -> Result<(), CoreError> {
                     .ledger
                     .holdings
                     .by_firm
-                    .entry(fid)
+                    .entry(fid.clone())
                     .or_insert_with(|| Position {
-                        planet: planet_id,
-                        house: hid,
+                        planet: planet_id.clone(),
+                        house: hid.clone(),
                         generation,
                         residual_bp: 0,
                         last_payment: None,
                         dividend: Milli::ZERO,
                     });
                 pos.residual_bp += bp;
+                let total_local_bp = pos.residual_bp.clamp(0, 10_000) as u16;
+                super::society::equity_registry::sync_patrimony_into_registry(
+                    w,
+                    &fid,
+                    generation,
+                    &planet_id,
+                    Some(&hid),
+                    total_local_bp,
+                );
             }
         }
     }

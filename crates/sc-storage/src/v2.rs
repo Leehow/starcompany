@@ -978,6 +978,7 @@ mod tests {
             daily_lua_calls: 0,
             total_months_settled: (day / 30) as u32,
             lord_tutorial: Default::default(),
+            society: Default::default(),
             runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
             runtime_luts: Some(sc_core::v2::policy_host::official_base_luts()),
         }

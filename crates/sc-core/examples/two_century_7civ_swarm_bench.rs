@@ -159,6 +159,7 @@ fn run_benchmark() {
     let profile_phases = std::env::var_os("SC_PROFILE_PHASES").is_some();
     let diag_fiscal = std::env::var_os("SC_DIAG_FISCAL").is_some();
     let diag_fleet = std::env::var_os("SC_DIAG_FLEET").is_some();
+    let diag_rebel = std::env::var_os("SC_DIAG_REBEL").is_some();
     let mut phase_timings = StepDayPhaseTimings::default();
 
     let t_sim = Instant::now();
@@ -217,6 +218,20 @@ fn run_benchmark() {
             }
         }
         for note in &day_notes {
+            if diag_rebel
+                && (note.contains("裂土")
+                    || note.contains("独立")
+                    || note.contains("内战")
+                    || note.contains("叛乱")
+                    || note.contains("共和")
+                    || note.contains("宪章")
+                    || note.contains("逼宫")
+                    || note.contains("请愿")
+                    || note.contains("篡位")
+                    || note.contains("契约"))
+            {
+                println!("  [REBEL d={day_idx} m={}] {note}", world.clock.month_index());
+            }
             if note.contains("【跳帮夺舰") {
                 boarding_captures += 1;
             } else if note.contains("【跳帮破袭撤离完成】") {
@@ -230,6 +245,56 @@ fn run_benchmark() {
 
         // Monthly sampling
         if day_idx % DAYS_PER_MONTH_V2 == 0 {
+            if diag_rebel && world.clock.month_index() % 24 == 0 {
+                let m = world.clock.month_index();
+                for (pid, p) in &world.polities {
+                    if is_non_civilized_polity(pid) || p.defeated {
+                        continue;
+                    }
+                    let reg = world.governance.regime_book.polities.get(pid);
+                    let crisis = reg.is_some_and(|r| r.legitimacy_crisis);
+                    let rkind = reg.map(|r| format!("{:?}", r.regime)).unwrap_or_default();
+                    let charter_zh = world.society.polities.get(pid).map(|ps| {
+                        ps.charter.emergent_title_zh(
+                            ps.wings.living_deity_proclaimed,
+                            ps.runtime.silicon_coprocessor_online,
+                        )
+                    }).unwrap_or_default();
+                    let mut top_h: Vec<(u16, String, String)> = world
+                        .governance
+                        .houses
+                        .values()
+                        .filter(|h| h.polity_id == *pid)
+                        .map(|h| {
+                            let g = world.governance.regime_book.house_grievance_bp.get(&h.id).copied().unwrap_or(0);
+                            let d = world.governance.regime_book.house_grievance_drivers.get(&h.id).map(|v| v.join("|")).unwrap_or_default();
+                            (g, h.id.clone(), d)
+                        })
+                        .filter(|(g, _, _)| *g >= 2000)
+                        .collect();
+                    top_h.sort_by(|a, b| b.0.cmp(&a.0));
+                    let mut top_p: Vec<(u16, String, String)> = world
+                        .galaxy
+                        .planets
+                        .values()
+                        .filter(|pl| pl.owner_polity.as_deref() == Some(pid.as_str()))
+                        .map(|pl| {
+                            let g = world.governance.regime_book.planet_grievance_bp.get(&pl.id).copied().unwrap_or(0);
+                            let d = world.governance.regime_book.planet_grievance_drivers.get(&pl.id).map(|v| v.join("|")).unwrap_or_default();
+                            (g, pl.id.clone(), d)
+                        })
+                        .filter(|(g, _, _)| *g >= 2000)
+                        .collect();
+                    top_p.sort_by(|a, b| b.0.cmp(&a.0));
+                    if crisis || !top_h.is_empty() || !top_p.is_empty() {
+                        println!(
+                            "  [GRIEV m={m:3}] {pid}({rkind}/{charter_zh} crisis={crisis}): H={:?} P={:?}",
+                            top_h.iter().take(2).collect::<Vec<_>>(),
+                            top_p.iter().take(2).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
             if diag_fiscal {
                 let m = world.clock.month_index();
                 for (pid, p) in &world.polities {
@@ -895,6 +960,160 @@ fn run_benchmark() {
         vendor_stakes.join(", ")
     );
     println!("7-MegaCorp R&D Specialization: {}", rd_summary.join(" | "));
+    println!("7-Civilization Social, Ideological & Constitutional Emergence:");
+    let mut distinct_regimes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut active_compact_polities = 0usize;
+    let mut living_deity_polities = 0usize;
+    let mut appointed_laureate_total = 0usize;
+    let mut self_crowned_total = 0usize;
+    let mut puppet_regencies_total = 0usize;
+    let mut total_purged_houses = 0usize;
+    let mut total_strongman_consolidations = 0usize;
+    for (pid, pol) in &world.polities {
+        if pol.defeated || is_non_civilized_polity(pid) {
+            continue;
+        }
+        let Some(ps) = world.society.polities.get(pid) else {
+            continue;
+        };
+        let reg_st = world.governance.regime_book.polities.get(pid);
+        let puppet_active = reg_st.is_some_and(|r| r.puppet_monarch_active);
+        let turmoil_stage = reg_st.map(|r| r.turmoil_stage.as_str()).unwrap_or("stable");
+        if puppet_active {
+            puppet_regencies_total += 1;
+        }
+        total_purged_houses += reg_st.map(|r| usize::from(r.purged_houses_count)).unwrap_or(0);
+        total_strongman_consolidations += reg_st
+            .map(|r| usize::from(r.strongman_consolidations))
+            .unwrap_or(0);
+        let emergent = if puppet_active {
+            if turmoil_stage == "regent_terror" {
+                "权臣恐怖摄政制".to_string()
+            } else {
+                "权臣傀儡摄政制".to_string()
+            }
+        } else {
+            ps.charter.emergent_title_zh(
+                ps.wings.living_deity_proclaimed,
+                ps.runtime.silicon_coprocessor_online,
+            )
+        };
+        distinct_regimes.insert(emergent.clone());
+        let grand_title = ps.wings.sovereign_grand_title_zh(&pol.name);
+        if ps.wings.living_deity_proclaimed {
+            living_deity_polities += 1;
+        }
+        let self_cnt = ps.wings.self_held_title_count() as usize;
+        self_crowned_total += self_cnt;
+        let app_laur = ps
+            .wings
+            .laureate_seats
+            .values()
+            .filter(|s| matches!(s, sc_core::v2::society::CeremonialSeatState::Appointed { .. }))
+            .count();
+        appointed_laureate_total += app_laur;
+        let compact_str = match ps.active_compact.as_ref().filter(|c| c.active) {
+            Some(c) => {
+                active_compact_polities += 1;
+                format!("Active({}pl/{}h)", c.signatory_planets.len(), c.signatory_houses.len())
+            }
+            None => "None".to_string(),
+        };
+        let mut tot_civ = 0i64;
+        let mut tot_lit = 0i64;
+        let mut tot_sk = 0i64;
+        let mut p_acc: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for pl in world.galaxy.planets.values() {
+            if pl.stage != ColonizationStage::Operational
+                || pl.owner_polity.as_deref() != Some(pid.as_str())
+            {
+                continue;
+            }
+            if let Some(sv) = world.society.strata.planet_civilians.get(&pl.id) {
+                tot_civ += sv.total();
+                tot_lit += sv.literate + sv.skilled + sv.researcher;
+                tot_sk += sv.skilled + sv.researcher;
+            }
+            if let Some(adopts) = ps.planet_adoptions.get(&pl.id) {
+                for (vid, e) in adopts {
+                    let en = p_acc.entry(vid.clone()).or_insert((0, 0));
+                    en.0 += u64::from(e.x_bp);
+                    en.1 += 1;
+                }
+            }
+        }
+        let lit_pct = if tot_civ > 0 { (tot_lit * 100) / tot_civ } else { 0 };
+        let sk_pct = if tot_civ > 0 { (tot_sk * 100) / tot_civ } else { 0 };
+        let mut top_pr: Vec<(u64, String)> = p_acc
+            .into_iter()
+            .map(|(vid, (s, c))| {
+                let lbl = ps
+                    .practice_versions
+                    .get(&vid)
+                    .map(|v| v.label_zh.as_str())
+                    .unwrap_or(vid.as_str());
+                (s / c.max(1), lbl.to_string())
+            })
+            .collect();
+        top_pr.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let top_pr_str: Vec<String> = top_pr
+            .into_iter()
+            .take(3)
+            .map(|(x, lbl)| format!("{lbl}({}%)", x / 100))
+            .collect();
+        let top_asc = ps
+            .ascension_routes
+            .values()
+            .max_by_key(|r| (r.eligible as u8, r.covered_layers, r.tag_coverage_bp))
+            .map(|r| {
+                format!(
+                    "{}[{}/3层,思潮{}%,物质{}%,就绪={}]",
+                    r.label_zh,
+                    r.covered_layers,
+                    r.tag_coverage_bp / 100,
+                    r.material_coverage_bp / 100,
+                    r.eligible
+                )
+            })
+            .unwrap_or_else(|| "-".to_string());
+        let filled_min = ps
+            .charter
+            .minister_seats
+            .iter()
+            .filter(|m| m.holder_id.is_some())
+            .count();
+        println!(
+            "  - {:12} | 政体={:<10} | 路线={:<23} | 偏好={:<11} | 内阁={}/{} 通道={}+{} | 契约={:<12} | 识字/技工={}%/{}% | 桂冠/自封={}/{} | 思潮=[{}] | 飞升={} | 御号={}",
+            pid,
+            emergent,
+            if ps.directive.focus.is_empty() { "balanced_feudal" } else { ps.directive.focus.as_str() },
+            ps.dynasty_preference,
+            filled_min,
+            ps.charter.minister_seats.len(),
+            ps.runtime.crown_channels_total,
+            ps.runtime.minister_channels_total,
+            compact_str,
+            lit_pct,
+            sk_pct,
+            app_laur,
+            self_cnt,
+            top_pr_str.join(" / "),
+            top_asc,
+            grand_title,
+        );
+    }
+    println!(
+        "  => Constitutional Diversity Summary: DistinctRegimes={} ({:?}) | ActiveCompacts={} | LivingDeities={} | PuppetRegencies={} | PurgedHouses={} | StrongmanConsolidations={} | AppointedLaureates={} | SelfCrownedTitles={}",
+        distinct_regimes.len(),
+        distinct_regimes,
+        active_compact_polities,
+        living_deity_polities,
+        puppet_regencies_total,
+        total_purged_houses,
+        total_strongman_consolidations,
+        appointed_laureate_total,
+        self_crowned_total,
+    );
     let mut tot_maint_hulls = 0u32;
     let mut tot_active_parts = 0u32;
     let mut tot_vendor_parts = 0u32;

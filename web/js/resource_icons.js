@@ -16,7 +16,10 @@ export const RESOURCE_DISPLAY_ORDER = [
   'armor_plate',
   'composites',
   'superconductors',
+  'machinery',
+  'armaments',
   'consumer_goods',
+  'cultural_media',
   'luxury_goods',
 ];
 
@@ -213,6 +216,36 @@ export const RESOURCE_ICON_SPECS = {
       { d: 'M2.0 12.6 L1.4 4.8 L5.3 8.2 L8.0 3.0 L10.7 8.2 L14.6 4.8 L14.0 12.6 Z', fill: '#f472b6' },
       { d: 'M8.0 3.0 L10.7 8.2 L5.3 8.2 Z', fill: '#fbcfe8', alpha: 0.52 },
       { d: 'M2.0 11.2 L14.0 11.2 L14.0 13.2 L2.0 13.2 Z', fill: '#be185d', alpha: 0.45 },
+    ],
+  },
+  // 琥珀铜 · 工业齿轮（重型机械装备）
+  machinery: {
+    short: '机械',
+    color: '#f59e0b',
+    textColor: '#fde68a',
+    layers: [
+      { d: 'M6.6 1.6 L9.4 1.6 L10.1 3.7 L12.2 2.9 L13.8 4.5 L12.8 6.5 L14.6 7.3 L14.6 9.9 L12.7 10.6 L13.5 12.6 L11.9 14.2 L9.9 13.2 L9.2 14.8 L6.6 14.8 L5.9 13.1 L3.9 14.0 L2.3 12.4 L3.2 10.4 L1.4 9.7 L1.4 7.1 L3.2 6.4 L2.4 4.4 L4.0 2.8 L6.0 3.7 Z', fill: '#f59e0b' },
+      { d: 'M8.0 5.4 A2.6 2.6 0 1 0 8.0 10.6 A2.6 2.6 0 1 0 8.0 5.4 Z', fill: '#78350f', alpha: 0.85 },
+    ],
+  },
+  // 绯红 · 军工盾矛（军工制式武备）
+  armaments: {
+    short: '武备',
+    color: '#ef4444',
+    textColor: '#fecaca',
+    layers: [
+      { d: 'M8.0 1.4 L13.6 3.8 L13.0 9.4 C12.4 12.0 10.6 13.8 8.0 14.8 C5.4 13.8 3.6 12.0 3.0 9.4 L2.4 3.8 Z', fill: '#ef4444' },
+      { d: 'M8.0 3.4 L11.2 4.8 L10.8 8.8 C10.4 10.6 9.4 11.8 8.0 12.6 Z', fill: '#fecaca', alpha: 0.42 },
+    ],
+  },
+  // 青靛 · 典籍星媒（文化典籍与媒体）
+  cultural_media: {
+    short: '典籍',
+    color: '#818cf8',
+    textColor: '#e0e7ff',
+    layers: [
+      { d: 'M2.2 3.0 C4.5 2.4 6.5 2.8 8.0 4.0 C9.5 2.8 11.5 2.4 13.8 3.0 L13.8 13.2 C11.5 12.6 9.5 13.0 8.0 14.0 C6.5 13.0 4.5 12.6 2.2 13.2 Z', fill: '#818cf8' },
+      { d: 'M8.0 4.0 L8.0 14.0', fill: '#312e81', alpha: 0.7 },
     ],
   },
 };

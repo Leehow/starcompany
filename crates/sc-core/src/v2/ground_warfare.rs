@@ -2165,19 +2165,139 @@ pub fn recruit_ground_regiment(
         )));
     }
 
-    // Consume available equipment BOM from domestic market stock (if stocked), zero error if frontier uses Cr procurement
+    // Atomic physical equipment BOM check & deduction (`RecruitmentQuote` pre-flight):
+    // Checks local system market + capital market + polity firms' output inventory so
+    // `armaments`-requiring human units NEVER recruit for free at zero physical arms!
+    let cap_sys = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_system_id.clone())
+        .unwrap_or_else(|| pl_sys.clone());
+    let cap_pl = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_planet_id.clone())
+        .unwrap_or_default();
+    let compact_disarms_planet = planet_id != cap_pl
+        && world
+            .society
+            .polities
+            .get(polity_id)
+            .and_then(|ps| ps.active_compact.as_ref())
+            .is_some_and(|c| {
+                c.active
+                    && c.signatory_planets.contains(planet_id)
+                    && c.monopoly_sectors.contains(&crate::v2::types::FirmSector::OrdnanceWorks)
+            });
+
     let market_owner = OwnerId::Market(polity_id.to_string());
-    let loc = LocationId::System(pl_sys);
-    for (res_id, &unit_qty) in &def.batch_bom {
-        let qty = unit_qty.saturating_mul(eff_batches as i64);
-        if qty > 0 {
-            let item = ItemKey::resource(res_id);
-            let avail = world.assets.stock(&market_owner, &loc, &item, None);
-            let take = avail.min(Milli::from_int(qty));
-            if take > Milli::ZERO {
-                let _ = world.assets.remove_stock(&market_owner, &loc, &item, None, take);
+    let loc_pl = LocationId::System(pl_sys.clone());
+    let loc_cap = LocationId::System(cap_sys.clone());
+
+    // Pre-flight check for `armaments`: atomic reject if missing (or Capital Compact disarmed fief!).
+    if let Some(&arm_unit_qty) = def.batch_bom.get("armaments") {
+        let req_arms = Milli::from_int(arm_unit_qty.saturating_mul(eff_batches as i64));
+        if req_arms > Milli::ZERO {
+            let arm_item = ItemKey::resource("armaments");
+            let local_mkt = world.assets.stock(&market_owner, &loc_pl, &arm_item, None);
+            let cap_mkt = if loc_cap != loc_pl && !compact_disarms_planet {
+                world.assets.stock(&market_owner, &loc_cap, &arm_item, None)
+            } else {
+                Milli::ZERO
+            };
+            let mut firm_arms = Milli::ZERO;
+            for pl_node in world.galaxy.planets.values() {
+                if pl_node.owner_polity.as_deref() != Some(polity_id) {
+                    continue;
+                }
+                if compact_disarms_planet && pl_node.id != planet_id {
+                    continue;
+                }
+                for f in pl_node.dev.firms.values() {
+                    if let Some(&q) = f.output_inventory.get("armaments") {
+                        firm_arms += q.max(Milli::ZERO);
+                    }
+                }
+            }
+            let total_avail_arms = local_mkt + cap_mkt + firm_arms;
+            if total_avail_arms < req_arms {
+                if compact_disarms_planet {
+                    return Err(CoreError::InvalidAction(format!(
+                        "【首都特许契约禁武锁定】{pl_name} 无本地军工武备库存（需 {}，本地仅 {}），无法整编正规军！",
+                        fmt_milli_tenths(req_arms),
+                        fmt_milli_tenths(total_avail_arms)
+                    )));
+                }
+                return Err(CoreError::InvalidAction(format!(
+                    "军工制式武备（armaments）库存不足（需 {}，全国可用 {}）：请扩建军工制造或从星际市场采购！",
+                    fmt_milli_tenths(req_arms),
+                    fmt_milli_tenths(total_avail_arms)
+                )));
             }
         }
+    }
+
+    // Atomically deduct physical equipment BOM across local market -> capital market -> polity firm stocks
+    let mut arms_consumed_milli = 0i64;
+    for (res_id, &unit_qty) in &def.batch_bom {
+        let mut rem = Milli::from_int(unit_qty.saturating_mul(eff_batches as i64));
+        if rem <= Milli::ZERO {
+            continue;
+        }
+        let item = ItemKey::resource(res_id);
+        let take_local = world.assets.stock(&market_owner, &loc_pl, &item, None).min(rem);
+        if take_local > Milli::ZERO {
+            let _ = world.assets.remove_stock(&market_owner, &loc_pl, &item, None, take_local);
+            rem -= take_local;
+            if res_id == "armaments" {
+                arms_consumed_milli += take_local.raw();
+            }
+        }
+        if rem > Milli::ZERO && loc_cap != loc_pl && !(compact_disarms_planet && res_id == "armaments") {
+            let take_cap = world.assets.stock(&market_owner, &loc_cap, &item, None).min(rem);
+            if take_cap > Milli::ZERO {
+                let _ = world.assets.remove_stock(&market_owner, &loc_cap, &item, None, take_cap);
+                rem -= take_cap;
+                if res_id == "armaments" {
+                    arms_consumed_milli += take_cap.raw();
+                }
+            }
+        }
+        if rem > Milli::ZERO {
+            for pl_node in world.galaxy.planets.values_mut() {
+                if rem <= Milli::ZERO {
+                    break;
+                }
+                if pl_node.owner_polity.as_deref() != Some(polity_id) {
+                    continue;
+                }
+                if compact_disarms_planet && res_id == "armaments" && pl_node.id != planet_id {
+                    continue;
+                }
+                for f in pl_node.dev.firms.values_mut() {
+                    if rem <= Milli::ZERO {
+                        break;
+                    }
+                    if let Some(q) = f.output_inventory.get_mut(res_id.as_str()) {
+                        let take = (*q).min(rem);
+                        if take > Milli::ZERO {
+                            *q -= take;
+                            rem -= take;
+                            if res_id == "armaments" {
+                                arms_consumed_milli += take.raw();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if arms_consumed_milli > 0 {
+        *world
+            .society
+            .armaments_audit_consumed_milli
+            .entry(polity_id.to_string())
+            .or_insert(0) += arms_consumed_milli;
     }
 
     // 100% SFC-conserved training/equipment payment -> Households

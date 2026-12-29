@@ -306,8 +306,10 @@
           "heat_gen_milli": 15000,
           "base_labor": 14,
           "bom_milli": {
-            "alloys": 4500,
-            "composites": 2000
+            "alloys": 3200,
+            "composites": 1500,
+            "machinery": 1000,
+            "ai_cores": 500
           }
         },
         "ion_cruiser": {
@@ -321,9 +323,11 @@
           "heat_gen_milli": 11500,
           "base_labor": 18,
           "bom_milli": {
-            "alloys": 3800,
-            "composites": 3000,
-            "superconductors": 2000
+            "alloys": 2600,
+            "composites": 2200,
+            "superconductors": 1400,
+            "machinery": 1100,
+            "ai_cores": 600
           }
         },
         "fusion_torch": {
@@ -337,9 +341,11 @@
           "heat_gen_milli": 27000,
           "base_labor": 26,
           "bom_milli": {
-            "alloys": 5500,
-            "composites": 2800,
-            "superconductors": 4200
+            "alloys": 4000,
+            "composites": 2000,
+            "superconductors": 3000,
+            "machinery": 1500,
+            "ai_cores": 700
           }
         },
         "plasma_pinch": {
@@ -353,8 +359,10 @@
           "base_labor": 16,
           "superconductor_extra_bom_milli": 2500,
           "bom_milli": {
-            "alloys": 5000,
-            "composites": 2500
+            "alloys": 3600,
+            "composites": 1800,
+            "machinery": 1000,
+            "ai_cores": 500
           }
         }
       }
@@ -368,8 +376,10 @@
           "heat_gen_milli": 31000,
           "base_labor": 26,
           "bom_milli": {
-            "alloys": 5500,
-            "superconductors": 4800,
+            "alloys": 4000,
+            "superconductors": 3600,
+            "machinery": 1500,
+            "ai_cores": 700,
             "energy": 3500
           }
         },
@@ -381,9 +391,10 @@
           "reliability_sub_bp": 250,
           "base_labor": 20,
           "bom_milli": {
-            "alloys": 3500,
-            "composites": 2500,
-            "superconductors": 4000
+            "alloys": 2600,
+            "composites": 1800,
+            "superconductors": 3200,
+            "machinery": 1100
           }
         },
         "fission_pile": {
@@ -392,8 +403,9 @@
           "heat_gen_milli": 20000,
           "base_labor": 18,
           "bom_milli": {
-            "alloys": 5500,
-            "superconductors": 2000,
+            "alloys": 4200,
+            "superconductors": 1500,
+            "machinery": 1100,
             "energy": 2800
           }
         }
@@ -415,7 +427,8 @@
           "base_labor": 16,
           "bom_milli": {
             "composites": 5500,
-            "armor_plate": 2500
+            "armor_plate": 2500,
+            "machinery": 1200
           }
         },
         "nanoweave_frame": {
@@ -427,7 +440,8 @@
           "base_labor": 15,
           "bom_milli": {
             "composites": 5000,
-            "alloys": 3000
+            "alloys": 3000,
+            "machinery": 1400
           }
         },
         "stealth_ram": {
@@ -444,7 +458,8 @@
           "bom_milli": {
             "composites": 5500,
             "superconductors": 2500,
-            "armor_plate": 2000
+            "armor_plate": 2000,
+            "machinery": 1500
           }
         },
         "reactive_armor": {
@@ -460,7 +475,8 @@
           "base_labor": 14,
           "bom_milli": {
             "armor_plate": 5500,
-            "alloys": 2500
+            "alloys": 2500,
+            "machinery": 1400
           }
         },
         "composite_ceramic": {
@@ -477,7 +493,8 @@
           "base_labor": 16,
           "bom_milli": {
             "armor_plate": 6000,
-            "alloys": 3500
+            "alloys": 3500,
+            "machinery": 1500
           }
         }
       }
@@ -494,7 +511,8 @@
           "bom_milli": {
             "composites": 3500,
             "alloys": 2000,
-            "superconductors": 3000
+            "superconductors": 3000,
+            "machinery": 1400
           }
         },
         "heatsink_bank": {
@@ -506,7 +524,8 @@
           "base_labor": 14,
           "bom_milli": {
             "alloys": 4000,
-            "composites": 3000
+            "composites": 3000,
+            "machinery": 1200
           }
         },
         "droplet_fin": {
@@ -517,7 +536,8 @@
           "base_labor": 11,
           "bom_milli": {
             "composites": 3500,
-            "alloys": 2000
+            "alloys": 2000,
+            "machinery": 1200
           }
         }
       }
@@ -534,8 +554,9 @@
           "heat_gen_milli": 9500,
           "base_labor": 18,
           "bom_milli": {
-            "alloys": 4500,
-            "composites": 3500
+            "alloys": 3200,
+            "composites": 2600,
+            "machinery": 1200
           }
         },
         "laser": {
@@ -549,8 +570,10 @@
           "heat_gen_milli": 22000,
           "base_labor": 20,
           "bom_milli": {
-            "alloys": 4000,
-            "superconductors": 4200
+            "alloys": 2800,
+            "superconductors": 3000,
+            "machinery": 1200,
+            "ai_cores": 700
           }
         },
         "point_defense": {
@@ -564,8 +587,10 @@
           "heat_gen_milli": 9500,
           "base_labor": 14,
           "bom_milli": {
-            "alloys": 3500,
-            "superconductors": 2000
+            "alloys": 2400,
+            "superconductors": 1300,
+            "machinery": 1000,
+            "ai_cores": 700
           }
         },
         "railgun": {
@@ -579,8 +604,9 @@
           "heat_gen_milli": 15500,
           "base_labor": 18,
           "bom_milli": {
-            "alloys": 5500,
-            "superconductors": 3000
+            "alloys": 4000,
+            "superconductors": 2200,
+            "machinery": 1500
           }
         }
       }
@@ -607,8 +633,10 @@
           "ew_resist_bp": -1200,
           "base_labor": 20,
           "bom_milli": {
-            "superconductors": 5200,
-            "composites": 2000
+            "superconductors": 3200,
+            "composites": 1400,
+            "machinery": 900,
+            "ai_cores": 1500
           }
         },
         "ew_firecontrol": {
@@ -630,8 +658,10 @@
           "ew_resist_bp": 1400,
           "base_labor": 22,
           "bom_milli": {
-            "superconductors": 5000,
-            "composites": 2500
+            "superconductors": 3200,
+            "composites": 1800,
+            "machinery": 1000,
+            "ai_cores": 1400
           }
         },
         "manual_cic": {
@@ -646,8 +676,10 @@
           "ew_resist_bp": 2000,
           "base_labor": 12,
           "bom_milli": {
-            "alloys": 2500,
-            "composites": 2000
+            "alloys": 1800,
+            "composites": 1400,
+            "machinery": 700,
+            "ai_cores": 600
           }
         }
       }
@@ -670,7 +702,8 @@
           "base_labor": 12,
           "bom_milli": {
             "composites": 3500,
-            "consumer_goods": 2500
+            "consumer_goods": 2500,
+            "machinery": 1000
           }
         },
         "damage_control": {
@@ -686,7 +719,8 @@
           "base_labor": 15,
           "bom_milli": {
             "alloys": 4000,
-            "composites": 3000
+            "composites": 3000,
+            "machinery": 1800
           }
         },
         "flag_command": {
@@ -701,8 +735,10 @@
           "heat_gen_milli": 6500,
           "base_labor": 18,
           "bom_milli": {
-            "composites": 3500,
-            "superconductors": 3000
+            "composites": 2600,
+            "superconductors": 2000,
+            "machinery": 900,
+            "ai_cores": 1100
           }
         },
         "keel_brace": {
@@ -713,7 +749,8 @@
           "base_labor": 12,
           "bom_milli": {
             "alloys": 4500,
-            "composites": 2500
+            "composites": 2500,
+            "machinery": 1500
           }
         },
         "fuel_bunker": {
@@ -723,7 +760,8 @@
           "base_labor": 10,
           "bom_milli": {
             "composites": 3500,
-            "alloys": 2000
+            "alloys": 2000,
+            "machinery": 1000
           }
         },
         "mining_rig": {
@@ -738,8 +776,10 @@
           "heat_gen_milli": 12000,
           "base_labor": 16,
           "bom_milli": {
-            "alloys": 4500,
-            "superconductors": 2500
+            "alloys": 3200,
+            "superconductors": 1800,
+            "machinery": 1600,
+            "ai_cores": 700
           }
         },
         "colony_pod": {
@@ -753,9 +793,11 @@
           "heat_gen_milli": 8500,
           "base_labor": 22,
           "bom_milli": {
-            "composites": 5500,
-            "consumer_goods": 4500,
-            "alloys": 3500
+            "composites": 4200,
+            "consumer_goods": 3500,
+            "alloys": 2500,
+            "machinery": 1500,
+            "ai_cores": 900
           }
         },
         "cargo_bay": {
@@ -765,7 +807,8 @@
           "base_labor": 11,
           "bom_milli": {
             "composites": 4500,
-            "alloys": 2000
+            "alloys": 2000,
+            "machinery": 1200
           }
         }
       }

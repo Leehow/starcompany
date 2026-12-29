@@ -826,6 +826,7 @@ function M.plan_geopolitical_diplomacy_and_charter(ctx)
   local thr = DATA.ai.sovereign_geopolitics.thresholds
   local eq = ctx.equilibrium or "multipolar_predatory_expansion"
   local is_republic = (ctx.is_republic == true)
+  local war_req_asm = (ctx.war_requires_assembly == true) or is_republic
   local now_month = ctx.now_month or 0
   local own_power = ctx.own_power or 0
   local war_support_bp = ctx.war_support_bp or 0
@@ -857,7 +858,7 @@ function M.plan_geopolitical_diplomacy_and_charter(ctx)
     for i = 1, #crisis_targets do
       local cp = crisis_targets[i]
       if cp.at_war ~= true and cp.in_truce ~= true then
-        if is_republic then
+        if war_req_asm then
           if cp.has_war_mandate == true then
             n_act = n_act + 1
             actions[n_act] = { kind = "set_diplomacy", target_polity = cp.id, action = "declare_war" }
@@ -924,7 +925,7 @@ function M.plan_geopolitical_diplomacy_and_charter(ctx)
 
     if heg_entry ~= nil then
       if ctx.b2_ready == true and ctx.in_b2_coalition == true and heg_entry.dip_state ~= "war" and heg_entry.in_truce ~= true then
-        if is_republic then
+        if war_req_asm then
           if heg_entry.has_war_mandate == true then
             n_act = n_act + 1
             actions[n_act] = { kind = "set_diplomacy", target_polity = hid, action = "declare_war" }
@@ -1027,7 +1028,7 @@ function M.plan_geopolitical_diplomacy_and_charter(ctx)
           break
         end
       end
-      if is_republic and chosen_o ~= nil then
+      if war_req_asm and chosen_o ~= nil then
         if chosen_o.has_war_mandate == true then
           n_act = n_act + 1
           actions[n_act] = { kind = "set_diplomacy", target_polity = best_tid, action = "declare_war" }
@@ -1257,6 +1258,7 @@ function M.plan_stackelberg_internal_governance(ctx)
   local support_bp = ctx.support_bp or 0
   local homeland_threatened = (ctx.homeland_threatened == true)
   local is_republic = (ctx.is_republic == true)
+  local war_req_asm = (ctx.war_requires_assembly == true) or is_republic
   local now_month = ctx.now_month or 0
   local pact_join_griev = ctx.pact_join_grievance_bp or 5200
 
@@ -1716,6 +1718,7 @@ function M.plan_stationary_bandit_commands(ctx)
   local homeland_threatened = (ctx.homeland_threatened == true)
   local existential = homeland_threatened or (t_swarm >= thr.swarm_unity_front_threshold_bp)
   local is_republic = (ctx.is_republic == true)
+  local tax_req_asm = (ctx.tax_requires_assembly == true) or is_republic
   local is_feudal = (ctx.is_feudal == true)
 
   local actions = {}
@@ -1800,7 +1803,7 @@ function M.plan_stationary_bandit_commands(ctx)
   local proposed_tax_bill = false
   local cur_poll_tier = ctx.cur_poll_tier or "medium"
   if plan.poll_tax_tier ~= cur_poll_tier and (not griev_blocks_hike) then
-    if is_republic and want_poll_bp > cur_poll_bp then
+    if tax_req_asm and want_poll_bp > cur_poll_bp then
       if ctx.has_poll_tax_mandate == true and (ctx.max_tax_mandate_bp or 0) >= want_poll_bp then
         n_act = n_act + 1
         actions[n_act] = { kind = "set_poll_tax_tier", tier = plan.poll_tax_tier }
@@ -1830,7 +1833,7 @@ function M.plan_stationary_bandit_commands(ctx)
     and (target_lux_bp > cur_lux_bp)
 
   if target_lux_bp ~= cur_lux_bp and (not griev_blocks_hike) and (not griev_blocks_lux) then
-    if is_republic and target_lux_bp > cur_lux_bp then
+    if tax_req_asm and target_lux_bp > cur_lux_bp then
       if (not proposed_tax_bill)
         and (plan.poll_tax_tier == cur_poll_tier)
         and (ctx.has_poll_tax_mandate == true)

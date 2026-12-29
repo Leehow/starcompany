@@ -597,10 +597,168 @@ impl HullShellKind {
     pub fn summary_zh(self) -> &'static str {
         self.summary_zh_with_data(CompiledV2Data::official_base_static())
     }
+}
 
-    /// Base structural frame dry mass per cell (before chassis `mass_scale`).
+/// Thread-local cached pure-integer physics & compatibility tables for `HullShellKind`,
+/// `FitOutKind`, and `KeelMaterialTier` keyed by `(data ptr, bundle_hash)`.
+/// Eliminates hundreds of `format!()` + `fast_json_pointer` calls per macro-block layout evaluation!
+#[derive(Clone, Copy)]
+struct MacroBlockFastTable {
+    shell_frame_mass: [i128; 5],
+    shell_shear_stiff: [i128; 5],
+    fitout_equip_mass: [i128; 16],
+    fitout_payload_mass: [i128; 16],
+    fitout_power_draw: [i64; 16],
+    fitout_heat_gen: [i64; 16],
+    fitout_shells_mask: [u8; 16],
+    fitout_chassis_mask: [u8; 16],
+    keel_cap_mult_bp: [i128; 3],
+    keel_frame_mass_mult_bp: [i128; 3],
+    keel_grav_damp_bp: [i128; 3],
+}
+
+#[inline]
+fn shell_slot(s: HullShellKind) -> usize {
+    match s {
+        HullShellKind::OpenMegaBay => 0,
+        HullShellKind::HoneycombCellDeck => 1,
+        HullShellKind::ArmoredCitadelVault => 2,
+        HullShellKind::ExteriorApertureBay => 3,
+        HullShellKind::SternNozzleBay => 4,
+    }
+}
+
+#[inline]
+fn fitout_slot(f: FitOutKind) -> usize {
+    match f {
+        FitOutKind::BulkCargoRacks => 0,
+        FitOutKind::ShipboardArmsFactory => 1,
+        FitOutKind::ShipboardComponentWorkshop => 2,
+        FitOutKind::StarCommercialPromenade => 3,
+        FitOutKind::AssaultShuttleHangar => 4,
+        FitOutKind::HeavyOreSolarRefinery => 5,
+        FitOutKind::CivilianHabitatCity => 6,
+        FitOutKind::HeavyMarineBarracks => 7,
+        FitOutKind::FireControlSupercomputer => 8,
+        FitOutKind::FieldHospitalBioLab => 9,
+        FitOutKind::FusionReactorCore => 10,
+        FitOutKind::ArmoredCommandBridge => 11,
+        FitOutKind::HeavyTurretOrSpinalMount => 12,
+        FitOutKind::PointDefenseArray => 13,
+        FitOutKind::ThermalRadiatorWing => 14,
+        FitOutKind::MagneticTorchEngine => 15,
+    }
+}
+
+#[inline]
+fn chassis_slot(c: BlockChassisTier) -> usize {
+    match c {
+        BlockChassisTier::Small => 0,
+        BlockChassisTier::Medium => 1,
+        BlockChassisTier::Capital => 2,
+        BlockChassisTier::Titan => 3,
+    }
+}
+
+#[inline]
+fn keel_slot(k: KeelMaterialTier) -> usize {
+    match k {
+        KeelMaterialTier::StandardSteel => 0,
+        KeelMaterialTier::CarbonNanoKeel => 1,
+        KeelMaterialTier::InertialGravityMesh => 2,
+    }
+}
+
+fn build_macro_block_fast_table(data: &CompiledV2Data) -> MacroBlockFastTable {
+    let mbp = data.section("/shipbuilding/macro_blocks_and_presets");
+    let shells_sec = mbp.and_then(|m| m.get("hull_shells"));
+    let fitouts_sec = mbp.and_then(|m| m.get("fitouts"));
+    let keels_sec = mbp.and_then(|m| m.get("keel_materials"));
+
+    let mut t = MacroBlockFastTable {
+        shell_frame_mass: [24; 5],
+        shell_shear_stiff: [44; 5],
+        fitout_equip_mass: [0; 16],
+        fitout_payload_mass: [0; 16],
+        fitout_power_draw: [0; 16],
+        fitout_heat_gen: [0; 16],
+        fitout_shells_mask: [0; 16],
+        fitout_chassis_mask: [0; 16],
+        keel_cap_mult_bp: [10_000; 3],
+        keel_frame_mass_mult_bp: [10_000; 3],
+        keel_grav_damp_bp: [10_000; 3],
+    };
+
+    for sh in HullShellKind::ALL {
+        let i = shell_slot(sh);
+        if let Some(o) = shells_sec.and_then(|m| m.get(sh.as_str())) {
+            t.shell_frame_mass[i] = i128::from(o.get("frame_mass_units").and_then(Value::as_i64).unwrap_or(24));
+            t.shell_shear_stiff[i] = i128::from(o.get("shear_stiffness_units").and_then(Value::as_i64).unwrap_or(44));
+        }
+    }
+    for fo in FitOutKind::ALL {
+        let i = fitout_slot(fo);
+        if let Some(o) = fitouts_sec.and_then(|m| m.get(fo.as_str())) {
+            t.fitout_equip_mass[i] = i128::from(o.get("equip_dry_mass_units").and_then(Value::as_i64).unwrap_or(0));
+            t.fitout_payload_mass[i] = i128::from(o.get("payload_mass_units").and_then(Value::as_i64).unwrap_or(0));
+            t.fitout_power_draw[i] = o.get("power_draw_unit_milli").and_then(Value::as_i64).unwrap_or(0);
+            t.fitout_heat_gen[i] = o.get("heat_gen_unit_milli").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(arr) = o.get("compatible_shells").and_then(Value::as_array) {
+                let mut mask = 0u8;
+                for v in arr {
+                    if let Some(s) = v.as_str().and_then(HullShellKind::from_key) {
+                        mask |= 1u8 << shell_slot(s);
+                    }
+                }
+                t.fitout_shells_mask[i] = mask;
+            }
+            if let Some(arr) = o.get("allowed_chassis").and_then(Value::as_array) {
+                let mut mask = 0u8;
+                for v in arr {
+                    if let Some(c) = v.as_str().and_then(BlockChassisTier::from_key) {
+                        mask |= 1u8 << chassis_slot(c);
+                    }
+                }
+                t.fitout_chassis_mask[i] = mask;
+            }
+        }
+    }
+    for km in KeelMaterialTier::ALL {
+        let i = keel_slot(km);
+        if let Some(o) = keels_sec.and_then(|m| m.get(km.as_str())) {
+            t.keel_cap_mult_bp[i] = i128::from(o.get("capacity_mult_bp").and_then(Value::as_i64).unwrap_or(10_000));
+            t.keel_frame_mass_mult_bp[i] = i128::from(o.get("frame_mass_mult_bp").and_then(Value::as_i64).unwrap_or(10_000));
+            t.keel_grav_damp_bp[i] = i128::from(o.get("gravity_damping_bp").and_then(Value::as_i64).unwrap_or(10_000));
+        }
+    }
+    t
+}
+
+#[inline]
+fn macro_block_fast_table(data: &CompiledV2Data) -> MacroBlockFastTable {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(usize, String, MacroBlockFastTable)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let ptr_id = data as *const CompiledV2Data as usize;
+    CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((p, ref h, tbl)) = *guard {
+            if p == ptr_id && h == &data.bundle_hash {
+                return tbl;
+            }
+        }
+        let tbl = build_macro_block_fast_table(data);
+        *guard = Some((ptr_id, data.bundle_hash.clone(), tbl));
+        tbl
+    })
+}
+
+/// Base structural frame dry mass per cell (before chassis `mass_scale`).
+impl HullShellKind {
+    #[inline]
     pub fn frame_mass_units_with_data(self, data: &CompiledV2Data) -> i128 {
-        i128::from(data.i64_at(&self.ptr("frame_mass_units"), 24))
+        macro_block_fast_table(data).shell_frame_mass[shell_slot(self)]
     }
 
     pub fn frame_mass_units(self) -> i128 {
@@ -608,8 +766,9 @@ impl HullShellKind {
     }
 
     /// Intrinsic structural shear stiffness per cell.
+    #[inline]
     pub fn shear_stiffness_units_with_data(self, data: &CompiledV2Data) -> i128 {
-        i128::from(data.i64_at(&self.ptr("shear_stiffness_units"), 44))
+        macro_block_fast_table(data).shell_shear_stiff[shell_slot(self)]
     }
 
     pub fn shear_stiffness_units(self) -> i128 {
@@ -773,26 +932,26 @@ impl FitOutKind {
         map.get(&self).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    #[inline]
     pub fn is_chassis_compatible_with_data(
         self,
         data: &CompiledV2Data,
         chassis: BlockChassisTier,
     ) -> bool {
-        let ch_str = chassis.as_str();
-        data.section(&self.ptr("allowed_chassis"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(ch_str)))
+        (macro_block_fast_table(data).fitout_chassis_mask[fitout_slot(self)]
+            & (1u8 << chassis_slot(chassis)))
+            != 0
     }
 
     pub fn is_chassis_compatible(self, chassis: BlockChassisTier) -> bool {
         self.is_chassis_compatible_with_data(CompiledV2Data::official_base_static(), chassis)
     }
 
+    #[inline]
     pub fn is_compatible_with_data(self, data: &CompiledV2Data, shell: HullShellKind) -> bool {
-        let sh_str = shell.as_str();
-        data.section(&self.ptr("compatible_shells"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(sh_str)))
+        (macro_block_fast_table(data).fitout_shells_mask[fitout_slot(self)]
+            & (1u8 << shell_slot(shell)))
+            != 0
     }
 
     pub fn is_compatible_with(self, shell: HullShellKind) -> bool {
@@ -812,11 +971,11 @@ impl FitOutKind {
     }
 
     /// Equipment dry mass + full-load payload mass per cell (before chassis `mass_scale`).
+    #[inline]
     pub fn equip_and_payload_mass_units_with_data(self, data: &CompiledV2Data) -> (i128, i128) {
-        (
-            i128::from(data.i64_at(&self.ptr("equip_dry_mass_units"), 0)),
-            i128::from(data.i64_at(&self.ptr("payload_mass_units"), 0)),
-        )
+        let t = macro_block_fast_table(data);
+        let i = fitout_slot(self);
+        (t.fitout_equip_mass[i], t.fitout_payload_mass[i])
     }
 
     pub fn equip_and_payload_mass_units(self) -> (i128, i128) {
@@ -824,8 +983,9 @@ impl FitOutKind {
     }
 
     /// Base continuous reactor power draw per cell before chassis `mass_scale` (`Milli`).
+    #[inline]
     pub fn base_power_draw_unit_milli_with_data(self, data: &CompiledV2Data) -> i64 {
-        data.i64_at(&self.ptr("power_draw_unit_milli"), 0)
+        macro_block_fast_table(data).fitout_power_draw[fitout_slot(self)]
     }
 
     pub fn base_power_draw_unit_milli(self) -> i64 {
@@ -833,8 +993,9 @@ impl FitOutKind {
     }
 
     /// Base waste-heat generation per cell before chassis `mass_scale` (`Milli`).
+    #[inline]
     pub fn base_heat_gen_unit_milli_with_data(self, data: &CompiledV2Data) -> i64 {
-        data.i64_at(&self.ptr("heat_gen_unit_milli"), 0)
+        macro_block_fast_table(data).fitout_heat_gen[fitout_slot(self)]
     }
 
     pub fn base_heat_gen_unit_milli(self) -> i64 {
@@ -914,24 +1075,27 @@ impl KeelMaterialTier {
         self.label_zh_with_data(CompiledV2Data::official_base_static())
     }
 
+    #[inline]
     pub fn capacity_mult_bp_with_data(self, data: &CompiledV2Data) -> i128 {
-        i128::from(data.i64_at(&self.ptr("capacity_mult_bp"), 10_000))
+        macro_block_fast_table(data).keel_cap_mult_bp[keel_slot(self)]
     }
 
     pub fn capacity_mult_bp(self) -> i128 {
         self.capacity_mult_bp_with_data(CompiledV2Data::official_base_static())
     }
 
+    #[inline]
     pub fn frame_mass_mult_bp_with_data(self, data: &CompiledV2Data) -> i128 {
-        i128::from(data.i64_at(&self.ptr("frame_mass_mult_bp"), 10_000))
+        macro_block_fast_table(data).keel_frame_mass_mult_bp[keel_slot(self)]
     }
 
     pub fn frame_mass_mult_bp(self) -> i128 {
         self.frame_mass_mult_bp_with_data(CompiledV2Data::official_base_static())
     }
 
+    #[inline]
     pub fn gravity_damping_bp_with_data(self, data: &CompiledV2Data) -> i128 {
-        i128::from(data.i64_at(&self.ptr("gravity_damping_bp"), 10_000))
+        macro_block_fast_table(data).keel_grav_damp_bp[keel_slot(self)]
     }
 
     pub fn gravity_damping_bp(self) -> i128 {
@@ -1596,32 +1760,24 @@ fn compute_structural_graph_raw_with_data(
     let d_min_sq = l_cell * l_cell;
     let spine_col = i128::from(chassis.grid_cols_with_data(data) / 2);
 
-    let sg_ptr = "/shipbuilding/macro_blocks_and_presets/structural_graph_params";
-    let grav_k = i128::from(data.i64_at(&format!("{sg_ptr}/grav_k_factor"), 1_500));
-    let accel_thrust_f =
-        i128::from(data.i64_at(&format!("{sg_ptr}/accel_thrust_factor"), 8_500));
-    let accel_max_bp = i128::from(data.i64_at(&format!("{sg_ptr}/accel_factor_max_bp"), 22_000));
-    let axial_f = i128::from(data.i64_at(&format!("{sg_ptr}/axial_inertial_factor"), 160));
-    let cant_mass_f = i128::from(data.i64_at(&format!("{sg_ptr}/cantilever_mass_factor"), 65));
-    let cant_eq_f = i128::from(data.i64_at(&format!("{sg_ptr}/cantilever_equip_factor"), 310));
-    let girder_cap_cfg = i128::from(data.i64_at(&format!("{sg_ptr}/girder_cap_bp"), 15_500));
-    let spine_stiff_bon =
-        i128::from(data.i64_at(&format!("{sg_ptr}/spine_keel_stiff_bonus"), 48));
-    let hc_direct_bon = i128::from(data.i64_at(
-        &format!("{sg_ptr}/honeycomb_direct_stiff_bonus"),
-        95,
-    ));
-    let hc_braced_bon = i128::from(data.i64_at(
-        &format!("{sg_ptr}/honeycomb_braced_stiff_bonus"),
-        84,
-    ));
-    let outer_open_pen =
-        i128::from(data.i64_at(&format!("{sg_ptr}/outer_open_bay_penalty"), 8));
-    let min_outer_open_stiff =
-        i128::from(data.i64_at(&format!("{sg_ptr}/min_outer_open_stiffness"), 48));
-    let edge_cap_f = i128::from(data.i64_at(&format!("{sg_ptr}/edge_cap_factor"), 1_550));
-    let wing_shear_f =
-        i128::from(data.i64_at(&format!("{sg_ptr}/direct_wing_shear_factor"), 260));
+    let sg = data.section("/shipbuilding/macro_blocks_and_presets/structural_graph_params");
+    let sg_i = |k: &str, fb: i64| -> i128 {
+        i128::from(sg.and_then(|m| m.get(k)).and_then(serde_json::Value::as_i64).unwrap_or(fb))
+    };
+    let grav_k = sg_i("grav_k_factor", 1_500);
+    let accel_thrust_f = sg_i("accel_thrust_factor", 8_500);
+    let accel_max_bp = sg_i("accel_factor_max_bp", 22_000);
+    let axial_f = sg_i("axial_inertial_factor", 160);
+    let cant_mass_f = sg_i("cantilever_mass_factor", 65);
+    let cant_eq_f = sg_i("cantilever_equip_factor", 310);
+    let girder_cap_cfg = sg_i("girder_cap_bp", 15_500);
+    let spine_stiff_bon = sg_i("spine_keel_stiff_bonus", 48);
+    let hc_direct_bon = sg_i("honeycomb_direct_stiff_bonus", 95);
+    let hc_braced_bon = sg_i("honeycomb_braced_stiff_bonus", 84);
+    let outer_open_pen = sg_i("outer_open_bay_penalty", 8);
+    let min_outer_open_stiff = sg_i("min_outer_open_stiffness", 48);
+    let edge_cap_f = sg_i("edge_cap_factor", 1_550);
+    let wing_shear_f = sg_i("direct_wing_shear_factor", 260);
 
     let mut total_m: i128 = 0;
     let mut sum_mr: i128 = 0;
@@ -1799,11 +1955,141 @@ fn compute_structural_graph_raw_with_data(
     )
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct SelectedSubsystemSku {
     id: String,
     subtype: String,
     fom_bp: i64,
+}
+
+/// Lossless exact fingerprint of every `CorpState` field read by `evaluate_macro_block_layout_with_data`
+/// and `auto_repair_macro_block_layout_with_data` for a given `BlockChassisTier`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CorpMacroEvalFingerprint {
+    has_corp: bool,
+    process_mask: u8,
+    span_mask: u8,
+    skus: [(String, String, i64); 11],
+}
+
+pub(crate) fn corp_macro_eval_fingerprint(
+    data: &Arc<CompiledV2Data>,
+    corp: Option<&CorpState>,
+    chassis: BlockChassisTier,
+) -> CorpMacroEvalFingerprint {
+    let mut process_mask = 0u8;
+    if let Some(c) = corp {
+        for (bit, pid) in [
+            "proc_standard",
+            "proc_mil_spec",
+            "proc_cryo_thermal",
+            "proc_precision_light",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if crate::v2::corp_science::is_process_unlocked_with_data(
+                data,
+                &c.science,
+                &c.unlocked_tags,
+                pid,
+            ) {
+                process_mask |= 1u8 << bit;
+            }
+        }
+    }
+    let mut span_mask = 0u8;
+    for (bit, (sr, sc)) in [(2u8, 1u8), (1, 2), (2, 2)].iter().enumerate() {
+        if is_multi_cell_span_unlocked_with_data(data, corp, chassis, *sr, *sc) {
+            span_mask |= 1u8 << bit;
+        }
+    }
+    let to_tuple = |s: SelectedSubsystemSku| (s.id, s.subtype, s.fom_bp);
+    let skus = [
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::HullShell,
+            &["nanoweave", "ceramic", "reactive", "mirror"],
+            "comp_gen0_shell_ceramic",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::Thruster,
+            &["fusion", "plasma", "ion", "chemical"],
+            "comp_gen0_thruster",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::Reactor,
+            &["fusion", "fission", "antimatter"],
+            "comp_gen0_fusion_reactor",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::HullShell,
+            &["ceramic", "reactive", "mirror", "nanoweave"],
+            "comp_gen0_shell_ceramic",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::HullShell,
+            &["nanoweave", "ceramic"],
+            "comp_gen0_shell_nanoweave",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::Radiator,
+            &["microchannel", "droplet", "fin", "heatsink"],
+            "comp_gen0_radiator",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::Control,
+            &["neural", "quantum", "ew", "manual"],
+            "comp_gen0_avionics",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::Weapon,
+            &["railgun", "missile", "laser"],
+            "comp_gen0_railgun",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::Weapon,
+            &["point_defense", "pd", "laser"],
+            "comp_gen0_pd",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::Cabin,
+            &["crew_habitat", "colony", "damage_control"],
+            "comp_gen0_crew_hab",
+        )),
+        to_tuple(select_best_certified_component(
+            data,
+            corp,
+            ComponentCategory::Cabin,
+            &["cargo", "crew_habitat"],
+            "comp_gen0_cargo",
+        )),
+    ];
+    CorpMacroEvalFingerprint {
+        has_corp: corp.is_some(),
+        process_mask,
+        span_mask,
+        skus,
+    }
 }
 
 fn select_best_certified_component(
@@ -3539,6 +3825,9 @@ fn evaluate_macro_block_synthesis_baked(data: &CompiledV2Data, ctx: &Value) -> V
     let mut armor_m = gi(cfg, "bom_base_armor", 0) * mass_scale;
     let mut comp_m = gi(cfg, "bom_base_composites", 0) * mass_scale;
     let mut sc_m = gi(cfg, "bom_base_sc", 0) * mass_scale;
+    let mut mach_m = gi(cfg, "bom_base_machinery", 4_000) * mass_scale;
+    let fitout_mach_cell = gi(cfg, "bom_fitout_machinery_per_cell", 450);
+    let mut ai_m = gi(cfg, "bom_base_ai_cores", 2_000) * mass_scale;
     let mut energy_m = gi(cfg, "bom_base_energy", 0) * mass_scale;
     let mut cg_m = 0i64;
     let mut labor_h = gi(ch_cfg, "base_labor_hours", 60);
@@ -3559,6 +3848,8 @@ fn evaluate_macro_block_synthesis_baked(data: &CompiledV2Data, ctx: &Value) -> V
             armor_m += gi(bw, "armor", 0) * mass_scale;
             comp_m += gi(bw, "composites", 0) * mass_scale;
             sc_m += gi(bw, "superconductors", 0) * mass_scale;
+            mach_m += fitout_mach_cell * mass_scale;
+            ai_m += gi(bw, "ai_cores", 0) * mass_scale;
             energy_m += gi(bw, "energy", 0) * mass_scale;
             cg_m += gi(bw, "consumer_goods", 0) * mass_scale;
             labor_h += gi(bw, "labor", 0) * labor_scale;
@@ -3577,6 +3868,8 @@ fn evaluate_macro_block_synthesis_baked(data: &CompiledV2Data, ctx: &Value) -> V
     let ar_q = scale3(armor_m);
     let co_q = scale3(comp_m);
     let sc_q = scale3(sc_m);
+    let ma_q = scale3(mach_m);
+    let ai_q = if ai_m > 0 { scale3(ai_m) } else { 0 };
     let en_q = scale3(energy_m);
     let cg_q = if cg_m > 0 { scale3(cg_m) } else { 0 };
     let mut bom_milli = serde_json::Map::new();
@@ -3584,7 +3877,11 @@ fn evaluate_macro_block_synthesis_baked(data: &CompiledV2Data, ctx: &Value) -> V
     bom_milli.insert("armor_plate".to_string(), json!(ar_q));
     bom_milli.insert("composites".to_string(), json!(co_q));
     bom_milli.insert("superconductors".to_string(), json!(sc_q));
+    bom_milli.insert("machinery".to_string(), json!(ma_q));
     bom_milli.insert("energy".to_string(), json!(en_q));
+    if ai_q > 0 {
+        bom_milli.insert("ai_cores".to_string(), json!(ai_q));
+    }
     if cg_q > 0 {
         bom_milli.insert("consumer_goods".to_string(), json!(cg_q));
     }
@@ -3593,6 +3890,8 @@ fn evaluate_macro_block_synthesis_baked(data: &CompiledV2Data, ctx: &Value) -> V
         + ar_q * gi(cfg, "price_armor_plate", 0)
         + co_q * gi(cfg, "price_composites", 0)
         + sc_q * gi(cfg, "price_superconductors", 0)
+        + ma_q * gi(cfg, "price_machinery", 10)
+        + ai_q * gi(cfg, "price_ai_cores", 12)
         + en_q * gi(cfg, "price_energy", 0)
         + cg_q * gi(cfg, "price_consumer_goods", 0);
     let estimated_cost_milli =
@@ -5001,6 +5300,36 @@ fn build_three_structural_fix_suggestions_with_data(
 // ============================= 7. Authoritative Commands & Live Ship FitOut Resolution =============================
 
 /// Resolve the live `MacroBlockLayout` and `MacroBlockEvaluation` for an existing `ShipInstance`.
+/// Zero-clone fast path for callers that only inspect a ship's `MacroBlockLayout`
+/// (avoids cloning `MacroBlockLayout` + `MacroBlockEvaluation` in daily hot loops).
+pub fn with_ship_macro_layout<R>(
+    world: &WorldV2,
+    ship_id: &str,
+    f: impl FnOnce(&MacroBlockLayout) -> R,
+) -> Option<R> {
+    if let Some(l) = world.assets.ship_block_layouts.get(ship_id) {
+        if world.assets.ship_block_evals.contains_key(ship_id) {
+            return Some(f(l));
+        }
+    }
+    let ship = world.assets.ships.get(ship_id)?;
+    let bp = world
+        .corps
+        .values()
+        .find_map(|c| c.blueprints.get(&ship.blueprint_id))?;
+    let base_layout = bp.block_layout.as_ref()?;
+    let has_overrides = world
+        .assets
+        .ship_fitouts
+        .get(ship_id)
+        .is_some_and(|m| !m.is_empty());
+    if !has_overrides {
+        return Some(f(base_layout));
+    }
+    let (layout, _) = resolve_ship_macro_state(world, ship_id)?;
+    Some(f(&layout))
+}
+
 pub fn resolve_ship_macro_state(
     world: &WorldV2,
     ship_id: &str,

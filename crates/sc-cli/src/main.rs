@@ -217,6 +217,15 @@ enum Commands {
         channel: String,
     },
 
+    /// Read-only Social Academy & Royal Council Diagnostic Preview (calls POST /api/v2/society.preview)
+    SocietyPreview {
+        /// Raw JSON SeatCommand to preview (e.g. start_social_pilot / offer_capital_compact / amend_council_charter)
+        #[arg(long)]
+        cmd_json: String,
+        #[arg(long, default_value_t = 6)]
+        horizon_months: u16,
+    },
+
     /// Live WebSocket observer stream (prints real-time UI/clock changes without stealing human seat)
     Watch {
         /// Stop after receiving N frames (omit to stream until Ctrl-C)
@@ -746,6 +755,7 @@ async fn run() -> Result<(), String> {
                             return Ok(());
                         }
                         "court" => snap.pointer("/view/governance"),
+                        "society" | "ideology" | "council" | "academy" => snap.pointer("/view/society"),
                         "fiscal" => snap.pointer("/view/fiscal"),
                         "markets" | "tariffs" => snap.pointer("/view/markets"),
                         "fleets" | "military" => snap.pointer("/view/military"),
@@ -1264,6 +1274,46 @@ async fn run() -> Result<(), String> {
                         );
                     }
                 }
+            }
+        }
+
+        Commands::SocietyPreview {
+            cmd_json,
+            horizon_months,
+        } => {
+            let auth = sess.resolve(
+                cli.server.as_deref(),
+                cli.room.as_deref(),
+                cli.role.as_deref(),
+                cli.token.as_deref(),
+            )?;
+            let cmd_val: Value = serde_json::from_str(cmd_json)
+                .map_err(|e| format!("无法解析 --cmd-json: {e}"))?;
+            let res = http::post_json(
+                &auth.server,
+                "/api/v2/society.preview",
+                &json!({
+                    "room_id": auth.room_id,
+                    "token": auth.token,
+                    "cmd": cmd_val,
+                    "horizon_months": horizon_months,
+                }),
+            )
+            .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else if let Some(card) = res.get("card") {
+                println!("=== 社会科学院诊断预演 ===");
+                println!("  标题: {}", card["headline_zh"].as_str().unwrap_or("-"));
+                println!("  🟢 {}", card["green_zh"].as_str().unwrap_or("-"));
+                println!("  🔴 {}", card["red_zh"].as_str().unwrap_or("-"));
+                println!("  🟠 {}", card["amber_zh"].as_str().unwrap_or("-"));
+                println!("  ⚪ {}", card["white_zh"].as_str().unwrap_or("-"));
+                if let Some(band) = res["compact_acceptance_band_zh"].as_str() {
+                    println!("  📜 契约区间: {band}");
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
             }
         }
 
