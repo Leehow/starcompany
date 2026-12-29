@@ -46,6 +46,10 @@ export const RESOURCE_ZH = {
   armor_plate: '舰用装甲板',
   rare_gas: '稀有气体',
   luxury_goods: '贵族奢侈品',
+  machinery: '重型机械装备',
+  armaments: '军工制式武备',
+  ai_cores: '智脑算力核',
+  cultural_media: '典籍与星媒',
 };
 
 export const PLANET_CLASS_ZH = {

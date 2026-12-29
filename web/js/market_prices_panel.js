@@ -16,8 +16,12 @@ const COMMODITY_INFO = {
   composites: { name: '复合材料', icon: '🧩', cat: 'industrial', catZh: '工业品' },
   superconductors: { name: '超导元件', icon: '⚛', cat: 'industrial', catZh: '工业品' },
   armor_plate: { name: '舰用装甲板', icon: '🛡', cat: 'industrial', catZh: '工业品' },
+  machinery: { name: '重型机械装备', icon: '⚙', cat: 'industrial', catZh: '工业品' },
+  armaments: { name: '军工制式武备', icon: '🎯', cat: 'industrial', catZh: '工业品' },
+  ai_cores: { name: '智脑算力核', icon: '🧠', cat: 'industrial', catZh: '工业品' },
   consumer_goods: { name: '民用消费品', icon: '🛍', cat: 'consumer', catZh: '民生奢侈' },
   luxury_goods: { name: '贵族奢侈品', icon: '💎', cat: 'consumer', catZh: '民生奢侈' },
+  cultural_media: { name: '典籍与星媒', icon: '📜', cat: 'consumer', catZh: '民生奢侈' },
 };
 
 const COMMODITY_ORDER = [
@@ -29,8 +33,12 @@ const COMMODITY_ORDER = [
   'composites',
   'superconductors',
   'armor_plate',
+  'machinery',
+  'armaments',
+  'ai_cores',
   'consumer_goods',
   'luxury_goods',
+  'cultural_media',
 ];
 
 function escapeHtml(s) {
@@ -153,7 +161,7 @@ export function renderMarketPricesHtml({ role = 'lord', markets = {}, catFilter 
             <h2 class="v2-price-title">📊 国内 / 国际物资实时行情板</h2>
             <div class="v2-price-sub">
               ${isLord
-                ? '同步追踪国内 10 种全产业链物资成交价、环比涨跌、各星最低出厂价与已互开市场文明行情，辅助制定行业税率与进出口关税。'
+                ? `同步追踪国内 ${orderedRows.length} 种全产业链物资成交价、环比涨跌、各星最低出厂价与已互开市场文明行情，辅助制定行业税率与进出口关税。`
                 : '实时比对国内现货基准价、各星独立企业最低出厂报价与已互开市场伙伴的含关税到岸/离岸价，精准把握采购与套利窗口。'}
             </div>
           </div>
@@ -195,7 +203,7 @@ export function renderMarketPricesHtml({ role = 'lord', markets = {}, catFilter 
 
       <div class="v2-card" style="margin-top:12px">
         <div class="v2-card-title" style="flex-wrap:wrap;gap:8px">
-          <span>📈 10 种全产业链物资 · 国内价 vs 国际伙伴价</span>
+          <span>📈 ${orderedRows.length} 种全产业链物资 · 国内价 vs 国际伙伴价</span>
           <div class="v2-row" style="gap:5px;flex-wrap:wrap">
             ${CAT_TABS.map((c) => `
               <button type="button" class="v2-btn v2-btn-sm ${catFilter === c.id ? (isLord ? 'v2-btn-gold' : 'v2-btn-cyan') : 'v2-btn-ghost'}" data-prices-cat="${c.id}">${c.label}</button>

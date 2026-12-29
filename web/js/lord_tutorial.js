@@ -49,6 +49,7 @@ const TAB_LABELS = {
   map: '星图疆域',
   planets: '税政企业',
   court: '宫廷封臣',
+  society: '社科商议',
   treasury: '财政海关',
   warroom: '军务战区',
   charter: '宪章招标',
@@ -181,7 +182,7 @@ export function createLordTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
         </div>
       ` : ''}
       <div class="v2-between" style="gap:8px;margin-top:4px">
-        <span class="v2-muted" style="font-size:11px">AI 垄断公司已自动协同经营</span>
+        <span class="v2-muted" style="font-size:11px">随时可在顶栏「切公司」双开体验，或开启 AI 托管</span>
         <div class="v2-row" style="gap:6px">
           ${extraActionHtml}
           ${tut.all_core_done && cur.id !== 'court_graduation' && !tut.reward_claimed ? '<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-tut-claim>👑 领取 +500 嘉奖</button>' : ''}

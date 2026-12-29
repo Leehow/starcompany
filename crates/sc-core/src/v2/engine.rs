@@ -744,12 +744,11 @@ pub fn new_world_v2_with_bundle(
         battles: Vec::new(),
         battle_reports: Vec::new(),
         logs: vec![format!(
-            "2200.01.01 · 星区纪元开启：{} 与 {} 签署《帝国特许宪章》（{} 星系 / {} 帝国，Gini {}bp）",
+            "2200.01.01 · 星区纪元开启：{} 与 {} 签署《帝国特许宪章》，{} 个星系、{} 大星际政权就此启航。",
             lord_name,
             corp_name,
             spec.system_count,
             spec.empire_count,
-            0
         )],
         rules_cfg,
         last_applied_seq: 0,
@@ -770,12 +769,9 @@ pub fn new_world_v2_with_bundle(
         runtime_luts: Some(base_luts),
     };
     world.logs[0] = format!(
-        "2200.01.01 · 星区纪元开启：{} 星系 / {} 帝国从各自母星启航（纯整数均衡星图，Gini {}bp，单资源偏差 ≤{}bp，{} 处咽喉）",
+        "2200.01.01 · 星区纪元开启：{} 个星系、{} 大星际政权从各自母星启航，探索、商贸与星海博弈就此展开。",
         world.galaxy.report.system_count,
         world.galaxy.report.empire_count,
-        world.galaxy.report.gini_bp,
-        world.galaxy.report.max_per_res_spread_bp,
-        world.galaxy.report.chokepoint_count,
     );
 
     // Initialize CK governance, starter capital development & capital hop distances for all polities!

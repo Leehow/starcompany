@@ -7183,6 +7183,24 @@ fn execute_space_city_grouping<'a>(
     Ok((raw_deltas, serial_ships))
 }
 
+fn tag_non_player_space_city_daily_notes(world: &WorldV2, notes: &mut [(ShipId, u32, String)]) {
+    let player_pid = world.player_polity_id.as_str();
+    let player_cid = world.player_corp_id.as_str();
+    for (sid, _, note) in notes.iter_mut() {
+        if !note.starts_with("【舰城补给告警】") {
+            continue;
+        }
+        let is_player_ship = world.assets.ships.get(sid).is_some_and(|sh| match &sh.owner {
+            OwnerId::Polity(pid) => pid == player_pid,
+            OwnerId::Corp(cid) => cid == player_cid,
+            _ => false,
+        });
+        if !is_player_ship {
+            *note = format!("[NPC_INTERNAL] {note}");
+        }
+    }
+}
+
 fn step_space_city_day_inner(
     world: &mut WorldV2,
     allow_parallel: bool,
@@ -7208,6 +7226,7 @@ fn step_space_city_day_inner(
             .collect();
         let mut tagged_notes = Vec::new();
         run_serial_ship_batch(world, &all_ships, &cfg, &mkt_cfg, &mut tagged_notes, None)?;
+        tag_non_player_space_city_daily_notes(world, &mut tagged_notes);
         return Ok(tagged_notes.into_iter().map(|(_, _, s)| s).collect());
     }
 
@@ -7568,6 +7587,7 @@ fn step_space_city_day_inner(
         }
     }
 
+    tag_non_player_space_city_daily_notes(world, &mut all_notes);
     all_notes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(all_notes.into_iter().map(|(_, _, s)| s).collect())
 }
@@ -8363,9 +8383,15 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 }
             }
 
+            let is_player_ship = match &ent.owner_acc {
+                AccountId::Polity(pid) => pid == &world.player_polity_id,
+                AccountId::Corp(cid) => cid == &world.player_corp_id,
+                _ => false,
+            };
             if (city.last_month_promenade_owner_income.raw() > 0
                 || city.last_month_spares_output.raw() > 0)
                 && emit_note
+                && is_player_ship
             {
                 notes.push(format!(
                     "【太空舰城月结】「{}」商业天街上缴租税 {} Cr · 随舰平民薪资 {} Cr · 深空自产备件 {} 吨",

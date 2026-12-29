@@ -2216,6 +2216,23 @@ impl RoomActor {
         corp_events: Vec<String>,
         force_snapshot: bool,
     ) {
+        let lord_events: Vec<String> = lord_events
+            .into_iter()
+            .filter(|line| !line.contains("[CORP_ONLY]") && !line.contains("[NPC_INTERNAL]"))
+            .map(|line| {
+                line.replace("[LORD_ONLY] ", "")
+                    .replace("[LORD_ONLY]", "")
+            })
+            .collect();
+        let corp_events: Vec<String> = corp_events
+            .into_iter()
+            .filter(|line| !line.contains("[LORD_ONLY]") && !line.contains("[NPC_INTERNAL]"))
+            .map(|line| {
+                line.replace("[CORP_ONLY] ", "")
+                    .replace("[CORP_ONLY]", "")
+            })
+            .collect();
+
         let (next_lord, next_corp) =
             project_both_seats(&self.world, &self.lord_seat, &self.corp_seat);
 

@@ -412,8 +412,8 @@ function renderAcademySubTab(soc, uiState) {
 
       <form class="v2-card" data-soc-form="pilot" data-morph-key="soc-form-pilot">
         <div class="v2-card-title">
-          <span>🧪 社会实验试点（先推演四色诊断卡，再实盘立项）</span>
-          <span class="v2-muted" style="font-size:11.5px">三档严谨证据：同星群组分层 / 跨星匹配双重差分 / 单星描述</span>
+          <span>🧪 社会实验试点（先预演四色诊断卡，看清利弊再立项）</span>
+          <span class="v2-muted" style="font-size:11.5px">支持同星特区对照、跨星相似对照与单星观察三种试点方式</span>
         </div>
         <div class="v2-grid-2" style="gap:8px">
           <label class="v2-label">实践版本
@@ -422,11 +422,11 @@ function renderAcademySubTab(soc, uiState) {
           <label class="v2-label">实验组星球
             <select name="treatment_planet_id" class="v2-input">${planetOpts}</select>
           </label>
-          <label class="v2-label">实验设计档位
+          <label class="v2-label">试点对照方式
             <select name="mode" class="v2-input">
-              <option value="within_planet_cohort_split">同星群组分层实验（高置信）</option>
-              <option value="cross_planet_matched">跨星匹配双重差分（DiD）</option>
-              <option value="single_planet_descriptive">单星描述观察</option>
+              <option value="within_planet_cohort_split">同星划特区对照（结果最稳）</option>
+              <option value="cross_planet_matched">跨星找相似星球对照</option>
+              <option value="single_planet_descriptive">单星直接观察</option>
             </select>
           </label>
           <label class="v2-label">托管预算 (Cr) &amp; 周期 (月)
@@ -437,9 +437,9 @@ function renderAcademySubTab(soc, uiState) {
           </label>
         </div>
         <div class="v2-row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
-          <button type="button" class="v2-btn" data-soc-action="preview-pilot">🧭 后端权威推演（生成四色诊断卡）</button>
+          <button type="button" class="v2-btn" data-soc-action="preview-pilot">🧭 预演评估（生成四色诊断卡）</button>
           <button type="submit" class="v2-btn v2-btn-primary">🚀 正式启动试点</button>
-          ${uiState.previewLoading ? '<span class="v2-muted">正在向内核请求无泄密推演...</span>' : ''}
+          ${uiState.previewLoading ? '<span class="v2-muted">正在推演试点利弊与阶层反应...</span>' : ''}
           ${uiState.previewError ? `<span style="color:#fca5a5">${escapeHtml(uiState.previewError)}</span>` : ''}
         </div>
       </form>
@@ -448,7 +448,7 @@ function renderAcademySubTab(soc, uiState) {
 
       <!-- 3. Material Steering -->
       <form class="v2-card" data-soc-form="steering" data-morph-key="soc-form-steer">
-        <div class="v2-card-title"><span>🌱 物质土壤引导与 L4 政令颁行</span></div>
+        <div class="v2-card-title"><span>🌱 帝国思潮引导与正式政令颁行</span></div>
         <div class="v2-row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
           <label class="v2-label" style="flex:1;min-width:170px">实践版本
             <select name="version_id" class="v2-input">${versionOpts}</select>
@@ -456,7 +456,7 @@ function renderAcademySubTab(soc, uiState) {
           <label class="v2-label" style="min-width:130px">引导姿态
             <select name="posture" class="v2-input">
               <option value="catalyze">🌱 催化推广</option>
-              <option value="enact_decree">📜 颁行 L4 政令</option>
+              <option value="enact_decree">📜 正式颁布政令</option>
               <option value="neutral">⚖ 中立观察</option>
               <option value="suppress">🛡 压制阻断</option>
               <option value="suspend">⏸ 暂缓撤销</option>
@@ -518,8 +518,8 @@ function renderCouncilSubTab(soc, view) {
       <!-- 1. Emergent Constitution Overview & Preset Assembly -->
       <div class="v2-card" data-morph-key="soc-charter-builder">
         <div class="v2-card-title">
-          <span>🏛 皇家商议厅宪章组装台（零硬编码政体，由组件自然涌现）</span>
-          <span class="v2-pill v2-pill-gold">涌现政体：${escapeHtml(c.emergent_regime_zh || soc.emergent_regime_zh)}</span>
+          <span>🏛 皇家商议厅宪章组装台（自由拼装权限结构，自然演化出对应政体）</span>
+          <span class="v2-pill v2-pill-gold">当前政体：${escapeHtml(c.emergent_regime_zh || soc.emergent_regime_zh)}</span>
         </div>
         <div class="v2-row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px">
           <span class="v2-pill v2-pill-cyan v2-mono">👑 皇权并发通道：${num(c.crown_channels_total, 2)}</span>
@@ -651,9 +651,9 @@ function renderCompactSubTab(soc, view, uiState) {
             <div class="v2-card-title" style="margin-bottom:4px"><span>👑 凡尔赛式《首都特许与封地专营契约》</span></div>
             <div class="v2-muted" style="font-size:12px">${escapeHtml(soc.active_compact_summary_zh || '当前无生效契约')}</div>
             <div class="v2-row" style="gap:6px;margin-top:6px;flex-wrap:wrap">
-              <span class="v2-pill v2-mono">统一剩余权益账本：${num(eq.total_books)} 家</span>
+              <span class="v2-pill v2-mono">首都优先股分红账本：${num(eq.total_books)} 家</span>
               <span class="v2-pill v2-pill-gold v2-mono">生效优先股凭证：${num(eq.active_compact_claims)} 笔 (${fmtBp(eq.total_compact_residual_bp)})</span>
-              <span class="v2-pill v2-mono">单企优先池法定上限：${fmtBp(eq.max_preferred_pool_bp || 4500)}</span>
+              <span class="v2-pill v2-mono">单企分红池上限：${fmtBp(eq.max_preferred_pool_bp || 4500)}</span>
             </div>
           </div>
           ${active && active.active ? `
@@ -663,7 +663,7 @@ function renderCompactSubTab(soc, view, uiState) {
       </div>
 
       <form class="v2-card" data-soc-form="compact" data-morph-key="soc-form-compact">
-        <div class="v2-card-title"><span>📜 拟定新首都特许契约（贵族与总督按真实多期贴现自利 NPV 独立表决）</span></div>
+        <div class="v2-card-title"><span>📜 拟定新首都特许契约（贵族与总督按自身长期收益独立表决是否签字）</span></div>
         <div class="v2-col" style="gap:8px">
           <div class="v2-row" style="gap:10px;flex-wrap:wrap;font-size:12.5px">
             <span>首都专营锁定行业：</span>
@@ -675,13 +675,13 @@ function renderCompactSubTab(soc, view, uiState) {
             `).join('')}
           </div>
           <div class="v2-grid-2" style="gap:8px">
-            <label class="v2-label">首都优先分红池上限 (bp, &lt;=4500)
+            <label class="v2-label">首都优先分红池上限（万分点，上限 4500 即 45%）
               <input name="preferred_pool_cap_bp" type="number" min="500" max="4500" value="3000" class="v2-input">
             </label>
-            <label class="v2-label">总督外运原料回扣 (bp, &lt;=2500)
+            <label class="v2-label">总督外运原料回扣（万分点，上限 2500 即 25%）
               <input name="governor_rebate_bp" type="number" min="0" max="2500" value="1200" class="v2-input">
             </label>
-            <label class="v2-label">每位受邀贵族优先股配额 (bp)
+            <label class="v2-label">每位受邀贵族优先股配额（万分点，如 1000 = 10%）
               <input name="invite_residual_bp" type="number" min="200" max="2500" value="1000" class="v2-input">
             </label>
             <label class="v2-label">12 月分期履约安家补贴 (Cr) &amp; 契约期 (月)
@@ -841,10 +841,10 @@ function renderAscensionSubTab(soc) {
   `;
 }
 
-export function renderLordSocietyTabHtml(view, uiState) {
+export function renderLordSocietyTabHtml(view, uiState, { art = 'assets/lord_council.jpg', helpOpen = false } = {}) {
   const soc = view?.society;
   if (!soc || !soc.is_lord_view) {
-    return '<div class="v2-card"><div class="v2-empty">正在等待社会科学与皇家商议厅权威投影...</div></div>';
+    return '<div class="v2-card"><div class="v2-empty">正在等待社会科学与皇家商议厅数据...</div></div>';
   }
   const activeSub = uiState?.subTab || 'academy';
 
@@ -857,20 +857,33 @@ export function renderLordSocietyTabHtml(view, uiState) {
 
   return `
     <div class="v2-col" style="gap:12px" data-morph-key="lord-society-root">
-      <div class="v2-section-banner" data-morph-key="lord-society-banner">
-        <div>
-          <h2>🏛 帝国社会科学院 · 皇家商议厅与活态思潮中枢</h2>
-          <p>
-            <strong>${escapeHtml(soc.sovereign_grand_title_zh)}</strong> ·
-            当前涌现政体：<strong style="color:#fde68a">${escapeHtml(soc.emergent_regime_zh)}</strong>
-          </p>
+      <div class="v2-chamber-stage" data-morph-key="stage-society" style="background-image:url('${escapeHtml(art)}');background-size:cover;background-position:center 35%">
+        <img class="v2-chamber-art" src="${escapeHtml(art)}" alt="帝国社会科学院与皇家商议厅" decoding="sync">
+        <div class="v2-chamber-scrim"></div>
+        <div class="v2-chamber-top">
+          <div class="v2-chamber-title-block">
+            <div class="v2-chamber-kicker">IMPERIAL ACADEMY OF SOCIAL SCIENCES &amp; ROYAL COUNCIL</div>
+            <h2>🏛 帝国社会科学院与皇家商议厅</h2>
+          </div>
+          <div class="v2-chamber-kpis">
+            <span class="v2-pill v2-pill-gold">👑 ${escapeHtml(soc.sovereign_grand_title_zh)}</span>
+            <span class="v2-pill v2-pill-cyan">政体：${escapeHtml(soc.emergent_regime_zh)}</span>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-toggle-help="society" title="展开或收起社科与商议厅玩法说明">${helpOpen ? '✕ 收起说明' : 'ⓘ 制度'}</button>
+          </div>
         </div>
-        <div class="v2-row" style="gap:6px;flex-wrap:wrap">
-          ${SUB_TABS.map((t) => `
-            <button type="button" class="v2-btn v2-btn-sm ${activeSub === t.id ? 'v2-btn-primary' : ''}" data-soc-subtab="${t.id}">
-              ${escapeHtml(t.label)}
-            </button>
-          `).join('')}
+        ${helpOpen ? `
+          <div class="v2-chamber-note">
+            玩法指引：① 在「社科院与四层思潮」派调查团发现民间火种，先用四色诊断卡看清收益与阶层抵制，再通过局部试点和物质引导改变社会风潮；② 在「皇家商议厅宪章」自由组合内阁、议会或独裁架构，权衡办事并发通道与权力让渡；③ 用「凡尔赛首都契约」把高端产业集中到首都并给贵族分红；④ 在「圣殿与桂冠殿堂」任命名人表率或体验把荣誉全归自己的大独裁者玩法；⑤ 跨层极化思潮最终会触发文明飞升与深空危机。
+          </div>
+        ` : ''}
+        <div class="v2-chamber-bottom">
+          <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+            ${SUB_TABS.map((t) => `
+              <button type="button" class="v2-btn v2-btn-sm ${activeSub === t.id ? 'v2-btn-primary' : ''}" data-soc-subtab="${t.id}">
+                ${escapeHtml(t.label)}
+              </button>
+            `).join('')}
+          </div>
         </div>
       </div>
       ${bodyHtml}

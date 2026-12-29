@@ -606,9 +606,9 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
             <span class="v2-muted" style="font-size:11px;margin-left:6px">表面装甲护盾 × 外挂武备小艇 × 内部固定舱与可换内饰</span>
           </div>
           <div class="v2-seg">
-            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${isMd ? 'is-active' : ''}" data-lego-set-mode="multideck">🏛 三维多甲板蓝图 (1–4层)</button>
-            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${is2d ? 'is-active' : ''}" data-lego-set-mode="lego">🧱 2D 积木快拼</button>
-            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${state.mode === 'classic_slots' ? 'is-active' : ''}" data-lego-set-mode="classic_slots">🔩 传统七角色 CAD</button>
+            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${isMd ? 'is-active' : ''}" data-lego-set-mode="multideck">🏛 三维多甲板（推荐）</button>
+            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${is2d ? 'is-active' : ''}" data-lego-set-mode="lego">🧱 2D 快拼</button>
+            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${state.mode === 'classic_slots' ? 'is-active' : ''}" data-lego-set-mode="classic_slots">🔩 传统槽位</button>
           </div>
         </div>
       </div>
@@ -870,7 +870,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
 
           <div class="v2-card" style="padding:11px 13px">
             <div class="v2-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
-              <div class="v2-card-title" style="margin:0;font-size:13.5px"><span>⚡ 四重纯整数物理硬约束实时遥测</span></div>
+              <div class="v2-card-title" style="margin:0;font-size:13.5px"><span>⚡ 舰船四重物理承力遥测</span></div>
               ${ev ? `<span class="v2-pill ${specsValid ? 'v2-pill-good' : 'v2-pill-danger'}">${specsValid ? '✓ 龙骨承力与动力闭环合格' : '⚠ 存在待解除工程红线'}</span>` : ''}
             </div>
 
@@ -947,7 +947,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
                   </div>
                 </details>
               ` : ''}
-            ` : `<div class="v2-empty">${state.previewError ? esc(state.previewError) : '⏳ 正在请求 Rust 纯整数承力拓扑与场景模拟...'}</div>`}
+            ` : `<div class="v2-empty">${state.previewError ? esc(state.previewError) : '⏳ 正在验算舰体承力拓扑与性能...'}</div>`}
           </div>
 
           ${ev ? `

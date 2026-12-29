@@ -488,9 +488,25 @@ pub fn apply_launch_survey(
         completes_day,
         completed: false,
         discovered_sparks: Vec::new(),
-        summary_zh: format!("社会调查团已启程前往 {target_id}（预计 {duration_days} 日后回报）"),
+        summary_zh: {
+            let target_label = world
+                .galaxy
+                .planets
+                .get(target_id)
+                .map(|p| p.name.as_str())
+                .or_else(|| world.polities.get(target_id).map(|p| p.name.as_str()))
+                .unwrap_or(target_id);
+            format!("社会调查团已启程前往「{target_label}」（预计 {duration_days} 日后回报）")
+        },
     };
 
+    let target_label = world
+        .galaxy
+        .planets
+        .get(target_id)
+        .map(|p| p.name.clone())
+        .or_else(|| world.polities.get(target_id).map(|p| p.name.clone()))
+        .unwrap_or_else(|| target_id.to_string());
     world.society.schedule_expiry(
         completes_day,
         format!("survey:{polity_id}:{sid}"),
@@ -498,7 +514,7 @@ pub fn apply_launch_survey(
     if let Some(ps) = world.society.polities.get_mut(polity_id) {
         ps.surveys.push(rec);
     }
-    Ok(format!("已立项社会田野调研 [{sid}] -> {target_id}（经费 {budget_cr} Cr）"))
+    Ok(format!("已派出社会田野调研团前往「{target_label}」（经费 {budget_cr} Cr）"))
 }
 
 /// Start an immutable Social Pilot Experiment bound to `(version_id, bundle_hash, baseline_snapshot)`.
@@ -695,20 +711,54 @@ pub fn step_day_expiry_buckets(world: &mut WorldV2) -> Vec<String> {
         let pol_id = parts.next().unwrap_or("");
         let item_id = parts.next().unwrap_or("");
         if kind == "survey" {
-            let mut completed_msg = None;
+            let pol_name = world
+                .polities
+                .get(pol_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| pol_id.to_string());
+            let is_player_pol = pol_id == world.player_polity_id;
+            let mut target_id_opt = None;
             if let Some(ps) = world.society.polities.get_mut(pol_id) {
                 if let Some(sv) = ps.surveys.iter_mut().find(|s| s.survey_id == item_id) {
                     sv.completed = true;
-                    sv.summary_zh = format!("社会调研 [{item_id}] 报告已送达社会科学院");
-                    completed_msg = Some(format!("【社会调研回报】{pol_id} 完成调研 {item_id}"));
+                    target_id_opt = Some(match &sv.target {
+                        SurveyTarget::DomesticPlanet { planet_id } => planet_id.clone(),
+                        SurveyTarget::ForeignTradePartner { polity_id } => polity_id.clone(),
+                    });
                 }
             }
-            if let Some(m) = completed_msg {
-                notes.push(m);
+            let target_label = target_id_opt
+                .as_deref()
+                .and_then(|tid| {
+                    world
+                        .galaxy
+                        .planets
+                        .get(tid)
+                        .map(|p| p.name.clone())
+                        .or_else(|| world.polities.get(tid).map(|p| p.name.clone()))
+                })
+                .unwrap_or_else(|| "目标星域".to_string());
+            if let Some(ps) = world.society.polities.get_mut(pol_id) {
+                if let Some(sv) = ps.surveys.iter_mut().find(|s| s.survey_id == item_id) {
+                    sv.summary_zh = format!("「{target_label}」田野调研报告已送达社会科学院");
+                }
+            }
+            if is_player_pol {
+                notes.push(format!(
+                    "[LORD_ONLY] 【社会调研回报】{pol_name} 完成对「{target_label}」的田野调查，报告已送达社会科学院。"
+                ));
             }
         } else if kind == "pilot" {
-            // Mark ready for post-ownership-change monthly attribution (or emit keyframe alert).
-            notes.push(format!("【社会试点届满】{pol_id} 试点 {item_id} 到期，将于月末完成实证归因报告"));
+            if pol_id == world.player_polity_id {
+                let pol_name = world
+                    .polities
+                    .get(pol_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| pol_id.to_string());
+                notes.push(format!(
+                    "[LORD_ONLY] 【社会试点届满】{pol_name} 一项社会试点已到期，将于月末出具四色实证评估报告。"
+                ));
+            }
         }
     }
     notes

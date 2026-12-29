@@ -166,7 +166,7 @@ export function renderLordVoyagerChartersHtml(view) {
         <div>
           <strong style="font-size:15px;color:#7dd3fc">⚓ 特许远洋行商世家 ·《星海行商皇状》与星海自由游商船团</strong>
           <div class="v2-muted" style="font-size:11.5px;margin-top:2px">
-            与世袭星球封地严格互斥：未受封显贵向皇室实缴反向挂钩的「星海皇状特许金」，渐进变卖首都资产向特许船厂定制远洋特许巨轮，自负盈亏跨星系套利并按带亏损结转净利上缴皇室贡税。
+            未受封的富贵世家可向皇室缴纳特许金，定制远洋巨轮跨星系跑商套利并按净利上缴贡税（与世袭星球封地二选一）。
           </div>
         </div>
         <div class="v2-row" style="gap:6px;flex-wrap:wrap">

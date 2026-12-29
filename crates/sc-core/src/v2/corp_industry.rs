@@ -81,6 +81,20 @@ pub fn hull_class_key(hull_class: HullClass) -> &'static str {
 }
 
 #[inline]
+pub fn hull_class_zh(hull_class: HullClass) -> &'static str {
+    match hull_class {
+        HullClass::Corvette => "护卫舰",
+        HullClass::Destroyer => "驱逐舰",
+        HullClass::Cruiser => "巡洋舰",
+        HullClass::Battleship => "战列舰",
+        HullClass::Mining => "采矿船",
+        HullClass::Freighter => "货船",
+        HullClass::Colony => "殖民船",
+        HullClass::Survey => "探测艇",
+    }
+}
+
+#[inline]
 pub fn yard_scale_key(scale: YardScale) -> &'static str {
     match scale {
         YardScale::Small => "small",
@@ -3349,9 +3363,9 @@ fn quote_with_advance_ex(
         .count() as u32;
     if berths == 0 {
         errors.push(format!(
-            "尚未建成「{}」（无法承建 {:?} 级舰体，请先扩建对应级别总装厂）",
+            "尚未建成「{}」（无法承建{}级舰体，请先在船坞扩建对应船台）",
             scale.label_zh(),
-            bp.hull_class
+            hull_class_zh(bp.hull_class)
         ));
     } else if busy_on_scale >= berths
         && !(contract_id.is_none() && deployment_mode == Some("contract"))
@@ -3729,7 +3743,12 @@ fn quote_with_advance_ex(
     let mut concession_savings = Milli::ZERO;
     for ml in &material_lines {
         if ml.channel == "blocked" {
-            errors.push(format!("物资 {} 订货受阻：{}", ml.resource_id, ml.note));
+            let note = ml.note.trim();
+            if note.is_empty() {
+                errors.push(format!("{}订货受阻", ml.resource_id));
+            } else {
+                errors.push(format!("订货受阻：{}", note));
+            }
         }
         if ml.concession_credit_qty.raw() > 0 {
             let ref_p = vic3_economy::domestic_price(world, &corp.host_polity_id, &ml.resource_id);

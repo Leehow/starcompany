@@ -36,11 +36,11 @@ function pickTarget(selectors) {
 }
 
 const STEP_SELECTORS = {
-  science_budget: ['[data-form-science-budget] button[type="submit"]', '[data-corp-subtab="laws_bench"]', '[data-corp-dock] [data-tab="science"]'],
+  science_budget: ['[data-form-patent-frontiers] button[type="submit"]', '[data-form-science-budget] button[type="submit"]', '[data-corp-dock] [data-tab="science"]'],
   prototype_bench: ['[data-form-proto-design] button[type="submit"]', '[data-bench-test]', '[data-corp-subtab="laws_bench"]', '[data-corp-dock] [data-tab="science"]'],
   modular_blueprint: ['[data-lego-save-btn]', '[data-form-lego-blueprint] button[type="submit"]', '[data-form-blueprint] button[type="submit"]', '[data-corp-dock] [data-tab="blueprints"]'],
   workshop_supply: ['[data-form-workshop-line] button[type="submit"]', '[data-upgrade-ws]', '[data-corp-subtab="component_workshops"]', '[data-corp-dock] [data-tab="shipyard"]'],
-  drydock_launch: ['[data-confirm-jit-build]', '[data-build-ship]', '[data-open-quote]', '[data-form-quote] button[type="submit"]', '[data-corp-dock] [data-tab="shipyard"]'],
+  drydock_launch: ['[data-confirm-jit-build]', '[data-build-ship]:not([disabled])', '[data-open-quote]', '[data-form-quote] button[type="submit"]', '[data-corp-dock] [data-tab="shipyard"]'],
   patent_or_mine: ['[data-file-patent]', '[data-form-bid] button[type="submit"]', '[data-corp-subtab="patents_vendors"]', '[data-corp-dock] [data-tab="concessions"]'],
 };
 
@@ -110,6 +110,29 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
     spotEl.style.top = `${Math.max(4, r.top - pad)}px`;
     spotEl.style.width = `${Math.min(window.innerWidth - 8, r.width + pad * 2)}px`;
     spotEl.style.height = `${Math.min(window.innerHeight - 8, r.height + pad * 2)}px`;
+
+    // Smart anti-overlap docking: move to bottom-left beside the dock if bottom-right would cover forms/save/expand buttons!
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const cw = coachEl.getBoundingClientRect().width || 330;
+    const ch = coachEl.getBoundingClientRect().height || 165;
+    const brBox = { left: vw - cw - 18, top: vh - ch - 18, right: vw - 18, bottom: vh - 18 };
+    const overlapsTarget = !(
+      brBox.right < r.left - 8 ||
+      brBox.left > r.right + 8 ||
+      brBox.bottom < r.top - 8 ||
+      brBox.top > r.bottom + 8
+    );
+    const rightHeavyTab = ['blueprints', 'shipyard', 'science', 'concessions'].includes(curTab);
+    if (overlapsTarget || rightHeavyTab) {
+      coachEl.style.left = '96px';
+      coachEl.style.right = 'auto';
+      coachEl.style.bottom = '16px';
+    } else {
+      coachEl.style.left = 'auto';
+      coachEl.style.right = '18px';
+      coachEl.style.bottom = '16px';
+    }
   }
 
   function render(view) {
@@ -138,6 +161,9 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
 
     if (minimized) {
       spotEl.hidden = true;
+      coachEl.style.left = 'auto';
+      coachEl.style.right = '18px';
+      coachEl.style.bottom = '16px';
       morphHtml(
         coachEl,
         `<button type="button" class="v2-corp-tut-min-pill" style="pointer-events:auto" data-ctut-expand title="点击展开总师新手引导">
@@ -174,9 +200,15 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
           </div>
         ` : ''}
         <div class="v2-between" style="gap:6px">
-          <span class="v2-muted" style="font-size:10.5px">拟合→试车→定型→排产造船</span>
+          <span class="v2-muted" style="font-size:10.5px">研发→试车→设计→造船</span>
           <div class="v2-row" style="gap:5px">
-            ${needJump || cur.id === 'workshop_supply' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="${escapeHtml(cur.target_tab)}" data-ctut-step="${escapeHtml(cur.id)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>` : ''}
+            ${needJump
+              ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="${escapeHtml(cur.target_tab)}" data-ctut-step="${escapeHtml(cur.id)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>`
+              : cur.id === 'prototype_bench'
+                ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="science" data-ctut-step="prototype_bench">切到「物理探针与台架试车」→</button>`
+                : cur.id === 'workshop_supply'
+                  ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="shipyard" data-ctut-step="workshop_supply">切到「七大组件车间」→</button>`
+                  : ''}
             ${tut.all_core_done && !tut.reward_claimed ? '<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-ctut-claim>🏭 领取工业基金</button>' : ''}
           </div>
         </div>

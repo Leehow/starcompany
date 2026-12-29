@@ -170,7 +170,8 @@ const COMMODITY_META = [
   { id: 'consumer_goods', name: '民用消费品', short: '消费品', cat: 'consumer', icon: '🛍' },
   { id: 'luxury_goods', name: '贵族奢侈品', short: '奢侈品', cat: 'consumer', icon: '💎' },
   { id: 'machinery', name: '重型机械装备', short: '机械', cat: 'industrial', icon: '⚙' },
-  { id: 'armaments', name: '军工制式武备', short: '武备', cat: 'industrial', icon: '🛡' },
+  { id: 'armaments', name: '军工制式武备', short: '武备', cat: 'industrial', icon: '🎯' },
+  { id: 'ai_cores', name: '智脑算力核', short: '智脑', cat: 'industrial', icon: '🧠' },
   { id: 'cultural_media', name: '典籍与星媒', short: '典籍', cat: 'consumer', icon: '📜' },
 ];
 
@@ -213,14 +214,14 @@ const DEV_FOCUS_LABELS = {
 };
 
 const HULL_META = {
-  corvette: { label: '护卫舰 (Corvette)', cmd: 1, screen: true, cap: false },
-  destroyer: { label: '驱逐舰 (Destroyer)', cmd: 2, screen: true, cap: false },
-  cruiser: { label: '巡洋舰 (Cruiser)', cmd: 4, screen: false, cap: true },
-  battleship: { label: '战列舰 (Battleship)', cmd: 8, screen: false, cap: true },
-  mining: { label: '采矿船 (Mining)', cmd: 1, screen: false, cap: false },
-  freighter: { label: '货船 (Freighter)', cmd: 1, screen: false, cap: false },
-  colony: { label: '殖民船 (Colony)', cmd: 1, screen: false, cap: false },
-  survey: { label: '探测艇 (Survey)', cmd: 1, screen: false, cap: false },
+  corvette: { label: '护卫舰', cmd: 1, screen: true, cap: false },
+  destroyer: { label: '驱逐舰', cmd: 2, screen: true, cap: false },
+  cruiser: { label: '巡洋舰', cmd: 4, screen: false, cap: true },
+  battleship: { label: '战列舰', cmd: 8, screen: false, cap: true },
+  mining: { label: '采矿船', cmd: 1, screen: false, cap: false },
+  freighter: { label: '货船', cmd: 1, screen: false, cap: false },
+  colony: { label: '殖民船', cmd: 1, screen: false, cap: false },
+  survey: { label: '探测艇', cmd: 1, screen: false, cap: false },
 };
 
 const DOCTRINE_LABELS = {
@@ -612,6 +613,8 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
   let drawerPlanetId = null;
   let inlinePlanetPanel = null;
   let selectedPlanetId = null;
+  let firmHealthFilter = 'all'; // 'all' | 'distressed' | 'protected' | 'profitable'
+  let hideLordGuide = false;
   let tariffCategoryFilter = 'all';
   let pricesCategoryFilter = 'all';
   let mapOverlay = 'polity';
@@ -1045,6 +1048,40 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     `;
   }
 
+  function renderLordGuidanceStripHtml(ctx) {
+    if (hideLordGuide || !ctx) return '';
+    const items = [];
+    const canSurveyCount = toList(ctx.systemsMap).filter((s) => s.can_survey).length;
+    const surveysDone = Array.isArray(ctx.raw?.society?.surveys) ? ctx.raw.society.surveys.length : 0;
+    const overDom = num(ctx.myPolity?.over_domain, 0);
+    const activeTenders = toList(ctx.tenders).filter((t) => t.status === 'open' || t.status === 'corp_quoted').length;
+
+    if (overDom > 0 && activeTab !== 'court') {
+      items.push({ tab: 'court', text: `⚠ 直辖领地超出上限 (${overDom}) · 去宫廷分封或派总督 →` });
+    }
+    if (canSurveyCount > 0 && activeTab !== 'map') {
+      items.push({ tab: 'map', text: `🔭 有 ${canSurveyCount} 个相邻未知星系待勘探 →` });
+    }
+    if (surveysDone === 0 && activeTab !== 'society') {
+      items.push({ tab: 'society', text: '🔬 社科院尚未派出田野调查团 · 去社科商议 →' });
+    }
+    if (activeTenders === 0 && toList(ctx.procurements).length === 0 && activeTab !== 'charter') {
+      items.push({ tab: 'charter', text: '📣 尚未发布海军军购招标 · 去宪章招标 →' });
+    }
+    if (items.length === 0) return '';
+    return `
+      <div class="v2-between" data-morph-key="lord-guidance-strip" style="padding:7px 12px;margin-bottom:10px;border-radius:9px;background:rgba(120,53,15,0.22);border:1px solid rgba(212,168,79,0.38);gap:8px;flex-wrap:wrap">
+        <div class="v2-row" style="gap:6px;flex-wrap:wrap;align-items:center">
+          <span class="v2-pill v2-pill-gold" style="font-size:10.5px">💡 御前建议</span>
+          ${items.slice(0, 3).map((it) => `
+            <button type="button" class="v2-btn v2-btn-sm" data-jump-tab="${escapeHtml(it.tab)}">${escapeHtml(it.text)}</button>
+          `).join('')}
+        </div>
+        <button type="button" class="v2-btn v2-btn-xs v2-btn-ghost" data-lord-dismiss-guide title="本次会话隐藏御前建议条">✕</button>
+      </div>
+    `;
+  }
+
   function renderDock(ctx) {
     const crisisHouses = ctx.houses.filter((h) => {
       const k = parseStance(h).key;
@@ -1209,7 +1246,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     if (!el) return;
     const rep = ctx.report;
     const repStr = rep
-      ? `<span class="v2-mono">种子:${escapeHtml(rep.map_seed)} · 交叉:${rep.intersections ?? 0}</span>`
+      ? `<span class="v2-mono">星区编号 ${escapeHtml(rep.map_seed)}</span>`
       : '';
     const govLegendItems = `<span class="v2-res-legend-item" style="color:#f6dc9b">${nobleShieldLegendSvg(12)}<span>分封世家</span></span><span class="v2-res-legend-item" style="color:#bae6fd">${governorSealSvg(12)}<span>流官总督</span></span>`;
     const chipLegendItems = mapChipMode === 'resources' ? renderMapResourceLegendHtml() : renderMapImperialLegendHtml();
@@ -1701,14 +1738,34 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             </div>
           </div>
 
-          <!-- 8 Independent Per-Planet Domestic Sector Companies Ledger -->
+          <!-- Independent Per-Planet Domestic Sector Companies Ledger (with Quick Health Filter) -->
           <div class="v2-choice-deck">
-            <div class="v2-choice-section-title">
-              <span>🏭 本星 8 大独立行业公司（自由竞争销量配额 · 单独调税影响利润与扩产 · 可定向资助）</span>
-              <span class="v2-mono v2-muted">企业税总计 <b class="v2-gold">+${fmt(econ.corporate_tax_total, 1)} Cr/月</b></span>
+            <div class="v2-choice-section-title" style="flex-wrap:wrap;gap:8px">
+              <span>🏭 本星 ${firms.length} 大独立行业公司（调税影响利润与扩产 · 可设重点或资助）</span>
+              <div class="v2-row" style="gap:6px;flex-wrap:wrap;align-items:center">
+                <div class="v2-seg">
+                  ${(() => {
+                    const distCnt = firms.filter((fm) => fm.suspended || num(fm.last_net_profit, 0) < 0).length;
+                    const protCnt = firms.filter((fm) => policy.protected_sector === fm.sector).length;
+                    const profCnt = firms.filter((fm) => !fm.suspended && num(fm.last_net_profit, 0) >= 0).length;
+                    return [
+                      { id: 'all', lbl: `全部 (${firms.length})` },
+                      { id: 'distressed', lbl: `⚠ 亏损/停工 (${distCnt})` },
+                      { id: 'protected', lbl: `★ 重点扶持 (${protCnt})` },
+                      { id: 'profitable', lbl: `💰 盈利稳健 (${profCnt})` },
+                    ].map((ft) => `<button type="button" class="${firmHealthFilter === ft.id ? 'is-active' : ''}" data-firm-health-filter="${ft.id}">${ft.lbl}</button>`).join('');
+                  })()}
+                </div>
+                <span class="v2-mono v2-muted">企业税总计 <b class="v2-gold">+${fmt(econ.corporate_tax_total, 1)} Cr/月</b></span>
+              </div>
             </div>
             <div class="v2-firm-grid">
-              ${firms.map((fm) => {
+              ${firms.filter((fm) => {
+                if (firmHealthFilter === 'distressed') return fm.suspended || num(fm.last_net_profit, 0) < 0;
+                if (firmHealthFilter === 'protected') return policy.protected_sector === fm.sector;
+                if (firmHealthFilter === 'profitable') return !fm.suspended && num(fm.last_net_profit, 0) >= 0;
+                return true;
+              }).map((fm) => {
                 const sec = fm.sector;
                 const taxBp = num(fm.last_tax_rate_bp, 1500);
                 const netP = num(fm.last_net_profit, 0);
@@ -2302,22 +2359,29 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       return parseGov(rec || p.governance_mode).mode !== 'revolt';
     });
 
+    const secCount = ctx.sectorCatalog.length || 11;
+    const commCount = COMMODITY_META.length;
+    const commRawCount = COMMODITY_META.filter((c) => c.cat === 'raw').length;
+    const commIndCount = COMMODITY_META.filter((c) => c.cat === 'industrial').length;
+    const commConCount = COMMODITY_META.filter((c) => c.cat === 'consumer').length;
+
     const revStreams = [
       { icon: '🧾', name: '工资代扣税', val: num(mob.last_tax, 0), color: '#81d8bf' },
       { icon: '🏙', name: '城市消费税月入', val: num(fiscal.last_city_consumption_tax, 0), color: '#34d399' },
-      { icon: '🏭', name: '8类行业公司税月入', val: num(fiscal.last_domestic_corp_tax, 0), color: '#edcb83' },
+      { icon: '🏭', name: `${secCount}类行业公司税月入`, val: num(fiscal.last_domestic_corp_tax, 0), color: '#edcb83' },
       { icon: '🚀', name: '国家垄断公司税分成', val: num(fiscal.last_player_corp_tax, 0), color: '#38bdf8' },
       { icon: '⚓', name: '跨国海关关税月入', val: num(fiscal.last_monthly_tariff_revenue, 0), color: '#c084fc' },
     ];
 
     morphHtml(stageEl, `
       <div class="v2-chamber-wrap" data-morph-key="tab-treasury">
+        ${renderLordGuidanceStripHtml(ctx)}
         ${imperialChamberStageHtml({
           tabId: 'treasury',
           art: LORD_ART.exchequer,
-          kicker: 'GRAND EXCHEQUER · PURE-CREDIT TAXATION & CUSTOMS HOUSE',
+          kicker: 'GRAND EXCHEQUER · TAXATION & CUSTOMS HOUSE',
           title: '⚖ 皇家财政部与海关总署',
-          note: '领主只管理信用币财政，不直接占有实体物资；在此统一调节帝国默认城市消费税、8大行业公司税率与10种商品跨国关税。星际市场默认关闭，须在「列强外交」探明文明并签署互开市场条约后方开启跨国贸易。',
+          note: `领主统一掌管帝国信用币财政，在此调节城市消费税、${secCount} 大行业默认税率与 ${commCount} 种商品的跨国关税。星际市场默认封闭，须在「列强外交」探明其他文明并签署互开市场条约后开启跨国贸易。`,
           noteOpen: openHelpTabs.has('treasury'),
           kpisHtml: `
             <span class="v2-pill v2-pill-gold">💰 皇家国库 ${fmt(ctx.treasury, 1)} Cr</span>
@@ -2338,10 +2402,10 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           `,
         })}
 
-        <!-- Center Visual Player-Choice Deck: Empire Default City Tax + 8-Sector Corporate Tax Matrix -->
+        <!-- Center Visual Player-Choice Deck: Empire Default City Tax + All-Sector Corporate Tax Matrix -->
         <div class="v2-choice-deck">
           <div class="v2-choice-section-title">
-            <span>🏙 帝国默认城市消费税 &amp; 8 大行业公司税率（可在「税政企业」按单星单独覆盖）</span>
+            <span>🏙 帝国默认城市消费税 &amp; ${secCount} 大行业公司税率（可在「税政企业」按单星单独覆盖）</span>
             <button type="button" class="v2-btn v2-btn-sm" data-jump-tab="planets">🏛 单星独立税政 →</button>
           </div>
 
@@ -2398,15 +2462,15 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             </div>
           `}
 
-          <!-- Fine-Grained Per-Commodity Tariff & Embargo Console (All 10 Goods!) -->
+          <!-- Fine-Grained Per-Commodity Tariff & Embargo Console (All 14 Goods!) -->
           <div class="v2-choice-section-title" style="flex-wrap:wrap;margin-top:4px">
-            <span>⚓ 单商品精细海关关税与禁运（10 种全产业链商品）</span>
+            <span>⚓ 单商品精细海关关税与禁运（${commCount} 种全产业链商品）</span>
             <div class="v2-seg">
               ${[
-                { id: 'all', lbl: '全部 (10)' },
-                { id: 'raw', lbl: '原材料 (4)' },
-                { id: 'industrial', lbl: '工业品 (4)' },
-                { id: 'consumer', lbl: '民生奢侈 (2)' },
+                { id: 'all', lbl: `全部 (${commCount})` },
+                { id: 'raw', lbl: `原材料 (${commRawCount})` },
+                { id: 'industrial', lbl: `工业品 (${commIndCount})` },
+                { id: 'consumer', lbl: `民生奢侈 (${commConCount})` },
               ].map((cat) => `<button type="button" class="${tariffCategoryFilter === cat.id ? 'is-active' : ''}" data-tariff-cat="${cat.id}">${cat.lbl}</button>`).join('')}
             </div>
           </div>
@@ -2765,8 +2829,16 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           }).join('')}
         </div>
 
-        ${renderLordSpaceCityInspectorHtml(ctx.raw)}
-        ${renderLordShipCutawayTabsHtml(ctx.raw)}
+        <details class="v2-fold" data-fold-key="warroom_space_city" ${openFoldKeys.has('warroom_space_city') ? 'open' : ''}>
+          <summary>
+            <span>🏙 进阶：巨舰太空移动城市补给剖面与内部舱室改装</span>
+            <span class="v2-fold-chevron"></span>
+          </summary>
+          <div class="v2-fold-body v2-col" style="gap:10px">
+            ${renderLordSpaceCityInspectorHtml(ctx.raw)}
+            ${renderLordShipCutawayTabsHtml(ctx.raw)}
+          </div>
+        </details>
 
         ${(() => {
           const po = ctx.raw?.military?.peacetime_ops;
@@ -2788,7 +2860,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                 <div>
                   <strong class="v2-serif" style="font-size:15.5px;color:#bae6fd">⚓ 中大型舰和平期平战结合运营 · 一键推荐预设</strong>
                   <div class="v2-muted" style="font-size:11.5px;margin-top:2px">
-                    和平期可将中大型/泰坦舰的巨型弹药与物资舱外租娱乐/商贸、带员转租贸易公司或执行边疆基建/科研，兼顾租金冲抵维保、练兵与 Duane 可靠性爬坡；非龙骨局部改装可与在港租舱和军训并行运转。
+                    和平期可将中大型/泰坦舰的巨型弹药与物资舱外租娱乐/商贸、带员转租贸易公司或执行边疆基建/科研，兼顾租金冲抵维保、练兵与长期服役可靠性提升；非龙骨局部改装可与在港租舱和军训并行运转。
                   </div>
                 </div>
                 <div class="v2-row" style="gap:6px;flex-wrap:wrap">
@@ -3313,7 +3385,15 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     if (activeTab === 'planets') renderPlanetsTab(ctx);
     else if (activeTab === 'court') renderCourtTab(ctx);
     else if (activeTab === 'society') {
-      morphHtml(stageEl, renderLordSocietyTabHtml(ctx.raw, societyUiState));
+      morphHtml(stageEl, `
+        <div class="v2-chamber-wrap" data-morph-key="tab-society">
+          ${renderLordGuidanceStripHtml(ctx)}
+          ${renderLordSocietyTabHtml(ctx.raw, societyUiState, {
+            art: LORD_ART.council,
+            helpOpen: openHelpTabs.has('society'),
+          })}
+        </div>
+      `);
     }
     else if (activeTab === 'treasury') renderTreasuryTab(ctx);
     else if (activeTab === 'prices') {
@@ -3804,6 +3884,16 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
         import_embargo: btn.dataset.impEmb === 'true',
         export_embargo: btn.dataset.expEmb === 'true',
       });
+      return;
+    }
+    if (btn.dataset.lordDismissGuide !== undefined) {
+      hideLordGuide = true;
+      renderCurrentTab(true);
+      return;
+    }
+    if (btn.dataset.firmHealthFilter) {
+      firmHealthFilter = btn.dataset.firmHealthFilter;
+      renderCurrentTab(true);
       return;
     }
     if (btn.dataset.jumpTab) {

@@ -985,10 +985,14 @@ pub(in crate::v2) fn plan_with_ctx<'a>(
     let mut remaining = *space;
     let (manifest, missing) = domestic_loads_with_ctx(w, id, hq, res, left, &mut remaining, ctx)?;
     if missing > Milli::ZERO {
+        let rounded_tenths = (missing.raw() + 50) / 100;
+        let whole = rounded_tenths / 10;
+        let tenths = rounded_tenths % 10;
         return Err(format!(
-            "{}可达库存或舱位不足，缺 {} 毫单位",
+            "{}可达库存或运力不足，还缺 {}.{} 单位",
             resource_zh(res),
-            missing.raw()
+            whole,
+            tenths
         ));
     }
     *space = remaining;

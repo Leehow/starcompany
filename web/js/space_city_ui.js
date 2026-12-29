@@ -219,7 +219,7 @@ function renderSpaceCityInspectorCoreHtml(view, role) {
 
       <div style="padding:9px 11px;border-radius:8px;background:rgba(15,23,42,0.58);border:1px solid rgba(148,163,184,0.22);margin-bottom:10px">
         <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
-          <strong style="font-size:12.5px;color:#fde68a">👥 自然人守恒聚合队列 (OriginCohort) · 总在舰 ${fmtPersons(sc.total_persons)}</strong>
+          <strong style="font-size:12.5px;color:#fde68a">👥 在舰人员实名编制 · 总在舰 ${fmtPersons(sc.total_persons)}</strong>
           <span class="v2-mono v2-muted" style="font-size:11px">与来源行星人口池 100% 实时对平</span>
         </div>
         <div class="v2-stacked-bar" style="height:10px;margin-bottom:6px">

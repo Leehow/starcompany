@@ -177,6 +177,10 @@ export const RESOURCE_ZH = {
   armor_plate: '舰用复合装甲板',
   rare_gas: '稀有气体',
   luxury_goods: '贵族奢侈品',
+  machinery: '重型机械装备',
+  armaments: '军工制式武备',
+  ai_cores: '智脑算力核',
+  cultural_media: '典籍与星媒',
 };
 
 export function resLabel(id) {
@@ -184,14 +188,14 @@ export function resLabel(id) {
 }
 
 export const HULL_META = {
-  corvette: { label: '护卫舰 Corvette', short: '护卫舰', role: '高速护屏翼', scale: 'small' },
-  destroyer: { label: '驱逐舰 Destroyer', short: '驱逐舰', role: '重型护屏驱逐', scale: 'medium' },
-  cruiser: { label: '巡洋舰 Cruiser', short: '巡洋舰', role: '中坚战列主力', scale: 'medium' },
-  battleship: { label: '战列舰 Battleship', short: '战列舰', role: '星区旗舰主炮', scale: 'capital' },
-  mining: { label: '采矿船 Mining', short: '采矿船', role: '特许矿区驻采增产', scale: 'small' },
-  freighter: { label: '货船 Freighter', short: '货船', role: '跨星系实体物流', scale: 'small' },
-  colony: { label: '殖民船 Colony', short: '殖民船', role: '皇家拓荒建城提速', scale: 'medium' },
-  survey: { label: '探测艇 Survey', short: '探测艇', role: '廉价高速深空测绘', scale: 'small' },
+  corvette: { label: '护卫舰', short: '护卫舰', role: '高速护屏翼', scale: 'small' },
+  destroyer: { label: '驱逐舰', short: '驱逐舰', role: '重型护屏驱逐', scale: 'medium' },
+  cruiser: { label: '巡洋舰', short: '巡洋舰', role: '中坚战列主力', scale: 'medium' },
+  battleship: { label: '战列舰', short: '战列舰', role: '星区旗舰主炮', scale: 'capital' },
+  mining: { label: '采矿船', short: '采矿船', role: '特许矿区驻采增产', scale: 'small' },
+  freighter: { label: '货船', short: '货船', role: '跨星系实体物流', scale: 'small' },
+  colony: { label: '殖民船', short: '殖民船', role: '皇家拓荒建城提速', scale: 'medium' },
+  survey: { label: '探测艇', short: '探测艇', role: '廉价高速深空测绘', scale: 'small' },
 };
 
 export const PROCESS_META = [

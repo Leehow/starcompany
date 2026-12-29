@@ -432,19 +432,19 @@ export function renderLordPitchNegotiationHtml(view) {
   const archivedProposals = proposals.filter((p) => !activeProposals.includes(p));
 
   return `
-    <div class="v2-choice-deck" data-morph-key="lord-pitch-negotiation-panel" style="border-color:rgba(251,191,36,0.45)">
-      <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
-        <div class="v2-choice-section-title" style="margin:0">
-          <span>⚓ 帝国海军部 · 原型舰推销评审、三轮议价与海试校准定型公署 (${activeProposals.length} 项待办)</span>
+    <details class="v2-fold" data-morph-key="lord-pitch-negotiation-panel" ${activeProposals.length > 0 ? 'open' : ''} style="border-color:rgba(251,191,36,0.45)">
+      <summary>
+        <div class="v2-row" style="gap:8px;flex-wrap:wrap">
+          <strong>⚓ 帝国海军部 · 船厂新一代原型舰推销审批 (${activeProposals.length} 项待办)</strong>
+          <span class="v2-pill v2-pill-gold v2-mono">特许船厂信誉 ${fmtBp(credBp)}</span>
         </div>
-        <span class="v2-pill v2-pill-gold v2-mono">特许船厂历史信誉 ${fmtBp(credBp)}</span>
-      </div>
-
-      ${renderSlipwayEconomicsStripHtml(econs)}
+        <span class="v2-fold-chevron"></span>
+      </summary>
+      <div class="v2-fold-body">
 
       ${activeProposals.length === 0 ? `
-        <div class="v2-muted" style="font-size:12px;padding:6px 2px">
-          船厂当前暂无待御批的新一代原型舰推销案。船厂完成跨代部件研发并递交推销后，可在此审批 1 艘原型机托管合同并开启现役主力舰跨代改装。
+        <div class="v2-muted" style="font-size:12px;padding:4px 2px">
+          船厂当前暂无待御批的新一代原型舰推销案。待船厂研发出跨代新舰并递交推销后，可在此议价、审批 1 艘原型试航合同并开启主力舰改装。
         </div>
       ` : `
         <div class="v2-col" style="gap:9px">
@@ -559,7 +559,8 @@ export function renderLordPitchNegotiationHtml(view) {
           </div>
         </details>
       ` : ''}
-    </div>
+      </div>
+    </details>
   `;
 }
 

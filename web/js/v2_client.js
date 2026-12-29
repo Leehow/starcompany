@@ -537,10 +537,51 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         openHall();
       } else if (btn.dataset.hudAction === 'bank') {
         const b = currentView?.fiscal?.bank;
-        if (!b) return showToast('当前存档没有银行', 'info');
+        if (!b) return showToast('当前存档暂未开启国家银行', 'info');
+        const accent = role === 'lord' ? '#d4a84f' : '#38bdf8';
+        const titleCol = role === 'lord' ? '#f6dc9b' : '#7dd3fc';
+        const aprPct = (num(b.annual_bp, 0) / 100).toFixed(2);
         const dialog = document.createElement('dialog');
-        dialog.innerHTML = '<form method="dialog"><h3>国家银行</h3><p></p><select name="actionType"><option value="borrow">借款</option><option value="repay">全部还清</option><option value="deposit">存款</option><option value="withdraw">取款</option></select><label> 金额 <input name="amount" type="number" min="0" step="0.001" value="500"></label><label> 借期（天）<input name="days" type="number" min="1" max="1080" value="180"></label><button value="ok">确认</button><button value="cancel" formnovalidate>取消</button></form>';
-        dialog.querySelector('p').textContent = `可借 ${b.available} · 新贷年利率 ${b.annual_bp} 基点 · 存款 ${b.deposit} · 逾期 ${b.overdue} · 其中逾期利息 ${b.overdue_interest??0} · 本金 ${b.principal} · 今日结清 ${b.payoff} · 到期日 ${b.due_day ?? '—'}`;
+        dialog.style.cssText = `width:min(540px,92vw);background:#0c1524;color:#e6edf7;padding:20px 22px;border:1px solid ${accent};border-radius:14px;box-shadow:0 22px 72px rgba(0,0,0,0.78);line-height:1.55`;
+        dialog.innerHTML = `
+          <form method="dialog" style="display:flex;flex-direction:column;gap:14px">
+            <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(148,163,184,0.2);padding-bottom:10px">
+              <div>
+                <h3 style="margin:0;color:${titleCol};font-size:17px">🏦 星区国家银行</h3>
+                <div style="font-size:11.5px;color:#94a3b8;margin-top:2px">短期融资周转与国库/企业闲置现金存贷窗口</div>
+              </div>
+              <button type="submit" value="cancel" formnovalidate class="v2-btn v2-btn-sm v2-btn-ghost">✕ 关闭</button>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
+              <div class="v2-kpi-chip"><span>可借额度</span><strong style="color:#86efac">${escapeHtml(b.available)} Cr</strong></div>
+              <div class="v2-kpi-chip"><span>新贷年利率</span><strong style="color:#fde68a">${aprPct}%</strong></div>
+              <div class="v2-kpi-chip"><span>当前存款</span><strong style="color:#7dd3fc">${escapeHtml(b.deposit)} Cr</strong></div>
+              <div class="v2-kpi-chip"><span>未还本金</span><strong>${escapeHtml(b.principal)} Cr</strong></div>
+              <div class="v2-kpi-chip"><span>今日结清</span><strong>${escapeHtml(b.payoff)} Cr</strong></div>
+              <div class="v2-kpi-chip"><span>逾期 / 到期日</span><strong style="color:${num(b.overdue, 0) > 0 ? '#fca5a5' : '#cbd5e1'}">${escapeHtml(b.overdue)} · ${escapeHtml(b.due_day ?? '无')}</strong></div>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;align-items:end">
+              <label class="v2-field"><span>办理业务</span>
+                <select name="actionType" class="v2-select">
+                  <option value="borrow">申请借款</option>
+                  <option value="repay">全部还清</option>
+                  <option value="deposit">存入生息</option>
+                  <option value="withdraw">提取存款</option>
+                </select>
+              </label>
+              <label class="v2-field"><span>金额 (Cr)</span>
+                <input name="amount" class="v2-input v2-mono" type="number" min="0" step="10" value="500">
+              </label>
+              <label class="v2-field"><span>借款期限 (天)</span>
+                <input name="days" class="v2-input v2-mono" type="number" min="1" max="1080" value="180">
+              </label>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.16)">
+              <button type="submit" value="cancel" formnovalidate class="v2-btn v2-btn-ghost">取消</button>
+              <button type="submit" value="ok" class="v2-btn v2-btn-primary">确认办理</button>
+            </div>
+          </form>
+        `;
         dialog.onclose = () => {
           const f = dialog.querySelector('form').elements;
           if (dialog.returnValue === 'ok') sendCmd({type:'bank_action',action:f.actionType.value,amount:Number(f.amount.value),days:Number(f.days.value)});
@@ -550,7 +591,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         dialog.showModal();
       } else if (btn.dataset.hudAction === 'reload-lua') {
         sendReloadLua();
-        showToast('已请求热重载 Lua 规则与 AI 脚本...', 'info', 2200);
+        showToast('已请求热重载规则与 AI 脚本...', 'info', 2200);
       } else if (btn.dataset.hudAction === 'rollback') {
         postApi('room.rollback', { room_id: roomId, token })
           .then((res) => showToast(res?.message || '已回滚至最近已验证月度快照', 'ok', 3200))
@@ -573,6 +614,13 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           skipped: curActive,
           mark_court_visited: false,
           claim_reward: false,
+        });
+      } else if (btn.dataset.hudAction === 'toggle-corp-tutorial') {
+        const curActive = Boolean(currentView?.corp?.tutorial?.active);
+        sendCmd({
+          type: 'update_corp_tutorial',
+          active: !curActive,
+          skipped: curActive,
         });
       } else if (btn.dataset.hudAction === 'back-lobby') {
         openLobby();
@@ -602,16 +650,16 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       ${x.shares ? `<p>${x.shares} 股 · 按上月分红估算，个人少收 ${x.forgone}</p>`:''}
       <button type="button" class="v2-btn" data-offer="${esc(x.action)}" data-quote="${esc(x.quote)}">${active?.quote===x.quote?'已选择':'选择方案'}</button>
       </article>`).join('');
-    morphHtml(hallDialog,`<header style="display:flex;justify-content:space-between;align-items:center"><h2>证券大厅</h2><button class="v2-btn" data-close-hall>关闭</button></header>
-    <div style="margin-bottom:16px" data-positions>创始人持股 <b>${esc(h.control)}</b> · 总股本 ${h.total} 股 ${h.owner_cash==null?'':' · 个人现金 '+h.owner_cash}</div>
+    morphHtml(hallDialog,`<header style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(148,163,184,0.2);padding-bottom:10px;margin-bottom:12px"><div><h2 style="margin:0;font-size:18px;color:${role==='lord'?'#f6dc9b':'#7dd3fc'}">🏛 星区证券大厅</h2><div style="font-size:11.5px;color:#94a3b8;margin-top:2px">股权融资、特许税收权转让、贵族家产与国内企业行情一览</div></div><button class="v2-btn v2-btn-sm v2-btn-ghost" data-close-hall>✕ 关闭</button></header>
+    <div style="margin-bottom:14px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,0.035);border:1px solid rgba(148,163,184,0.18)" data-positions>创始人持股 <b style="color:#fde68a">${esc(h.control)}</b> · 总股本 <b>${h.total} 股</b> ${h.owner_cash==null?'':' · 个人现金 <b style="color:#86efac">'+h.owner_cash+' Cr</b>'}</div>
     ${h.right?`<p>首都税收权 · 剩余 ${h.right.left} 个月 · 已支付 ${h.right.paid}</p>`:''}
-    <section style="display:flex;gap:12px;flex-wrap:wrap">${cards||esc(h.reason)}</section>
+    <section style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:14px">${cards||`<div class="v2-muted" style="font-size:12.5px">${esc(h.reason || '当前暂无可交易证券方案，待首月财税结算后自动开放。')}</div>`}</section>
     ${active?`<div style="padding:14px 0;color:#f4d395">确认「${esc(active.title)}」？成交后资金立即划转。 <button class="v2-btn" data-confirm-offer="${esc(active.quote)}">确认成交</button></div>`:stale?'<p>报价已更新，请重新选择。</p>':''}
     ${h.yard?`<p>${esc(h.yard[0])} · 现金及设备 ${h.yard[1]} · 负债 ${h.yard[2]} · 近十二月估算收益 ${h.yard[3]} · 上月股息 ${h.yard[4]}</p>`:''}
-    <details class="v2-fold" data-fold-key="owners"><summary>股东名册</summary>${h.positions.map(([name,n])=>`<p>${esc(name)}　${n} 股</p>`).join('')}</details>
-    <details class="v2-fold" data-fold-key="rents"><summary>地方地租与上缴明细</summary><div style="overflow:auto"><table style="width:100%;text-align:right"><thead><tr><th>星球</th><th>贵族</th><th>地价估算</th><th>城市租金</th><th>农租</th><th>地租上缴</th><th>人口税上缴</th></tr></thead><tbody>${(h.districts||[]).map(([planet,owner,value,urban,farm,tax,poll])=>`<tr><td>${esc(planet)}</td><td>${esc(owner)}</td><td>${value}</td><td>${urban}</td><td>${farm}</td><td>${tax}</td><td>${poll}</td></tr>`).join('')}</tbody></table></div></details>
-    <details class="v2-fold" data-fold-key="families"><summary>贵族家产与投资</summary>${(h.families||[]).map(([name,home,cash,n])=>`<p>${esc(name)} · ${esc(home)} · ${cash==null?'':'家产现金 '+cash+' · '}${n} 股</p>`).join('')}</details>
-    <details class="v2-fold" data-fold-key="firms"><summary>国内企业行情</summary><div style="overflow:auto"><table style="width:100%;text-align:right"><thead><tr><th>企业</th><th>现金及设备</th><th>上月利润</th><th>分红</th><th>估值</th></tr></thead><tbody>${rows}</tbody></table></div></details>`);
+    <details class="v2-fold" data-fold-key="owners"><summary>股东名册 (${(h.positions||[]).length})</summary>${h.positions.map(([name,n])=>`<p>${esc(name)}　${n} 股</p>`).join('')}</details>
+    <details class="v2-fold" data-fold-key="rents"><summary>地方地租与上缴明细 (${(h.districts||[]).length})</summary><div style="overflow:auto"><table style="width:100%;text-align:right"><thead><tr><th>星球</th><th>贵族</th><th>地价估算</th><th>城市租金</th><th>农租</th><th>地租上缴</th><th>人口税上缴</th></tr></thead><tbody>${(h.districts||[]).map(([planet,owner,value,urban,farm,tax,poll])=>`<tr><td>${esc(planet)}</td><td>${esc(owner)}</td><td>${value}</td><td>${urban}</td><td>${farm}</td><td>${tax}</td><td>${poll}</td></tr>`).join('')}</tbody></table></div></details>
+    <details class="v2-fold" data-fold-key="families"><summary>贵族家产与投资 (${(h.families||[]).length})</summary>${(h.families||[]).map(([name,home,cash,n])=>`<p>${esc(name)} · ${esc(home)} · ${cash==null?'':'家产现金 '+cash+' · '}${n} 股</p>`).join('')}</details>
+    <details class="v2-fold" data-fold-key="firms"><summary>国内企业行情 (${(h.firms||[]).length})</summary><div style="overflow:auto"><table style="width:100%;text-align:right"><thead><tr><th>企业</th><th>现金及设备</th><th>上月利润</th><th>分红</th><th>估值</th></tr></thead><tbody>${rows}</tbody></table></div></details>`);
   }
   function openHall() {
     if (hallDialog) return;
@@ -705,7 +753,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     }
 
     const wsDotCls = wsState === 'open' ? 'is-open' : wsState === 'reconnecting' || wsState === 'connecting' ? 'is-warn' : 'is-err';
-    const otherLabel = role === 'lord' ? '🏭 开公司页' : '👑 开领主页';
+    const otherLabel = role === 'lord' ? '🏭 切公司' : '👑 切领主';
+    const tutActive = role === 'lord' ? Boolean(currentView?.lord_tutorial?.active) : Boolean(currentView?.corp?.tutorial?.active);
     const partnerName = role === 'lord' ? '公司' : '领主';
     const partnerConnected = role === 'lord' ? Boolean(currentClock?.corp_connected) : Boolean(currentClock?.lord_connected);
     const partnerIsAi = role === 'lord' ? Boolean(currentClock?.corp_is_ai) : Boolean(currentClock?.lord_is_ai);
@@ -744,13 +793,13 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         : `<span class="v2-pill" style="padding:1px 6px;font-size:10px" data-partner-status="waiting">○ 等待${partnerName}加入</span>`;
 
     morphHtml(hudEl, `
-      <div class="v2-hud-identity">
+      <div class="v2-hud-identity" title="当前房间号：${escapeHtml(roomId)}">
         <div class="v2-emblem-badge">${role === 'lord' ? imperialEmblemSvg(24) : corpEmblemSvg(24)}</div>
         <div class="v2-hud-title-col">
           <strong class="v2-hud-name">${escapeHtml(title)}</strong>
           <div class="v2-hud-sub">
-            <span class="v2-ws-dot ${wsDotCls}" title="WS 状态: ${wsState}"></span>
-            <span class="v2-mono">${role === 'lord' ? '👑 领主' : '🏭 巨企'} · ${escapeHtml(roomId)}</span>
+            <span class="v2-ws-dot ${wsDotCls}" title="实时连接状态: ${wsState}"></span>
+            <span>${role === 'lord' ? '👑 领主' : '🏭 巨企'}</span>
             ${partnerBadge}
           </div>
         </div>
@@ -773,23 +822,34 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <button type="button" class="v2-btn v2-btn-sm" data-hud-step="30" title="单步推进 1 月 (30日)">+1月</button>
         </div>
 
-        ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm ${currentView?.lord_tutorial?.active ? 'v2-btn-amber' : ''}" data-hud-action="toggle-lord-tutorial" title="开启/隐藏太空领主 6 步新手引导">📖 教学</button>` : ''}
-        ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm" data-hud-action="nobles">家族名册</button>
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="planet-view">星球视图</button>` : ''}
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="exchange">证券大厅</button>
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="bank">国家银行</button>
-        <details class="v2-hud-ops-menu" data-fold-key="hud-ops-menu">
-          <summary class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" title="AI托管、联机邀请、Lua热重载 (r${luaRev}) 与月度快照回滚">⚙ 运维与联机${aiEnabled ? '·AI' : ''} ▾</summary>
+        <button type="button" class="v2-btn v2-btn-sm ${tutActive ? 'v2-btn-amber' : ''}" data-hud-action="${role === 'lord' ? 'toggle-lord-tutorial' : 'toggle-corp-tutorial'}" title="开启或隐藏新手引导">📖 教学</button>
+
+        <details class="v2-hud-ops-menu" data-fold-key="hud-affairs-menu">
+          <summary class="v2-btn v2-btn-sm" title="打开星球视图、家族名册、证券大厅与国家银行">${role === 'lord' ? '🏛 总署' : '🏦 金融'} ▾</summary>
           <div class="v2-hud-ops-popover">
-            <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI托管中 (点击接管)' : '🤖 AI 席位托管'}</button>
-            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给${partnerName}直接加入">🔗 邀请${partnerName}</button>
-            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 Lua 热重载 (r${luaRev})</button>
-            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="rollback" title="回滚当前房间至最近已验证月度快照 (对应 CLI rollback)">⏪ 回滚快照</button>
+            ${role === 'lord' ? `
+              <button type="button" class="v2-btn v2-btn-sm" data-hud-action="planet-view">🌍 3D 星球视图</button>
+              <button type="button" class="v2-btn v2-btn-sm" data-hud-action="nobles">👑 帝国贵族名册</button>
+            ` : ''}
+            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="exchange">🏛 星区证券大厅</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="bank">🏦 星区国家银行</button>
           </div>
         </details>
-        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-hud-action="open-other" title="在新浏览器标签页同局操控另一角色">${otherLabel}</button>
+
+        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-hud-action="open-other" title="在新标签页同局操控另一阵营">${otherLabel}</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="toggle-chronicle" title="星区实时编年与事件流">📜 ${eventFeed.length}</button>
-        <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-hud-action="back-lobby">大厅</button>
+
+        <details class="v2-hud-ops-menu" data-fold-key="hud-ops-menu">
+          <summary class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" title="AI托管、联机邀请、房间号、热重载与返回大厅">⚙ 菜单${aiEnabled ? '·AI' : ''} ▾</summary>
+          <div class="v2-hud-ops-popover">
+            <div class="v2-muted v2-mono" style="font-size:10.5px;padding:3px 6px;border-bottom:1px solid rgba(148,163,184,0.18)">房间号：${escapeHtml(roomId)}</div>
+            <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由 AI 自动托管">${aiEnabled ? '🤖 AI托管中 (点击接管)' : '🤖 开启本席 AI 托管'}</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给${partnerName}直接加入">🔗 复制${partnerName}邀请链接</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载规则与 AI 脚本">🔥 规则热重载 (r${luaRev})</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="rollback" title="回滚当前房间至最近已验证月度快照">⏪ 回滚月度快照</button>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-hud-action="back-lobby" style="border-top:1px solid rgba(148,163,184,0.18);margin-top:2px;padding-top:6px">🏠 返回联机大厅</button>
+          </div>
+        </details>
       </div>
     `);
   }
@@ -825,7 +885,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       return;
     }
     const fallbackLogs = currentView?.recent_logs || currentView?.logs || [];
-    const logs = eventFeed.length ? eventFeed : fallbackLogs.slice(-30).reverse().map((t) => ({ day: currentClock?.day ?? 0, text: t }));
+    const logs = (eventFeed.length ? eventFeed : fallbackLogs.slice(-30).reverse().map((t) => ({ day: currentClock?.day ?? 0, text: t })))
+      .filter((e) => String(e?.text || '').trim().length > 0);
     root.innerHTML = `
       <div class="v2-drawer-backdrop" data-close-drawer></div>
       <aside class="v2-drawer">
@@ -1002,8 +1063,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     if (lobbyDraft.empire_count > maxK) lobbyDraft.empire_count = maxK;
 
     bodyEl.innerHTML = `
-      <div class="v2-lobby">
-        <div class="v2-lobby-hero">
+      <div class="v2-lobby" style="gap:10px;padding-top:10px;padding-bottom:16px">
+        <div class="v2-lobby-hero" style="padding:12px 18px">
           <div class="v2-lobby-hero-split" aria-hidden="true">
             <img src="assets/lord_throne.jpg" alt="">
             <img src="assets/orbital_shipyard_hero.jpg" alt="">
@@ -1012,71 +1073,73 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <div class="v2-lobby-hero-scrim"></div>
           <div class="v2-lobby-hero-inner">
             <div>
-              <div class="v2-lobby-kicker">STARCOMPANY V2.3 · ASYMMETRIC TWO-PLAYER GRAND STRATEGY × HARDCORE SHIPBUILDING</div>
-              <h1>帝国皇权 × 国家垄断巨企</h1>
-              <p>同一片纯整数程序化均衡星海，两套截然不同的沉浸玩法：一人执掌星图拓荒、国内独立企业集群、互开市场外交、世袭分封与皇家舰队；一人深耕物理与材料定律拟合、七大组件车间产线、三级总装厂与零囤货实时核价造船。</p>
+              <div class="v2-lobby-kicker">STARCOMPANY · 双阵营非对称星海大战略 × 轨道造船巨企</div>
+              <h1 style="margin:2px 0 4px;font-size:24px">帝国皇权 × 国家垄断巨企</h1>
+              <p style="margin:0;font-size:12.5px">同一片动态演化的星海，两套截然不同的统治体验：一人执掌星图拓荒、社科思潮、议事厅宪章与皇家舰队；一人深耕科技突破、三维拼船设计与全产业链船坞。</p>
             </div>
             <div class="v2-row">
-              ${typeof onReturnClassic === 'function' ? '<button type="button" class="v2-btn" data-return-classic>← 返回 Classic 单人模式</button>' : ''}
-              <button type="button" class="v2-btn v2-btn-primary" data-refresh-rooms>↻ 刷新房间列表</button>
+              ${typeof onReturnClassic === 'function' ? '<button type="button" class="v2-btn v2-btn-sm" data-return-classic>← 经典单人版</button>' : ''}
+              <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-refresh-rooms>↻ 刷新房间</button>
             </div>
           </div>
         </div>
 
-        <!-- Space Lord Interactive Guided Tutorial Launch Strip -->
-        <div class="v2-lobby-tut-strip">
-          <div>
-            <div class="v2-row" style="gap:6px;margin-bottom:4px">
-              <span class="v2-wax-seal">👑 领主教学 · 6 步实战</span>
-              <span class="v2-pill v2-pill-cyan">自动配 AI 垄断公司搭档</span>
+        <!-- Dual-Role Guided Tutorial Launch Strip (Both Lord & MegaCorp!) -->
+        <div class="v2-lobby-tut-strip" style="padding:9px 14px;gap:12px">
+          <div style="flex:1;min-width:240px">
+            <div class="v2-row" style="gap:6px;margin-bottom:2px">
+              <span class="v2-wax-seal">📖 首次游玩推荐</span>
+              <span class="v2-pill v2-pill-cyan">自动配 AI 搭档 · 5 分钟上手</span>
             </div>
-            <strong class="v2-serif" style="font-size:17px;color:#f6e3b4">太空领主新手教学关：星海拓荒与御前治国</strong>
-            <p class="v2-muted" style="margin:4px 0 0;font-size:12.5px">从单一母星启程：拨开星海迷雾深空勘探 → 检视探明资源并殖民建城 → 星球种田与海关税制 → 军购招标 → 练兵出征 → 分封贵族与总督治国（毕业赠 +500 国库基金）。</p>
+            <strong class="v2-serif" style="font-size:14.5px;color:#f6e3b4">分步新手教学关：选定阵营，马上学会第一局该怎么玩</strong>
           </div>
-          <button type="button" class="v2-btn v2-btn-primary v2-btn-lg" data-start-lord-tutorial ${lobbyLoading ? 'disabled' : ''}>👑 开启太空领主教学关</button>
+          <div class="v2-row" style="gap:8px;flex-wrap:wrap">
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-start-lord-tutorial ${lobbyLoading ? 'disabled' : ''}>👑 领主新手教学</button>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-cyan" data-start-corp-tutorial ${lobbyLoading ? 'disabled' : ''}>🏭 公司新手教学</button>
+          </div>
         </div>
 
-        <!-- Role Comparison Picker (Dual-Genre Key-Art Posters) -->
-        <div class="v2-role-picker-grid">
-          <div class="v2-role-card v2-role-card--lord ${lobbyDraft.selectedRole === 'lord' ? 'is-selected' : ''}" data-pick-role="lord">
+        <!-- Role Comparison Picker (Compact & Updated) -->
+        <div class="v2-role-picker-grid" style="gap:10px">
+          <div class="v2-role-card v2-role-card--lord ${lobbyDraft.selectedRole === 'lord' ? 'is-selected' : ''}" data-pick-role="lord" style="padding:11px 14px">
             <img class="v2-role-poster-bg" src="assets/lord_throne.jpg" alt="">
             <div class="v2-role-poster-scrim" aria-hidden="true"></div>
             <div class="v2-role-head">
               <div class="v2-role-title-wrap">
-                ${imperialEmblemSvg(36)}
+                ${imperialEmblemSvg(28)}
                 <div>
-                  <h2>👑 太空领主 · 政治与战争</h2>
-                  <small class="v2-muted">帝国宫廷 · 星海治国与军政大战略</small>
+                  <h2 style="font-size:15px">👑 太空领主 · 治国与征伐</h2>
+                  <small class="v2-muted">帝国宫廷 · 思潮演进、财税外交与星海舰队</small>
                 </div>
               </div>
-              <span class="v2-role-badge">${lobbyDraft.selectedRole === 'lord' ? '✓ 首选席位' : '点击选择'}</span>
+              <span class="v2-role-badge">${lobbyDraft.selectedRole === 'lord' ? '✓ 已选阵营' : '点击选择'}</span>
             </div>
-            <ul class="v2-role-bullets">
-              <li>✦ 程序化螺旋星图勘探、殖民建城与帝国奇观</li>
-              <li>✦ 8 大行业国内独立企业竞争、行业税与反收购保护</li>
-              <li>✦ 世袭贵族分封、流官审计与星际互开市场外交</li>
-              <li>✦ 兵员守恒训练、实时物价总署与 72h 军购招标</li>
+            <ul class="v2-role-bullets" style="margin-top:6px;font-size:11.5px;gap:4px">
+              <li>✦ 深空勘探、殖民建城与 11 大国内行业财税调控</li>
+              <li>✦ 社会科学院调研试点、四层思潮演化与自由组装皇家商议厅</li>
+              <li>✦ 世袭贵族分封、首都特许契约、流官审计与星际互开市场</li>
+              <li>✦ 征兵配员、军购招标与抵御深空异种与虫潮危机</li>
             </ul>
           </div>
 
-          <div class="v2-role-card v2-role-card--corp ${lobbyDraft.selectedRole === 'corp' ? 'is-selected' : ''}" data-pick-role="corp">
+          <div class="v2-role-card v2-role-card--corp ${lobbyDraft.selectedRole === 'corp' ? 'is-selected' : ''}" data-pick-role="corp" style="padding:11px 14px">
             <img class="v2-role-poster-bg" src="assets/orbital_shipyard_hero.jpg" alt="">
             <div class="v2-role-poster-scrim" aria-hidden="true"></div>
             <div class="v2-role-head">
               <div class="v2-role-title-wrap">
-                ${corpEmblemSvg(36)}
+                ${corpEmblemSvg(28)}
                 <div>
-                  <h2>🏭 国家垄断公司 · 研发与工业</h2>
-                  <small class="v2-muted">精密星际工业 × 模拟经营终端风格</small>
+                  <h2 style="font-size:15px">🏭 国家垄断公司 · 研发与造船</h2>
+                  <small class="v2-muted">精密工业 · 科技突破、拼船设计与全产业链博弈</small>
                 </div>
               </div>
-              <span class="v2-role-badge">${lobbyDraft.selectedRole === 'corp' ? '✓ 首选席位' : '点击选择'}</span>
+              <span class="v2-role-badge">${lobbyDraft.selectedRole === 'corp' ? '✓ 已选阵营' : '点击选择'}</span>
             </div>
-            <ul class="v2-role-bullets">
-              <li>🔬 基础/材料物理定律拟合、7 大类原型试车与专利授权</li>
-              <li>🏭 7 大专精组件车间产线设计 × 3 级按体量总装厂</li>
-              <li>📐 7 角色抗唯一最优解槽位 CAD · 小船量产 / 主力舰 Block 改型</li>
-              <li>📋 造船自动订料、锁价后分批到货、企业股权并购直供与矿权博弈</li>
+            <ul class="v2-role-bullets" style="margin-top:6px;font-size:11.5px;gap:4px">
+              <li>🔬 六大工程领域定向研发、台架试车与星际技术专利授权</li>
+              <li>📐 三维多甲板模块化拼装星舰 · 小船量产与主力舰迭代改装</li>
+              <li>🏭 七大专精组件车间 × 三级轨道总装船坞，按单实时订料开工</li>
+              <li>📋 承接国家军购招标、并购上游实业、竞拍矿权与远洋商贸</li>
             </ul>
           </div>
         </div>
@@ -1085,33 +1148,20 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <div class="v2-invite-bar">
             <div>
               <strong style="color:#f6dc9b">🎉 房间创建成功：${escapeHtml(createdRoomInfo.room_id)}</strong>
-              ${createdRoomInfo.map_report ? `
-                <div class="v2-map-metrics">
-                  <span class="v2-pill v2-pill-good">航道交叉：${createdRoomInfo.map_report.intersections ?? 0}</span>
-                  <span class="v2-pill v2-pill-gold">资源基尼：${(num(createdRoomInfo.map_report.gini_bp) / 100).toFixed(2)}%</span>
-                  <span class="v2-pill v2-pill-cyan">最大资源偏离：${(num(createdRoomInfo.map_report.max_per_res_spread_bp) / 100).toFixed(1)}%</span>
-                  <span class="v2-pill">战略咽喉：${createdRoomInfo.map_report.chokepoint_count ?? 0}</span>
-                  <span class="v2-pill">最小首都距：${createdRoomInfo.map_report.min_capital_hops ?? 5} 跳</span>
-                </div>
-              ` : ''}
             </div>
             <div class="v2-row">
               <button type="button" class="v2-btn v2-btn-primary" data-enter-created="${lobbyDraft.selectedRole}">立即进入「${lobbyDraft.selectedRole === 'lord' ? '太空领主' : '国家垄断公司'}」</button>
-              <button type="button" class="v2-btn v2-btn-amber" data-open-other-created>↗ 在新标签页开启另一角色</button>
+              <button type="button" class="v2-btn v2-btn-amber" data-open-other-created>↗ 在新标签页开启另一阵营</button>
               <button type="button" class="v2-btn v2-btn-sm" data-copy-invite>复制双人邀请链接</button>
             </div>
           </div>
         ` : ''}
 
-        <!-- Create Room & Active Room List -->
+        <!-- Create Room & Active Room List (CTA Visible Above the Fold!) -->
         <div class="v2-lobby-grid">
           <form class="v2-lobby-panel" data-form-create-room>
-            <h3><span>🌌 开设 V2 非对称联机房间</span><span class="v2-pill v2-pill-gold">纯整数确定性内核</span></h3>
+            <h3><span>🌌 开设新战局（支持单人配 AI 或双人实时联机）</span></h3>
             <div class="v2-form-grid">
-              <div class="v2-field" style="grid-column:span 2">
-                <label>房间名称</label>
-                <input class="v2-input" name="name" value="${escapeHtml(lobbyDraft.name)}" required>
-              </div>
               <div class="v2-field">
                 <label>太空领主国号</label>
                 <input class="v2-input" name="lord_name" value="${escapeHtml(lobbyDraft.lord_name)}" required>
@@ -1121,40 +1171,50 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
                 <input class="v2-input" name="corp_name" value="${escapeHtml(lobbyDraft.corp_name)}" required>
               </div>
               <div class="v2-field" style="grid-column:span 2">
-                <label>程序化星图规模（自动校验可行帝国数 K_max）</label>
-                <div class="v2-seg" style="width:100%">
-                  ${SYSTEM_COUNTS.map((s) => `<button type="button" class="${lobbyDraft.system_count === s.n ? 'is-active' : ''}" data-sys-count="${s.n}">${s.label}</button>`).join('')}
+                <label>星海规模与竞争帝国数（上限 ${maxK} 国）</label>
+                <div class="v2-row" style="gap:8px;flex-wrap:wrap">
+                  <div class="v2-seg" style="flex:1;min-width:260px">
+                    ${SYSTEM_COUNTS.map((s) => `<button type="button" class="${lobbyDraft.system_count === s.n ? 'is-active' : ''}" data-sys-count="${s.n}">${s.label}</button>`).join('')}
+                  </div>
+                  <input class="v2-input v2-mono" name="empire_count" type="number" min="2" max="${maxK}" value="${lobbyDraft.empire_count}" style="width:74px" title="星区帝国总数">
                 </div>
               </div>
-              <div class="v2-field">
-                <label>帝国总数 (含玩家，上限 ${maxK})</label>
-                <input class="v2-input v2-mono" name="empire_count" type="number" min="2" max="${maxK}" value="${lobbyDraft.empire_count}">
-              </div>
-              <div class="v2-field">
-                <label>星图种子（留空每次自动随机生成银河与资源）</label>
-                <div class="v2-row" style="flex-wrap:nowrap">
-                  <input class="v2-input v2-mono" name="map_seed" value="${escapeHtml(lobbyDraft.map_seed)}" placeholder="自动随机旋臂银河（可填自定义种子）" style="flex:1">
-                  <button type="button" class="v2-btn v2-btn-sm" data-rand-seed title="随机生成一个固定种子">🎲</button>
-                </div>
-              </div>
-              <div class="v2-field">
-                <label>共享时钟模式</label>
-                <select class="v2-select" name="clock_mode">
-                  <option value="coop_flexible" ${lobbyDraft.clock_mode === 'coop_flexible' ? 'selected' : ''}>熟人协作模式 (CoopFlexible · 自由暂停)</option>
-                  <option value="timed_lease" ${lobbyDraft.clock_mode === 'timed_lease' ? 'selected' : ''}>竞技租约模式 (TimedLease · 限时暂停)</option>
-                </select>
-              </div>
-              <div class="v2-field" style="justify-content:center">
-                <label>单人体验 / AI 搭档托管</label>
-                <div class="v2-row" style="font-size:12px">
-                  <label class="v2-row"><input type="checkbox" name="lord_is_ai" ${lobbyDraft.lord_is_ai ? 'checked' : ''}> 领主 AI</label>
-                  <label class="v2-row"><input type="checkbox" name="corp_is_ai" ${lobbyDraft.corp_is_ai ? 'checked' : ''}> 公司 AI</label>
+              <div class="v2-field" style="grid-column:span 2">
+                <div class="v2-between" style="flex-wrap:wrap;gap:8px">
+                  <div class="v2-row" style="font-size:12px;gap:12px">
+                    <span class="v2-muted">AI 搭档托管：</span>
+                    <label class="v2-row"><input type="checkbox" name="lord_is_ai" ${lobbyDraft.lord_is_ai ? 'checked' : ''}> 领主由 AI 托管</label>
+                    <label class="v2-row"><input type="checkbox" name="corp_is_ai" ${lobbyDraft.corp_is_ai ? 'checked' : ''}> 公司由 AI 托管</label>
+                  </div>
                 </div>
               </div>
             </div>
-            <div class="v2-between" style="margin-top:16px;padding-top:12px;border-top:1px solid var(--v2-border)">
-              <small class="v2-muted">开局从 1 颗母星出发，自带战争迷雾、深空勘探与探明资源星图，支持双标签页实时联机</small>
-              <button type="submit" class="v2-btn v2-btn-primary v2-btn-lg" ${lobbyLoading ? 'disabled' : ''}>${lobbyLoading ? '生成均衡星图中...' : '🚀 创建房间并进入'}</button>
+            <details style="margin-top:8px">
+              <summary class="v2-muted" style="cursor:pointer;font-size:11.5px">⚙ 更多房间设置（房间名 / 固定星图种子 / 暂停规则）</summary>
+              <div class="v2-form-grid" style="margin-top:8px">
+                <div class="v2-field" style="grid-column:span 2">
+                  <label>房间名称</label>
+                  <input class="v2-input" name="name" value="${escapeHtml(lobbyDraft.name)}" required>
+                </div>
+                <div class="v2-field">
+                  <label>自定义星图种子（留空随机生成）</label>
+                  <div class="v2-row" style="flex-wrap:nowrap">
+                    <input class="v2-input v2-mono" name="map_seed" value="${escapeHtml(lobbyDraft.map_seed)}" placeholder="留空自动随机" style="flex:1">
+                    <button type="button" class="v2-btn v2-btn-sm" data-rand-seed title="随机生成一个固定种子">🎲</button>
+                  </div>
+                </div>
+                <div class="v2-field">
+                  <label>双人暂停规则</label>
+                  <select class="v2-select" name="clock_mode">
+                    <option value="coop_flexible" ${lobbyDraft.clock_mode === 'coop_flexible' ? 'selected' : ''}>熟人协作（双方自由暂停）</option>
+                    <option value="timed_lease" ${lobbyDraft.clock_mode === 'timed_lease' ? 'selected' : ''}>竞技节奏（限时暂停）</option>
+                  </select>
+                </div>
+              </div>
+            </details>
+            <div class="v2-between" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--v2-border)">
+              <small class="v2-muted">从单一母星启航 · 随时可切双标签页操控两方</small>
+              <button type="submit" class="v2-btn v2-btn-primary v2-btn-lg" ${lobbyLoading ? 'disabled' : ''}>${lobbyLoading ? '正在生成星海...' : `🚀 以「${lobbyDraft.selectedRole === 'lord' ? '太空领主' : '垄断公司'}」开局`}</button>
             </div>
           </form>
 
@@ -1207,6 +1267,35 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     }
   }
 
+  async function startCorpTutorial() {
+    if (destroyed || lobbyLoading) return;
+    lobbyLoading = true;
+    if (mode === 'lobby') renderLobby();
+    try {
+      const res = await postApi('room.create', {
+        name: '🏭 公司教学 · 星海造船',
+        system_count: 30,
+        empire_count: 3,
+        lord_name: '天枢星际帝国',
+        corp_name: '圣铸轨道垄断集团',
+        lord_is_ai: true,
+        corp_is_ai: false,
+        lord_tutorial: false,
+        clock_mode: 'coop_flexible',
+      });
+      createdRoomInfo = res;
+      if (res.room_id && res.lord_token) saveToken(res.room_id, 'lord', res.lord_token);
+      if (res.room_id && res.corp_token) saveToken(res.room_id, 'corp', res.corp_token);
+      lobbyLoading = false;
+      showToast('🏭 欢迎进入「垄断公司新手教学关」！先前往「物理与原型院」设定主力研发方向吧。', 'ok', 4800);
+      await joinRoom(res.room_id, 'corp', res.corp_token);
+    } catch (err) {
+      lobbyLoading = false;
+      showToast(`启动公司教学关失败: ${err.message}`, 'err', 5000);
+      if (mode === 'lobby') renderLobby();
+    }
+  }
+
   // ==================== LOBBY EVENT DELEGATION ====================
   bodyEl.addEventListener('click', async (ev) => {
     if (mode !== 'lobby') return;
@@ -1221,6 +1310,10 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
     if (btn.dataset.startLordTutorial !== undefined) {
       await startLordTutorial();
+      return;
+    }
+    if (btn.dataset.startCorpTutorial !== undefined) {
+      await startCorpTutorial();
       return;
     }
 
@@ -1358,9 +1451,9 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     } else if (ev.key >= '1' && ev.key <= '5') {
       sendClockVote(false, Number(ev.key));
     } else if (ev.key === 'Escape') {
-      const openOps = bodyEl.querySelector('details.v2-hud-ops-menu[open]');
-      if (openOps) {
-        openOps.removeAttribute('open');
+      const openMenus = bodyEl.querySelectorAll('details.v2-hud-ops-menu[open]');
+      if (openMenus.length > 0) {
+        openMenus.forEach((m) => m.removeAttribute('open'));
         return;
       }
       if (chronicleOpen) {
@@ -1371,10 +1464,9 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   }
   function onDocPointerDown(ev) {
     if (destroyed || mode !== 'room') return;
-    const openOps = bodyEl.querySelector('details.v2-hud-ops-menu[open]');
-    if (openOps && !openOps.contains(ev.target)) {
-      openOps.removeAttribute('open');
-    }
+    bodyEl.querySelectorAll('details.v2-hud-ops-menu[open]').forEach((menu) => {
+      if (!menu.contains(ev.target)) menu.removeAttribute('open');
+    });
   }
   window.addEventListener('keydown', onKeyDown);
   document.addEventListener('pointerdown', onDocPointerDown);

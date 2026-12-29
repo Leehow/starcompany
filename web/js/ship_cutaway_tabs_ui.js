@@ -272,7 +272,7 @@ function renderTab1SpaceCityAndPrisoners(entry, role) {
     <div data-morph-key="cut-t1-${role}-${escapeHtml(entry.id)}">
       <div style="padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.62);border:1px solid rgba(148,163,184,0.24);margin-bottom:10px">
         <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
-          <strong style="font-size:13px;color:#fde68a">👥 自然人级在舰人口构成 (OriginCohort) · 合计 ${fmtPersons(cut?.total_persons ?? sc?.total_persons ?? 0)}</strong>
+          <strong style="font-size:13px;color:#fde68a">👥 在舰人员实名编制 · 合计 ${fmtPersons(cut?.total_persons ?? sc?.total_persons ?? 0)}</strong>
           <span class="v2-mono v2-muted" style="font-size:11px">${escapeHtml(cut?.chassis_label_zh || '')} · ${escapeHtml(cut?.dynamic_class_name || '')}</span>
         </div>
         <div class="v2-stacked-bar" style="height:10px;margin-bottom:7px">
@@ -1118,7 +1118,7 @@ function renderTab5InteriorFitOutRefit(entry, role, st) {
             }).join('')}
           </div>
 
-          ${st.refitPreviewLoading ? '<div class="v2-muted" style="font-size:11.5px">⏳ 正在调用 Rust 纯整数内饰改装核价引擎...</div>' : ''}
+          ${st.refitPreviewLoading ? '<div class="v2-muted" style="font-size:11.5px">⏳ 正在验算舱室改装费用与工期...</div>' : ''}
 
           ${pv && pv.ok ? `
             <div style="padding:9px 11px;border-radius:7px;background:rgba(15,23,42,0.78);border:1px solid ${pv.valid && pv.can_afford ? 'rgba(52,211,153,0.5)' : 'rgba(248,113,113,0.5)'};margin-bottom:8px">

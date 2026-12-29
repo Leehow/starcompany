@@ -6127,6 +6127,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
     // Pass 2 (Parallel across independent corporations in exact sorted `cid` order):
     // Basic Science Physics Law Fitting, Materials Science Characterization, unlocked tags,
     // un-certified draft spec refresh, and per-corp note collection.
+    let player_corp_id = world.player_corp_id.clone();
     let mut corp_muts: Vec<(&String, &mut CorpState, Vec<String>)> = world
         .corps
         .iter_mut()
@@ -6288,15 +6289,17 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             if p1.total_royalties.raw() > 0 {
                 corp.monthly_revenue_acc += p1.total_royalties;
                 corp.science.royalties_this_month += p1.total_royalties;
-                local_notes.push(format!(
-                    "专利组合月度授权版税到账 {} 贸易额（开放授权 {} 项）",
-                    fmt_milli(p1.total_royalties),
-                    corp.science
-                        .patents
-                        .values()
-                        .filter(|p| p.policy == PatentPolicy::OpenLicense)
-                        .count()
-                ));
+                if cid == &player_corp_id {
+                    local_notes.push(format!(
+                        "[CORP_ONLY] 专利组合月度授权版税到账 {} 贸易额（开放授权 {} 项）",
+                        fmt_milli(p1.total_royalties),
+                        corp.science
+                            .patents
+                            .values()
+                            .filter(|p| p.policy == PatentPolicy::OpenLicense)
+                            .count()
+                    ));
+                }
             }
             corp.science.npc_tech_diffusion_bp = lab_out["npc_tech_diffusion_bp"]
                 .as_u64()

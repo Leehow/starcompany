@@ -5859,6 +5859,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .iter()
         .rev()
         .filter(|line| {
+            if (is_lord || is_corp) && line.contains("[NPC_INTERNAL]") {
+                return false;
+            }
             if is_lord && line.contains("[CORP_ONLY]") {
                 return false;
             }
@@ -5869,7 +5872,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         })
         .take(40)
         .map(|line| {
-            line.replace("[CORP_ONLY] ", "")
+            line.replace("[NPC_INTERNAL] ", "")
+                .replace("[NPC_INTERNAL]", "")
+                .replace("[CORP_ONLY] ", "")
                 .replace("[CORP_ONLY]", "")
                 .replace("[LORD_ONLY] ", "")
                 .replace("[LORD_ONLY]", "")
