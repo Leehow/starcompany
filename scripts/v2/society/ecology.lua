@@ -61,6 +61,7 @@ local function evaluate_practice_drivers_fast(ctx, eco, w, sm, practices_cat)
   local base_id = ctx.base_practice_id or ""
   local is_capital = ctx.is_capital == true
   local is_fief = ctx.is_fief == true
+  local is_constitutional_or_republic = ctx.is_constitutional_or_republic == true
   local has_compact = ctx.planet_in_compact == true
   local at_war = ctx.at_war == true
   local unskilled_bp = ctx.unskilled_bp or 6000
@@ -267,6 +268,25 @@ local function evaluate_practice_drivers_fast(ctx, eco, w, sm, practices_cat)
         s_bp = (s_bp * ratio) // 10000
         u_bp = (u_bp * (3000 + (ratio * 7) // 10)) // 10000
       end
+      if st.min_unskilled_bp and unskilled_bp < st.min_unskilled_bp then
+        local ratio = (unskilled_bp * 10000) // math.max(1, st.min_unskilled_bp)
+        local deficit = 10000 - ratio
+        s_bp = (s_bp * ratio) // 10000
+        u_bp = (u_bp * (2500 + (ratio * 75) // 100)) // 10000
+        q_bp = q_bp + ((deficit * (eco.unskilled_soil_q_add_bp or 550)) // 10000)
+      end
+      if st.is_feudal == 1 and is_constitutional_or_republic then
+        local nf_u_mult = eco.non_feudal_u_mult_bp or 3200
+        s_bp = (s_bp * nf_u_mult) // 10000
+        u_bp = (u_bp * nf_u_mult) // 10000
+        q_bp = q_bp + (eco.non_feudal_q_add_bp or 900)
+        resistor = "constitutional_citizens"
+      end
+      if st.min_media_afford_bp and media_afford_bp < st.min_media_afford_bp then
+        local ratio = (media_afford_bp * 10000) // math.max(1, st.min_media_afford_bp)
+        s_bp = (s_bp * ratio) // 10000
+        f_bp = clamp_bp((f_bp * (3500 + (ratio * 65) // 100)) // 10000)
+      end
     end
   end
 
@@ -355,6 +375,7 @@ local function evaluate_planet_ecology_fast(ctx, str, eco, w, sm, practices_cat,
   local drv_ctx = {
     is_capital = is_capital,
     is_fief = ctx.is_fief == true,
+    is_constitutional_or_republic = ctx.is_constitutional_or_republic == true,
     planet_in_compact = ctx.planet_in_compact == true,
     at_war = ctx.at_war == true,
     convergence_bp = convergence_bp,

@@ -1565,12 +1565,20 @@ fn react_polity_daily_with_routes<'a>(
             sys.id == polity.capital_system_id || system_has_operational_planet(&sys.id);
         let enemy_present = enemy_fleet_systems.contains(sys.id.as_str())
             || in_battle_sys.contains(sys.id.as_str());
-        let occupied = sys.occupied_by.is_some();
-        if populated && (occupied || enemy_present || sys.blockaded_days > 0) {
+        // Naval fleets can only liberate orbital/starbase/Swarm control; when orbit & starbase are
+        // already cleared and only a non-Swarm surface occupier remains, ground-warfare AI owns
+        // the marine landing so battlefleets never shuttle endlessly between port and empty orbit!
+        let orbit_occupied = sys
+            .orbital_control_by
+            .as_deref()
+            .is_some_and(|c| c != polity.id.as_str())
+            || sys.occupied_by.as_deref() == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+            || (sys.occupied_by.is_some() && sys.starbase_hp == 0);
+        if populated && (orbit_occupied || enemy_present || sys.blockaded_days > 0) {
             urgent_defend_targets.push((0, sys.id.clone()));
         } else if enemy_present {
             urgent_defend_targets.push((1, sys.id.clone()));
-        } else if occupied {
+        } else if orbit_occupied {
             border_reclaim_targets.push((2, sys.id.clone()));
         }
     }
@@ -1668,18 +1676,8 @@ fn react_polity_daily_with_routes<'a>(
         offense_targets.iter().map(|(_, s)| s.clone()).collect();
 
     let is_friendly_port = |sid: &str| -> bool {
-        world.galaxy.systems.get(sid).is_some_and(|s| {
-            s.occupied_by.is_none()
-                && s.blockaded_days == 0
-                && s.owner_polity.as_deref().is_some_and(|owner_pid| {
-                    owner_pid == polity.id
-                        || (!crate::v2::wild_factions::is_non_civilized_polity(owner_pid)
-                            && polity
-                                .diplomacy
-                                .get(owner_pid)
-                                .is_some_and(|d| matches!(d, DiplomaticState::TradePact)))
-                })
-        })
+        world.galaxy.systems.get(sid).is_some_and(|s| s.blockaded_days == 0)
+            && crate::v2::military::is_friendly_refuel_port(world, &polity.id, sid)
     };
 
     let operational_royal_fleets = polity
@@ -2134,14 +2132,10 @@ fn react_daily_plan(
     enum DailyAiUnit<'a> {
         Polity(&'a PolityState),
         Corp(&'a CorpState),
-        BoardingRelief,
-        GroundInvasions,
     }
     enum DailyAiOut {
         Polity(String, Vec<(Seat, SeatCommand)>),
         Corp(String, Vec<(Seat, SeatCommand)>),
-        BoardingRelief(Vec<(Seat, SeatCommand)>),
-        GroundInvasions(super::ground_warfare::DailyGroundInvasionPlan),
     }
 
     let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
@@ -2243,18 +2237,32 @@ fn react_daily_plan(
         }
     }
 
-    let (routes_geo_opt, sla_map, polity_reserves, tactical_ships): (
-        Option<(
+    // Stage 1: Overlap independent read-only daily precomputes concurrently via `daily_pool`:
+    //   - `GeoAndTactical`: `StaticGalaxyRoutes` + fused geopolitical & tactical ship index
+    //   - `SlaAndReserves`: daily SLA upkeeps & reserves across all polities
+    //   - `GroundInvasions`: daily ground invasion planner (heavy monolith; overlaps 100% with GeoAndTactical!)
+    //   - `BoardingRelief`: daily boarding relief moves
+    // Eliminates BOTH the Stage-1 serial SLA bottleneck AND the Stage-2 GroundInvasions tail straggler
+    // while keeping 100% bit-exact output across 1T..NT!
+    enum DailyStage1Task {
+        GeoAndTactical { need_warship_sys: bool },
+        SlaAndReserves,
+        GroundInvasions,
+        BoardingRelief,
+    }
+    enum DailyStage1Out<'a> {
+        GeoAndTactical(
             StaticGalaxyRoutes,
             super::ai_sovereign_game::GeopoliticalSystemEvaluation,
-        )>,
-        BTreeMap<PolityId, Milli>,
-        BTreeMap<PolityId, Milli>,
-        Option<super::ai_sovereign_game::DailyTacticalShipIndex<'_>>,
-    ) = if !need_polities {
-        (None, BTreeMap::new(), BTreeMap::new(), None)
-    } else {
-        let r = StaticGalaxyRoutes::build(world);
+            super::ai_sovereign_game::DailyTacticalShipIndex<'a>,
+        ),
+        SlaAndReserves(BTreeMap<PolityId, Milli>, BTreeMap<PolityId, Milli>),
+        GroundInvasions(super::ground_warfare::DailyGroundInvasionPlan),
+        BoardingRelief(Vec<(Seat, SeatCommand)>),
+    }
+
+    let mut stage1_tasks: Vec<DailyStage1Task> = Vec::with_capacity(4);
+    if need_polities {
         let need_warship_sys = polities_by_weight.iter().any(|p| {
             p.diplomacy
                 .values()
@@ -2268,15 +2276,83 @@ fn react_daily_plan(
             || world.polities.iter().any(|(pid, p)| {
                 !p.defeated && super::ai_sovereign_game::is_crisis_polity(world, pid)
             });
-        let (g, tidx) = super::ai_sovereign_game::evaluate_geopolitical_and_tactical_daily_baked(
-            world,
-            &r.0,
-            need_warship_sys,
-        );
-        let (sla_map, polity_reserves) =
-            super::public_finance::compute_all_polity_daily_sla_and_reserves(world);
-        (Some((r, g)), sla_map, polity_reserves, Some(tidx))
+        stage1_tasks.push(DailyStage1Task::GeoAndTactical { need_warship_sys });
+    }
+    if has_ground_candidates {
+        stage1_tasks.push(DailyStage1Task::GroundInvasions);
+    }
+    if need_polities {
+        stage1_tasks.push(DailyStage1Task::SlaAndReserves);
+    }
+    if has_active_boardings {
+        stage1_tasks.push(DailyStage1Task::BoardingRelief);
+    }
+
+    let eval_stage1 = |task: &DailyStage1Task| -> DailyStage1Out<'_> {
+        match *task {
+            DailyStage1Task::GeoAndTactical { need_warship_sys } => {
+                let r = StaticGalaxyRoutes::build(world);
+                let (g, tidx) =
+                    super::ai_sovereign_game::evaluate_geopolitical_and_tactical_daily_baked(
+                        world,
+                        &r.0,
+                        need_warship_sys,
+                    );
+                DailyStage1Out::GeoAndTactical(r, g, tidx)
+            }
+            DailyStage1Task::SlaAndReserves => {
+                let (s, res) =
+                    super::public_finance::compute_all_polity_daily_sla_and_reserves(world);
+                DailyStage1Out::SlaAndReserves(s, res)
+            }
+            DailyStage1Task::GroundInvasions => DailyStage1Out::GroundInvasions(
+                super::ground_warfare::plan_ai_daily_ground_invasions(world),
+            ),
+            DailyStage1Task::BoardingRelief => DailyStage1Out::BoardingRelief(
+                super::boarding_combat::plan_daily_boarding_relief_fleet_moves(world),
+            ),
+        }
     };
+
+    let stage1_outs: Vec<DailyStage1Out<'_>> =
+        if stage1_tasks.len() >= 2 && crate::v2::daily_pool::current_num_threads() >= 2 {
+            daily_tok.suspend_during(|| {
+                crate::v2::daily_pool::daily_par_map(&stage1_tasks, |t| {
+                    daily_tok.run(|| eval_stage1(t))
+                })
+            })
+        } else {
+            stage1_tasks.iter().map(eval_stage1).collect()
+        };
+
+    let mut routes_geo_opt: Option<(
+        StaticGalaxyRoutes,
+        super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+    )> = None;
+    let mut sla_map: BTreeMap<PolityId, Milli> = BTreeMap::new();
+    let mut polity_reserves: BTreeMap<PolityId, Milli> = BTreeMap::new();
+    let mut tactical_ships: Option<super::ai_sovereign_game::DailyTacticalShipIndex<'_>> = None;
+    let mut boarding_relief_cmds: Vec<(Seat, SeatCommand)> = Vec::new();
+    let mut ground_plan: Option<super::ground_warfare::DailyGroundInvasionPlan> = None;
+
+    for out_item in stage1_outs {
+        match out_item {
+            DailyStage1Out::GeoAndTactical(r, g, tidx) => {
+                routes_geo_opt = Some((r, g));
+                tactical_ships = Some(tidx);
+            }
+            DailyStage1Out::SlaAndReserves(s, res) => {
+                sla_map = s;
+                polity_reserves = res;
+            }
+            DailyStage1Out::GroundInvasions(plan) => {
+                ground_plan = Some(plan);
+            }
+            DailyStage1Out::BoardingRelief(cmds) => {
+                boarding_relief_cmds = cmds;
+            }
+        }
+    }
 
     let sorted_gov_cands: Vec<&crate::v2::types::GovCandidate> =
         if need_polities && !world.governance.candidates.is_empty() {
@@ -2348,16 +2424,11 @@ fn react_daily_plan(
     };
 
     // Stage 2: Single flat LPT work list dispatched via zero-`swtch_pri` `daily_pool::daily_par_map`
-    // (1-item atomic `fetch_add(1)` stealing: heaviest polities first, then ground/boarding, then corps).
-    let mut units: Vec<DailyAiUnit<'_>> = Vec::with_capacity(total_work_units);
+    // (heaviest polities first, then corps; GroundInvasions & BoardingRelief already completed in Stage 1!).
+    let mut units: Vec<DailyAiUnit<'_>> =
+        Vec::with_capacity(polities_by_weight.len() + corps_by_weight.len());
     for &p in &polities_by_weight {
         units.push(DailyAiUnit::Polity(p));
-    }
-    if has_ground_candidates {
-        units.push(DailyAiUnit::GroundInvasions);
-    }
-    if has_active_boardings {
-        units.push(DailyAiUnit::BoardingRelief);
     }
     for &c in &corps_by_weight {
         units.push(DailyAiUnit::Corp(c));
@@ -2386,12 +2457,6 @@ fn react_daily_plan(
             DailyAiUnit::Corp(c) => {
                 DailyAiOut::Corp(c.id.clone(), react_corp_daily(world, c, &weights, Some(&shared)))
             }
-            DailyAiUnit::BoardingRelief => DailyAiOut::BoardingRelief(
-                super::boarding_combat::plan_daily_boarding_relief_fleet_moves(world),
-            ),
-            DailyAiUnit::GroundInvasions => DailyAiOut::GroundInvasions(
-                super::ground_warfare::plan_ai_daily_ground_invasions(world),
-            ),
         }
     };
 
@@ -2407,14 +2472,10 @@ fn react_daily_plan(
         Vec::with_capacity(polities_by_weight.len());
     let mut corp_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)> =
         Vec::with_capacity(corps_by_weight.len());
-    let mut boarding_relief_cmds: Vec<(Seat, SeatCommand)> = Vec::new();
-    let mut ground_plan: Option<super::ground_warfare::DailyGroundInvasionPlan> = None;
     for item in outs {
         match item {
             DailyAiOut::Polity(id, cmds) => polity_buckets.push((id, cmds)),
             DailyAiOut::Corp(id, cmds) => corp_buckets.push((id, cmds)),
-            DailyAiOut::BoardingRelief(cmds) => boarding_relief_cmds = cmds,
-            DailyAiOut::GroundInvasions(plan) => ground_plan = Some(plan),
         }
     }
 

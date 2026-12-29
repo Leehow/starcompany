@@ -90,18 +90,22 @@ function M.evaluate_polity_ascension_month(ctx)
           end
         end
         if matched then
-          local mean_x = ps.mean_x_bp or 0
+          local elig = pdef and pdef.eligibility or ""
+          local eff_x = ps.mean_x_bp or 0
+          if elig == "capital_crown" or elig == "capital_firms" then
+            eff_x = ps.capital_x_bp or eff_x
+          end
           local mr = ps.max_r_bp or 0
           if mr > max_resist then
             max_resist = mr
           end
-          if mean_x >= min_adopt then
+          if eff_x >= min_adopt then
             local ly = ps.layer or ""
             if ly ~= "" and not layers_seen[ly] then
               layers_seen[ly] = true
               layers_count = layers_count + 1
             end
-            tag_cov_sum = tag_cov_sum + mean_x
+            tag_cov_sum = tag_cov_sum + eff_x
           end
         end
       end

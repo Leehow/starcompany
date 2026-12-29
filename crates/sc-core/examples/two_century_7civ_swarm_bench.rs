@@ -1066,13 +1066,19 @@ fn run_benchmark() {
             .values()
             .max_by_key(|r| (r.eligible as u8, r.covered_layers, r.tag_coverage_bp))
             .map(|r| {
+                let blk_s = if r.blockers_zh.is_empty() {
+                    String::new()
+                } else {
+                    format!(",卡={}", r.blockers_zh.join(";"))
+                };
                 format!(
-                    "{}[{}/3层,思潮{}%,物质{}%,就绪={}]",
+                    "{}[{}/3层,思潮{}%,物质{}%,就绪={}{}]",
                     r.label_zh,
                     r.covered_layers,
                     r.tag_coverage_bp / 100,
                     r.material_coverage_bp / 100,
-                    r.eligible
+                    r.eligible,
+                    blk_s
                 )
             })
             .unwrap_or_else(|| "-".to_string());
@@ -1229,8 +1235,232 @@ fn run_benchmark() {
         );
     }
 
+    // 14-Commodity Prices/Inventory & 11-Sector Industrial Health + MegaCorp/Polity Shipbuild Telemetry
+    {
+        let mut res_prices: std::collections::BTreeMap<&str, Vec<i64>> =
+            std::collections::BTreeMap::new();
+        for dm in world.markets.domestic.values() {
+            for (r, p) in &dm.prices {
+                res_prices.entry(r.as_str()).or_default().push(p.raw());
+            }
+        }
+        let mut res_inv: std::collections::BTreeMap<String, i64> =
+            std::collections::BTreeMap::new();
+        let mut sec_stats: std::collections::BTreeMap<
+            sc_core::v2::types::FirmSector,
+            (u32, i64, i64),
+        > = std::collections::BTreeMap::new();
+        for pl in world.galaxy.planets.values() {
+            if pl.stage != sc_core::v2::types::ColonizationStage::Operational {
+                continue;
+            }
+            for (&sec, f) in &pl.dev.firms {
+                let ent = sec_stats.entry(sec).or_insert((0, 0, 0));
+                ent.0 += 1;
+                ent.1 += f.installed_scale.raw();
+                ent.2 += f.last_utilization_bp as i64;
+                for (r, q) in &f.output_inventory {
+                    *res_inv.entry(r.clone()).or_insert(0) += q.raw();
+                }
+            }
+        }
+        let base_prices = world
+            .data()
+            .merged_json_root
+            .pointer("/economy/finance_contracts_supply/default_market_prices_milli")
+            .and_then(|v| v.as_object());
+        let mut c_parts = Vec::new();
+        for (r, mut ps) in res_prices {
+            ps.sort_unstable();
+            let med = ps[ps.len() / 2];
+            let bp = base_prices
+                .and_then(|o| o.get(r))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1_000)
+                .max(1);
+            let inv_u = res_inv.get(r).copied().unwrap_or(0) / 1_000;
+            c_parts.push(format!("{r}:{:.1}({}%/inv={inv_u})", med as f64 / 1000.0, med * 100 / bp));
+        }
+        println!("14-Commodity Market Health: {}", c_parts.join(" | "));
+        let mut s_parts = Vec::new();
+        for (sec, (cnt, scale_m, util_sum)) in sec_stats {
+            let avg_u = if cnt > 0 { util_sum / (cnt as i64 * 100) } else { 0 };
+            s_parts.push(format!("{}(n={},sc={},util={}%)", sec.key(), cnt, scale_m / 1000, avg_u));
+        }
+        println!("11-Sector Capacity Health: {}", s_parts.join(" | "));
+        let open_tenders = world
+            .contracts
+            .tenders
+            .values()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    sc_core::v2::types::RfqStatus::Open | sc_core::v2::types::RfqStatus::CorpQuoted
+                )
+            })
+            .count();
+        let active_orders = world
+            .contracts
+            .procurements
+            .values()
+            .filter(|o| o.status == sc_core::v2::types::ProcurementStatus::Active)
+            .count();
+        let mut corp_parts = Vec::new();
+        for (cid, c) in &world.corps {
+            let cash = world
+                .ledger
+                .balance(&sc_core::v2::types::AccountId::Corp(cid.clone()))
+                .raw()
+                / 1_000;
+            let q_len = c.shipyard_jobs.len();
+            let inv_m = world
+                .assets
+                .stock(
+                    &sc_core::v2::types::OwnerId::Corp(cid.clone()),
+                    &sc_core::v2::types::LocationId::System(c.hq_system_id.clone()),
+                    &sc_core::v2::types::ItemKey::resource("machinery"),
+                    None,
+                )
+                .raw()
+                / 1_000;
+            let inv_ai = world
+                .assets
+                .stock(
+                    &sc_core::v2::types::OwnerId::Corp(cid.clone()),
+                    &sc_core::v2::types::LocationId::System(c.hq_system_id.clone()),
+                    &sc_core::v2::types::ItemKey::resource("ai_cores"),
+                    None,
+                )
+                .raw()
+                / 1_000;
+            let inv_al = world
+                .assets
+                .stock(
+                    &sc_core::v2::types::OwnerId::Corp(cid.clone()),
+                    &sc_core::v2::types::LocationId::System(c.hq_system_id.clone()),
+                    &sc_core::v2::types::ItemKey::resource("alloys"),
+                    None,
+                )
+                .raw()
+                / 1_000;
+            corp_parts.push(format!(
+                "{cid}(cash={cash}Cr,recv={},deliv={},q={q_len},al={inv_al},mch={inv_m},ai={inv_ai})",
+                c.receivership_active as u8, c.total_deliveries
+            ));
+        }
+        println!(
+            "Shipbuilding Pipeline (openRFQs={open_tenders}, activeOrders={active_orders}): {}",
+            corp_parts.join(" | ")
+        );
+        let mut pol_parts = Vec::new();
+        for (pid, pol) in &world.polities {
+            if pol.defeated || is_non_civilized_polity(pid) {
+                continue;
+            }
+            let cash = world
+                .ledger
+                .balance(&sc_core::v2::types::AccountId::Polity(pid.clone()))
+                .raw()
+                / 1_000;
+            let hh = world
+                .ledger
+                .balance(&sc_core::v2::types::AccountId::Households(pid.clone()))
+                .raw()
+                / 1_000;
+            let y_jobs: usize = world
+                .contracts
+                .regional_shipyards
+                .yards
+                .values()
+                .filter(|y| &y.polity_id == pid)
+                .map(|y| y.active_jobs.len())
+                .sum();
+            let warships = world
+                .assets
+                .ships
+                .values()
+                .filter(|s| {
+                    s.hp_milli > 0
+                        && sc_core::v2::military::is_warship(s.specs.hull_class)
+                        && matches!(&s.owner, sc_core::v2::types::OwnerId::Polity(p) if p == pid)
+                })
+                .count();
+            pol_parts.push(format!(
+                "{pid}(cash={cash}Cr,hh={hh}Cr,bonds={}/{},tax={},ships={warships},ryJobs={y_jobs})",
+                pol.war_bonds_issued.raw() / 1_000,
+                pol.war_bond_cap.raw() / 1_000,
+                pol.last_monthly_tax_revenue.raw() / 1_000
+            ));
+        }
+        println!("Polity Treasury & Fleet Health: {}", pol_parts.join(" | "));
+        if sw.stage != VoidSwarmStage::Purged {
+            println!("  [DIAG-ORDERS] active procurements:");
+            for (oid, o) in &world.contracts.procurements {
+                if o.status == sc_core::v2::types::ProcurementStatus::Active {
+                    println!(
+                        "    order={oid} buyer={} seller={} hull={:?} price={}Cr mode={:?} lots={} deadline_d={}",
+                        o.buyer_polity,
+                        o.seller_id,
+                        o.hull_class,
+                        o.total_price.raw() / 1_000,
+                        o.settlement_mode,
+                        o.lots.len(),
+                        o.deadline_day
+                    );
+                }
+            }
+            let mut rfq_by_buyer: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for t in world.contracts.tenders.values() {
+                if matches!(
+                    t.status,
+                    sc_core::v2::types::RfqStatus::Open | sc_core::v2::types::RfqStatus::CorpQuoted
+                ) {
+                    *rfq_by_buyer.entry(t.buyer_polity.clone()).or_insert(0) += 1;
+                }
+            }
+            println!("  [DIAG-RFQS] open/quoted by buyer: {:?}", rfq_by_buyer);
+            for (cid, c) in &world.corps {
+                let hq = world.galaxy.systems.get(&c.hq_system_id);
+                let hq_occ = hq.and_then(|s| s.occupied_by.as_deref()).unwrap_or("none");
+                let hq_blk = hq.map(|s| s.blockaded_days).unwrap_or(0);
+                let hq_own = hq.and_then(|s| s.owner_polity.as_deref()).unwrap_or("none");
+                println!(
+                    "  [DIAG-CORP] {cid} host={} hq={} (own={hq_own},occ={hq_occ},blk={hq_blk}) susp_until_m={} m={} fjobs={} wtasks={} sjobs={}",
+                    c.host_polity_id,
+                    c.hq_system_id,
+                    c.matching_suspended_until_month,
+                    world.clock.month_index(),
+                    c.factory_jobs.len(),
+                    c.workshop_tasks.len(),
+                    c.shipyard_jobs.len()
+                );
+                if hq_blk > 0 {
+                    for (bpid, bpol) in &world.polities {
+                        for bf in bpol.fleets.values() {
+                            if !bf.ship_ids.is_empty() && bf.system_id == c.hq_system_id {
+                                let dip = bpol.diplomacy.get(hq_own);
+                                let h_st = bf.owner_house.as_ref().and_then(|h| world.governance.houses.get(h)).map(|h| h.stance);
+                                println!(
+                                    "    [BLK-FLEET @ {}] pol={bpid} fid={} house={:?}({:?}) ships={} dip_vs_hq={:?}",
+                                    c.hq_system_id, bf.id, bf.owner_house, h_st, bf.ship_ids.len(), dip
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if sw.stage != VoidSwarmStage::Purged {
         println!("\n[DIAG] Void Bio-Swarm still active ({:?}):", sw.stage);
+        for b in &world.battles {
+            println!(
+                "  ActiveBattle {} @ {}: {} vs {} (rounds={})",
+                b.id, b.system_id, b.attacker_polity, b.defender_polity, b.rounds
+            );
+        }
         if let Some(sw_pol) = world.polities.get(VOID_SWARM_POLITY_ID) {
             for flt in sw_pol.fleets.values() {
                 if flt.ship_ids.is_empty() {
@@ -1256,6 +1486,7 @@ fn run_benchmark() {
                 }
                 let mut ready = 0usize;
                 let mut low_hp = 0usize;
+                let mut imm_cnt = 0usize;
                 let mut min_fuel = 10_000u32;
                 let mut min_rem_dv = i64::MAX;
                 let mut min_max_dv = i64::MAX;
@@ -1268,14 +1499,30 @@ fn run_benchmark() {
                         if sh.hp_milli * 100 < sh.specs.max_hp_milli.max(1) * 45 {
                             low_hp += 1;
                         }
+                        if sc_core::v2::regional_combat::compute_ship_combat_modifiers(&world, sid)
+                            .immobilized
+                        {
+                            imm_cnt += 1;
+                        }
                         min_fuel = min_fuel.min(sh.fuel_ratio_bp);
                         min_rem_dv = min_rem_dv.min(sh.remaining_dv_milli);
                         min_max_dv = min_max_dv.min(sh.specs.delta_v_milli);
                     }
                 }
+                let fsys = world.galaxy.systems.get(&flt.system_id);
+                let f_own = fsys.and_then(|s| s.owner_polity.as_deref()).unwrap_or("none");
+                let f_occ = fsys.and_then(|s| s.occupied_by.as_deref()).unwrap_or("none");
+                let f_orb = fsys.and_then(|s| s.orbital_control_by.as_deref()).unwrap_or("none");
+                let f_blk = fsys.map(|s| s.blockaded_days).unwrap_or(0);
+                let dest = flt.route.last().map(String::as_str).unwrap_or("none");
+                let dsys = flt.route.last().and_then(|d| world.galaxy.systems.get(d));
+                let d_own = dsys.and_then(|s| s.owner_polity.as_deref()).unwrap_or("none");
+                let d_occ = dsys.and_then(|s| s.occupied_by.as_deref()).unwrap_or("none");
+                let d_orb = dsys.and_then(|s| s.orbital_control_by.as_deref()).unwrap_or("none");
+                let d_blk = dsys.map(|s| s.blockaded_days).unwrap_or(0);
                 println!(
-                    "  CivFleet {pid}/{} @ {}: total={} ready={ready} low_hp={low_hp} min_fuel={min_fuel} min_rem_dv={min_rem_dv} min_max_dv={min_max_dv} route_len={}",
-                    flt.id, flt.system_id, flt.ship_ids.len(), flt.route.len()
+                    "  CivFleet {pid}/{} @ {}(own={f_own},occ={f_occ},orb={f_orb},blk={f_blk}): total={} ready={ready} low_hp={low_hp} imm={imm_cnt} min_fuel={min_fuel} min_rem_dv={min_rem_dv} tdays={} route_len={} dest={dest}(own={d_own},occ={d_occ},orb={d_orb},blk={d_blk})",
+                    flt.id, flt.system_id, flt.ship_ids.len(), flt.travel_days_left, flt.route.len()
                 );
             }
         }

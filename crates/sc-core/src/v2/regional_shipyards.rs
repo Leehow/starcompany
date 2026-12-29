@@ -5384,21 +5384,57 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
 
         for (polity_id, yard_sys_id, yard_name, job) in completed_jobs {
             let ship_id = world.ids.alloc("shp");
-            let (owner, home_planet, fleet_id_opt) = match &job.customer {
+            let (delivery_polity, owner, home_planet, fleet_id_opt) = match &job.customer {
                 RegionalBuildCustomer::GovernorProvince { planet_id } => {
-                    let fid = ensure_governor_provincial_fleet(world, &polity_id, planet_id);
-                    (OwnerId::Polity(polity_id.clone()), planet_id.clone(), fid)
+                    let live_pol = world
+                        .galaxy
+                        .planets
+                        .get(planet_id)
+                        .and_then(|p| p.owner_polity.clone())
+                        .filter(|p| world.polities.contains_key(p))
+                        .unwrap_or_else(|| polity_id.clone());
+                    let fid = ensure_governor_provincial_fleet(world, &live_pol, planet_id);
+                    (
+                        live_pol.clone(),
+                        OwnerId::Polity(live_pol),
+                        planet_id.clone(),
+                        fid,
+                    )
                 }
                 RegionalBuildCustomer::NobleRetinue {
                     house_id,
                     planet_id,
                 } => {
-                    let fid = ensure_noble_retinue_fleet(world, &polity_id, house_id, planet_id);
-                    (
-                        OwnerId::NobleHouse(house_id.clone()),
-                        planet_id.clone(),
-                        fid,
-                    )
+                    if let Some(live_pol) = world
+                        .governance
+                        .houses
+                        .get(house_id)
+                        .map(|h| h.polity_id.clone())
+                        .filter(|p| world.polities.contains_key(p))
+                    {
+                        let fid = ensure_noble_retinue_fleet(world, &live_pol, house_id, planet_id);
+                        (
+                            live_pol,
+                            OwnerId::NobleHouse(house_id.clone()),
+                            planet_id.clone(),
+                            fid,
+                        )
+                    } else {
+                        let live_pol = world
+                            .galaxy
+                            .planets
+                            .get(planet_id)
+                            .and_then(|p| p.owner_polity.clone())
+                            .filter(|p| world.polities.contains_key(p))
+                            .unwrap_or_else(|| polity_id.clone());
+                        let fid = ensure_governor_provincial_fleet(world, &live_pol, planet_id);
+                        (
+                            live_pol.clone(),
+                            OwnerId::Polity(live_pol),
+                            planet_id.clone(),
+                            fid,
+                        )
+                    }
                 }
             };
             let deploy_sys = world
@@ -5438,13 +5474,17 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
             })?;
 
             if let Some(ref fid) = fleet_id_opt {
-                if let Some(pol) = world.polities.get_mut(&polity_id) {
+                if let Some(pol) = world.polities.get_mut(&delivery_polity) {
                     if let Some(fl) = pol.fleets.get_mut(fid) {
                         fl.ship_ids.push(ship_id.clone());
                     }
                 }
-                let _ =
-                    staff_local_fleet_from_planet_reserve(world, &polity_id, &home_planet, fid)?;
+                let _ = staff_local_fleet_from_planet_reserve(
+                    world,
+                    &delivery_polity,
+                    &home_planet,
+                    fid,
+                )?;
             }
 
             if let Some(yard) = world.contracts.regional_shipyards.yards.get_mut(&yid) {
@@ -5462,7 +5502,7 @@ pub fn step_regional_shipyards_day(world: &mut WorldV2) -> Result<Vec<String>, C
                 );
             }
 
-            if polity_id == world.player_polity_id {
+            if delivery_polity == world.player_polity_id || polity_id == world.player_polity_id {
                 notes.push(format!(
                     "地方船厂「{yard_name}」竣工交付地方舰艇「{}」({:?})",
                     job.ship_name, job.hull_class
@@ -8417,6 +8457,165 @@ mod tests {
                 }
             }
         }
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn regional_shipyard_delivery_resolves_live_house_polity_and_preserves_ledger_i1() {
+        let mut world = make_p4b_world("p4b_rehome_delivery_i1");
+        let fief_pid = setup_industrial_delegated_planet(&mut world, "empire_0", 0, true, 6, 5_000);
+        let fief_sys = world.galaxy.planets[&fief_pid].system_id.clone();
+        let house_id = world
+            .governance
+            .houses
+            .values()
+            .find(|h| h.planet_id == fief_pid)
+            .map(|h| h.id.clone())
+            .expect("noble house on fief planet");
+
+        // Build a regional shipyard on `fief_pid` under `empire_0`.
+        let yard_id = "reg_yard_rehome_test".to_string();
+        let specs = world
+            .assets
+            .ships
+            .values()
+            .next()
+            .expect("existing ship specs")
+            .specs
+            .clone();
+        world.contracts.regional_shipyards.yards.insert(
+            yard_id.clone(),
+            RegionalShipyard {
+                yard_id: yard_id.clone(),
+                name_zh: "边疆家族船厂".into(),
+                planet_id: fief_pid.clone(),
+                system_id: fief_sys.clone(),
+                polity_id: "empire_0".into(),
+                sponsor_kind: RegionalYardSponsorKind::NobleHouse,
+                sponsor_house_id: Some(house_id.clone()),
+                sponsor_gov_id: None,
+                max_yard_scale: YardScale::Small,
+                slipway_bays: 2,
+                proficiency_bp_by_scale: BTreeMap::from([(YardScale::Small, 10_000)]),
+                specialization: RegionalYardSpecialization::EscortScreen,
+                is_shutdown_by_crown: false,
+                active_jobs: vec![
+                    RegionalBuildJob {
+                        job_id: "job_moved_house".into(),
+                        customer: RegionalBuildCustomer::NobleRetinue {
+                            house_id: house_id.clone(),
+                            planet_id: fief_pid.clone(),
+                        },
+                        hull_class: HullClass::Corvette,
+                        yard_scale: YardScale::Small,
+                        ship_name: "转籍护卫舰".into(),
+                        specs: specs.clone(),
+                        shared_tech_entry_id: None,
+                        price_paid: Milli::from_int(1_000),
+                        total_labor: 1,
+                        completed_labor: 1,
+                        started_day: 0,
+                    },
+                    RegionalBuildJob {
+                        job_id: "job_dissolved_house".into(),
+                        customer: RegionalBuildCustomer::NobleRetinue {
+                            house_id: "house_already_dissolved".into(),
+                            planet_id: fief_pid.clone(),
+                        },
+                        hull_class: HullClass::Corvette,
+                        yard_scale: YardScale::Small,
+                        ship_name: "无主充公护卫舰".into(),
+                        specs,
+                        shared_tech_entry_id: None,
+                        price_paid: Milli::from_int(1_000),
+                        total_labor: 1,
+                        completed_labor: 1,
+                        started_day: 0,
+                    },
+                ],
+                completed_deliveries: 0,
+                rd_contribution_bp: 0,
+                rd_progress_milli: 0,
+                innovations_count: 0,
+                local_tech_gen: 1,
+                royalties_earned: Milli::ZERO,
+                royalties_paid: Milli::ZERO,
+                deliveries_this_month_by_scale: BTreeMap::new(),
+                idle_months_by_scale: BTreeMap::new(),
+                founded_day: 0,
+            },
+        );
+
+        // Re-home the noble house, its planet, and its existing private fleet(s) to `empire_1`
+        // while leaving `yard.polity_id == "empire_0"` to simulate a mid-build secession or
+        // cross-polity contract completion!
+        world.governance.houses.get_mut(&house_id).unwrap().polity_id = "empire_1".into();
+        world.galaxy.planets.get_mut(&fief_pid).unwrap().owner_polity = Some("empire_1".into());
+        let moved_fids: Vec<String> = world.polities["empire_0"]
+            .fleets
+            .iter()
+            .filter(|(_, f)| f.owner_house.as_deref() == Some(house_id.as_str()))
+            .map(|(fid, _)| fid.clone())
+            .collect();
+        for fid in moved_fids {
+            if let Some(mut fl) = world.polities.get_mut("empire_0").unwrap().fleets.remove(&fid) {
+                fl.owner_polity = "empire_1".into();
+                world.polities.get_mut("empire_1").unwrap().fleets.insert(fid, fl);
+            }
+        }
+        if let Some(pool) = world
+            .polities
+            .get_mut("empire_0")
+            .and_then(|p| p.pop_pools.remove(&fief_pid))
+        {
+            world
+                .polities
+                .get_mut("empire_1")
+                .unwrap()
+                .pop_pools
+                .insert(fief_pid.clone(), pool);
+        }
+
+        step_regional_shipyards_day(&mut world).unwrap();
+
+        // 1. `empire_0` MUST NOT gain any duplicate fleet pointing to `house_id`!
+        let emp0_has_house = world.polities["empire_0"]
+            .fleets
+            .values()
+            .any(|f| f.owner_house.as_deref() == Some(house_id.as_str()));
+        assert!(
+            !emp0_has_house,
+            "stale yard.polity_id must never spawn a duplicate house fleet inside the old polity"
+        );
+        let emp1_has_house = world.polities["empire_1"]
+            .fleets
+            .values()
+            .any(|f| f.owner_house.as_deref() == Some(house_id.as_str()));
+        assert!(
+            emp1_has_house,
+            "completed NobleRetinue ship must be delivered to the house's live polity"
+        );
+        // 2. Dissolved house job must fall back cleanly to live planet polity (`OwnerId::Polity("empire_1")`),
+        //    never spawning an orphaned `OwnerId::NobleHouse("house_already_dissolved")` ship!
+        assert!(
+            !world
+                .assets
+                .ships
+                .values()
+                .any(|s| s.owner == OwnerId::NobleHouse("house_already_dissolved".into())),
+            "dissolved house job must not spawn a ghost NobleHouse ship"
+        );
+
+        // 3. `on_planet_conquered` must transfer the regional shipyard's `polity_id` too!
+        crate::v2::governance::on_planet_conquered(&mut world, &fief_pid, Some("empire_1"), "empire_0")
+            .unwrap();
+        assert_eq!(
+            world.contracts.regional_shipyards.yards[&yard_id].polity_id,
+            "empire_0"
+        );
+
+        // 4. Parallel military logistics + full ledger invariants must stay 100% conserved!
+        let _ = crate::v2::military::step_military_day(&mut world);
         world.ledger.verify_invariants().unwrap();
     }
 }

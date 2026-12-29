@@ -102,7 +102,8 @@
     "silicon_material_mach_weight_bp": 6000,
     "silicon_material_ai_weight_bp": 4000,
     "noosphere_material_lit_weight_bp": 5000,
-    "noosphere_material_media_weight_bp": 5000
+    "noosphere_material_media_weight_bp": 5000,
+    "trade_pact_tech_lag_gens": 1
   },
   "ascension_routes": {
     "silicon_forge": {
@@ -154,7 +155,7 @@
     "cosmopolitan_ark": {
       "label_zh": "星城启蒙共同体",
       "required_layers": 3,
-      "min_tag_coverage_bp": 18000,
+      "min_tag_coverage_bp": 16000,
       "min_material_intensity_bp": 5000,
       "min_corp_frontier": "keel_gravity_materials",
       "min_corp_gen": 4,
@@ -175,16 +176,16 @@
     "uncertainty_penalty_bp": 300,
     "blowback_risk_weight_bp": 1200,
     "tension_risk_weight_bp": 900,
-    "war_shortage_treasury_mcr": 300000,
+    "war_shortage_treasury_mcr": 60000,
     "steer_monthly_budget_cap_cr": 25,
-    "war_media_share_min_bp": 500,
-    "war_media_share_max_bp": 1000,
+    "war_media_share_min_bp": 600,
+    "war_media_share_max_bp": 2600,
     "peace_media_share_min_bp": 800,
-    "peace_media_share_max_bp": 1800,
+    "peace_media_share_max_bp": 4800,
     "border_threat_war_bp": 6500,
     "border_threat_peace_bp": 1500,
     "focus_scoring": {
-      "survival_war_shortage_score": 8500,
+      "survival_war_shortage_score": 5400,
       "survival_peace_score": 2200,
       "survival_media_bp": 1000,
       "mercantilist_base": 2400,

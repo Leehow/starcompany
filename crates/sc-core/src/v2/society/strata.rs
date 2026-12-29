@@ -592,7 +592,15 @@ pub fn settle_monthly_education_with_mach(
         ));
     }
 
-    let edu_results: Vec<(String, serde_json::Value)> = if edu_tasks.len() >= 2 {
+    // LPT sort by planet count descending so largest empires launch first on P-cores;
+    // sort results back by `pol_id` ascending for 100% deterministic SFC ledger transfers!
+    edu_tasks.sort_by(|a, b| {
+        let wa = a.1["planets"].as_array().map_or(0, Vec::len);
+        let wb = b.1["planets"].as_array().map_or(0, Vec::len);
+        wb.cmp(&wa).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut edu_results: Vec<(String, serde_json::Value)> = if edu_tasks.len() >= 2 {
         let par_res = daily_pool::daily_par_map(&edu_tasks, |(pol_id, payload)| {
             eval_data_lua_policy(
                 &data,
@@ -620,6 +628,7 @@ pub fn settle_monthly_education_with_mach(
         }
         ok_vec
     };
+    edu_results.sort_by(|a, b| a.0.cmp(&b.0));
 
     let media_key = ItemKey::resource("cultural_media");
     for (pol_id, lua_out) in edu_results {

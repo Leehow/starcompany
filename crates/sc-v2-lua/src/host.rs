@@ -26,7 +26,7 @@ use crate::cosmos::{
 };
 use crate::sandbox::{
     compile_and_verify_chunk, create_hardened_v2_lua, eval_verified_chunk, from_lua_value,
-    json_to_lua_value_cached, GasController, DEFAULT_HOOK_GAS_INSTRUCTIONS,
+    json_to_lua_value_cached, GasController, LuaKeyCache, DEFAULT_HOOK_GAS_INSTRUCTIONS,
     DEFAULT_VM_MEMORY_LIMIT_BYTES,
 };
 use crate::LuaHostError;
@@ -188,7 +188,7 @@ pub struct V2LuaRuntime {
     /// Interned Lua object field-name keys (`<= 48` bytes, capped at `4096`) for `seat_vm`.
     /// CRITICAL DROP ORDER: `key_cache`, `cached_fns`, and `cached_modules` MUST be declared
     /// BEFORE `seat_vm` so every `mlua::String` and `RegistryKey` handle drops while `seat_vm` is alive.
-    key_cache: RefCell<BTreeMap<String, mlua::String>>,
+    key_cache: RefCell<LuaKeyCache>,
     /// Two-level `(script_path -> fn_name -> RegistryKey)` cache avoiding tuple `String` allocation on hit.
     cached_fns: RefCell<BTreeMap<String, BTreeMap<String, RegistryKey>>>,
     /// Pre-evaluated pure immutable module tables (safe by `OP_SETUPVAL == 0` bytecode gate)
@@ -250,7 +250,7 @@ impl V2LuaRuntime {
         Ok(Self {
             data,
             luts,
-            key_cache: RefCell::new(BTreeMap::new()),
+            key_cache: RefCell::new(LuaKeyCache::new()),
             cached_fns: RefCell::new(BTreeMap::new()),
             cached_modules,
             seat_vm,

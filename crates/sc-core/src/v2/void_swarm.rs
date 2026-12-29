@@ -1922,6 +1922,73 @@ pub fn step_void_swarm_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     Ok(notes)
 }
 
+/// When a nomadic Void Swarm brood completely abandons a system (`0` Swarm ships in orbit,
+/// no active battle) while at least one living Operational planet owned by the sovereign
+/// survives underneath, local planetary defense forces clear orbital spore remnants and lift
+/// the unguarded orbital blockade so civil logistics & shipyards are never permanently soft-locked.
+/// Systems with active Swarm fleets OR devoured dead worlds remain infested hive nodes.
+fn reclaim_abandoned_living_swarm_systems(
+    world: &mut WorldV2,
+    restore_pct: i64,
+    restore_min_hp: i64,
+) -> Vec<String> {
+    let active_battle_sys: BTreeSet<String> = world
+        .battles
+        .iter()
+        .map(|b| b.system_id.clone())
+        .collect();
+    let candidates: Vec<(SystemId, String)> = world
+        .galaxy
+        .systems
+        .iter()
+        .filter_map(|(sid, sys)| {
+            if sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID) {
+                return None;
+            }
+            let owner_pid = sys.owner_polity.as_deref()?;
+            if crate::v2::wild_factions::is_non_civilized_polity(owner_pid)
+                || world.polities.get(owner_pid).is_none_or(|p| p.defeated)
+            {
+                return None;
+            }
+            if active_battle_sys.contains(sid) || count_active_swarm_ships_in_system(world, sid) > 0
+            {
+                return None;
+            }
+            let has_living_planet = sys.planet_ids.iter().any(|pid| {
+                world.galaxy.planets.get(pid).is_some_and(|pl| {
+                    pl.stage == ColonizationStage::Operational
+                        && pl.owner_polity.as_deref() == Some(owner_pid)
+                        && pl.population > 0
+                })
+            });
+            if !has_living_planet {
+                return None;
+            }
+            Some((sid.clone(), sys.name.clone()))
+        })
+        .collect();
+
+    let mut notes = Vec::new();
+    let pct = restore_pct.clamp(0, 100);
+    let min_hp = restore_min_hp.max(0);
+    for (sid, sname) in candidates {
+        world.governance.void_swarm.hive_system_ids.remove(&sid);
+        if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
+            sys.occupied_by = None;
+            if sys.orbital_control_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
+                sys.orbital_control_by = None;
+            }
+            let restored = (sys.starbase_max_hp.saturating_mul(pct) / 100).max(min_hp);
+            sys.starbase_hp = sys.starbase_hp.max(restored.min(sys.starbase_max_hp));
+        }
+        notes.push(format!(
+            "【行星防卫军光复空域】游牧虫群撤离 {sname}({sid}) 后，地表残存防卫力量清扫轨道孢子并重建应急星港防御！"
+        ));
+    }
+    notes
+}
+
 /// Monthly Void Bio-Swarm macro settlement: passive deep-space spore trickle into active hives,
 /// wave replication check, and purge verification.
 pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
@@ -1980,6 +2047,16 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(5_000)
         .clamp(0, 10_000) as i32;
+    let abandon_restore_pct = month_lua
+        .get("abandoned_living_starbase_restore_pct")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(15)
+        .clamp(0, 100);
+    let abandon_min_hp = month_lua
+        .get("abandoned_living_starbase_min_hp")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(150_000)
+        .max(0);
 
     if world.governance.void_swarm.stage == VoidSwarmStage::BroodInvasion {
         let primary_hive = world
@@ -1993,6 +2070,11 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             .unwrap_or_default();
         ensure_void_swarm_polity_and_war_state(world, &primary_hive);
         claim_undefended_zero_hp_swarm_systems(world);
+        notes.extend(reclaim_abandoned_living_swarm_systems(
+            world,
+            abandon_restore_pct,
+            abandon_min_hp,
+        ));
 
         if passive_gain > 0 {
             world.governance.void_swarm.hive_biomass_units = world
@@ -3790,6 +3872,118 @@ mod tests {
         assert_eq!(
             d1_after, d2_after,
             "Hot-reloaded max_fleets_per_undefended_prey=3 must immediately allow brood fleet stacking!"
+        );
+    }
+
+    #[test]
+    fn abandoned_swarm_occupied_living_system_reclaims_orbit_and_respects_hot_reload() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+        let mut w = make_7civ_world("swarm_abandon_reclaim_hotreload");
+        trigger_brood_invasion(&mut w).unwrap();
+
+        let emp0_cap_sys = w.polities["empire_0"].capital_system_id.clone();
+        let emp1_cap_sys = w.polities["empire_1"].capital_system_id.clone();
+
+        // Find a third system owned by empire_0 with no operational living planets (or force pop=0) to represent a devoured dead world.
+        let dead_sys = w
+            .galaxy
+            .systems
+            .values()
+            .find(|s| {
+                s.id != emp0_cap_sys
+                    && s.id != emp1_cap_sys
+                    && s.owner_polity.as_deref() == Some("empire_0")
+                    && !s.planet_ids.iter().any(|pid| {
+                        w.galaxy.planets.get(pid).is_some_and(|p| {
+                            p.stage == ColonizationStage::Operational && p.population > 0
+                        })
+                    })
+            })
+            .map(|s| s.id.clone());
+
+        // Clear all swarm ships out of `emp0_cap_sys` & `emp1_cap_sys` and move a real swarm fleet into a different system.
+        let away_sys = w
+            .galaxy
+            .systems
+            .keys()
+            .find(|s| **s != emp0_cap_sys && **s != emp1_cap_sys && Some((*s).clone()) != dead_sys)
+            .unwrap()
+            .clone();
+        if let Some(sw) = w.polities.get_mut(VOID_SWARM_POLITY_ID) {
+            for flt in sw.fleets.values_mut() {
+                flt.system_id = away_sys.clone();
+                flt.route.clear();
+                flt.travel_days_left = 0;
+                for sid in &flt.ship_ids {
+                    if let Some(sh) = w.assets.ships.get_mut(sid) {
+                        sh.location = LocationId::System(away_sys.clone());
+                    }
+                }
+            }
+        }
+
+        // Mark `emp0_cap_sys` (living capital, 0 swarm ships) & `away_sys` (guarded by swarm fleet) as swarm-occupied.
+        for sid in [&emp0_cap_sys, &away_sys] {
+            if let Some(sys) = w.galaxy.systems.get_mut(sid) {
+                sys.owner_polity = Some("empire_0".into());
+                sys.occupied_by = Some(VOID_SWARM_POLITY_ID.into());
+                sys.orbital_control_by = Some(VOID_SWARM_POLITY_ID.into());
+                sys.starbase_hp = 0;
+                sys.starbase_max_hp = 2_000_000;
+            }
+            w.governance.void_swarm.hive_system_ids.insert(sid.clone());
+        }
+        if let Some(ref dsid) = dead_sys {
+            if let Some(sys) = w.galaxy.systems.get_mut(dsid) {
+                sys.occupied_by = Some(VOID_SWARM_POLITY_ID.into());
+                sys.starbase_hp = 0;
+            }
+            w.governance.void_swarm.hive_system_ids.insert(dsid.clone());
+        }
+
+        // Default JSON (`abandoned_living_starbase_restore_pct = 15`): living abandoned capital reclaims to 300_000 HP!
+        settle_void_swarm_month(&mut w).unwrap();
+        assert_eq!(
+            w.galaxy.systems[&emp0_cap_sys].occupied_by, None,
+            "Abandoned living capital with 0 swarm ships must reclaim orbit!"
+        );
+        assert_eq!(w.galaxy.systems[&emp0_cap_sys].starbase_hp, 300_000);
+        assert_eq!(
+            w.galaxy.systems[&away_sys].occupied_by.as_deref(),
+            Some(VOID_SWARM_POLITY_ID),
+            "System guarded by active Swarm fleet must remain occupied!"
+        );
+        if let Some(ref dsid) = dead_sys {
+            assert_eq!(
+                w.galaxy.systems[dsid].occupied_by.as_deref(),
+                Some(VOID_SWARM_POLITY_ID),
+                "Devoured system with 0 living operational planets must stay infested!"
+            );
+        }
+
+        // Hot-reload `abandoned_living_starbase_restore_pct = 40` in JSON without recompiling Rust!
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-swarm-reclaim40", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/crises/void_swarm/harvest_and_metabolism/abandoned_living_starbase_restore_pct")
+            .unwrap() = serde_json::json!(40);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        if let Some(sys) = w.galaxy.systems.get_mut(&emp1_cap_sys) {
+            sys.occupied_by = Some(VOID_SWARM_POLITY_ID.into());
+            sys.starbase_hp = 0;
+            sys.starbase_max_hp = 2_000_000;
+        }
+        settle_void_swarm_month(&mut w).unwrap();
+        assert_eq!(w.galaxy.systems[&emp1_cap_sys].occupied_by, None);
+        assert_eq!(
+            w.galaxy.systems[&emp1_cap_sys].starbase_hp, 800_000,
+            "Hot-reloaded abandoned_living_starbase_restore_pct=40 must immediately restore 40% starbase HP!"
         );
     }
 }

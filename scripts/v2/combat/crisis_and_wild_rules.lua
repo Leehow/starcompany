@@ -14,6 +14,8 @@ function M.evaluate_void_swarm_month(ctx)
   return {
     passive_biomass_gain = passive_gain,
     recovered_planet_min_stability_bp = hm.recovered_planet_min_stability_bp,
+    abandoned_living_starbase_restore_pct = hm.abandoned_living_starbase_restore_pct or 15,
+    abandoned_living_starbase_min_hp = hm.abandoned_living_starbase_min_hp or 150000,
   }
 end
 

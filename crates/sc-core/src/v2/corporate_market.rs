@@ -6741,6 +6741,26 @@ fn commit_shard_to_world(
     if let Some(bank) = shard.bank {
         world.ledger.banks.insert(pol_id.clone(), bank);
     }
+    let mut old_sum: i128 = 0;
+    let mut new_sum: i128 = 0;
+    for (acc, bal, touched) in &shard.balances {
+        if *touched {
+            if matches!(acc, AccountId::External) || bal.raw() < 0 {
+                return Err(CoreError::InvalidAction(format!(
+                    "分片账本回写非法账户或负余额: pol={pol_id}, acc={acc:?}, bal={}",
+                    bal.raw()
+                )));
+            }
+            old_sum += world.ledger.balance(acc).raw() as i128;
+            new_sum += bal.raw() as i128;
+        }
+    }
+    if old_sum != new_sum {
+        return Err(CoreError::InvalidAction(format!(
+            "分片账本回写破坏零和守恒: pol={pol_id}, old_sum={old_sum}, new_sum={new_sum}, diff={}",
+            new_sum - old_sum
+        )));
+    }
     for (acc, bal, touched) in shard.balances {
         if touched {
             world.ledger.balances.insert(acc, bal);

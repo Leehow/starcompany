@@ -9,7 +9,6 @@
 //! - Whitelisted integer-only `math`, strict integer `tonumber`, float-free `string.format`, pointer-free `tostring`.
 //! - Rust-sorted `spairs`, `CTX` `i128` pure-integer math, `EXPR` `FormulaExprDag` builder, native frozen `DATA`.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -27,7 +26,7 @@ use crate::LuaHostError;
 
 pub const DEFAULT_VM_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_HOOK_GAS_INSTRUCTIONS: u64 = 250_000;
-const GAS_HOOK_STRIDE: u32 = 1_000;
+const GAS_HOOK_STRIDE: u32 = 5_000;
 
 /// Reusable per-hook gas budget controller installed on a sandboxed `mlua::Lua` VM.
 #[derive(Clone)]
@@ -737,13 +736,100 @@ pub fn json_to_lua_value(lua: &Lua, v: &JsonValue) -> Result<Value, LuaHostError
 
 const MAX_CACHED_LUA_KEY_LEN: usize = 48;
 const MAX_CACHED_LUA_KEYS: usize = 4096;
+const LUA_KEY_CACHE_SLOTS: usize = 8192; // power-of-two, max load factor 0.50
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Deterministic zero-`HashMap` fixed-power-of-two open-addressed string intern cache for
+/// hot JSON->Lua field keys (`O(1)` lookup, zero `BTreeMap` `memcmp` tree traversal,
+/// never iterated so zero order dependence).
+pub struct LuaKeyCache {
+    slots: Vec<Option<(u64, Box<str>, mlua::String)>>,
+    len: usize,
+}
+
+impl LuaKeyCache {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&mlua::String> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let h = fnv1a_64(key.as_bytes());
+        let mask = LUA_KEY_CACHE_SLOTS - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                Some((eh, ek, ev)) => {
+                    if *eh == h && ek.as_ref() == key {
+                        return Some(ev);
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                None => return None,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn insert(&mut self, key: &str, val: mlua::String) {
+        if self.len >= MAX_CACHED_LUA_KEYS {
+            return;
+        }
+        if self.slots.is_empty() {
+            self.slots = vec![None; LUA_KEY_CACHE_SLOTS];
+        }
+        let h = fnv1a_64(key.as_bytes());
+        let mask = LUA_KEY_CACHE_SLOTS - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            match &mut self.slots[idx] {
+                Some((eh, ek, ev)) => {
+                    if *eh == h && ek.as_ref() == key {
+                        *ev = val;
+                        return;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                slot @ None => {
+                    *slot = Some((h, key.into(), val));
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+    }
+}
 
 /// Convert a pure-integer `serde_json::Value` into a Lua `Value`, strictly rejecting any floats,
 /// while caching short object field-name keys (`<= 48` bytes, up to `4096` entries) as interned
-/// `mlua::String` handles to eliminate repeated `luaS_newlstr` allocations on hot policy calls.
+/// `mlua::String` handles in an O(1) deterministic FNV-1a table.
 pub fn json_to_lua_value_cached(
     lua: &Lua,
-    key_cache: &mut BTreeMap<String, mlua::String>,
+    key_cache: &mut LuaKeyCache,
     v: &JsonValue,
 ) -> Result<Value, LuaHostError> {
     match v {
@@ -793,7 +879,7 @@ pub fn json_to_lua_value_cached(
                             .map_err(|e| LuaHostError::Lua(e.to_string()))?;
                         tbl.raw_set(&lua_str, lv)
                             .map_err(|e| LuaHostError::Lua(e.to_string()))?;
-                        key_cache.insert(k.clone(), lua_str);
+                        key_cache.insert(k.as_str(), lua_str);
                         continue;
                     }
                 }

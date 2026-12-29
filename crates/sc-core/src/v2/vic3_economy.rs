@@ -4263,6 +4263,16 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                         gov.polity_id = new_host.clone();
                     }
                 }
+                for yard in world.contracts.regional_shipyards.yards.values_mut() {
+                    if &yard.polity_id == pid || moved_planets.contains(&yard.planet_id) {
+                        yard.polity_id = new_host.clone();
+                    }
+                }
+                for vendor in world.contracts.patent_ecosystem.vendors.values_mut() {
+                    if &vendor.home_polity_id == pid {
+                        vendor.home_polity_id = new_host.clone();
+                    }
+                }
                 let moved_sids: Vec<String> = world
                     .assets
                     .ships

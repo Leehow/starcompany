@@ -283,18 +283,32 @@ impl Ledger {
             }
         }
 
+        let mut old_sum: i128 = 0;
+        let mut new_sum: i128 = 0;
+        for (acc, bal) in &bal_overlay {
+            old_sum += self.balance(acc).raw() as i128;
+            new_sum += bal.raw() as i128;
+        }
+        if old_sum != new_sum {
+            let details: Vec<String> = bal_overlay
+                .iter()
+                .map(|(acc, bal)| {
+                    format!(
+                        "{acc:?}:cur={}->ov={}",
+                        self.balance(acc).raw(),
+                        bal.raw()
+                    )
+                })
+                .collect();
+            return Err(CoreError::InvalidAction(format!(
+                "预校验内部批量过账破坏零和守恒: old_sum={old_sum}, new_sum={new_sum}, diff={}, accounts=[{}]",
+                new_sum - old_sum,
+                details.join(", ")
+            )));
+        }
+
         #[cfg(debug_assertions)]
         {
-            let mut old_sum: i128 = 0;
-            let mut new_sum: i128 = 0;
-            for (acc, bal) in &bal_overlay {
-                old_sum += self.balance(acc).raw() as i128;
-                new_sum += bal.raw() as i128;
-            }
-            debug_assert_eq!(
-                old_sum, new_sum,
-                "apply_prevalidated_overlay_and_postings must preserve total balance across touched accounts"
-            );
             for (from, to, amt, _) in &postings {
                 debug_assert!(
                     amt.raw() > 0

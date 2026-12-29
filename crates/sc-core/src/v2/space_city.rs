@@ -3980,15 +3980,17 @@ fn precheck_port_system(
     };
     let sys_open_base = sys.blockaded_days == 0
         && !world.battles.iter().any(|b| b.system_id == sys_id);
-    let mut seen_planets: BTreeSet<&str> = BTreeSet::new();
-    let mut berth_caps = Vec::new();
+    let mut seen_planets: Vec<&str> = Vec::with_capacity(sys.planet_ids.len());
+    let mut berth_caps = Vec::with_capacity(sys.planet_ids.len());
     let mut exhausted_planets = Vec::new();
-    let mut scored_candidates: Vec<(i64, PortPlanetCandidate)> = Vec::new();
+    let mut scored_candidates: Vec<(i64, PortPlanetCandidate)> =
+        Vec::with_capacity(sys.planet_ids.len());
 
     for pid in &sys.planet_ids {
-        if !seen_planets.insert(pid.as_str()) {
+        if seen_planets.iter().any(|&p| p == pid.as_str()) {
             continue;
         }
+        seen_planets.push(pid.as_str());
         let Some(pl) = world.galaxy.planets.get(pid) else {
             continue;
         };
@@ -6567,12 +6569,14 @@ fn collect_open_port_planets_for_system<'a>(
     if sys.blockaded_days > 0 || active_battle_systems.contains(sys_id) {
         return Vec::new();
     }
-    let mut seen_planets: BTreeSet<&str> = BTreeSet::new();
-    let mut cands: Vec<OpenPortPlanetRef<'a>> = Vec::new();
+    let mut seen_planets: Vec<&str> = Vec::with_capacity(sys.planet_ids.len());
+    let mut cands: Vec<OpenPortPlanetRef<'a>> = Vec::with_capacity(sys.planet_ids.len());
     for pid in &sys.planet_ids {
-        if !seen_planets.insert(pid.as_str()) {
+        let pid_s = pid.as_str();
+        if seen_planets.contains(&pid_s) {
             continue;
         }
+        seen_planets.push(pid_s);
         let Some(pl) = world.galaxy.planets.get(pid) else {
             continue;
         };
@@ -7155,7 +7159,7 @@ fn execute_space_city_grouping<'a>(
     }
     if !grouping.independent_ships.is_empty() {
         let chunk_size =
-            ((grouping.independent_ships.len() + n_threads - 1) / n_threads).max(16);
+            ((grouping.independent_ships.len() + n_threads * 2 - 1) / (n_threads * 2)).max(8);
         let mut ind_iter = grouping.independent_ships.into_iter();
         let mut chunk_idx = 0usize;
         loop {
@@ -7307,11 +7311,14 @@ fn step_space_city_day_inner(
             std::mem::take(&mut component_deltas[largest_idx].bal_overlay);
         for d in &mut component_deltas {
             for (acc, bal) in std::mem::take(&mut d.bal_overlay) {
-                let prev = merged_bal_overlay.insert(acc, bal);
-                debug_assert!(
-                    prev.is_none(),
-                    "parallel component space-city bal_overlays must touch disjoint accounts"
-                );
+                let prev = merged_bal_overlay.insert(acc.clone(), bal);
+                if let Some(prev_bal) = prev {
+                    return Err(CoreError::InvalidAction(format!(
+                        "space_city 并行组件账户碰撞: acc={acc:?}, prev={}, next={}",
+                        prev_bal.raw(),
+                        bal.raw()
+                    )));
+                }
             }
             par_transfers.append(&mut d.transfers);
         }

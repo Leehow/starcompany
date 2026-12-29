@@ -311,6 +311,7 @@ struct PlanetEvalTask {
     planet_id: String,
     is_capital: bool,
     is_fief: bool,
+    is_constitutional_or_republic: bool,
     in_compact: bool,
     quarantine: bool,
     at_war: bool,
@@ -414,6 +415,10 @@ pub fn step_monthly_ecology_par_with_mach(
             .any(|d| matches!(d, crate::v2::types::DiplomaticState::War { .. }))
             || world.governance.void_swarm.stage
                 == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+        let is_constitutional_or_republic =
+            crate::v2::rebellion_regime::polity_regime(world, pid)
+                == crate::v2::rebellion_regime::RegimeKind::ParliamentaryRepublic
+                || !ps.charter.chambers.is_empty();
 
         let mut planet_ids: Vec<String> = world
             .galaxy
@@ -515,6 +520,7 @@ pub fn step_monthly_ecology_par_with_mach(
                 planet_id: pl_id,
                 is_capital,
                 is_fief,
+                is_constitutional_or_republic,
                 in_compact,
                 quarantine,
                 at_war,
@@ -538,21 +544,39 @@ pub fn step_monthly_ecology_par_with_mach(
         return Ok(());
     }
 
-    struct PolityEcologyTask {
+    struct EcologyChunkTask {
         planets: Vec<PlanetEvalTask>,
     }
 
-    let mut by_polity: BTreeMap<String, Vec<PlanetEvalTask>> = BTreeMap::new();
+    // Partition operational planets into fine-grained 4-planet chunks sorted LPT (heaviest first)
+    // so all 5 P-cores saturate evenly even when one empire holds 20+ planets.
+    // Because `evaluate_planet_ecology_fast` is purely per-planet read-only, results are 100%
+    // bit-identical across 1T..NT and committed in deterministic sorted `(polity_id, planet_id)` order!
+    const ECOLOGY_PLANETS_PER_CHUNK: usize = 4;
+    let mut chunk_tasks: Vec<EcologyChunkTask> =
+        Vec::with_capacity((tasks.len() + ECOLOGY_PLANETS_PER_CHUNK - 1) / ECOLOGY_PLANETS_PER_CHUNK);
+    let mut cur_chunk: Vec<PlanetEvalTask> = Vec::with_capacity(ECOLOGY_PLANETS_PER_CHUNK);
     for t in tasks {
-        by_polity.entry(t.polity_id.clone()).or_default().push(t);
+        cur_chunk.push(t);
+        if cur_chunk.len() >= ECOLOGY_PLANETS_PER_CHUNK {
+            chunk_tasks.push(EcologyChunkTask {
+                planets: std::mem::replace(&mut cur_chunk, Vec::with_capacity(ECOLOGY_PLANETS_PER_CHUNK)),
+            });
+        }
     }
-    let polity_tasks: Vec<PolityEcologyTask> = by_polity
-        .into_values()
-        .map(|planets| PolityEcologyTask { planets })
-        .collect();
+    if !cur_chunk.is_empty() {
+        chunk_tasks.push(EcologyChunkTask { planets: cur_chunk });
+    }
+    chunk_tasks.sort_by(|a, b| {
+        b.planets
+            .len()
+            .cmp(&a.planets.len())
+            .then_with(|| a.planets[0].polity_id.cmp(&b.planets[0].polity_id))
+            .then_with(|| a.planets[0].planet_id.cmp(&b.planets[0].planet_id))
+    });
 
     let results: Vec<Result<Vec<PlanetEvalResult>, CoreError>> =
-        daily_pool::daily_par_map(&polity_tasks, |ptask| {
+        daily_pool::daily_par_map(&chunk_tasks, |ptask| {
             let planets_payload: Vec<serde_json::Value> = ptask
                 .planets
                 .iter()
@@ -577,6 +601,7 @@ pub fn step_monthly_ecology_par_with_mach(
                     json!({
                         "is_capital": task.is_capital,
                         "is_fief": task.is_fief,
+                        "is_constitutional_or_republic": task.is_constitutional_or_republic,
                         "planet_in_compact": task.in_compact,
                         "quarantine": task.quarantine,
                         "at_war": task.at_war,
@@ -687,12 +712,19 @@ pub fn step_monthly_ecology_par_with_mach(
             Ok(out_vec)
         });
 
-    // Deterministic sorted main-thread commit
+    // Deterministic sorted main-thread commit (strictly ascending `(polity_id, planet_id)`)
+    let mut flat_results: Vec<PlanetEvalResult> = Vec::new();
     for res in results {
-        for r in res? {
-            if let Some(ps) = world.society.polities.get_mut(&r.polity_id) {
-                ps.planet_adoptions.insert(r.planet_id, r.updated);
-            }
+        flat_results.extend(res?);
+    }
+    flat_results.sort_by(|a, b| {
+        a.polity_id
+            .cmp(&b.polity_id)
+            .then_with(|| a.planet_id.cmp(&b.planet_id))
+    });
+    for r in flat_results {
+        if let Some(ps) = world.society.polities.get_mut(&r.polity_id) {
+            ps.planet_adoptions.insert(r.planet_id, r.updated);
         }
     }
 

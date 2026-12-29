@@ -87,6 +87,7 @@ function M.build_baked_rules()
       reject_loyalty_hit_bp = wbr.rebellion_parliament.petition_reject_loyalty_hit_bp,
       usurpation_due_concession_bp = wbr.rebellion_parliament.pact_solver.usurpation_due_concession_bp,
       usurpation_min_due_bp = wbr.rebellion_parliament.pact_solver.usurpation_min_due_bp,
+      magnate_turmoil = wbr.rebellion_parliament.magnate_turmoil,
       transition = {
         local_share_bp = transition.local_share_bp,
         term_months = transition.term_months,

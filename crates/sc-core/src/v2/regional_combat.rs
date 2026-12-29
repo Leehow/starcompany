@@ -1651,6 +1651,47 @@ pub fn eval_combat_malfunction_prob_bp(world: &WorldV2, eff_rel_bp: i64) -> i64 
         .unwrap_or_else(|| eval_combat_malfunction_prob_bp_with_luts(None, mcfg, eff_rel_bp))
 }
 
+/// Ultra-fast bit-exact equivalent of `compute_ship_combat_modifiers_with_params(...).immobilized`
+/// for daily fleet movement & dispatch hot paths (skips weapon/PD/thermal/bridge scaling & params build).
+#[inline]
+pub(crate) fn is_ship_immobilized_fast(world: &WorldV2, ship_id: &str) -> bool {
+    if world
+        .assets
+        .ship_damage_profiles
+        .get(ship_id)
+        .is_some_and(|st| st.immobilized_for_boarding)
+    {
+        return true;
+    }
+    if world
+        .assets
+        .ships
+        .get(ship_id)
+        .is_some_and(|s| crate::v2::wild_factions::is_non_civilized_owner(&s.owner))
+    {
+        return false;
+    }
+    if let Some(maint) = world.assets.ship_maintenance.get(ship_id) {
+        let mut mapped_thrusters = 0u32;
+        let mut operational_thrusters = 0u32;
+        for part in &maint.active_parts {
+            if map_part_to_damage_region(part.category, &part.subtype)
+                == DamageRegion::ThrusterNozzles
+            {
+                mapped_thrusters += 1;
+                if !matches!(
+                    part.condition,
+                    InstalledPartCondition::Destroyed | InstalledPartCondition::Scrapped
+                ) {
+                    operational_thrusters += 1;
+                }
+            }
+        }
+        return mapped_thrusters >= 1 && operational_thrusters == 0;
+    }
+    false
+}
+
 /// Authoritative ship combat modifier resolver combining 5-region structural damage (`ship_damage_profiles`)
 /// with installed component malfunction & battle-destruction status (`ship_maintenance`),
 /// backed by pre-extracted `RegionalCombatParams` (zero per-ship `format!` or JSON pointer walks!).

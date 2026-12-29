@@ -161,6 +161,205 @@ pub fn freeze_monthly_policy_and_demand(world: &mut WorldV2) {
 /// 4. Compact compliance/forfeiture/rebates (`compact::settle_compacts_month`)
 /// 5. Council telemetry, notable pool & *Great Dictator* self-crowning (`council::settle_council_and_wings_month`)
 /// 6. Ascension signals & `CrisisIntent` emission (`ascension_crisis::evaluate_ascension_signals_and_intents`)
+/// Purely modular, data-driven grassroots germination (zero hardcoded practice IDs!):
+/// once per quarter, scan Layer-1 JSON `/society/practices_and_strata/practices` for any
+/// L1–L3 grassroots practice whose declared `soil_triggers` are genuinely met by at least
+/// one operational planet in a polity, and register it at `x_bp = 0` so citizens can
+/// organically spark and diffuse it without waiting for monarch steering.
+fn germinate_soil_matched_practices_quarterly(
+    world: &mut WorldV2,
+    mach_k_by_pl: &std::collections::BTreeMap<String, i64>,
+) {
+    let month = world.clock.month_index();
+    if month == 0 || month % 3 != 0 {
+        return;
+    }
+    let data = world.data_arc();
+    let Some(practices_obj) = data
+        .section("/society/practices_and_strata/practices")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+
+    let lut_i64 = |ptr: &str, fb: i64| -> i64 {
+        world
+            .try_luts()
+            .and_then(|l| l.rule_at(ptr))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(fb)
+    };
+    let k_div = lut_i64("/society_daily/machinery_intensity_k_divisor", 25).max(1);
+    let food_ref = lut_i64("/society_daily/food_surplus_ref_milli_per_planet", 25_000).max(1);
+    let media_base = lut_i64("/society_daily/media_afford_base_bp", 3_500);
+    let media_w = lut_i64("/society_daily/media_afford_share_weight_bp", 8_000);
+    let media_floor = lut_i64("/society_daily/media_floor_afford_bp", 2_500);
+    let def_media_share = lut_i64("/society_daily/default_planet_media_share_bp", 2_000);
+    let target_sk = lut_i64("/society_daily/skilled_target_share_bp", 2_000);
+    let short_mult = lut_i64("/society_daily/skilled_shortage_scale_mult", 3);
+
+    // Collect candidate grassroots L1–L3 base practices with at least one checkable soil trigger.
+    struct CandidateTriggers<'a> {
+        id: &'a str,
+        min_lit: Option<i64>,
+        min_sk: Option<i64>,
+        min_mach: Option<i64>,
+        min_food: Option<i64>,
+        min_media: Option<i64>,
+        min_pp_loss: Option<i64>,
+        min_sk_short: Option<i64>,
+        min_trade_pacts: Option<i64>,
+        min_unskilled: Option<i64>,
+    }
+    let mut cands: Vec<CandidateTriggers<'_>> = Vec::new();
+    for (id, def) in practices_obj {
+        let layer = def.get("layer").and_then(serde_json::Value::as_str).unwrap_or("");
+        if layer == "institutional_decree" {
+            continue;
+        }
+        let Some(st) = def.get("soil_triggers").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        let get_i = |k: &str| st.get(k).and_then(serde_json::Value::as_i64);
+        let cand = CandidateTriggers {
+            id: id.as_str(),
+            min_lit: get_i("min_literate_plus_bp"),
+            min_sk: get_i("min_skilled_plus_bp"),
+            min_mach: get_i("min_machinery_intensity_bp"),
+            min_food: get_i("min_food_surplus_bp"),
+            min_media: get_i("min_media_afford_bp"),
+            min_pp_loss: get_i("low_pp_loss_min_bp"),
+            min_sk_short: get_i("skilled_shortage_bp"),
+            min_trade_pacts: get_i("active_trade_pacts_min"),
+            min_unskilled: get_i("min_unskilled_bp"),
+        };
+        let has_any = cand.min_lit.is_some()
+            || cand.min_sk.is_some()
+            || cand.min_mach.is_some()
+            || cand.min_food.is_some()
+            || cand.min_media.is_some()
+            || cand.min_pp_loss.is_some()
+            || cand.min_sk_short.is_some()
+            || cand.min_trade_pacts.is_some();
+        if has_any {
+            cands.push(cand);
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+
+    // Aggregate max planet soil indicators per civilized polity in one pass over operational planets.
+    #[derive(Default)]
+    struct PolityMaxSoil {
+        lit_bp: i64,
+        sk_bp: i64,
+        unsk_bp: i64,
+        mach_bp: i64,
+        food_bp: i64,
+        media_bp: i64,
+        pp_loss_bp: i64,
+        sk_short_bp: i64,
+        trade_pacts: i64,
+    }
+    let mut max_by_pol: std::collections::BTreeMap<String, PolityMaxSoil> =
+        std::collections::BTreeMap::new();
+    for pl in world.galaxy.planets.values() {
+        if pl.stage != ColonizationStage::Operational {
+            continue;
+        }
+        let Some(pid) = pl.owner_polity.as_deref() else {
+            continue;
+        };
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+            continue;
+        }
+        let entry = max_by_pol.entry(pid.to_string()).or_default();
+        let sv = world
+            .society
+            .strata
+            .planet_civilians
+            .get(&pl.id)
+            .copied()
+            .unwrap_or_default();
+        let lit = i64::from(sv.literate_plus_bp());
+        let sk = i64::from(sv.skilled_plus_bp());
+        let unsk = i64::from(sv.unskilled_bp());
+        let sk_short = if sk < target_sk {
+            ((target_sk - sk) * short_mult).clamp(0, 10_000)
+        } else {
+            0
+        };
+        let mach = (mach_k_by_pl.get(pl.id.as_str()).copied().unwrap_or(0).max(0) / k_div)
+            .clamp(0, 10_000);
+        let food_milli = strata::planet_real_resource_stock_milli(world, pid, &pl.id, "food");
+        let food = ((i128::from(food_milli.max(0)) * 10_000) / i128::from(food_ref))
+            .clamp(0, 10_000) as i64;
+        let m_share = world
+            .society
+            .polities
+            .get(pid)
+            .and_then(|ps| ps.planet_media_share_bp.get(&pl.id).copied())
+            .map(i64::from)
+            .unwrap_or(def_media_share);
+        let media = (media_base + (m_share * media_w) / 10_000).clamp(media_floor, 10_000);
+        let pp_loss = world
+            .ledger
+            .mobilization
+            .get(pid)
+            .and_then(|b| b.policy.planets.get(&pl.id))
+            .map(|pr| pr.purchasing_power_loss_bp)
+            .unwrap_or(0);
+
+        entry.lit_bp = entry.lit_bp.max(lit);
+        entry.sk_bp = entry.sk_bp.max(sk);
+        entry.unsk_bp = entry.unsk_bp.max(unsk);
+        entry.mach_bp = entry.mach_bp.max(mach);
+        entry.food_bp = entry.food_bp.max(food);
+        entry.media_bp = entry.media_bp.max(media);
+        entry.pp_loss_bp = entry.pp_loss_bp.max(pp_loss);
+        entry.sk_short_bp = entry.sk_short_bp.max(sk_short);
+    }
+
+    let mut to_register: Vec<(String, String)> = Vec::new();
+    for (pid, mut soil) in max_by_pol {
+        let Some(ps) = world.society.polities.get(&pid) else {
+            continue;
+        };
+        soil.trade_pacts = world
+            .polities
+            .get(&pid)
+            .map(|pol| {
+                pol.diplomacy
+                    .values()
+                    .filter(|d| matches!(d, crate::v2::types::DiplomaticState::TradePact))
+                    .count() as i64
+            })
+            .unwrap_or(0);
+        for c in &cands {
+            if ps.practice_versions.contains_key(c.id) {
+                continue;
+            }
+            let ok = c.min_lit.is_none_or(|v| soil.lit_bp >= v)
+                && c.min_sk.is_none_or(|v| soil.sk_bp >= v)
+                && c.min_mach.is_none_or(|v| soil.mach_bp >= v)
+                && c.min_food.is_none_or(|v| soil.food_bp >= v)
+                && c.min_media.is_none_or(|v| soil.media_bp >= v)
+                && c.min_pp_loss.is_none_or(|v| soil.pp_loss_bp >= v)
+                && c.min_sk_short.is_none_or(|v| soil.sk_short_bp >= v)
+                && c.min_trade_pacts.is_none_or(|v| soil.trade_pacts >= v)
+                && c.min_unskilled.is_none_or(|v| soil.unsk_bp >= v);
+            if ok {
+                to_register.push((pid.clone(), c.id.to_string()));
+            }
+        }
+    }
+
+    for (pid, base_id) in to_register {
+        let _ = ecology::register_practice_version(world, &pid, &base_id, &[]);
+    }
+}
+
 pub fn settle_monthly_post_settlement(
     world: &mut WorldV2,
     _host: &mut dyn PolicyHost,
@@ -169,9 +368,10 @@ pub fn settle_monthly_post_settlement(
     let mut notes = Vec::new();
     strata::settle_monthly_machinery_stock_k(world);
     // Aggregate physical machinery capital K ONCE across all operational planets and reuse across
-    // education, living ecology, and ascension signal evaluation (zero redundant scans!).
+    // education, organic germination, living ecology, and ascension signal evaluation (zero redundant scans!).
     let mach_k_by_pl = strata::sum_machinery_k_by_planet_owned(world);
     notes.extend(strata::settle_monthly_education_with_mach(world, &mach_k_by_pl)?);
+    germinate_soil_matched_practices_quarterly(world, &mach_k_by_pl);
     ecology::step_monthly_ecology_par_with_mach(world, &mach_k_by_pl)?;
     notes.extend(academy::evaluate_active_pilots_month(world)?);
     notes.extend(compact::settle_compacts_month(world)?);
@@ -464,6 +664,10 @@ pub fn plan_quarterly_society_ai_cmds(world: &mut WorldV2) -> Vec<(Seat, SeatCom
             .as_str()
             .unwrap_or("")
             .to_string();
+        let decree_steer = res["decree_steer_practice"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         let max_media_bp = world
             .try_luts()
             .and_then(|l| l.rule_at("/society_daily/max_media_share_bp"))
@@ -508,8 +712,8 @@ pub fn plan_quarterly_society_ai_cmds(world: &mut WorldV2) -> Vec<(Seat, SeatCom
         let seat = Seat::Lord {
             polity_id: pid.clone(),
         };
-        // 1. Multi-layer social steering: suspend stale AI orders not in current focus, then apply active 3-layer bundle
-        let target_practices: Vec<String> = [steer_practice, secondary_steer, tertiary_steer]
+        // 1. Multi-layer social steering: suspend stale AI orders not in current focus, then apply active multi-layer bundle
+        let target_practices: Vec<String> = [steer_practice, secondary_steer, tertiary_steer, decree_steer]
             .into_iter()
             .filter(|p| !p.is_empty())
             .collect();

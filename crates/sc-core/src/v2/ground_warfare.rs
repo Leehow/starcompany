@@ -2546,7 +2546,10 @@ pub fn launch_planetary_invasion(
         let own_starbase_intact = is_liberation
             && sys.owner_polity.as_deref() == Some(attacker_polity)
             && sys.orbital_control_by.is_none()
-            && sys.occupied_by.is_none();
+            && sys
+                .occupied_by
+                .as_deref()
+                .is_none_or(|occ| occ == eff_def && occ != crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
         let orbit_ok = sys.orbital_control_by.as_deref() == Some(attacker_polity)
             || sys.occupied_by.as_deref() == Some(attacker_polity)
             || sys.starbase_hp <= 0
@@ -4557,7 +4560,10 @@ fn can_orbit_land_now_indexed<'a>(
     let own_starbase_intact = is_liberation
         && sys.owner_polity.as_deref() == Some(attacker_polity)
         && sys.orbital_control_by.is_none()
-        && sys.occupied_by.is_none();
+        && sys
+            .occupied_by
+            .as_deref()
+            .is_none_or(|occ| occ == eff_def && occ != crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
     let orbit_ok = sys.orbital_control_by.as_deref() == Some(attacker_polity)
         || sys.occupied_by.as_deref() == Some(attacker_polity)
         || sys.starbase_hp <= 0
@@ -4591,7 +4597,10 @@ fn can_orbit_land_now(
     let own_starbase_intact = is_liberation
         && sys.owner_polity.as_deref() == Some(attacker_polity)
         && sys.orbital_control_by.is_none()
-        && sys.occupied_by.is_none();
+        && sys
+            .occupied_by
+            .as_deref()
+            .is_none_or(|occ| occ == eff_def && occ != crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
     let orbit_ok = sys.orbital_control_by.as_deref() == Some(attacker_polity)
         || sys.occupied_by.as_deref() == Some(attacker_polity)
         || sys.starbase_hp <= 0
@@ -7848,5 +7857,55 @@ mod tests {
             "recruit_ground_regiment must reflect overridden paladin_crucible_output_heads via boarding_and_ground.lua: {msg}"
         );
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn wild_surface_occupied_system_with_cleared_orbit_allows_liberation_landing_and_avoids_naval_shuttle() {
+        use crate::v2::engine::new_world_v2;
+        use crate::v2::types::{GalaxySpec, V2RulesConfig};
+
+        let mut w = new_world_v2(
+            "wild_liberation_orbit_fix".into(),
+            &GalaxySpec {
+                map_seed: "wild_liberation_orbit_seed".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "皇室".into(),
+            "巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let pid = w.player_polity_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let cap_pl = w.polities[&pid].capital_planet_id.clone();
+        let wild_pid = "inversewake_covenant";
+
+        // Simulate a wild faction occupying the surface of `cap_pl` AFTER the legal owner's navy
+        // already cleared orbit (`orbital_control_by = None`, `starbase_hp > 0`), while `occupation.rs`
+        // keeps `sys.occupied_by = Some(wild_pid)` because surface is still wild-controlled.
+        w.governance
+            .ground_warfare
+            .planet_forces
+            .entry(cap_pl.clone())
+            .or_default()
+            .surface_controller = Some(wild_pid.to_string());
+        if let Some(sys) = w.galaxy.systems.get_mut(&cap_sys) {
+            sys.orbital_control_by = None;
+            sys.starbase_hp = (sys.starbase_max_hp / 4).max(100_000);
+            sys.blockaded_days = 0;
+        }
+        let derived = crate::v2::occupation::derive_system_occupation(&mut w, &cap_sys);
+        assert_eq!(derived.as_deref(), Some(wild_pid));
+
+        // 1. Marine liberation landing MUST now be permitted (previously deadlocked by `sys.occupied_by.is_none()`!).
+        assert!(
+            can_orbit_land_now(&w, &pid, &cap_pl, wild_pid, &cap_sys),
+            "Legal owner with cleared orbit & intact starbase must be allowed to land marines to liberate wild-occupied surface"
+        );
     }
 }

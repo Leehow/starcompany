@@ -1005,6 +1005,18 @@ fn three_layer_hot_reload_overrides_machinery_education_council_and_ascension() 
         "bio_evolution material coverage must reflect real physical food stock (zero={bio_mat_zero}, fed={bio_mat_fed})"
     );
 
+    // 2b. Verify frontier slug matching: setting FireControlSupercomputing public pool to Gen 4 clears the silicon_forge frontier blocker!
+    w.contracts
+        .patent_ecosystem
+        .public_pool_gen
+        .insert(crate::v2::patent_ecosystem::TechFrontier::FireControlSupercomputing, 4);
+    let _ = crate::v2::society::ascension_crisis::evaluate_ascension_signals_and_intents(&mut w);
+    let sil_blockers = &w.society.polities[&pid].ascension_routes["silicon_forge"].blockers_zh;
+    assert!(
+        !sil_blockers.iter().any(|b| b.contains("前沿未达")),
+        "silicon_forge must recognize Gen.4 fire_control_supercomputing via snake_case slug, blockers={sil_blockers:?}"
+    );
+
     // 3. Hot-reload JSON overrides across economy LUT + strata + council + ascension WITHOUT recompiling Rust!
     let mut data = (*w.data_arc()).clone();
     data.bundle_hash = "three_layer_hot_reload_v3".to_string();
@@ -1242,5 +1254,154 @@ fn shipbuilding_machinery_ai_bom_market_entry_and_ai_education_emergence() {
         crate::v2::corporate_market::base_price_of_with_data(&custom, "ai_cores"),
         Milli(14_200),
         "Hot-reloaded firm_base_prices_milli[ai_cores] must take effect immediately!"
+    );
+}
+
+#[test]
+fn emergent_modular_soil_triggers_and_capital_core_ascension_hot_reload_override() {
+    let mut w = make_society_test_world("emergent_asc");
+    let pid = w.player_polity_id.clone();
+
+    // 1. Modular `soil_triggers` (`min_unskilled_bp` & `is_feudal`) hot-reload proof:
+    //    On a constitutional/republican polity with low unskilled share, `l3_divine_absolutism`
+    //    receives lower attraction (`u_bp`) and higher obsolescence (`q_bp`) governed strictly by
+    //    Layer-1 JSON (`non_feudal_u_mult_bp`, `non_feudal_q_add_bp`) without Rust recompilation!
+    let base_data = w.data_arc();
+    let ctx_const = serde_json::json!({
+        "base_practice_id": "l3_divine_absolutism",
+        "is_capital": true,
+        "is_fief": false,
+        "is_constitutional_or_republic": true,
+        "unskilled_bp": 1500,
+        "literate_plus_bp": 8500,
+        "skilled_plus_bp": 6000,
+        "media_afford_bp": 7000,
+        "steer_posture": "neutral",
+    });
+    let ctx_feudal = serde_json::json!({
+        "base_practice_id": "l3_divine_absolutism",
+        "is_capital": true,
+        "is_fief": true,
+        "is_constitutional_or_republic": false,
+        "unskilled_bp": 7000,
+        "literate_plus_bp": 3000,
+        "skilled_plus_bp": 1000,
+        "media_afford_bp": 4500,
+        "steer_posture": "neutral",
+    });
+    let out_const = crate::v2::policy_host::eval_data_lua_policy(
+        &base_data,
+        "society/ecology.lua",
+        "evaluate_practice_drivers",
+        &ctx_const,
+    )
+    .expect("evaluate_practice_drivers constitutional");
+    let out_feudal = crate::v2::policy_host::eval_data_lua_policy(
+        &base_data,
+        "society/ecology.lua",
+        "evaluate_practice_drivers",
+        &ctx_feudal,
+    )
+    .expect("evaluate_practice_drivers feudal");
+    let u_const = out_const["u_bp"].as_i64().unwrap();
+    let q_const = out_const["q_bp"].as_i64().unwrap();
+    let u_feudal = out_feudal["u_bp"].as_i64().unwrap();
+    let q_feudal = out_feudal["q_bp"].as_i64().unwrap();
+    assert!(
+        u_const < u_feudal && q_const > q_feudal,
+        "Non-feudal constitutional polity must lower feudal absolutism u_bp ({u_const} vs {u_feudal}) and raise q_bp ({q_const} vs {q_feudal})"
+    );
+
+    // Hot-reload mutate `non_feudal_q_add_bp` in memory -> verify immediate Lua output change!
+    let mut modded = (*base_data).clone();
+    modded.bundle_hash = format!("{}_hot_soil_test", modded.bundle_hash);
+    if let Some(eco) = modded
+        .merged_json_root
+        .pointer_mut("/society/practices_and_strata/ecology_rules")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        eco.insert("non_feudal_q_add_bp".into(), serde_json::json!(2400));
+    }
+    let modded_arc = std::sync::Arc::new(modded);
+    let out_mod = crate::v2::policy_host::eval_data_lua_policy(
+        &modded_arc,
+        "society/ecology.lua",
+        "evaluate_practice_drivers",
+        &ctx_const,
+    )
+    .expect("evaluate_practice_drivers hot-reloaded");
+    let q_mod = out_mod["q_bp"].as_i64().unwrap();
+    assert!(
+        q_mod > q_const + 1000,
+        "Hot-reloading non_feudal_q_add_bp must change q_bp immediately ({q_const} -> {q_mod})"
+    );
+
+    // 2. Capital-core Ascension evaluation (`eligibility: "capital_crown"`):
+    //    Even on a 10-planet empire where `mean_x_bp` would be diluted to 750 bp (< 1200),
+    //    a capital-core decree (`l4_neural_coprocessor_grid`) with `capital_x_bp = 7500` counts
+    //    toward its layer & tag coverage cleanly via its modular `eligibility` attribute!
+    let asc_payload = serde_json::json!({
+        "month": 120,
+        "avg_mach_k_raw": 150000,
+        "avg_ai_cores_milli": 10000,
+        "avg_lit_bp": 8000,
+        "avg_media_afford_bp": 7000,
+        "avg_food_stock_milli": 20000,
+        "paladin_regiments": 0,
+        "corp_gens_by_frontier": { "fire_control_supercomputing": 4 },
+        "practice_stats": [
+            { "base_practice_id": "l2_cybernetic_pragmatism", "layer": "culture_epistemology", "mean_x_bp": 6500, "capital_x_bp": 7000, "max_r_bp": 900 },
+            { "base_practice_id": "l3_technocratic_directorate", "layer": "political_ideology", "mean_x_bp": 6000, "capital_x_bp": 6500, "max_r_bp": 900 },
+            { "base_practice_id": "l4_neural_coprocessor_grid", "layer": "institutional_decree", "mean_x_bp": 750, "capital_x_bp": 7500, "max_r_bp": 800 }
+        ],
+        "current_states": {}
+    });
+    let asc_out = crate::v2::policy_host::eval_data_lua_policy(
+        &base_data,
+        "society/ascension.lua",
+        "evaluate_polity_ascension_month",
+        &asc_payload,
+    )
+    .expect("evaluate_polity_ascension_month");
+    let sil_row = asc_out["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["route_id"].as_str() == Some("silicon_forge"))
+        .expect("silicon_forge row");
+    assert_eq!(
+        sil_row["covered_layers"].as_u64().unwrap(),
+        3,
+        "capital_crown decree must count toward silicon_forge layer coverage using capital_x_bp!"
+    );
+    assert_eq!(
+        sil_row["tag_coverage_bp"].as_u64().unwrap(),
+        20_000,
+        "capital_crown decree must contribute capital_x_bp (7500) rather than diluted 1/N mean (750)!"
+    );
+
+    // 3. Quarterly grassroots soil germination registers soil-matched L1-L3 practices organically!
+    let cap_pl = w.polities[&pid].capital_planet_id.clone();
+    if let Some(sv) = w.society.strata.planet_civilians.get_mut(&cap_pl) {
+        let tot = sv.total().max(10_000);
+        sv.unskilled = tot / 10;
+        sv.literate = tot * 4 / 10;
+        sv.skilled = tot * 4 / 10;
+        sv.researcher = tot - sv.unskilled - sv.literate - sv.skilled;
+    }
+    w.clock.day = 90; // month 3 -> triggers quarterly germination
+    let mach_k = strata::sum_machinery_k_by_planet_owned(&w);
+    super::germinate_soil_matched_practices_quarterly(&mut w, &mach_k);
+    assert!(
+        w.society.polities[&pid]
+            .practice_versions
+            .contains_key("l1_clockwork_empiricism"),
+        "High-literacy planet must organically germinate l1_clockwork_empiricism from Layer-1 soil_triggers!"
+    );
+    assert!(
+        w.society.polities[&pid]
+            .practice_versions
+            .contains_key("l3_social_contract"),
+        "High-literacy planet must organically germinate l3_social_contract from Layer-1 soil_triggers!"
     );
 }

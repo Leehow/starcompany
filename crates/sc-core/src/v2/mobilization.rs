@@ -212,13 +212,15 @@ pub fn report(w: &WorldV2, id: &str) -> Report {
     }
 }
 fn migrate(w: &mut WorldV2, id: &str) {
+    let Some(outstanding) = w.polities.get(id).map(|p| p.war_bonds_issued) else {
+        return;
+    };
     let mig_bp = mob_rule_i64(
         w,
         "/intel_mob/mobilization/legacy_migration_coupon_bp",
         "/combat/intel_and_mobilization/mobilization/legacy_migration_coupon_bp",
         100,
     );
-    let outstanding = w.polities[id].war_bonds_issued;
     let next_due = w.clock.month_index() + w.rules_cfg.bond_months;
     let b = ensure_book(w, id);
     if outstanding.raw() > 0 && b.lots.is_empty() {
@@ -331,13 +333,12 @@ pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     let basket = domestic_price(w, id, "food") + domestic_price(w, id, "consumer_goods");
     let a = AccountId::Polity(id.into());
     let cash = w.ledger.balance(&a);
+    let Some(pol_last_tax) = w.polities.get(id).map(|p| p.last_monthly_tax_revenue) else {
+        return Ok(false);
+    };
     let (prev_basket, next_tax_rev, monthly_offer_snap_net) = {
         let b = w.ledger.mobilization.get(id).unwrap();
-        (
-            b.basket,
-            w.polities[id].last_monthly_tax_revenue + b.tax,
-            (b.monthly_offer, b.net),
-        )
+        (b.basket, pol_last_tax + b.tax, (b.monthly_offer, b.net))
     };
     let lua_mob = crate::v2::policy_host::eval_world_lua_policy(
         w,
@@ -509,6 +510,82 @@ pub fn capacity(w: &WorldV2, id: &str) -> Milli {
     let charter_bonus = super::peacetime_ops::armed_merchant_charter_bonus_cargo_milli(w, id);
     Milli::from_int(w.rules_cfg.merchant_capacity) + Milli(extra_cap.saturating_add(charter_bonus))
 }
+/// Cached blueprint-level `can_haul` probe for un-refitted cargo hulls:
+/// - `Some(b)`: blueprint is either legacy (no `block_layout`) or has a static `block_eval` (`can_haul = b`)
+/// - `None`: blueprint has a `block_layout` without static `block_eval` -> requires `resolve_ship_capabilities`
+fn ship_can_haul_positive_cargo_cached<'a>(
+    w: &'a WorldV2,
+    s: &'a ShipInstance,
+    has_ship_block_evals: bool,
+    any_corp_block_layout: &mut Option<bool>,
+    bp_cache: &mut BTreeMap<&'a str, Option<bool>>,
+) -> bool {
+    if has_ship_block_evals {
+        if let Some(ev) = w.assets.ship_block_evals.get(&s.id) {
+            if w.assets.ship_block_layouts.contains_key(&s.id) {
+                return if !ev.capabilities.role_tags_zh.is_empty()
+                    || ev.capabilities.skeleton_immutable
+                {
+                    ev.capabilities.can_haul
+                } else {
+                    true
+                };
+            }
+        }
+    }
+    let corp_has_layouts = *any_corp_block_layout.get_or_insert_with(|| {
+        w.corps
+            .values()
+            .any(|c| c.blueprints.values().any(|bp| bp.block_layout.is_some()))
+    });
+    if !corp_has_layouts {
+        return true;
+    }
+    let bp_res: Option<bool> = if let Some(&cached) = bp_cache.get(s.blueprint_id.as_str()) {
+        cached
+    } else {
+        let computed = match w
+            .corps
+            .values()
+            .find_map(|c| c.blueprints.get(&s.blueprint_id))
+        {
+            None => Some(true),
+            Some(bp) if bp.block_layout.is_none() => Some(true),
+            Some(bp) => bp.block_eval.as_ref().map(|ev| {
+                if !ev.capabilities.role_tags_zh.is_empty() || ev.capabilities.skeleton_immutable {
+                    ev.capabilities.can_haul
+                } else {
+                    true
+                }
+            }),
+        };
+        bp_cache.insert(s.blueprint_id.as_str(), computed);
+        computed
+    };
+    if let Some(static_can_haul) = bp_res {
+        // Legacy/no-layout blueprints always return true regardless of fitout; layout blueprints
+        // with static `block_eval` return `static_can_haul` whenever `ship_fitouts` is empty.
+        let no_fitout = w
+            .assets
+            .ship_fitouts
+            .get(&s.id)
+            .is_none_or(|m| m.is_empty());
+        if no_fitout {
+            return static_can_haul;
+        }
+        // Only fall through to `resolve_ship_capabilities` when the blueprint actually has a `block_layout`.
+        let has_layout = w
+            .corps
+            .values()
+            .find_map(|c| c.blueprints.get(&s.blueprint_id))
+            .is_some_and(|bp| bp.block_layout.is_some());
+        if !has_layout {
+            return true;
+        }
+    }
+    super::ship_blocks::resolve_ship_capabilities(w, s).can_haul
+}
+
 /// Single O(ships + peacetime_ops) pass computing freight `capacity` for EVERY polity at once
 /// (100% bit-exact identical to calling `capacity(w, pid)` per polity, eliminating O(fills * ships)!).
 pub fn all_polity_capacities(w: &WorldV2) -> BTreeMap<String, Milli> {
@@ -516,6 +593,7 @@ pub fn all_polity_capacities(w: &WorldV2) -> BTreeMap<String, Milli> {
     let has_ship_block_evals =
         !w.assets.ship_block_evals.is_empty() && !w.assets.ship_block_layouts.is_empty();
     let mut any_corp_block_layout: Option<bool> = None;
+    let mut bp_cache: BTreeMap<&str, Option<bool>> = BTreeMap::new();
     let mut extra_by_pol: BTreeMap<&str, i64> = BTreeMap::new();
     for s in w.assets.ships.values() {
         if s.fleet_id.is_some() || s.hp_milli <= 0 || s.specs.cargo_cap_milli <= 0 {
@@ -534,7 +612,13 @@ pub fn all_polity_capacities(w: &WorldV2) -> BTreeMap<String, Milli> {
                 .systems
                 .get(sys)
                 .is_some_and(|x| x.blockaded_days == 0 && x.occupied_by.is_none())
-                && ship_can_haul_positive_cargo(w, s, has_ship_block_evals, &mut any_corp_block_layout)
+                && ship_can_haul_positive_cargo_cached(
+                    w,
+                    s,
+                    has_ship_block_evals,
+                    &mut any_corp_block_layout,
+                    &mut bp_cache,
+                )
             {
                 let e = extra_by_pol.entry(pid).or_insert(0);
                 *e = e.saturating_add(s.specs.cargo_cap_milli);
@@ -708,7 +792,9 @@ struct Request {
 }
 
 pub(super) fn available(w: &WorldV2, id: &str, res: &str) -> Milli {
-    let cap = &w.polities[id].capital_system_id;
+    let Some(cap) = w.polities.get(id).map(|p| &p.capital_system_id) else {
+        return Milli::ZERO;
+    };
     let market = w.assets.stock(
         &OwnerId::Market(id.into()),
         &LocationId::System(cap.clone()),
@@ -939,13 +1025,18 @@ pub(in crate::v2) fn plan_with_ctx<'a>(
     if left.raw() <= 0 || line.channel == "blocked" {
         return Ok(vec![]);
     }
-    let cap = &w.polities[id].capital_system_id;
+    let Some(cap) = w.polities.get(id).map(|p| &p.capital_system_id) else {
+        return Err("所属政权不存在".into());
+    };
     let res = &line.resource_id;
     if line.channel == "international" {
         let partner = open_market_partners(w, id)
             .into_iter()
             .min_by_key(|p| partner_import_quote(w, id, p, res).0)
             .ok_or("国际航道中断")?;
+        let Some(partner_cap) = w.polities.get(&partner).map(|p| &p.capital_system_id) else {
+            return Err("贸易伙伴不存在".into());
+        };
         let cap_to_hq = match ctx {
             Some(c) => c.cap_hops,
             None => system_hop_distance(w, id, cap, hq),
@@ -957,7 +1048,7 @@ pub(in crate::v2) fn plan_with_ctx<'a>(
         }
         let stock = w.assets.stock(
             &OwnerId::Market(partner.clone()),
-            &LocationId::System(w.polities[&partner].capital_system_id.clone()),
+            &LocationId::System(partner_cap.clone()),
             &ItemKey::resource(res),
             None,
         );
@@ -1073,7 +1164,9 @@ fn domestic_loads_with_ctx<'a>(
     ctx: Option<&DomesticPlanCtx<'a>>,
 ) -> Result<(Vec<Load>, Milli), String> {
     use super::corporate_market::system_hop_distance;
-    let cap = &w.polities[id].capital_system_id;
+    let Some(cap) = w.polities.get(id).map(|p| &p.capital_system_id) else {
+        return Err("所属政权不存在".into());
+    };
     let sector =
         crate::v2::corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), res)
             .ok_or("未知原料")?;

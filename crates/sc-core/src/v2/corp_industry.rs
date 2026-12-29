@@ -4817,10 +4817,19 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
     let mut notes = Vec::new();
     let now_day = world.clock.day;
     const PAR_CORP_DAILY_THRESHOLD: usize = 32;
-    let needs_corp_migration = world.corps.values().any(|corp| {
-        !is_corp_migrated_v23_fast(corp)
-            || corp.shipyard_bays != corp.assembly_yards.values().map(|y| y.berths).sum::<u32>()
-    });
+    let needs_corp_migration = if now_day <= 1 || now_day % crate::v2::types::DAYS_PER_MONTH_V2 == 0 {
+        world.corps.values().any(|corp| {
+            !is_corp_migrated_v23_fast(corp)
+                || corp.shipyard_bays != corp.assembly_yards.values().map(|y| y.berths).sum::<u32>()
+        })
+    } else {
+        world.corps.values().any(|corp| {
+            corp.science.physics_laws.is_empty()
+                || corp.assembly_yards.is_empty()
+                || corp.workshops.len() < ComponentCategory::ALL.len()
+                || corp.shipyard_bays != corp.assembly_yards.values().map(|y| y.berths).sum::<u32>()
+        })
+    };
     if needs_corp_migration {
         let rng_secret = world.rng_secret.clone();
         if world.corps.len() >= PAR_CORP_DAILY_THRESHOLD {
@@ -5403,8 +5412,15 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     {
                         let house_name = world.governance.houses[house_id].name.clone();
                         let house_pol = world.governance.houses[house_id].polity_id.clone();
-                        let fid = if let Some(existing_fid) =
-                            world.governance.houses[house_id].fleet_id.clone()
+                        let fid = if let Some(existing_fid) = world.governance.houses[house_id]
+                            .fleet_id
+                            .clone()
+                            .filter(|fid| {
+                                world
+                                    .polities
+                                    .get(&house_pol)
+                                    .is_some_and(|pol| pol.fleets.contains_key(fid))
+                            })
                         {
                             existing_fid
                         } else {

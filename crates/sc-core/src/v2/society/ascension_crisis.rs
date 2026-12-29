@@ -107,6 +107,30 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
         }
     }
 
+    let trade_pact_lag = data
+        .i64_at(
+            "/society/compact_and_ascension/ascension_rules/trade_pact_tech_lag_gens",
+            1,
+        )
+        .clamp(0, 6) as u8;
+
+    // Pre-index each MegaCorp's effective frontier generations ONCE across the galaxy
+    // so domestic corps, domestic specialty vendors, open public-pool patents, and TradePact
+    // partner MegaCorps diffuse frontier capability structurally (zero `"corp_{pid}"` hardcoding!).
+    let mut corp_frontier_gens: Vec<(String, BTreeMap<TechFrontier, u8>)> =
+        Vec::with_capacity(world.corps.len());
+    for c in world.corps.values() {
+        let mut gens = BTreeMap::new();
+        for frontier in TechFrontier::ALL {
+            let g = world
+                .contracts
+                .patent_ecosystem
+                .effective_corp_frontier_gen_with_data(&c.id, frontier, &data);
+            gens.insert(frontier, g);
+        }
+        corp_frontier_gens.push((c.host_polity_id.clone(), gens));
+    }
+
     // Gather per-polity read-only payloads sorted strictly by PolityId
     let mut tasks: Vec<(String, String, serde_json::Value)> = Vec::with_capacity(polity_ids.len());
     for pid in polity_ids {
@@ -114,7 +138,6 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
             continue;
         };
         let cap_sys = pol.capital_system_id.clone();
-        let corp_id = format!("corp_{}", pid.trim_start_matches("empire_"));
 
         let owned_planets: &[&str] = op_planets_by_polity
             .get(pid.as_str())
@@ -168,11 +191,36 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
 
         let mut corp_gens: BTreeMap<String, u8> = BTreeMap::new();
         for frontier in TechFrontier::ALL {
-            let gen = world
+            // 1. Public-pool galactic patents accessible to every polity.
+            let mut gen = world
                 .contracts
                 .patent_ecosystem
-                .effective_corp_frontier_gen_with_data(&corp_id, frontier, world.data());
-            corp_gens.insert(frontier.as_str().to_string(), gen);
+                .public_pool_gen
+                .get(&frontier)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            // 2. Domestic hosted MegaCorps (full gen) + TradePact partner MegaCorps (with configured diffusion lag).
+            for (host_pid, c_gens) in &corp_frontier_gens {
+                let cg = c_gens.get(&frontier).copied().unwrap_or(1);
+                if host_pid == &pid {
+                    gen = gen.max(cg);
+                } else if matches!(
+                    pol.diplomacy.get(host_pid),
+                    Some(crate::v2::types::DiplomaticState::TradePact)
+                ) {
+                    gen = gen.max(cg.saturating_sub(trade_pact_lag).max(1));
+                }
+            }
+            // 3. Domestic specialized component vendors operating inside this polity.
+            for v in world.contracts.patent_ecosystem.vendors.values() {
+                if v.home_polity_id == pid
+                    && (v.primary_frontier == frontier || v.secondary_frontier == Some(frontier))
+                {
+                    gen = gen.max(v.tech_gen);
+                }
+            }
+            corp_gens.insert(frontier.slug().to_string(), gen);
         }
 
         let mut practice_stats: Vec<serde_json::Value> = Vec::new();
@@ -188,10 +236,17 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
                     }
                 }
                 let mean_x = (sum_x / p_cnt as u64) as u32;
+                let capital_x = ps
+                    .planet_adoptions
+                    .get(&pol.capital_planet_id)
+                    .and_then(|m| m.get(vid))
+                    .map(|e| e.x_bp)
+                    .unwrap_or(0);
                 practice_stats.push(json!({
                     "base_practice_id": ver.base_practice_id,
                     "layer": layer_as_str(ver.layer),
                     "mean_x_bp": mean_x,
+                    "capital_x_bp": capital_x,
                     "max_r_bp": max_r,
                 }));
             }
@@ -227,7 +282,15 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
         ));
     }
 
-    let eval_results: Vec<(String, String, Option<serde_json::Value>)> = if tasks.len() >= 2 {
+    // LPT sort by practice_stats size descending so heaviest polities start immediately;
+    // sort results back by `pid` ascending for 100% deterministic commit!
+    tasks.sort_by(|a, b| {
+        let wa = a.2["practice_stats"].as_array().map_or(0, Vec::len);
+        let wb = b.2["practice_stats"].as_array().map_or(0, Vec::len);
+        wb.cmp(&wa).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut eval_results: Vec<(String, String, Option<serde_json::Value>)> = if tasks.len() >= 2 {
         daily_pool::daily_par_map(&tasks, |(pid, cap_sys, payload)| {
             let out = eval_data_lua_policy(
                 &data,
@@ -253,6 +316,7 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
             })
             .collect()
     };
+    eval_results.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (pid, cap_sys, lua_opt) in eval_results {
         let Some(lua_out) = lua_opt else {

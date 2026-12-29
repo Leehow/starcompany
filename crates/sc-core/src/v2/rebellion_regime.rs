@@ -2887,6 +2887,11 @@ pub fn execute_pact_secession(
             gov.loyalty_bp = split["loyalty_bp"].as_i64().unwrap() as i32;
         }
     }
+    for yard in world.contracts.regional_shipyards.yards.values_mut() {
+        if seceding_planets.contains(&yard.planet_id) {
+            yard.polity_id = new_polity_id.clone();
+        }
+    }
 
     // 4. Transfer Fleets & Ships stationed in `seceding_systems` or owned by `transferred_houses`,
     //    PLUS local `Market` / `Polity` stocks in `seceding_systems`!
@@ -3429,6 +3434,173 @@ fn apply_usurpation(
     override_house_name: Option<String>,
     ally_houses: &BTreeSet<HouseId>,
 ) -> Result<String, CoreError> {
+    apply_usurpation_inner(world, polity_id, leader_kind, override_house_name, ally_houses, true)
+}
+
+fn evaluate_noble_coup_outcome_baked(
+    world: &WorldV2,
+    rival_payload: &[serde_json::Value],
+    prior_coups: u16,
+    gov_cnt: usize,
+    treasury_milli: i64,
+    cap_pow: i64,
+    coal_pow: i64,
+    lit_bp: i64,
+) -> serde_json::Value {
+    let mt = world
+        .luts()
+        .rule_at("/rebellion_daily/magnate_turmoil");
+    let mt_i64 = |k: &str, d: i64| -> i64 {
+        mt.and_then(|v| v.get(k))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(d)
+    };
+    let rival_cnt = rival_payload.len() as i64;
+    let prior = i64::from(prior_coups);
+    let govs = gov_cnt as i64;
+    let treas_cr = treasury_milli / 1_000;
+    let cap_p = cap_pow.max(1);
+
+    let min_rivals = mt_i64("kingmaker_min_rival_houses", 1);
+    let terror_coups = mt_i64("terror_min_prior_coups", 1);
+    let terror_rivals = mt_i64("terror_min_rival_houses", 2);
+    let low_treas = mt_i64("terror_low_treasury_cr", 1200);
+    let sm_min_coups = mt_i64("strongman_min_coups", 3);
+    let sm_max_rivals = mt_i64("strongman_max_rival_houses", 1);
+    let sm_ratio_bp = mt_i64("strongman_fleet_ratio_bp", 15_000);
+    let sm_const_lit = mt_i64("strongman_constitutional_min_lit_bp", 5500);
+    let sm_const_govs = mt_i64("strongman_constitutional_min_govs", 2);
+
+    let mut purge_hid = String::new();
+    let mut best_cash = -1i64;
+    for rv in rival_payload {
+        if rv.get("has_voyager").and_then(serde_json::Value::as_bool) != Some(true) {
+            let c = rv
+                .get("cash_milli")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let hid = rv
+                .get("house_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if purge_hid.is_empty() || c > best_cash || (c == best_cash && hid < purge_hid.as_str())
+            {
+                best_cash = c;
+                purge_hid = hid.to_string();
+            }
+        }
+    }
+
+    let strongman_ready = (prior >= sm_min_coups
+        && (rival_cnt <= sm_max_rivals
+            || (i128::from(coal_pow) * 10_000 >= i128::from(cap_p) * i128::from(sm_ratio_bp))))
+        || (prior >= 2 && rival_cnt == 0);
+
+    let (
+        mode,
+        next_stage,
+        puppet_active,
+        set_crisis,
+        hike_poll_high,
+        reset_poll_medium,
+        calm_governors,
+        strongman_charter,
+        do_purge_hid,
+    ) = if strongman_ready {
+        let ch = if lit_bp >= sm_const_lit && govs >= sm_const_govs {
+            "constitutional_bicameral"
+        } else {
+            "crown_responsible_cabinet"
+        };
+        (
+            "strongman_consolidation",
+            "consolidated",
+            false,
+            false,
+            false,
+            true,
+            true,
+            ch,
+            purge_hid,
+        )
+    } else if rival_cnt >= min_rivals {
+        if prior >= terror_coups || rival_cnt >= terror_rivals || treas_cr < low_treas {
+            (
+                "puppet_regent_terror",
+                "regent_terror",
+                true,
+                true,
+                treas_cr < low_treas,
+                false,
+                false,
+                "",
+                purge_hid,
+            )
+        } else {
+            (
+                "puppet_regent_oligarchy",
+                "puppet_regency",
+                true,
+                false,
+                false,
+                false,
+                false,
+                "",
+                String::new(),
+            )
+        }
+    } else {
+        (
+            "dynastic_replacement",
+            "stable",
+            false,
+            false,
+            false,
+            true,
+            true,
+            "",
+            String::new(),
+        )
+    };
+
+    let is_terror = mode == "puppet_regent_terror";
+    json!({
+        "mode": mode,
+        "next_turmoil_stage": next_stage,
+        "puppet_monarch_active": puppet_active,
+        "legitimacy_crisis": set_crisis,
+        "hike_poll_high": hike_poll_high,
+        "reset_poll_medium": reset_poll_medium,
+        "calm_governors": calm_governors,
+        "purge_house_id": do_purge_hid,
+        "strongman_charter": strongman_charter,
+        "ally_due_cut_bp": mt_i64("ally_due_cut_bp", 800),
+        "ally_min_due_bp": mt_i64("ally_min_due_bp", 1200),
+        "ally_loyalty_bp": mt_i64("ally_loyalty_bp", 8800),
+        "ally_grievance_bp": mt_i64("ally_grievance_bp", 400),
+        "rival_due_hike_bp": mt_i64("rival_due_hike_bp", 600),
+        "rival_max_due_bp": mt_i64("rival_max_due_bp", 4800),
+        "rival_grievance_add_bp": if is_terror {
+            mt_i64("rival_terror_grievance_add_bp", 1400)
+        } else {
+            mt_i64("rival_puppet_grievance_add_bp", 500)
+        },
+        "terror_gov_retention_cut_bp": if is_terror { mt_i64("terror_gov_retention_cut_bp", 500) } else { 0 },
+        "terror_gov_min_retention_bp": mt_i64("terror_gov_min_retention_bp", 1200),
+        "terror_gov_grievance_add_bp": if is_terror { mt_i64("terror_gov_grievance_add_bp", 900) } else { 0 },
+        "confiscate_crown_share_bp": mt_i64("confiscate_crown_share_bp", 6000),
+        "coup_reorg_min_months": mt_i64("coup_reorg_min_months", 12),
+    })
+}
+
+fn apply_usurpation_inner(
+    world: &mut WorldV2,
+    polity_id: &str,
+    leader_kind: &PactLeaderKind,
+    override_house_name: Option<String>,
+    ally_houses: &BTreeSet<HouseId>,
+    allow_live_lua: bool,
+) -> Result<String, CoreError> {
     let transition = world
         .luts()
         .rule_at("/rebellion_daily/transition")
@@ -3532,20 +3704,33 @@ fn apply_usurpation(
                 }
             }
 
-            let eval = eval_world_lua_policy(
-                world,
-                "world/parliament_rebellion.lua",
-                "evaluate_noble_coup_outcome",
-                &json!({
-                    "rival_houses": rival_payload,
-                    "current_turmoil_coups": prior_coups,
-                    "governor_count": gov_cnt,
-                    "treasury_milli": treasury_milli,
-                    "capital_power": cap_pow,
-                    "coalition_power": coal_pow,
-                    "literate_plus_bp": lit_bp,
-                }),
-            )?;
+            let eval = if allow_live_lua {
+                eval_world_lua_policy(
+                    world,
+                    "world/parliament_rebellion.lua",
+                    "evaluate_noble_coup_outcome",
+                    &json!({
+                        "rival_houses": rival_payload,
+                        "current_turmoil_coups": prior_coups,
+                        "governor_count": gov_cnt,
+                        "treasury_milli": treasury_milli,
+                        "capital_power": cap_pow,
+                        "coalition_power": coal_pow,
+                        "literate_plus_bp": lit_bp,
+                    }),
+                )?
+            } else {
+                evaluate_noble_coup_outcome_baked(
+                    world,
+                    &rival_payload,
+                    prior_coups,
+                    gov_cnt,
+                    treasury_milli,
+                    cap_pow,
+                    coal_pow,
+                    lit_bp,
+                )
+            };
 
             let mode = eval["mode"].as_str().unwrap_or("dynastic_replacement");
             let next_stage = eval["next_turmoil_stage"].as_str().unwrap_or("stable");
@@ -5388,12 +5573,13 @@ pub fn step_rebellion_regime_day(world: &mut WorldV2) -> Result<Vec<String>, Cor
                 .regime_book
                 .active_civil_wars
                 .remove(&cw.rebel_polity_id);
-            let msg = apply_usurpation(
+            let msg = apply_usurpation_inner(
                 world,
                 &cw.parent_polity_id,
                 &cw.leader_kind,
                 cw.leader_house_name,
                 &cw.ally_houses,
+                false,
             )?;
             notes.push(msg);
         } else if rebel_cap_occupied_by_parent {
@@ -5496,6 +5682,21 @@ fn reunify_civil_war_polity(
             gov.polity_id = parent_polity_id.to_string();
         }
     }
+    for yard in world.contracts.regional_shipyards.yards.values_mut() {
+        if yard.polity_id == rebel_polity_id || returned_planets.contains(&yard.planet_id) {
+            yard.polity_id = parent_polity_id.to_string();
+        }
+    }
+    for corp in world.corps.values_mut() {
+        if corp.host_polity_id == rebel_polity_id {
+            corp.host_polity_id = parent_polity_id.to_string();
+        }
+    }
+    for vendor in world.contracts.patent_ecosystem.vendors.values_mut() {
+        if vendor.home_polity_id == rebel_polity_id {
+            vendor.home_polity_id = parent_polity_id.to_string();
+        }
+    }
 
     let ship_ids: Vec<String> = world
         .assets
@@ -5586,6 +5787,7 @@ fn reunify_civil_war_polity(
         .wars
         .retain(|_, w| w.initiator != rebel_polity_id && w.defender != rebel_polity_id);
     world.markets.domestic.remove(rebel_polity_id);
+    world.society.polities.remove(rebel_polity_id);
     world
         .governance
         .regime_book
@@ -8295,5 +8497,94 @@ mod tests {
         assert_eq!(st3.strongman_consolidations, 1);
         world.ledger.verify_invariants().unwrap();
         verify_all_ship_cohorts_conserved(&world).unwrap();
+    }
+
+    #[test]
+    fn civil_war_reunion_rehomes_corps_and_vendors_and_mobilization_handles_missing_polity() {
+        use crate::milli::Milli;
+        use crate::v2::engine::new_world_v2;
+        use crate::v2::types::{GalaxySpec, MaterialQuoteLineV2, V2RulesConfig};
+
+        let mut world = new_world_v2(
+            "reunion_corp_rehome".into(),
+            &GalaxySpec {
+                map_seed: "reunion_corp_rehome_seed".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "皇室".into(),
+            "巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let parent_pid = world.player_polity_id.clone();
+        let mut pol_ids: Vec<String> = world.polities.keys().cloned().collect();
+        pol_ids.retain(|id| id != &parent_pid);
+        let rebel_pid = pol_ids[0].clone();
+
+        // Point a corp and a specialty vendor at the rebel polity prior to civil-war reunion.
+        let corp_id = world
+            .corps
+            .values()
+            .find(|c| c.host_polity_id == rebel_pid)
+            .map(|c| c.id.clone())
+            .expect("rebel polity has a corp");
+        let vendor_id = world
+            .contracts
+            .patent_ecosystem
+            .vendors
+            .keys()
+            .next()
+            .cloned();
+        if let Some(ref vid) = vendor_id {
+            world
+                .contracts
+                .patent_ecosystem
+                .vendors
+                .get_mut(vid)
+                .unwrap()
+                .home_polity_id = rebel_pid.clone();
+        }
+
+        reunify_civil_war_polity(&mut world, &rebel_pid, &parent_pid).unwrap();
+
+        assert!(
+            !world.polities.contains_key(&rebel_pid),
+            "rebel polity must be removed after reunion"
+        );
+        assert_eq!(
+            world.corps[&corp_id].host_polity_id, parent_pid,
+            "MegaCorp hosted in reunified rebel polity must be re-homed to parent polity"
+        );
+        if let Some(ref vid) = vendor_id {
+            assert_eq!(
+                world.contracts.patent_ecosystem.vendors[vid].home_polity_id, parent_pid,
+                "Specialty vendor hosted in reunified rebel polity must be re-homed to parent polity"
+            );
+        }
+
+        // Defense-in-depth: mobilization planning against a non-existent polity must return Err, never panic.
+        let mut space = Milli::from_int(1_000);
+        let hq = world.corps[&corp_id].hq_system_id.clone();
+        let line = MaterialQuoteLineV2 {
+            resource_id: "alloys".into(),
+            required_qty: Milli::from_int(10),
+            concession_credit_qty: Milli::ZERO,
+            order_qty: Milli::from_int(10),
+            channel: "domestic".into(),
+            unit_price: Milli::from_int(100),
+            tariff_or_subsidy_total: Milli::ZERO,
+            subtotal: Milli::from_int(1_000),
+            embargo_blocked: false,
+            note: String::new(),
+        };
+        assert!(
+            crate::v2::mobilization::plan(&world, &rebel_pid, &hq, &line, &mut space).is_err(),
+            "mobilization::plan on removed polity must return Err cleanly instead of panicking"
+        );
     }
 }

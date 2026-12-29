@@ -831,11 +831,10 @@ pub(super) fn finish(w: &mut WorldV2, cid: &str, order: &str) -> Result<(), Core
     }
     let profit = w.ledger.balance(&bill);
     let sector = FirmSector::HeavyAlloy;
-    let rate = w.polities[id]
-        .fiscal
-        .sector_tax_bp
-        .get(&sector)
-        .copied()
+    let rate = w
+        .polities
+        .get(id)
+        .and_then(|p| p.fiscal.sector_tax_bp.get(&sector).copied())
         .unwrap_or_else(|| sector.default_tax_bp_with_data(&rules_data));
     let tax = profit.mul_bp_floor(i64::from(rate));
     // Daily completions use the same accrued tax account as yard jobs.
@@ -3779,7 +3778,11 @@ pub(in crate::v2) fn auto_replace_missing_materials_with_cache(
                         let before = w.ledger.balance(&corp_acc);
                         w.ledger.commit_batch(postings)?;
                         spent_cash = before - w.ledger.balance(&corp_acc);
-                        let p_cap = w.polities[partner].capital_system_id.clone();
+                        let Some(p_cap) =
+                            w.polities.get(partner).map(|p| p.capital_system_id.clone())
+                        else {
+                            continue;
+                        };
                         w.assets.remove_stock(
                             &OwnerId::Market(partner.clone()),
                             &LocationId::System(p_cap),

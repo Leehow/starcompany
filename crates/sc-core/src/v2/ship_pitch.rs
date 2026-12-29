@@ -6732,11 +6732,13 @@ fn sell_bare_hull_to_voyager_or_market(
                 c.total_deliveries += 1;
             }
         }
-        crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
+        world.governance.ground_warfare.ship_ground_slices.remove(ship_id);
+    crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
         world.assets.transfer_ship_owner(ship_id, b_owner)?;
         (pay, label)
     } else {
-        crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
+        world.governance.ground_warfare.ship_ground_slices.remove(ship_id);
+    crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
         (Milli::ZERO, "公司自持远洋商船资产".into())
     };
 
@@ -8117,6 +8119,7 @@ fn convert_redline_hull_to_merchant(
         Milli::ZERO
     };
 
+    world.governance.ground_warfare.ship_ground_slices.remove(ship_id);
     crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
     let new_owner = if sale_proceeds > Milli::ZERO {
         OwnerId::NpcEco(guild_id)

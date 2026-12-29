@@ -911,6 +911,91 @@ fn is_friendly_system_node(
     }
 }
 
+/// Returns true if two `ActiveBattle` labels (`polity_id` or `"rebel:<house_id>"`) are still
+/// actively hostile to each other. Prevents zombie battles after TradePact coalitions, truces,
+/// polity elimination, or revolting-house amnesties.
+fn are_battle_labels_still_hostile(world: &WorldV2, att: &str, def: &str) -> bool {
+    if att == def {
+        return false;
+    }
+    match (att.strip_prefix("rebel:"), def.strip_prefix("rebel:")) {
+        (Some(hid), None) => world
+            .governance
+            .houses
+            .get(hid)
+            .is_some_and(|h| h.polity_id == def && h.stance == HouseStance::Revolting),
+        (None, Some(hid)) => world
+            .governance
+            .houses
+            .get(hid)
+            .is_some_and(|h| h.polity_id == att && h.stance == HouseStance::Revolting),
+        (Some(_), Some(_)) => false,
+        (None, None) => polities_at_war(world, att, def),
+    }
+}
+
+/// Single-pass ship count & firing-capability check for a battle label in `system_id`.
+fn battle_label_status(
+    world: &WorldV2,
+    system_id: &str,
+    label: &str,
+    require_fuel: bool,
+) -> (usize, bool) {
+    let mut ship_count = 0usize;
+    let mut can_fire = false;
+    let mut inspect_fleet = |f: &FleetV2| {
+        ship_count += f.ship_ids.len();
+        if !can_fire {
+            can_fire = f.ship_ids.iter().any(|sid| {
+                world.assets.ships.get(sid).is_some_and(|s| {
+                    s.hp_milli > 0
+                        && s.crew_assigned >= s.specs.crew_min
+                        && s.specs.firepower_milli > 0
+                        && (!require_fuel || s.fuel_ratio_bp > 0)
+                })
+            });
+        }
+    };
+    if let Some(hid) = label.strip_prefix("rebel:") {
+        for p in world.polities.values() {
+            for f in p.fleets.values() {
+                if f.system_id == system_id && f.owner_house.as_deref() == Some(hid) {
+                    inspect_fleet(f);
+                }
+            }
+        }
+    } else if let Some(p) = world.polities.get(label) {
+        for f in p.fleets.values() {
+            if f.system_id == system_id && f.owner_house.is_none() {
+                inspect_fleet(f);
+            }
+        }
+    }
+    (ship_count, can_fire)
+}
+
+/// Single authoritative check for whether `system_id` is an unoccupied friendly port (own or
+/// civilized TradePact ally, without hostile orbital control) eligible for emergency 0-fuel
+/// limp-home transit and refueling. Shared by AI dispatch, `move_fleet`, and `step_military_day`.
+#[inline]
+pub(super) fn is_friendly_refuel_port(
+    world: &WorldV2,
+    polity_id: &str,
+    system_id: &str,
+) -> bool {
+    world.galaxy.systems.get(system_id).is_some_and(|s| {
+        s.occupied_by.is_none()
+            && s.orbital_control_by
+                .as_deref()
+                .is_none_or(|orb| orb == polity_id || polities_trade_pact(world, polity_id, orb))
+            && s.owner_polity.as_deref().is_some_and(|op| {
+                op == polity_id
+                    || (!crate::v2::wild_factions::is_non_civilized_polity(op)
+                        && polities_trade_pact(world, polity_id, op))
+            })
+    })
+}
+
 /// Effective orbital/space controller of a system (full occupation or orbital supremacy overrides nominal owner).
 fn system_controller<'a>(world: &'a WorldV2, system_id: &str) -> Option<&'a str> {
     let sys = world.galaxy.systems.get(system_id)?;
@@ -1585,23 +1670,7 @@ pub fn move_fleet(
         )
     };
 
-    let dest_is_friendly_port = world
-        .galaxy
-        .systems
-        .get(destination)
-        .is_some_and(|s| {
-            s.occupied_by.is_none()
-                && s.orbital_control_by.as_deref().is_none_or(|orb| orb == polity_id)
-                && s.owner_polity.as_deref().is_some_and(|op| {
-                    op == polity_id
-                        || (!crate::v2::wild_factions::is_non_civilized_polity(op)
-                            && world
-                                .polities
-                                .get(polity_id)
-                                .and_then(|p| p.diplomacy.get(op))
-                                .is_some_and(|d| matches!(d, DiplomaticState::TradePact)))
-                })
-        });
+    let dest_is_friendly_port = is_friendly_refuel_port(world, polity_id, destination);
 
     let mut min_accel_milli = i64::MAX;
     let mut emergency_limp_home = false;
@@ -1620,6 +1689,18 @@ pub fn move_fleet(
                 first_undercrewed_err = Some(format!(
                     "出航被阻止：战舰 {} 配员 {}/{} 低于最低出航编制 {}",
                     ship.name, ship.crew_assigned, ship.specs.crew_nominal, ship.specs.crew_min
+                ));
+            }
+            undercrewed_sids.push(sid.clone());
+            continue;
+        }
+        if from_sys != destination
+            && crate::v2::regional_combat::is_ship_immobilized_fast(world, sid)
+        {
+            if first_undercrewed_err.is_none() {
+                first_undercrewed_err = Some(format!(
+                    "出航被阻止：战舰 {} 推进系统损毁丧失机动能力，需留港抢修",
+                    ship.name
                 ));
             }
             undercrewed_sids.push(sid.clone());
@@ -4088,6 +4169,39 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         }
     }
 
+    // Prune zombie battles whose belligerents are no longer hostile (e.g. anti-Swarm TradePact,
+    // truce, or revolting-house amnesty), whose fleets vanished, or where neither side can fire
+    // a single shot (prevents immortal `active_battle_systems` locks freezing fleets at 0% fuel!).
+    if !world.battles.is_empty() {
+        let stale_indices: Vec<usize> = world
+            .battles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, bat)| {
+                let still_hostile = are_battle_labels_still_hostile(
+                    world,
+                    &bat.attacker_polity,
+                    &bat.defender_polity,
+                );
+                if !still_hostile {
+                    return Some(idx);
+                }
+                let (att_cnt, att_fire) =
+                    battle_label_status(world, &bat.system_id, &bat.attacker_polity, true);
+                let (def_cnt, def_fire) =
+                    battle_label_status(world, &bat.system_id, &bat.defender_polity, false);
+                if att_cnt == 0 || def_cnt == 0 || (!att_fire && !def_fire) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for idx in stale_indices.into_iter().rev() {
+            world.battles.remove(idx);
+        }
+    }
+
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
     let active_battle_systems: BTreeSet<String> =
         world.battles.iter().map(|b| b.system_id.clone()).collect();
@@ -4110,10 +4224,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         const PAR_MOVING_FLEET_THRESHOLD: usize = 64;
         let eval_one = |&(p_idx, fleet): &(usize, &FleetV2)| -> (usize, String, bool) {
             let imm = fleet.ship_ids.iter().any(|sid| {
-                crate::v2::regional_combat::compute_ship_combat_modifiers_with_params(
-                    world, &reg_params, sid,
-                )
-                .immobilized
+                crate::v2::regional_combat::is_ship_immobilized_fast(world, sid)
             });
             (p_idx, fleet.id.clone(), imm)
         };
@@ -4161,10 +4272,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 .get(pid)
                 .and_then(|p| p.fleets.get(&fid))
                 .and_then(|f| f.route.last())
-                .and_then(|dest| world.galaxy.systems.get(dest))
-                .is_some_and(|s| {
-                    s.owner_polity.as_deref() == Some(pid.as_str()) && s.occupied_by.is_none()
-                });
+                .is_some_and(|dest| is_friendly_refuel_port(world, pid, dest));
             if !heading_home {
                 // Halt offensive march cleanly instead of soft-locking at "in transit" forever.
                 let (fname, cur_sys) = world
@@ -4453,10 +4561,12 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         }
         let ai_treasury_floor = Milli(world_ref.data().ai_weights.lord_treasury_floor_milli);
 
-        // Pre-scan any cross-polity TradePact coalition-port resupply conflicts BEFORE the fused
-        // `par_iter()` so both the visiting polity `pid` and host port polity `apid` fall back to
-        // deterministic sequential execution while all independent polities simulate in parallel!
+        // Pre-scan any cross-polity conflicts (TradePact coalition-port resupply OR any shared
+        // `owner_house` ledger account across two polities) BEFORE parallel execution so conflicting
+        // polities fall back deterministically to sequential execution while independent polities
+        // simulate in parallel!
         let mut cross_polity_conflict: BTreeSet<&str> = BTreeSet::new();
+        let mut house_seen_polity: BTreeMap<&str, &str> = BTreeMap::new();
         for pid in &polity_ids {
             if crate::v2::wild_factions::is_non_civilized_polity(pid) {
                 continue;
@@ -4466,6 +4576,18 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             };
             if pol.fleets.is_empty() {
                 continue;
+            }
+            for f in pol.fleets.values() {
+                if let Some(hid) = f.owner_house.as_deref() {
+                    if let Some(&prev_pid) = house_seen_polity.get(hid) {
+                        if prev_pid != pid.as_str() {
+                            cross_polity_conflict.insert(prev_pid);
+                            cross_polity_conflict.insert(pid.as_str());
+                        }
+                    } else {
+                        house_seen_polity.insert(hid, pid.as_str());
+                    }
+                }
             }
             let fighting_void_swarm = matches!(
                 pol.diplomacy
@@ -5155,7 +5277,13 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         qty,
                     );
                 }
-                let _ = p_out.market_delta.commit(world);
+                let delta_pol = p_out.market_delta.polity_id.clone();
+                if let Err(e) = p_out.market_delta.commit(world) {
+                    panic!(
+                        "step_military_day parallel market_delta commit failed on day {} pol={}: {}",
+                        world.clock.day, delta_pol, e
+                    );
+                }
                 for su in p_out.ship_updates {
                     if let Some(ship) = world.assets.ships.get_mut(&su.ship_id) {
                         ship.supply_ratio_bp = su.supply_ratio_bp;
@@ -6467,20 +6595,33 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         }
     };
 
-    // Check which ActiveBattles have concluded (one or both sides eliminated/retreated).
+    // Check which ActiveBattles have concluded (one or both sides eliminated/retreated,
+    // hostility ended, or neither side retains any combat-capable ship).
     let mut concluded_indices: Vec<usize> = Vec::new();
     for (idx, bat) in world.battles.iter().enumerate() {
-        let att_left = count_ships_for_label(world, &bat.system_id, &bat.attacker_polity);
-        let def_left = count_ships_for_label(world, &bat.system_id, &bat.defender_polity);
-        if att_left == 0 || def_left == 0 {
+        let still_hostile =
+            are_battle_labels_still_hostile(world, &bat.attacker_polity, &bat.defender_polity);
+        if !still_hostile {
+            concluded_indices.push(idx);
+            continue;
+        }
+        let (att_left, att_fire) =
+            battle_label_status(world, &bat.system_id, &bat.attacker_polity, true);
+        let (def_left, def_fire) =
+            battle_label_status(world, &bat.system_id, &bat.defender_polity, false);
+        if att_left == 0 || def_left == 0 || (!att_fire && !def_fire) {
             concluded_indices.push(idx);
         }
     }
 
     for idx in concluded_indices.into_iter().rev() {
         let bat = world.battles.remove(idx);
-        let att_left_any = count_ships_for_label(world, &bat.system_id, &bat.attacker_polity) > 0;
-        let def_left_any = count_ships_for_label(world, &bat.system_id, &bat.defender_polity) > 0;
+        let (att_left_cnt, _) =
+            battle_label_status(world, &bat.system_id, &bat.attacker_polity, false);
+        let (def_left_cnt, _) =
+            battle_label_status(world, &bat.system_id, &bat.defender_polity, false);
+        let att_left_any = att_left_cnt > 0;
+        let def_left_any = def_left_cnt > 0;
         let winner = if att_left_any && !def_left_any {
             Some(bat.attacker_polity.clone())
         } else if def_left_any && !att_left_any {
@@ -6757,7 +6898,10 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         // Fast skip for peaceful systems where none of Case A / Case B / Case C can trigger!
         {
             let s = &world.galaxy.systems[&sid];
-            let case_a = (s.occupied_by.is_some() || s.orbital_control_by.is_some())
+            let needs_orbit_reclaim = s.orbital_control_by.is_some()
+                || s.occupied_by.as_deref() == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+                || (s.occupied_by.is_some() && s.starbase_hp == 0);
+            let case_a = needs_orbit_reclaim
                 && owner_ships_present
                 && hostile_attacker.is_none();
             let case_b = s.occupied_by.is_none()
@@ -6795,8 +6939,13 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             )
         };
 
-        // Case A: System orbit or full occupation held by enemy, enemy cleared, owner present -> liberate orbit!
-        if (occ_opt.is_some() || orb_opt.is_some()) && owner_ships_present && hostile_attacker.is_none() {
+        // Case A: System orbit or Swarm occupation held by enemy, enemy cleared, owner present -> liberate orbit!
+        // Skip once orbit & starbase are already restored and only a ground-surface occupier remains
+        // (marine liberation handles ground recovery without daily spam!).
+        let needs_orbit_reclaim = orb_opt.is_some()
+            || occ_opt.as_deref() == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+            || (occ_opt.is_some() && sb_hp == 0);
+        if needs_orbit_reclaim && owner_ships_present && hostile_attacker.is_none() {
             let is_swarm_occ = occ_opt.as_deref() == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
             if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
                 sys.orbital_control_by = None;
@@ -8162,5 +8311,238 @@ mod tests {
         survey_system(&mut w, &pid, &adj_sys).unwrap();
         let after = w.ledger.balance(&AccountId::Polity(pid));
         assert_eq!(before.raw() - after.raw(), 77_000);
+    }
+
+    #[test]
+    fn zero_fuel_fleet_limps_home_to_tradepact_ally_port_without_route_pingpong() {
+        use crate::v2::engine::new_world_v2;
+        use crate::v2::types::{DiplomaticState, GalaxySpec, V2RulesConfig};
+
+        let mut w = new_world_v2(
+            "zero_fuel_ally_limp".into(),
+            &GalaxySpec {
+                map_seed: "zero_fuel_ally_limp_seed".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "皇室".into(),
+            "巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let pid = w.player_polity_id.clone();
+        let ally_pid = w
+            .polities
+            .keys()
+            .find(|k| *k != &pid)
+            .cloned()
+            .expect("second polity exists");
+        w.polities
+            .get_mut(&pid)
+            .unwrap()
+            .diplomacy
+            .insert(ally_pid.clone(), DiplomaticState::TradePact);
+        w.polities
+            .get_mut(&ally_pid)
+            .unwrap()
+            .diplomacy
+            .insert(pid.clone(), DiplomaticState::TradePact);
+
+        let ally_cap = w.polities[&ally_pid].capital_system_id.clone();
+        let start_sys = w.galaxy.systems[&ally_cap]
+            .neighbors
+            .iter()
+            .find(|n| w.galaxy.systems[*n].owner_polity.is_none())
+            .or_else(|| w.galaxy.systems[&ally_cap].neighbors.first())
+            .cloned()
+            .expect("ally capital has neighbor");
+        if let Some(s) = w.galaxy.systems.get_mut(&start_sys) {
+            s.owner_polity = None;
+            s.occupied_by = None;
+        }
+        w.galaxy.systems.get_mut(&ally_cap).unwrap().surveyed_by.insert(pid.clone());
+        w.galaxy.systems.get_mut(&start_sys).unwrap().surveyed_by.insert(pid.clone());
+
+        let fid = w.polities[&pid]
+            .fleets
+            .keys()
+            .next()
+            .cloned()
+            .expect("player has a fleet");
+        {
+            let flt = w.polities.get_mut(&pid).unwrap().fleets.get_mut(&fid).unwrap();
+            flt.system_id = start_sys.clone();
+            flt.route.clear();
+            flt.travel_days_left = 0;
+        }
+        let sids = w.polities[&pid].fleets[&fid].ship_ids.clone();
+        for sid in &sids {
+            if let Some(sh) = w.assets.ships.get_mut(sid) {
+                sh.fuel_ratio_bp = 0;
+                sh.remaining_dv_milli = 0;
+            }
+        }
+
+        move_fleet(&mut w, &pid, &fid, &ally_cap).unwrap();
+        assert_eq!(
+            w.polities[&pid].fleets[&fid].route.last(),
+            Some(&ally_cap),
+            "move_fleet must accept 0-fuel limp-home to unoccupied TradePact ally port"
+        );
+
+        // Advance daily military steps until arrival; route must NEVER be wiped before reaching ally_cap.
+        for _ in 0..80 {
+            w.clock.day += 1;
+            let _ = step_military_day(&mut w);
+            let flt = &w.polities[&pid].fleets[&fid];
+            if flt.system_id == ally_cap {
+                break;
+            }
+            assert_eq!(
+                flt.route.last(),
+                Some(&ally_cap),
+                "0-fuel fleet heading to TradePact ally port must not have route cleared mid-transit"
+            );
+        }
+        assert_eq!(
+            w.polities[&pid].fleets[&fid].system_id, ally_cap,
+            "0-fuel fleet must arrive at TradePact ally port via emergency limp-home"
+        );
+        // After docking at TradePact ally port, trickle / market refueling must restore positive fuel!
+        for _ in 0..10 {
+            w.clock.day += 1;
+            let _ = step_military_day(&mut w);
+        }
+        let min_fuel_after = sids
+            .iter()
+            .filter_map(|sid| w.assets.ships.get(sid).map(|s| s.fuel_ratio_bp))
+            .min()
+            .unwrap_or(0);
+        assert!(
+            min_fuel_after > 0,
+            "0-fuel fleet docked at TradePact ally port must refuel above 0 bp (got {min_fuel_after})"
+        );
+    }
+
+    #[test]
+    fn zombie_battle_after_tradepact_clears_and_unblocks_refuel_and_immobilized_hulls_detach() {
+        use crate::v2::engine::new_world_v2;
+        use crate::v2::types::{ActiveBattle, DiplomaticState, GalaxySpec, V2RulesConfig};
+
+        let mut w = new_world_v2(
+            "zombie_battle_clean".into(),
+            &GalaxySpec {
+                map_seed: "zombie_battle_clean_seed".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "皇室".into(),
+            "巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let pid = w.player_polity_id.clone();
+        let ally_pid = w
+            .polities
+            .keys()
+            .find(|k| *k != &pid)
+            .cloned()
+            .expect("second polity");
+        // Set TradePact (peaceful!) between pid and ally_pid, while a stale ActiveBattle lingers in world.battles
+        w.polities
+            .get_mut(&pid)
+            .unwrap()
+            .diplomacy
+            .insert(ally_pid.clone(), DiplomaticState::TradePact);
+        w.polities
+            .get_mut(&ally_pid)
+            .unwrap()
+            .diplomacy
+            .insert(pid.clone(), DiplomaticState::TradePact);
+
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let fid = w.polities[&pid].fleets.keys().next().cloned().unwrap();
+        let sids = w.polities[&pid].fleets[&fid].ship_ids.clone();
+        for sid in &sids {
+            if let Some(sh) = w.assets.ships.get_mut(sid) {
+                sh.fuel_ratio_bp = 0;
+                sh.remaining_dv_milli = 0;
+            }
+        }
+        // Move ally fleet into cap_sys too, and inject a stale battle record
+        let afid = w.polities[&ally_pid].fleets.keys().next().cloned().unwrap();
+        w.polities
+            .get_mut(&ally_pid)
+            .unwrap()
+            .fleets
+            .get_mut(&afid)
+            .unwrap()
+            .system_id = cap_sys.clone();
+        w.battles.push(ActiveBattle {
+            id: "bat_zombie".into(),
+            system_id: cap_sys.clone(),
+            attacker_polity: pid.clone(),
+            defender_polity: ally_pid.clone(),
+            started_day: 1,
+            rounds: 1,
+            attacker_losses: 0,
+            defender_losses: 0,
+            attacker_crew_lost: 0,
+            defender_crew_lost: 0,
+        });
+
+        w.clock.day += 1;
+        let _ = step_military_day(&mut w);
+        assert!(
+            w.battles.is_empty(),
+            "Stale ActiveBattle between TradePact allies must be pruned immediately"
+        );
+        let min_fuel = sids
+            .iter()
+            .filter_map(|sid| w.assets.ships.get(sid).map(|s| s.fuel_ratio_bp))
+            .min()
+            .unwrap_or(0);
+        assert!(
+            min_fuel > 0,
+            "Once zombie battle clears, docked ships must immediately receive port fuel trickle (got {min_fuel})"
+        );
+
+        // Also prove that when 1 hull in a multi-ship fleet has crippled thrusters (`immobilized`),
+        // `move_fleet` detaches the crippled hull into a local reserve anchorage so healthy warships still depart!
+        if sids.len() >= 2 {
+            let crippled_sid = sids[0].clone();
+            let healthy_sid = sids[1].clone();
+            let prof = w
+                .assets
+                .ship_damage_profiles
+                .entry(crippled_sid.clone())
+                .or_default();
+            prof.region_integrity_bp
+                .insert(crate::v2::regional_combat::DamageRegion::ThrusterNozzles, 1_000);
+            prof.refresh_threshold_flags();
+            for sid in &sids {
+                if let Some(sh) = w.assets.ships.get_mut(sid) {
+                    sh.fuel_ratio_bp = 10_000;
+                    sh.remaining_dv_milli = sh.specs.delta_v_milli;
+                }
+            }
+            let nbr = w.galaxy.systems[&cap_sys].neighbors[0].clone();
+            w.galaxy.systems.get_mut(&nbr).unwrap().surveyed_by.insert(pid.clone());
+            move_fleet(&mut w, &pid, &fid, &nbr).unwrap();
+            let remaining_in_flt = &w.polities[&pid].fleets[&fid].ship_ids;
+            assert!(
+                remaining_in_flt.contains(&healthy_sid) && !remaining_in_flt.contains(&crippled_sid),
+                "move_fleet must detach thruster-crippled hull while dispatching healthy ships: {:?}",
+                remaining_in_flt
+            );
+        }
     }
 }

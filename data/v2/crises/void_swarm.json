@@ -41,7 +41,9 @@
     "biomass_per_pop": 3,
     "monthly_passive_biomass_per_hive": 120,
     "feeder_stay_min_pops": 1,
-    "recovered_planet_min_stability_bp": 5000
+    "recovered_planet_min_stability_bp": 5000,
+    "abandoned_living_starbase_restore_pct": 15,
+    "abandoned_living_starbase_min_hp": 150000
   },
   "brood_routing": {
     "max_fleets_per_undefended_prey": 1,

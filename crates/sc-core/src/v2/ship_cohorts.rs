@@ -161,7 +161,9 @@ fn sync_ship_crew_assigned(world: &mut WorldV2, ship_id: &str) {
         .unwrap_or(0)
         .max(0);
     if let Some(ship) = world.assets.ships.get_mut(ship_id) {
-        ship.crew_assigned = u32::try_from(nav).unwrap_or(u32::MAX);
+        if matches!(&ship.owner, OwnerId::Polity(_)) || nav > 0 {
+            ship.crew_assigned = u32::try_from(nav).unwrap_or(u32::MAX);
+        }
     }
 }
 
@@ -1267,10 +1269,18 @@ pub fn verify_all_ship_cohorts_conserved(world: &WorldV2) -> Result<(), CoreErro
             }
             *tracked_by_planet.entry(c.origin_planet.clone()).or_insert(0) += c.persons;
         }
-        if nav_sum != ship.crew_assigned as i64 {
+        let is_sovereign_polity_ship = matches!(&ship.owner, OwnerId::Polity(_));
+        if is_sovereign_polity_ship {
+            if nav_sum != ship.crew_assigned as i64 {
+                return Err(CoreError::InvalidAction(format!(
+                    "在舰人口守恒失败：主权舰船 `{sid}` (owner={:?}, hull={:?}, name={}) 的 NavalCrew 队列合计 ({nav_sum}) != crew_assigned ({}) [cohorts={:?}]",
+                    ship.owner, ship.specs.hull_class, ship.name, ship.crew_assigned, cohorts
+                )));
+            }
+        } else if nav_sum > 0 && nav_sum != ship.crew_assigned as i64 {
             return Err(CoreError::InvalidAction(format!(
-                "在舰人口守恒失败：舰船 `{sid}` 的 NavalCrew 队列合计 ({nav_sum}) != crew_assigned ({})",
-                ship.crew_assigned
+                "在舰人口守恒失败：私营/远洋舰船 `{sid}` (owner={:?}, hull={:?}, name={}) 的 NavalCrew 队列合计 ({nav_sum}) != crew_assigned ({}) [cohorts={:?}]",
+                ship.owner, ship.specs.hull_class, ship.name, ship.crew_assigned, cohorts
             )));
         }
     }
@@ -1687,6 +1697,55 @@ mod tests {
             8_000,
             "NavalCrew cohort total must match crew_assigned 1-for-1 (8000 == 8000)"
         );
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+    }
+
+    #[test]
+    fn private_corp_freighter_hosting_defending_marines_preserves_zero_drift_conservation() {
+        let mut w = make_cohort_world();
+        let emp0 = w.player_polity_id.clone();
+        let corp0 = w.player_corp_id.clone();
+        let cap_sys = w.polities[&emp0].capital_system_id.clone();
+        let cap_pl = w.polities[&emp0].capital_planet_id.clone();
+
+        let specs = compute_frozen_blueprint_specs(HullClass::Freighter, 1, 1, 1, 0, "proc_standard");
+        w.assets
+            .register_ship(ShipInstance {
+                id: "shp_corp_merchant".into(),
+                name: "改建重型远洋商船".into(),
+                owner: OwnerId::Corp(corp0),
+                blueprint_id: "merchant_conv".into(),
+                hp_milli: specs.max_hp_milli,
+                remaining_dv_milli: specs.delta_v_milli,
+                specs,
+                crew_assigned: 15_000,
+                training_bp: 10_000,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(cap_sys),
+                fleet_id: None,
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })
+            .unwrap();
+
+        let pool_before = w.polities[&emp0].pop_pools[&cap_pl].total_persons();
+        let nav_res_before = w.polities[&emp0].pop_pools[&cap_pl].naval_reserve_persons;
+        assert!(nav_res_before >= 400);
+        embark_persons_to_ship(&mut w, &emp0, &cap_pl, "shp_corp_merchant", ShipCohortRole::Marine, 400)
+            .unwrap();
+
+        // Private Corp crew stays intact (15000) while 400 defending Marines remain 100% conserved!
+        assert_eq!(w.assets.ships["shp_corp_merchant"].crew_assigned, 15_000);
+        assert_eq!(w.polities[&emp0].pop_pools[&cap_pl].total_persons(), pool_before);
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+
+        // Disembarking those Marines returns all 400 back to exact origin_planet pool with zero drift.
+        disembark_persons_from_ship(&mut w, "shp_corp_merchant", None, ShipCohortRole::Marine, 400, false)
+            .unwrap();
+        assert_eq!(w.polities[&emp0].pop_pools[&cap_pl].naval_reserve_persons, nav_res_before);
+        assert_eq!(w.assets.ships["shp_corp_merchant"].crew_assigned, 15_000);
         verify_all_ship_cohorts_conserved(&w).unwrap();
     }
 }

@@ -88,6 +88,18 @@ fn bd_static_i64(rel_ptr: &str, default_val: i64) -> i64 {
 }
 
 #[inline]
+fn walk_rel_ptr<'a>(root: Option<&'a serde_json::Value>, rel_ptr: &str) -> Option<&'a serde_json::Value> {
+    let mut cur = root?;
+    for seg in rel_ptr.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+#[inline]
 fn bd_bundle_i64(
     data: &sc_v2_data::types::CompiledV2Data,
     luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
@@ -95,18 +107,18 @@ fn bd_bundle_i64(
     default_val: i64,
 ) -> i64 {
     if let Some(l) = luts {
-        if let Some(v) = l
-            .baked_rules
-            .pointer(&format!("/boarding/{rel_ptr}"))
-            .and_then(|v| v.as_i64())
-        {
+        if let Some(v) = walk_rel_ptr(l.baked_rules.get("boarding"), rel_ptr).and_then(|v| v.as_i64()) {
             return v;
         }
     }
-    data.merged_json_root
-        .pointer(&format!("/combat/boarding_and_ground/{rel_ptr}"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(default_val)
+    walk_rel_ptr(
+        data.merged_json_root
+            .get("combat")
+            .and_then(|v| v.get("boarding_and_ground")),
+        rel_ptr,
+    )
+    .and_then(|v| v.as_i64())
+    .unwrap_or(default_val)
 }
 
 #[inline]
@@ -2593,7 +2605,9 @@ fn deduct_defender_cell_casualties(
                 world.assets.ship_cohorts.remove(target_ship_id);
             }
             if let Some(ship) = world.assets.ships.get_mut(target_ship_id) {
-                ship.crew_assigned = u32::try_from(nav_now.max(0)).unwrap_or(u32::MAX);
+                if matches!(&ship.owner, OwnerId::Polity(_)) || nav_now > 0 {
+                    ship.crew_assigned = u32::try_from(nav_now.max(0)).unwrap_or(u32::MAX);
+                }
             }
         }
         for (orig_pl, dead) in deducted_by_origin {

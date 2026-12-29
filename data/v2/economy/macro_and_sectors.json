@@ -760,7 +760,7 @@
     "capex_grow_min_extra_surplus_milli": 80000,
     "capex_grow_max_margin_bp": 3500,
     "capex_grow_max_cr": 320,
-    "capex_min_want_budget_milli": 12000,
+    "capex_min_want_budget_milli": 4000,
     "capex_reserve_tight_flow_bp": 7500,
     "capex_labor_tight_emp_bp": 8500,
     "capex_maint_restore_deprec_mult_bp": 13000,

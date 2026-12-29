@@ -28,15 +28,15 @@
   "synapse_spore_cloud": {
     "id": "synapse_spore_cloud",
     "label_zh": "神经孢雾株系",
-    "armor_bp": 9000,
-    "hp_bp": 9200,
+    "armor_bp": 8400,
+    "hp_bp": 8900,
     "kinetic_fp_bp": 8600,
     "thermal_fp_bp": 9600,
     "missile_fp_bp": 11500,
-    "kinetic_resist_delta_bp": 100,
-    "thermal_resist_delta_bp": 100,
-    "evasion_bp": 10800,
-    "ew_delta_bp": 500
+    "kinetic_resist_delta_bp": 150,
+    "thermal_resist_delta_bp": -300,
+    "evasion_bp": 10600,
+    "ew_delta_bp": 400
   },
   "hyper_metabolic_brood": {
     "id": "hyper_metabolic_brood",

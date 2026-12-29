@@ -881,6 +881,13 @@ pub fn on_planet_conquered(
         "星球易主 · 原辖区公账并入新主国库",
     )?;
 
+    // Transfer any regional shipyard located on this conquered planet to its new sovereign.
+    for yard in world.contracts.regional_shipyards.yards.values_mut() {
+        if yard.planet_id == planet_id {
+            yard.polity_id = new_polity.to_string();
+        }
+    }
+
     // Cancel stale auctions and refund/close foreign concessions on the conquered planet.
     world
         .contracts
@@ -3597,7 +3604,13 @@ pub fn respond_house_deal(
                 .governance
                 .houses
                 .get(&deal.house_id)
-                .and_then(|h| h.fleet_id.clone());
+                .and_then(|h| h.fleet_id.clone())
+                .filter(|fid| {
+                    world
+                        .polities
+                        .get(&house_polity)
+                        .is_some_and(|pol| pol.fleets.contains_key(fid))
+                });
             if let Some(fid) = existing {
                 fid
             } else {

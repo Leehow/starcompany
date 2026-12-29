@@ -61,20 +61,20 @@
     "suppress_edu_openness_floor_bp": 1500,
     "skilled_target_share_bp": 2000,
     "skilled_shortage_scale_mult": 3,
-    "machinery_depreciation_bp": 150,
+    "machinery_depreciation_bp": 60,
     "machinery_target_k_scale_mult": 18,
     "machinery_target_k_floor_milli": 15000,
     "machinery_min_gap_milli": 1000,
     "machinery_max_monthly_install_milli": 4000,
     "machinery_stock_to_k_mult": 2,
-    "machinery_intensity_k_divisor": 25,
+    "machinery_intensity_k_divisor": 12,
     "armaments_cover_ref_milli_per_planet": 12000,
     "food_surplus_ref_milli_per_planet": 25000,
-    "ai_cores_ref_milli_per_planet": 15000
+    "ai_cores_ref_milli_per_planet": 8000
   },
   "ecology_rules": {
     "layer_tau_months": {
-      "ontology_faith": 240,
+      "ontology_faith": 96,
       "culture_epistemology": 60,
       "political_ideology": 18,
       "institutional_decree": 3
@@ -96,6 +96,9 @@
     "convergence_divergent_d_cut_bp": 7000,
     "convergence_divergent_s_cut_bp": 6500,
     "convergence_divergent_r_add_bp": 3200,
+    "unskilled_soil_q_add_bp": 550,
+    "non_feudal_u_mult_bp": 3200,
+    "non_feudal_q_add_bp": 900,
     "war_trauma_casualty_cap": 50000,
     "war_trauma_casualty_divisor": 5,
     "visible_top_practice_min_bp": 200,
@@ -337,12 +340,12 @@
       "eligibility": "literate_and_above",
       "payer": "households",
       "capacity_source": "academies_and_press",
-      "demand_goods": [["cultural_media", 14000], ["machinery", 6000]],
+      "demand_goods": [["cultural_media", 14000], ["consumer_goods", 6000]],
       "fulfillment_rule": "media_and_researchers",
       "exit_trigger": "media_famine",
       "ascension_tags": ["silicon_forge", "cosmopolitan_ark"],
       "ideology_axes": ["enlightenment", "empiricism"],
-      "soil_triggers": { "min_literate_plus_bp": 4000, "min_machinery_intensity_bp": 1200 },
+      "soil_triggers": { "min_literate_plus_bp": 3800 },
       "behavioral_hooks": { "unrest_tolerance_bp": -400, "edu_demand_bp": 1800, "edu_openness_bp": 800, "orthodoxy_convergence_bp": -1000, "savings_bp": 800, "luxury_demand_bp": 200 }
     },
     "l1_silicon_transcendence": {
@@ -358,7 +361,7 @@
       "exit_trigger": "power_grid_collapse",
       "ascension_tags": ["silicon_forge"],
       "ideology_axes": ["silicon", "technocracy"],
-      "soil_triggers": { "min_skilled_plus_bp": 3200, "min_machinery_intensity_bp": 4500 },
+      "soil_triggers": { "min_skilled_plus_bp": 3200, "min_machinery_intensity_bp": 2800 },
       "behavioral_hooks": { "unrest_tolerance_bp": 400, "edu_demand_bp": 2200, "edu_openness_bp": 600, "orthodoxy_convergence_bp": 1200, "savings_bp": 1200, "luxury_demand_bp": -600 }
     },
     "l1_somatic_perfection": {
@@ -657,7 +660,7 @@
       "eligibility": "burghers_and_firms",
       "payer": "private_capital",
       "capacity_source": "trade_hubs",
-      "demand_goods": [["machinery", 12000], ["consumer_goods", 12000]],
+      "demand_goods": [["consumer_goods", 14000], ["cultural_media", 8000]],
       "fulfillment_rule": "low_tariff_and_open_market",
       "exit_trigger": "monopoly_seizure",
       "ascension_tags": ["cosmopolitan_ark"],
@@ -724,7 +727,7 @@
       "demand_goods": [["armaments", 6000]],
       "fulfillment_rule": "customs_budget",
       "exit_trigger": "smuggling_overflow",
-      "ascension_tags": [],
+      "ascension_tags": ["noosphere_resonance"],
       "ideology_axes": ["hierarchy"],
       "soil_triggers": {},
       "behavioral_hooks": { "unrest_tolerance_bp": 200, "edu_demand_bp": 0, "edu_openness_bp": -1000, "orthodoxy_convergence_bp": 2200, "savings_bp": -200, "luxury_demand_bp": -200 }
