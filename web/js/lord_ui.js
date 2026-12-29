@@ -3297,6 +3297,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
   function societyActions() {
     return {
       sendCmd, getView: () => getView?.() || lastView, getRoomAuth,
+      openCouncil: () => setTab('council', '', 'inner'),
       uiState: societyUiState, rerender: () => renderCurrentTab(true),
     };
   }
@@ -3324,7 +3325,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     }
     pendingRender = false;
     if (activeTab === 'planets') renderPlanetsTab(ctx);
-    else if (activeTab === 'ideology') morphHtml(stageEl, renderLordIdeologyTabHtml(ctx.raw, societyUiState));
+    else if (activeTab === 'ideology') morphHtml(stageEl, renderLordIdeologyTabHtml(ctx.raw, societyUiState, societyActions()));
     else if (activeTab === 'council') {
       if (subTabs.council === 'outer') renderCourtTab(ctx);
       else {

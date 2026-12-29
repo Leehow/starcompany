@@ -4260,13 +4260,19 @@ fn evaluate_single_corp_rd_month(
         let dom_id = corp_science::cosmic_domain_for_frontier(frontier);
         let observed = best_observation(data, std::iter::once(c), dom_id);
         let cur_fom = prev_fom.max(baseline_with_data(data, prev_own_gen, thresholds));
+        // Real host-polity research talent pool productivity (10_000 bp = 1.0× when v2 inactive;
+        // scales authentically with recruited AcademyResearch cohort purity & series reliability!)
+        let host_talent_eff_bp =
+            crate::v2::society::institutions::host_polity_research_talent_eff_bp(world, &host_pid);
+        let eff_budget_milli =
+            ((i128::from(spent.raw()) * i128::from(host_talent_eff_bp)) / 10_000) as i64;
         let out = rule(
             data,
             "compute_achievable_ceiling_and_advance",
             json!({
                 "thresholds": thresholds,
                 "focus_share_bp": share_bp,
-                "monthly_budget_milli": spent.raw(),
+                "monthly_budget_milli": eff_budget_milli,
                 "empirical_samples": total_samples,
                 "generalist_cap_bp": gen_cap,
                 "specialist_cap_bp": spec_cap,

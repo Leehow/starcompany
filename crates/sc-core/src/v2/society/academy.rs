@@ -201,6 +201,15 @@ pub fn build_seat_observation(world: &WorldV2, polity_id: &str) -> SeatObservati
         council_charter: ps.map(|s| s.charter.clone()).unwrap_or_default(),
         noble_public_retention,
         foreign_trade_partners,
+        unlocked_methods: ps
+            .map(|s| s.research_plan.unlocked_methods.clone())
+            .unwrap_or_default(),
+        version_link_exposures: ps
+            .map(|s| s.version_link_exposures.clone())
+            .unwrap_or_default(),
+        institution_blueprints: ps
+            .map(|s| s.institution_blueprints.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -439,6 +448,118 @@ pub fn preview_society(
                 },
                 compact_acceptance_band_zh: card_json["acceptance_band_zh"].as_str().map(str::to_string),
                 estimated_cost: Milli::from_int(sweet_total),
+                ..Default::default()
+            })
+        }
+        SeatCommand::SaveInstitutionBlueprint {
+            domain,
+            axes,
+            method_dag,
+            ..
+        } => {
+            let Some(dom) = crate::v2::society::institutions::InstitutionDomain::parse(domain) else {
+                return Ok(SocietyPreview {
+                    ok: false,
+                    card: DiagnosticCard {
+                        headline_zh: "未知制度业务域".into(),
+                        red_zh: format!("无效的业务域：{domain}"),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            };
+            let ver_id = crate::v2::society::institutions::canonical_institution_hash(dom, axes, method_dag);
+            let existing_exp = obs.version_link_exposures.get(&ver_id);
+            let compiled = crate::v2::society::institutions::compile_institution_from_obs(
+                data,
+                None,
+                obs,
+                dom,
+                axes,
+                method_dag,
+                &obs.unlocked_methods,
+                existing_exp,
+            )?;
+            let est_cost = Milli::from_int(compiled.estimated_monthly_cost_cr);
+            Ok(SocietyPreview {
+                ok: compiled.ok,
+                card: compiled.card.clone(),
+                estimated_cost: est_cost,
+                institution_preview: Some(compiled),
+                ..Default::default()
+            })
+        }
+        SeatCommand::StartInstitutionPilot {
+            blueprint_version_id,
+            months,
+            authorized_exposure_cap_cr,
+            ..
+        } => {
+            let Some(bp) = obs.institution_blueprints.get(blueprint_version_id) else {
+                return Ok(SocietyPreview {
+                    ok: false,
+                    card: DiagnosticCard {
+                        headline_zh: "蓝图尚未保存".into(),
+                        red_zh: "请先保存制度蓝图再预演或启动试点。".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            };
+            let existing_exp = obs.version_link_exposures.get(&bp.version_id);
+            let mut compiled = crate::v2::society::institutions::compile_institution_from_obs(
+                data,
+                None,
+                obs,
+                bp.domain,
+                &bp.axes,
+                &bp.method_dag,
+                &obs.unlocked_methods,
+                existing_exp,
+            )?;
+            let total_est = compiled.estimated_monthly_cost_cr * i64::from((*months).max(6));
+            let cap_ok = !compiled.has_unbounded_liability && total_est <= *authorized_exposure_cap_cr;
+            if compiled.has_unbounded_liability {
+                compiled.ok = false;
+                compiled.card.red_zh = "连带问责敞口无法封顶，禁止进入带止损上限的试点。".into();
+            } else if !cap_ok {
+                compiled.ok = false;
+                compiled.card.red_zh = format!(
+                    "全期预计承诺 {total_est} Cr 超出授权敞口上限 {authorized_exposure_cap_cr} Cr。"
+                );
+            }
+            Ok(SocietyPreview {
+                ok: compiled.ok,
+                card: compiled.card.clone(),
+                estimated_cost: Milli::from_int(total_est),
+                institution_preview: Some(compiled),
+                ..Default::default()
+            })
+        }
+        SeatCommand::LaunchCompetingStudy {
+            topic_id,
+            school_ids,
+            budget_cr,
+            months,
+            ..
+        } => {
+            let topic_lbl = data
+                .section(&format!("/society/institutional_engineering/study_topics/{topic_id}/label_zh"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(topic_id);
+            let arm_cnt = school_ids.len().max(1);
+            Ok(SocietyPreview {
+                ok: *budget_cr >= 60 && *months >= 12 && *months <= 60,
+                card: DiagnosticCard {
+                    headline_zh: format!("多学派实证立项预演 · {topic_lbl}"),
+                    green_zh: format!("将并行对比 {arm_cnt} 个学派方案，在同星分层人群中开展独立分组实证。"),
+                    red_zh: if *budget_cr < 60 { "预算低于最低立项要求（60 Cr）。".into() } else { String::new() },
+                    amber_zh: format!("周期 {months} 个月，经费越多、周期越长，结论置信区间越收窄。"),
+                    white_zh: "结果将仅反映公开可观测行为响应与适用条件，绝不剧透底层隐藏规律。".into(),
+                    evidence_grade: "within_planet_stratified".into(),
+                    actions: Vec::new(),
+                },
+                estimated_cost: Milli::from_int((*budget_cr).max(0)),
                 ..Default::default()
             })
         }

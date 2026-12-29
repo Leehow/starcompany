@@ -10,9 +10,11 @@ pub mod compact;
 pub mod council;
 pub mod ecology;
 pub mod equity_registry;
+pub mod institutions;
 pub mod projection;
 pub mod state;
 pub mod strata;
+pub mod studies;
 
 pub use projection::{project_society_view, ViewSociety};
 pub use state::*;
@@ -134,6 +136,7 @@ pub fn ensure_society_initialized(world: &mut WorldV2) {
             }
             council::refresh_council_channels(world, pid);
         }
+        studies::ensure_research_plan_initialized(world, pid);
     }
 
     strata::reconcile_all_planet_strata(world);
@@ -387,6 +390,8 @@ pub fn settle_monthly_post_settlement(
     ));
     cohort::step_all_cohorts_month(world);
     behavior::step_all_hidden_truth_drift_month(world);
+    notes.extend(studies::settle_social_studies_and_disciplines_month(world)?);
+    notes.extend(institutions::settle_research_and_talent_domain_month(world)?);
     Ok(notes)
 }
 
@@ -1165,6 +1170,96 @@ pub fn apply_society_command(
             *max_monthly_spend_cr,
             *enabled,
         ),
+        SeatCommand::SetCulturalVision { target_profile } => {
+            institutions::apply_set_cultural_vision(world, polity_id, target_profile.clone())
+        }
+        SeatCommand::SetSocialResearchPlan {
+            discipline_budgets,
+            active_method_id,
+        } => studies::apply_set_social_research_plan(
+            world,
+            polity_id,
+            discipline_budgets.clone(),
+            active_method_id.clone(),
+        ),
+        SeatCommand::LaunchCompetingStudy {
+            topic_id,
+            school_ids,
+            budget_cr,
+            months,
+            idempotency_key,
+        } => studies::apply_launch_competing_study(
+            world,
+            polity_id,
+            topic_id,
+            school_ids.clone(),
+            *budget_cr,
+            *months,
+            idempotency_key.clone(),
+        ),
+        SeatCommand::CancelSocialStudy { study_id } => {
+            studies::apply_cancel_social_study(world, polity_id, study_id)
+        }
+        SeatCommand::SaveInstitutionBlueprint {
+            domain,
+            name_zh,
+            axes,
+            method_dag,
+            idempotency_key,
+        } => {
+            let dom = institutions::InstitutionDomain::parse(domain).ok_or_else(|| {
+                CoreError::InvalidAction(format!("未知制度业务域 domain={domain}"))
+            })?;
+            institutions::apply_save_institution_blueprint(
+                world,
+                polity_id,
+                dom,
+                name_zh.clone(),
+                axes.clone(),
+                method_dag.clone(),
+                idempotency_key.clone(),
+            )
+        }
+        SeatCommand::StartInstitutionPilot {
+            blueprint_version_id,
+            planet_id,
+            months,
+            authorized_exposure_cap_cr,
+            idempotency_key,
+        } => institutions::apply_start_institution_pilot(
+            world,
+            polity_id,
+            blueprint_version_id,
+            planet_id,
+            *months,
+            *authorized_exposure_cap_cr,
+            idempotency_key.clone(),
+        ),
+        SeatCommand::CancelInstitutionPilot { pilot_id } => {
+            institutions::apply_cancel_institution_pilot(world, polity_id, pilot_id)
+        }
+        SeatCommand::SubmitInstitutionForEnactment {
+            blueprint_version_id,
+            scope_kind,
+            scope_planet_id,
+            rules_rev,
+            idempotency_key,
+        } => {
+            let scope = PolicyScope::parse(scope_kind, scope_planet_id.clone()).ok_or_else(|| {
+                CoreError::InvalidAction(format!("无效制度作用范围 scope_kind={scope_kind}"))
+            })?;
+            institutions::apply_submit_institution_for_enactment(
+                world,
+                polity_id,
+                blueprint_version_id,
+                scope,
+                *rules_rev,
+                idempotency_key.clone(),
+            )
+        }
+        SeatCommand::RetireInstitution { institution_id } => {
+            institutions::apply_retire_institution(world, polity_id, institution_id)
+        }
         _ => Err(CoreError::InvalidAction("非社会科学指令".into())),
     }
 }

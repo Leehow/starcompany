@@ -12,6 +12,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::v2::society::behavior::{effective_uncertainty_bp, BakedBehaviorParams, SocialObservationRecord};
+use crate::v2::society::cohort::{AgeBand, BakedCohortParams, OccupationKind};
+use crate::v2::society::institutions::{
+    compile_institution_from_obs, DomainFlowLinkView, InstitutionDomain, InstitutionRuntimeRecord,
+    InstitutionVersion, MethodDag, ResearchTalentTelemetry, SocialDiscipline,
+    TypedInstitutionAxes9,
+};
+use crate::v2::society::studies::{ActiveCompetingStudy, CompletedCompetingStudy};
 use crate::v2::society::state::{
     ActivePilot, AdoptionEntry, AscensionCrisisStage, AscensionRouteState, CapitalCompactRecord,
     CeremonialSeatState, ContingencyRule, CouncilChannelRules, CouncilCharter, ExecutionChannelTask, NotableArchetype,
@@ -19,6 +27,153 @@ use crate::v2::society::state::{
     SteerOrder, StrategicDirective, StratumVector, SurveyRecord,
 };
 use crate::v2::types::{ColonizationStage, FirmSector, PlanetId, Seat, WorldV2};
+
+// ============================= Phase 1 Observable-Only Engineering Views (ZERO Hidden Truth!) =============================
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewBehaviorRadarAxis {
+    pub axis_id: String,
+    pub label_zh: String,
+    pub ideal_bp: u16,
+    pub measured_bp: Option<u16>,
+    pub uncertainty_bp: u16,
+    pub tested: bool,
+    pub stale: bool,
+    pub condition_summary_zh: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewSystemicGapCard {
+    pub gap_id: String,
+    pub title_zh: String,
+    pub detail_zh: String,
+    pub severity: String,
+    pub recommended_topic_id: String,
+    pub recommended_domain: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewAgeBandFlowRow {
+    pub band_id: String,
+    pub label_zh: String,
+    pub plasticity_pct: u16,
+    pub total_persons: i64,
+    pub general_civilian: i64,
+    pub academy_research: i64,
+    pub domestic_industry: i64,
+    pub bureaucracy: i64,
+    pub military_reserve: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewDisciplineRow {
+    pub id: String,
+    pub label_zh: String,
+    pub focus_zh: String,
+    pub monthly_budget_cr: i64,
+    pub max_monthly_budget_cr: i64,
+    pub xp: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewMethodCatalogRow {
+    pub id: String,
+    pub label_zh: String,
+    pub short_zh: String,
+    pub disciplines_zh: Vec<String>,
+    pub unlock_xp: i64,
+    pub current_xp: i64,
+    pub unlocked: bool,
+    pub quality_bp: u16,
+    pub monthly_upkeep_cr: i64,
+    pub effect_zh: String,
+    pub is_active_focus: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewStudySchoolRow {
+    pub school_id: String,
+    pub label_zh: String,
+    pub hypothesis_zh: String,
+    pub cost_tier_zh: String,
+    pub recommended_axes: BTreeMap<String, String>,
+    pub recommended_methods: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewStudyTopicRow {
+    pub topic_id: String,
+    pub label_zh: String,
+    pub domain: String,
+    pub estimand_kind: String,
+    pub default_months: u8,
+    pub min_budget_cr: i64,
+    pub default_budget_cr: i64,
+    pub quantity_label_zh: String,
+    pub quality_label_zh: String,
+    pub schools: Vec<ViewStudySchoolRow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewAxisOptionRow {
+    pub id: String,
+    pub label_zh: String,
+    pub unbounded_exposure: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewAxisCatalogRow {
+    pub axis_id: String,
+    pub label_zh: String,
+    pub options: Vec<ViewAxisOptionRow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewDomainCatalogRow {
+    pub domain: String,
+    pub label_zh: String,
+    pub short_zh: String,
+    pub phase: u8,
+    pub summary_zh: String,
+    pub primary_axes: Vec<String>,
+    pub default_axes: TypedInstitutionAxes9,
+    pub active_runtime_id: Option<String>,
+    pub series_reliability_bp: u16,
+    pub bottleneck_reason_zh: String,
+    pub flow_links: Vec<DomainFlowLinkView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewSocietyEngineering {
+    pub rules_rev: u32,
+    pub cultural_vision_bp: BTreeMap<String, u16>,
+    pub observable_behavior_radar: Vec<ViewBehaviorRadarAxis>,
+    pub top_systemic_gaps: Vec<ViewSystemicGapCard>,
+    pub age_career_flow: Vec<ViewAgeBandFlowRow>,
+    pub disciplines: Vec<ViewDisciplineRow>,
+    pub active_method_focus: Option<String>,
+    pub methods_catalog: Vec<ViewMethodCatalogRow>,
+    pub study_topics: Vec<ViewStudyTopicRow>,
+    pub active_studies: Vec<ActiveCompetingStudy>,
+    pub completed_studies: Vec<CompletedCompetingStudy>,
+    pub epistemic_archive: Vec<SocialObservationRecord>,
+    pub domains_catalog: Vec<ViewDomainCatalogRow>,
+    pub axes_catalog: Vec<ViewAxisCatalogRow>,
+    pub blueprints: Vec<InstitutionVersion>,
+    pub runtimes: Vec<InstitutionRuntimeRecord>,
+    pub research_talent_telemetry: ResearchTalentTelemetry,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -136,6 +291,8 @@ pub struct ViewSociety {
     pub leading_route_zh: Option<String>,
     pub practice_catalog: Vec<ViewPracticeCatalogItem>,
     pub amendment_catalog: Vec<ViewAmendmentCatalogItem>,
+    /// Observable-only Phase 1 Social Science & Institutional Engineering view (Lord-only, ZERO hidden truth!).
+    pub engineering: Option<ViewSocietyEngineering>,
 }
 
 fn effect_chips(p: &serde_json::Value, goods: &[String]) -> Vec<String> {
@@ -557,6 +714,8 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
         .max_by_key(|r| (r.tag_coverage_bp, r.material_coverage_bp, r.sustained_months))
         .map(|r| r.label_zh.clone());
 
+    let engineering = Some(build_society_engineering_view(world, &polity_id, ps, &planets));
+
     ViewSociety {
         is_lord_view: true,
         polity_id,
@@ -582,5 +741,313 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
         leading_route_zh,
         practice_catalog,
         amendment_catalog,
+        engineering,
+    }
+}
+
+/// Strictly observable-only engineering view projection (NEVER reads `world.society.hidden_truth`!).
+fn build_society_engineering_view(
+    world: &WorldV2,
+    polity_id: &str,
+    ps: &crate::v2::society::state::PolitySocietyState,
+    planets: &[ViewPlanetSocietyRow],
+) -> ViewSocietyEngineering {
+    let data = world.data_arc();
+    let bparams = BakedBehaviorParams::from_world(world);
+    let cparams = BakedCohortParams::from_world(world);
+    let cur_month = world.clock.month_index();
+    let book = world.society.epistemic_books.get(polity_id);
+
+    // 1. Observable-Only Behavior Radar (ONLY empirically tested conditional predictions; untested -> Fog Zone!)
+    let radar_defs = [
+        ("novelty_openness", "探索开放响应", "research_talent_pipeline::school_d_autonomy", 7_000u16),
+        ("status_sensitivity", "荣誉声望拉动", "research_talent_pipeline::school_b_honor", 6_000u16),
+        ("merit_mobility", "盲审选拔转化", "research_talent_pipeline::school_c_open_screen", 6_500u16),
+        ("material_elasticity", "薪酬激励弹性", "research_talent_pipeline::school_a_salary", 5_500u16),
+        ("consortium_trust", "跨星联合持股信任", "noble_ore_supply_compact::ore_b_joint_equity", 6_000u16),
+        ("honor_loyalty", "贵族荣誉履约度", "noble_ore_supply_compact::ore_a_honor", 5_500u16),
+    ];
+    let mut observable_behavior_radar = Vec::with_capacity(radar_defs.len());
+    for (axis_id, label_zh, model_key, def_ideal) in radar_defs {
+        let ideal_bp = ps.cultural_vision_bp.get(axis_id).copied().unwrap_or(def_ideal);
+        if let Some(est) = book.and_then(|b| b.conditional_models.get(model_key)) {
+            let eff_unc = effective_uncertainty_bp(est, cur_month, &bparams);
+            let stale = cur_month.saturating_sub(est.last_observed_month) > bparams.era_staleness_start_months;
+            let mapped_bp = (5_000 + est.predicted_bp).clamp(500, 9_500) as u16;
+            let cond_zh = format!(
+                "{} · {} · {}",
+                if est.condition.food_ample { "粮草充裕期" } else { "粮草紧缺期" },
+                match est.condition.literacy_tier { 0 => "低识字期", 1 => "中识字期", _ => "高识字期" },
+                if est.condition.at_war { "战时" } else { "和平期" },
+            );
+            observable_behavior_radar.push(ViewBehaviorRadarAxis {
+                axis_id: axis_id.to_string(),
+                label_zh: label_zh.to_string(),
+                ideal_bp,
+                measured_bp: Some(mapped_bp),
+                uncertainty_bp: eff_unc,
+                tested: true,
+                stale,
+                condition_summary_zh: cond_zh,
+            });
+        } else {
+            observable_behavior_radar.push(ViewBehaviorRadarAxis {
+                axis_id: axis_id.to_string(),
+                label_zh: label_zh.to_string(),
+                ideal_bp,
+                measured_bp: None,
+                uncertainty_bp: 5_000,
+                tested: false,
+                stale: false,
+                condition_summary_zh: "尚未开展实证对照（未知迷雾）".to_string(),
+            });
+        }
+    }
+
+    // 2. Top 2-3 Observable Systemic Gaps with 1-Click Research Topics
+    let mut top_systemic_gaps = Vec::new();
+    let rt_tel = &ps.research_talent_telemetry;
+    if rt_tel.active_version_id.is_none() {
+        top_systemic_gaps.push(ViewSystemicGapCard {
+            gap_id: "research_pipeline_unstructured".into(),
+            title_zh: "科研人才选拔尚未制度化".into(),
+            detail_zh: "尚未建立可验证的科研选拔与创新制度，建议先在社会科研院开展多学派对照实验。".into(),
+            severity: "high".into(),
+            recommended_topic_id: "research_talent_pipeline".into(),
+            recommended_domain: "research_and_talent".into(),
+        });
+    } else if let Some(ref fail) = rt_tel.active_failure_zh {
+        top_systemic_gaps.push(ViewSystemicGapCard {
+            gap_id: rt_tel.active_failure_mode_id.clone().unwrap_or_else(|| "research_failure".into()),
+            title_zh: "科研体系暴露运行失灵".into(),
+            detail_zh: fail.clone(),
+            severity: "high".into(),
+            recommended_topic_id: "research_talent_pipeline".into(),
+            recommended_domain: "research_and_talent".into(),
+        });
+    }
+    if planets.len() > 1 && ps.active_compact.is_none() {
+        top_systemic_gaps.push(ViewSystemicGapCard {
+            gap_id: "periphery_ore_coordination".into(),
+            title_zh: "外围封地资源协作薄弱".into(),
+            detail_zh: "外围行星与首都高精产业缺乏长期共赢契约，可研究跨星联合持股或荣誉激励方案。".into(),
+            severity: "medium".into(),
+            recommended_topic_id: "noble_ore_supply_compact".into(),
+            recommended_domain: "resource_consortium".into(),
+        });
+    }
+    if top_systemic_gaps.len() < 2 {
+        let total_disc_b: i64 = ps.research_plan.discipline_budgets_cr.values().copied().sum();
+        if total_disc_b == 0 {
+            top_systemic_gaps.push(ViewSystemicGapCard {
+                gap_id: "disciplines_unfunded".into(),
+                title_zh: "社会科学五大学科尚未拨款".into(),
+                detail_zh: "持续投入心理、社会、经济、教育与政治学经费，可发明盲审、独立审计与同行自治等关键方法。".into(),
+                severity: "medium".into(),
+                recommended_topic_id: "research_talent_pipeline".into(),
+                recommended_domain: "research_and_talent".into(),
+            });
+        }
+    }
+
+    // 3. Five-Age-Band × Five-Occupation Intergenerational Flow from `PlanetCohortLedger`
+    let band_meta = [
+        (AgeBand::Child, "child", "幼年 (0–11岁)"),
+        (AgeBand::Youth, "youth", "少年 (12–19岁)"),
+        (AgeBand::YoungAdult, "young_adult", "青年 (20–34岁)"),
+        (AgeBand::MidAdult, "mid_adult", "中年 (35–54岁)"),
+        (AgeBand::Elder, "elder", "老年 (55岁+)"),
+    ];
+    let mut occ_by_band = [[0i64; 5]; 5];
+    for prow in planets {
+        if let Some(led) = world.society.planet_cohorts.get(&prow.planet_id) {
+            for (k, &v) in &led.partitions {
+                let bi = k.age.idx();
+                let oi = k.occupation as usize;
+                if bi < 5 && oi < 5 {
+                    occ_by_band[bi][oi] += v;
+                }
+            }
+        }
+    }
+    let mut age_career_flow = Vec::with_capacity(5);
+    for (band, bid, lbl) in band_meta {
+        let bi = band.idx();
+        let row = occ_by_band[bi];
+        let tot: i64 = row.iter().sum();
+        age_career_flow.push(ViewAgeBandFlowRow {
+            band_id: bid.to_string(),
+            label_zh: lbl.to_string(),
+            plasticity_pct: (cparams.plasticity_bp[bi] / 100).clamp(0, 100) as u16,
+            total_persons: tot,
+            general_civilian: row[OccupationKind::GeneralCivilian as usize],
+            academy_research: row[OccupationKind::AcademyResearch as usize],
+            domestic_industry: row[OccupationKind::DomesticIndustry as usize],
+            bureaucracy: row[OccupationKind::Bureaucracy as usize],
+            military_reserve: row[OccupationKind::MilitaryReserve as usize],
+        });
+    }
+
+    // 4. Five Social Science Disciplines & MethodSpec Catalog
+    let mut disciplines = Vec::with_capacity(5);
+    for d in SocialDiscipline::ALL {
+        let sec = data.section(&format!("/society/institutional_engineering/disciplines/{}", d.key()));
+        disciplines.push(ViewDisciplineRow {
+            id: d.key().to_string(),
+            label_zh: sec.and_then(|s| s.get("label_zh")).and_then(serde_json::Value::as_str).unwrap_or(d.label_zh()).to_string(),
+            focus_zh: sec.and_then(|s| s.get("focus_zh")).and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+            monthly_budget_cr: ps.research_plan.discipline_budgets_cr.get(&d).copied().unwrap_or(0),
+            max_monthly_budget_cr: sec.and_then(|s| s.get("max_monthly_budget_cr")).and_then(serde_json::Value::as_i64).unwrap_or(200),
+            xp: ps.research_plan.discipline_xp.get(&d).copied().unwrap_or(0),
+        });
+    }
+
+    let mut methods_catalog = Vec::new();
+    if let Some(m_obj) = data.section("/society/institutional_engineering/methods").and_then(serde_json::Value::as_object) {
+        for (mid, mv) in m_obj {
+            let discs: Vec<SocialDiscipline> = mv.get("disciplines")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().and_then(SocialDiscipline::parse)).collect())
+                .unwrap_or_default();
+            let cur_xp: i64 = discs.iter().map(|d| ps.research_plan.discipline_xp.get(d).copied().unwrap_or(0)).sum();
+            let quality_bp = ps.research_plan.unlocked_methods.get(mid).copied().unwrap_or(0);
+            methods_catalog.push(ViewMethodCatalogRow {
+                id: mid.clone(),
+                label_zh: mv.get("label_zh").and_then(serde_json::Value::as_str).unwrap_or(mid).to_string(),
+                short_zh: mv.get("short_zh").and_then(serde_json::Value::as_str).unwrap_or(mid).to_string(),
+                disciplines_zh: discs.iter().map(|d| d.label_zh().to_string()).collect(),
+                unlock_xp: mv.get("unlock_xp").and_then(serde_json::Value::as_i64).unwrap_or(100),
+                current_xp: cur_xp,
+                unlocked: ps.research_plan.unlocked_methods.contains_key(mid),
+                quality_bp,
+                monthly_upkeep_cr: mv.get("monthly_upkeep_cr").and_then(serde_json::Value::as_i64).unwrap_or(6),
+                effect_zh: mv.get("effect_zh").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                is_active_focus: ps.research_plan.active_method_id.as_deref() == Some(mid.as_str()),
+            });
+        }
+    }
+
+    // 5. Study Topics Catalog
+    let mut study_topics = Vec::new();
+    if let Some(t_obj) = data.section("/society/institutional_engineering/study_topics").and_then(serde_json::Value::as_object) {
+        for (tid, tv) in t_obj {
+            let schools = tv.get("schools").and_then(serde_json::Value::as_array).map(|arr| {
+                arr.iter().map(|sv| {
+                    let rec_axes = sv.get("recommended_axes").and_then(serde_json::Value::as_object)
+                        .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+                        .unwrap_or_default();
+                    let rec_methods = sv.get("recommended_methods").and_then(serde_json::Value::as_array)
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    ViewStudySchoolRow {
+                        school_id: sv.get("school_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        label_zh: sv.get("label_zh").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        hypothesis_zh: sv.get("hypothesis_zh").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        cost_tier_zh: sv.get("cost_tier_zh").and_then(serde_json::Value::as_str).unwrap_or("中").to_string(),
+                        recommended_axes: rec_axes,
+                        recommended_methods: rec_methods,
+                    }
+                }).collect()
+            }).unwrap_or_default();
+            study_topics.push(ViewStudyTopicRow {
+                topic_id: tid.clone(),
+                label_zh: tv.get("label_zh").and_then(serde_json::Value::as_str).unwrap_or(tid).to_string(),
+                domain: tv.get("domain").and_then(serde_json::Value::as_str).unwrap_or("research_and_talent").to_string(),
+                estimand_kind: tv.get("estimand_kind").and_then(serde_json::Value::as_str).unwrap_or("within_planet_stratified").to_string(),
+                default_months: tv.get("default_months").and_then(serde_json::Value::as_u64).unwrap_or(24) as u8,
+                min_budget_cr: tv.get("min_budget_cr").and_then(serde_json::Value::as_i64).unwrap_or(60),
+                default_budget_cr: tv.get("default_budget_cr").and_then(serde_json::Value::as_i64).unwrap_or(160),
+                quantity_label_zh: tv.get("quantity_label_zh").and_then(serde_json::Value::as_str).unwrap_or("规模增长").to_string(),
+                quality_label_zh: tv.get("quality_label_zh").and_then(serde_json::Value::as_str).unwrap_or("有效质量增长").to_string(),
+                schools,
+            });
+        }
+    }
+
+    // 6. Nine-Axis Catalog & Five-Domain Flow Graph Catalog (strictly compiled via `SeatObservation`!)
+    let mut axes_catalog = Vec::new();
+    let axis_order = [
+        "talent_selection", "incentives", "org_structure", "information_flow",
+        "ownership", "distribution", "decision_making", "risk_bearing", "liability",
+    ];
+    if let Some(a_obj) = data.section("/society/institutional_engineering/axes_catalog").and_then(serde_json::Value::as_object) {
+        for ak in axis_order {
+            if let Some(av) = a_obj.get(ak) {
+                let options = av.get("options").and_then(serde_json::Value::as_array).map(|arr| {
+                    arr.iter().map(|o| ViewAxisOptionRow {
+                        id: o.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        label_zh: o.get("label_zh").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        unbounded_exposure: o.get("unbounded_exposure").and_then(serde_json::Value::as_i64).unwrap_or(0) > 0,
+                    }).collect()
+                }).unwrap_or_default();
+                axes_catalog.push(ViewAxisCatalogRow {
+                    axis_id: ak.to_string(),
+                    label_zh: av.get("label_zh").and_then(serde_json::Value::as_str).unwrap_or(ak).to_string(),
+                    options,
+                });
+            }
+        }
+    }
+
+    let obs = crate::v2::society::academy::build_seat_observation(world, polity_id);
+    let mut domains_catalog = Vec::with_capacity(5);
+    for dom in InstitutionDomain::ALL {
+        let d_sec = data.section(&format!("/society/institutional_engineering/domains/{}", dom.key()));
+        let default_axes = TypedInstitutionAxes9::default_for_domain(&data, dom);
+        let active_rt_id = ps.enacted_by_domain.get(&dom).cloned();
+        let (eval_axes, eval_dag, eval_exp) = active_rt_id
+            .as_deref()
+            .and_then(|rid| ps.institution_runtimes.get(rid))
+            .and_then(|rt| ps.institution_blueprints.get(&rt.version_id).map(|bp| (bp.axes.clone(), bp.method_dag.clone(), ps.version_link_exposures.get(&bp.version_id))))
+            .unwrap_or_else(|| (default_axes.clone(), MethodDag::default(), None));
+        let compiled = compile_institution_from_obs(
+            &data,
+            world.try_luts(),
+            &obs,
+            dom,
+            &eval_axes,
+            &eval_dag,
+            &ps.research_plan.unlocked_methods,
+            eval_exp,
+        )
+        .unwrap_or_default();
+        let primary_axes = d_sec
+            .and_then(|s| s.get("primary_axes"))
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        domains_catalog.push(ViewDomainCatalogRow {
+            domain: dom.key().to_string(),
+            label_zh: d_sec.and_then(|s| s.get("label_zh")).and_then(serde_json::Value::as_str).unwrap_or(dom.label_zh()).to_string(),
+            short_zh: d_sec.and_then(|s| s.get("short_zh")).and_then(serde_json::Value::as_str).unwrap_or(dom.label_zh()).to_string(),
+            phase: d_sec.and_then(|s| s.get("phase")).and_then(serde_json::Value::as_u64).unwrap_or(1) as u8,
+            summary_zh: d_sec.and_then(|s| s.get("summary_zh")).and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+            primary_axes,
+            default_axes,
+            active_runtime_id: active_rt_id,
+            series_reliability_bp: compiled.series_reliability_bp,
+            bottleneck_reason_zh: compiled.bottleneck_reason_zh,
+            flow_links: compiled.links,
+        });
+    }
+
+    ViewSocietyEngineering {
+        rules_rev: world.rules_cfg.lua_revision as u32,
+        cultural_vision_bp: ps.cultural_vision_bp.clone(),
+        observable_behavior_radar,
+        top_systemic_gaps,
+        age_career_flow,
+        disciplines,
+        active_method_focus: ps.research_plan.active_method_id.clone(),
+        methods_catalog,
+        study_topics,
+        active_studies: ps.active_studies.clone(),
+        completed_studies: ps.completed_studies.clone(),
+        epistemic_archive: book.map(|b| b.observations.clone()).unwrap_or_default(),
+        domains_catalog,
+        axes_catalog,
+        blueprints: ps.institution_blueprints.values().cloned().collect(),
+        runtimes: ps.institution_runtimes.values().cloned().collect(),
+        research_talent_telemetry: ps.research_talent_telemetry.clone(),
     }
 }

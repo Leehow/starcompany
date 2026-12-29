@@ -490,13 +490,15 @@ pub fn compute_empirical_interval_bp(
             d * d
         })
         .sum();
-    let s2 = div_trunc_zero(ss, n - 1);
+    // Conservative ceiling variance prevents integer truncation from under-covering nominal 95% CIs!
+    let s2 = if ss <= 0 { 0 } else { (ss + (n - 2)) / (n - 1) };
     let tc = i128::from(t_crit_bp.max(10_000));
-    // ceil( (s2 * tc^2) / (n * B^2) )
+    // ceil( (s2 * tc^2) / (n * B^2) ) + exact 1 bp guard when `sum % n != 0` (mean truncation error)
     let num = s2.saturating_mul(tc).saturating_mul(tc);
     let den = n.saturating_mul(BP_SCALE).saturating_mul(BP_SCALE);
     let frac_ceil = if num <= 0 { 0 } else { (num + den - 1) / den };
-    let hw = ceil_isqrt_i128(frac_ceil).clamp(0, 50_000) as u16;
+    let mean_trunc_guard = i128::from(sum % n != 0);
+    let hw = (ceil_isqrt_i128(frac_ceil) + mean_trunc_guard).clamp(0, 50_000) as u16;
     Some((mean.clamp(-100_000, 100_000) as i32, hw))
 }
 

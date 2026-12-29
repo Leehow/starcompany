@@ -4726,6 +4726,62 @@ pub enum SeatCommand {
         max_monthly_spend_cr: i64,
         enabled: bool,
     },
+    // --- [social-science-institutional-engineering] Phase 1 ---
+    SetCulturalVision {
+        #[serde(default)]
+        target_profile: BTreeMap<String, u16>,
+    },
+    SetSocialResearchPlan {
+        #[serde(default)]
+        discipline_budgets: BTreeMap<String, i64>,
+        #[serde(default)]
+        active_method_id: Option<String>,
+    },
+    LaunchCompetingStudy {
+        topic_id: String,
+        #[serde(default)]
+        school_ids: Vec<String>,
+        budget_cr: i64,
+        months: u8,
+        #[serde(default)]
+        idempotency_key: String,
+    },
+    CancelSocialStudy {
+        study_id: String,
+    },
+    SaveInstitutionBlueprint {
+        domain: String,
+        name_zh: String,
+        axes: super::society::institutions::TypedInstitutionAxes9,
+        #[serde(default)]
+        method_dag: super::society::institutions::MethodDag,
+        #[serde(default)]
+        idempotency_key: String,
+    },
+    StartInstitutionPilot {
+        blueprint_version_id: String,
+        planet_id: String,
+        months: u8,
+        authorized_exposure_cap_cr: i64,
+        #[serde(default)]
+        idempotency_key: String,
+    },
+    CancelInstitutionPilot {
+        pilot_id: String,
+    },
+    SubmitInstitutionForEnactment {
+        blueprint_version_id: String,
+        scope_kind: String,
+        #[serde(default)]
+        scope_planet_id: Option<String>,
+        #[serde(default)]
+        rules_rev: u32,
+        #[serde(default)]
+        idempotency_key: String,
+    },
+    RetireInstitution {
+        institution_id: String,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -4849,7 +4905,16 @@ impl SeatCommand {
             | SeatCommand::TerminateCapitalCompact { .. }
             | SeatCommand::AmendCouncilCharter { .. }
             | SeatCommand::AppointCouncilSeat { .. }
-            | SeatCommand::SetContingencyRule { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::SetContingencyRule { .. }
+            | SeatCommand::SetCulturalVision { .. }
+            | SeatCommand::SetSocialResearchPlan { .. }
+            | SeatCommand::LaunchCompetingStudy { .. }
+            | SeatCommand::CancelSocialStudy { .. }
+            | SeatCommand::SaveInstitutionBlueprint { .. }
+            | SeatCommand::StartInstitutionPilot { .. }
+            | SeatCommand::CancelInstitutionPilot { .. }
+            | SeatCommand::SubmitInstitutionForEnactment { .. }
+            | SeatCommand::RetireInstitution { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -5127,6 +5192,15 @@ impl SeatCommand {
             SeatCommand::AmendCouncilCharter { .. } => "amend_council_charter",
             SeatCommand::AppointCouncilSeat { .. } => "appoint_council_seat",
             SeatCommand::SetContingencyRule { .. } => "set_contingency_rule",
+            SeatCommand::SetCulturalVision { .. } => "set_cultural_vision",
+            SeatCommand::SetSocialResearchPlan { .. } => "set_social_research_plan",
+            SeatCommand::LaunchCompetingStudy { .. } => "launch_competing_study",
+            SeatCommand::CancelSocialStudy { .. } => "cancel_social_study",
+            SeatCommand::SaveInstitutionBlueprint { .. } => "save_institution_blueprint",
+            SeatCommand::StartInstitutionPilot { .. } => "start_institution_pilot",
+            SeatCommand::CancelInstitutionPilot { .. } => "cancel_institution_pilot",
+            SeatCommand::SubmitInstitutionForEnactment { .. } => "submit_institution_for_enactment",
+            SeatCommand::RetireInstitution { .. } => "retire_institution",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::CustomAction { .. } => "custom_action",
@@ -6130,6 +6204,60 @@ impl SeatCommand {
                   f("enabled", "bool", true, "是否启用"),
               ],
               r#"{"type":"set_contingency_rule","rule_index":0,"commodity_id":"food","threshold_shortage_bp":1500,"max_monthly_spend_cr":100,"enabled":true}"#),
+            c("set_cultural_vision", "lord", "society", "设定帝国主体文明愿景目标画像（作为文明落差对照基准）",
+              vec![f("target_profile", "object(map<string,u16>)", true, "各文化行为维度目标值（0..=10000）")],
+              r#"{"type":"set_cultural_vision","target_profile":{"novelty_openness":7500,"stranger_trust":6500}}"#),
+            c("set_social_research_plan", "lord", "society", "配置社会科研院五大学科月度经费并指定主攻组织方法",
+              vec![
+                  f("discipline_budgets", "object(map<string,i64>)", true, "五大学科月度预算（psychology/sociology/economics/education/political_science）"),
+                  f("active_method_id", "string", false, "当前主攻组织方法 ID"),
+              ],
+              r#"{"type":"set_social_research_plan","discipline_budgets":{"psychology":25,"education":25,"sociology":15,"economics":15,"political_science":10},"active_method_id":"blind_merit_screen"}"#),
+            c("launch_competing_study", "lord", "society", "立项多学派平行社会实证研究（同星分层分组对照，附保守置信区间）",
+              vec![
+                  f("topic_id", "string", true, "研究课题 ID（如 research_talent_pipeline）"),
+                  f("school_ids", "array(string)", false, "参与对照的学派 ID 列表（空则全选）"),
+                  f("budget_cr", "i64", true, "总研究经费（Cr）"),
+                  f("months", "u8", true, "实验周期（12..=60 月）"),
+                  f("idempotency_key", "string", false, "幂等防重放键"),
+              ],
+              r#"{"type":"launch_competing_study","topic_id":"research_talent_pipeline","school_ids":["school_a_salary","school_d_autonomy"],"budget_cr":180,"months":24,"idempotency_key":"study_1"}"#),
+            c("cancel_social_study", "lord", "society", "撤回进行中的社会实证对照实验并按剩余周期退回预算",
+              vec![f("study_id", "string", true, "实验 ID")],
+              r#"{"type":"cancel_social_study","study_id":"study_1"}"#),
+            c("save_institution_blueprint", "lord", "society", "在制度蓝图台保存九维制度设计与有序方法有向图（按规范操作图哈希标识版本）",
+              vec![
+                  f("domain", "string", true, "制度业务域（research_and_talent / resource_consortium / corporate_governance / military_organization / fiscal_and_administration）"),
+                  f("name_zh", "string", true, "蓝图名称"),
+                  f("axes", "object(TypedInstitutionAxes9)", true, "九维结构化制度配置"),
+                  f("method_dag", "object(MethodDag)", false, "已挂载的组织方法有向图"),
+                  f("idempotency_key", "string", false, "幂等键"),
+              ],
+              r#"{"type":"save_institution_blueprint","domain":"research_and_talent","name_zh":"盲审自治科研院方案","axes":{"ownership":{"primary":"state_owned","primary_weight_bp":10000},"distribution":{"primary":"profit_share","primary_weight_bp":10000},"incentives":{"primary":"autonomy_grant","primary_weight_bp":10000},"decision_making":{"primary":"peer_vote","primary_weight_bp":10000},"risk_bearing":{"primary":"enterprise","primary_weight_bp":10000},"talent_selection":{"primary":"merit_track","primary_weight_bp":10000},"information_flow":{"primary":"open_public","primary_weight_bp":10000},"org_structure":{"primary":"autonomous_labs","primary_weight_bp":10000},"liability":{"primary":"limited_liability","primary_weight_bp":10000}},"method_dag":{"nodes":[],"edges":[]}}"#),
+            c("start_institution_pilot", "lord", "society", "在指定行星启动带敞口预扣封顶的制度试点以积累各环节执行成熟度",
+              vec![
+                  f("blueprint_version_id", "string", true, "制度蓝图规范版本 ID"),
+                  f("planet_id", "string", true, "试点行星 ID"),
+                  f("months", "u8", true, "试点周期（6..=60 月）"),
+                  f("authorized_exposure_cap_cr", "i64", true, "最大授权财政敞口上限（Cr）"),
+                  f("idempotency_key", "string", false, "幂等键"),
+              ],
+              r#"{"type":"start_institution_pilot","blueprint_version_id":"inst_research_and_talent_0000000001","planet_id":"pl_0","months":12,"authorized_exposure_cap_cr":300,"idempotency_key":"pilot_1"}"#),
+            c("cancel_institution_pilot", "lord", "society", "提前终止制度试点并释放未动用敞口",
+              vec![f("pilot_id", "string", true, "制度试点运行 ID")],
+              r#"{"type":"cancel_institution_pilot","pilot_id":"inst_pilot_1"}"#),
+            c("submit_institution_for_enactment", "lord", "society", "锁定精确蓝图版本与适用范围正式颁布制度方案",
+              vec![
+                  f("blueprint_version_id", "string", true, "制度蓝图规范版本 ID"),
+                  f("scope_kind", "enum(empire_wide|capital_core|periphery_fiefs|planet)", true, "生效范围"),
+                  f("scope_planet_id", "string", false, "单星生效时的行星 ID"),
+                  f("rules_rev", "u32", false, "锁定规则版本号（0 表示不检）"),
+                  f("idempotency_key", "string", false, "幂等键"),
+              ],
+              r#"{"type":"submit_institution_for_enactment","blueprint_version_id":"inst_research_and_talent_0000000001","scope_kind":"empire_wide","rules_rev":0,"idempotency_key":"enact_1"}"#),
+            c("retire_institution", "lord", "society", "废止现行生效中的某项制度方案",
+              vec![f("institution_id", "string", true, "制度运行 ID")],
+              r#"{"type":"retire_institution","institution_id":"inst_law_1"}"#),
             c("custom_action", "shared", "ux_custom", "零重编译动态脚本指令通用信封（配合 data/v2/commands/custom_commands.json 与 scripts/v2/commands/custom_actions.lua 热生效）",
               vec![
                   f("action_id", "string", true, "动态命令标识符"),
@@ -7175,6 +7303,50 @@ mod schema_tests {
                 threshold_shortage_bp: 1500,
                 max_monthly_spend_cr: 100,
                 enabled: true,
+            },
+            SeatCommand::SetCulturalVision {
+                target_profile: BTreeMap::from([("novelty_openness".into(), 7_500)]),
+            },
+            SeatCommand::SetSocialResearchPlan {
+                discipline_budgets: BTreeMap::from([("psychology".into(), 20)]),
+                active_method_id: Some("blind_merit_screen".into()),
+            },
+            SeatCommand::LaunchCompetingStudy {
+                topic_id: "research_talent_pipeline".into(),
+                school_ids: vec!["school_a_salary".into()],
+                budget_cr: 120,
+                months: 24,
+                idempotency_key: "study_rt".into(),
+            },
+            SeatCommand::CancelSocialStudy {
+                study_id: "study_1".into(),
+            },
+            SeatCommand::SaveInstitutionBlueprint {
+                domain: "research_and_talent".into(),
+                name_zh: "科研试点蓝图".into(),
+                axes: crate::v2::society::institutions::TypedInstitutionAxes9::default(),
+                method_dag: crate::v2::society::institutions::MethodDag::default(),
+                idempotency_key: "bp_rt".into(),
+            },
+            SeatCommand::StartInstitutionPilot {
+                blueprint_version_id: "inst_research_and_talent_0000000001".into(),
+                planet_id: "pl_0".into(),
+                months: 12,
+                authorized_exposure_cap_cr: 240,
+                idempotency_key: "pilot_rt".into(),
+            },
+            SeatCommand::CancelInstitutionPilot {
+                pilot_id: "inst_pilot_1".into(),
+            },
+            SeatCommand::SubmitInstitutionForEnactment {
+                blueprint_version_id: "inst_research_and_talent_0000000001".into(),
+                scope_kind: "empire_wide".into(),
+                scope_planet_id: None,
+                rules_rev: 0,
+                idempotency_key: "enact_rt".into(),
+            },
+            SeatCommand::RetireInstitution {
+                institution_id: "inst_law_1".into(),
             },
             SeatCommand::CustomAction {
                 action_id: "set_seat_custom_note".into(),

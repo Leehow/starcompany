@@ -1729,3 +1729,331 @@ fn phase0_hot_reload_mutating_behavioral_json_changes_drift_and_plasticity() {
         t_slow.theta_bp[0]
     );
 }
+
+#[test]
+fn phase1_canonical_user_scenario_money_vs_autonomy_blind_screen_and_megacorp_talent_yield() {
+    use super::institutions::{
+        InstitutionDomain, MethodDag, TypedAxisChoice, TypedInstitutionAxes9,
+    };
+    use super::state::PolicyScope;
+
+    let mut w = make_society_test_world("phase1_canonical_talent");
+    let pid = w.player_polity_id.clone();
+
+    // Give polity ample treasury for 5-discipline research & competing studies
+    let _ = w.ledger.transfer(
+        AccountId::Households(pid.clone()),
+        AccountId::Polity(pid.clone()),
+        Milli::from_int(5_000),
+        "test_seed_treasury",
+        None,
+    );
+
+    // 1. Launch 4-school competing study on `research_talent_pipeline`
+    super::studies::apply_launch_competing_study(
+        &mut w,
+        &pid,
+        "research_talent_pipeline",
+        vec![
+            "school_a_salary".into(),
+            "school_b_honor".into(),
+            "school_c_open_screen".into(),
+            "school_d_autonomy".into(),
+        ],
+        400,
+        12,
+        "study_canonical_1".into(),
+    )
+    .expect("launch 4-school study");
+
+    // Fund all 5 disciplines to unlock blind_merit_screen, peer_review_autonomy, honor_citation, cross_audit
+    super::studies::apply_set_social_research_plan(
+        &mut w,
+        &pid,
+        BTreeMap::from([
+            ("psychology".into(), 40),
+            ("sociology".into(), 40),
+            ("economics".into(), 40),
+            ("education".into(), 40),
+            ("political_science".into(), 40),
+        ]),
+        Some("blind_merit_screen".into()),
+    )
+    .expect("set 5-discipline budgets");
+
+    // Advance 12 months so competing study completes & methods unlock naturally
+    for _ in 0..12 {
+        w.clock.day += 30;
+        let _ = super::studies::settle_social_studies_and_disciplines_month(&mut w).unwrap();
+    }
+
+    let ps = &w.society.polities[&pid];
+    assert_eq!(ps.completed_studies.len(), 1, "4-school study must complete after 12 months");
+    let done = &ps.completed_studies[0];
+    let arm_a = done.arms.iter().find(|a| a.school_id == "school_a_salary").unwrap();
+    let arm_d = done.arms.iter().find(|a| a.school_id == "school_d_autonomy").unwrap();
+    assert!(
+        arm_d.quality_effect_bp > arm_a.quality_effect_bp + 1_000,
+        "Autonomy+BlindScreen school D ({}bp) must decisively beat pure-salary school A ({}bp) on effective innovation!",
+        arm_d.quality_effect_bp,
+        arm_a.quality_effect_bp
+    );
+    assert!(
+        arm_a.quantity_effect_bp > arm_a.quality_effect_bp,
+        "Pure salary school A must exhibit adverse-selection headcount ({}bp) > innovation ({}bp)!",
+        arm_a.quantity_effect_bp,
+        arm_a.quality_effect_bp
+    );
+    assert!(ps.research_plan.unlocked_methods.contains_key("blind_merit_screen"));
+    assert!(ps.research_plan.unlocked_methods.contains_key("peer_review_autonomy"));
+    assert!(ps.research_plan.unlocked_methods.contains_key("honor_citation"));
+    assert!(ps.research_plan.unlocked_methods.contains_key("cross_audit"));
+
+    // 2. Compare Twin Civilization A (Money + OpenSignup + Centralized, NO screening) vs
+    //    Twin Civilization B (Autonomy + MeritTrack + AutonomousLabs + Full Methods)!
+    let mut w_a = w.clone();
+    let mut w_b = w.clone();
+
+    let mut axes_a = TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::ResearchAndTalent);
+    axes_a.distribution = TypedAxisChoice::single("high_salary");
+    axes_a.incentives = TypedAxisChoice::single("money");
+    axes_a.talent_selection = TypedAxisChoice::single("open_signup");
+    axes_a.org_structure = TypedAxisChoice::single("centralized");
+    let dag_a = MethodDag::default();
+    let ver_a = super::institutions::canonical_institution_hash(InstitutionDomain::ResearchAndTalent, &axes_a, &dag_a);
+    super::institutions::apply_save_institution_blueprint(
+        &mut w_a, &pid, InstitutionDomain::ResearchAndTalent, "高薪粗放科研".into(), axes_a, dag_a, "bp_a".into(),
+    ).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(
+        &mut w_a, &pid, &ver_a, PolicyScope::EmpireWide, 0, "en_a".into(),
+    ).unwrap();
+
+    let mut axes_b = TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::ResearchAndTalent);
+    axes_b.distribution = TypedAxisChoice::single("profit_share");
+    axes_b.incentives = TypedAxisChoice::single("autonomy_grant");
+    axes_b.talent_selection = TypedAxisChoice::single("merit_track");
+    axes_b.decision_making = TypedAxisChoice::single("peer_vote");
+    axes_b.information_flow = TypedAxisChoice::single("open_public");
+    axes_b.org_structure = TypedAxisChoice::single("autonomous_labs");
+    let dag_b = MethodDag {
+        nodes: vec!["blind_merit_screen".into(), "peer_review_autonomy".into(), "honor_citation".into(), "cross_audit".into()],
+        edges: vec![(0, 1), (1, 3)],
+    };
+    let ver_b = super::institutions::canonical_institution_hash(InstitutionDomain::ResearchAndTalent, &axes_b, &dag_b);
+    super::institutions::apply_save_institution_blueprint(
+        &mut w_b, &pid, InstitutionDomain::ResearchAndTalent, "盲审自治科研".into(), axes_b, dag_b, "bp_b".into(),
+    ).unwrap();
+    super::institutions::apply_submit_institution_for_enactment(
+        &mut w_b, &pid, &ver_b, PolicyScope::EmpireWide, 0, "en_b".into(),
+    ).unwrap();
+
+    for _ in 0..18 {
+        w_a.clock.day += 30;
+        w_b.clock.day += 30;
+        let _ = super::institutions::settle_research_and_talent_domain_month(&mut w_a).unwrap();
+        let _ = super::institutions::settle_research_and_talent_domain_month(&mut w_b).unwrap();
+    }
+
+    let tel_a = &w_a.society.polities[&pid].research_talent_telemetry;
+    let tel_b = &w_b.society.polities[&pid].research_talent_telemetry;
+    assert_eq!(
+        tel_a.active_failure_mode_id.as_deref(),
+        Some("adverse_selection"),
+        "High-salary unscreened regime A must diagnose adverse_selection!"
+    );
+    assert!(
+        tel_b.active_failure_mode_id.is_none(),
+        "Screened autonomous regime B should have zero active failure modes, got {:?}",
+        tel_b.active_failure_mode_id
+    );
+    assert!(
+        tel_b.curiosity_purity_bp > tel_a.curiosity_purity_bp,
+        "Regime B purity ({}) must beat Regime A purity ({})",
+        tel_b.curiosity_purity_bp,
+        tel_a.curiosity_purity_bp
+    );
+    assert!(
+        tel_b.realized_research_talent_eff_bp > tel_a.realized_research_talent_eff_bp + 2_000,
+        "Regime B MegaCorp talent yield ({}) must decisively exceed Regime A ({})!",
+        tel_b.realized_research_talent_eff_bp,
+        tel_a.realized_research_talent_eff_bp
+    );
+    assert!(super::institutions::host_polity_research_talent_eff_bp(&w_b, &pid) > 11_000);
+    w_a.ledger.verify_invariants().unwrap();
+    w_b.ledger.verify_invariants().unwrap();
+    super::cohort::verify_all_cohort_invariants(&w_a).unwrap();
+    super::cohort::verify_all_cohort_invariants(&w_b).unwrap();
+}
+
+#[test]
+fn phase1_canonical_hash_blocks_rename_cheesing_series_product_and_pilot_exposure_guard() {
+    use super::institutions::{
+        InstitutionDomain, MethodDag, TypedAxisChoice, TypedInstitutionAxes9,
+    };
+    let mut w = make_society_test_world("phase1_guards");
+    let pid = w.player_polity_id.clone();
+    let cap_pl = w.polities[&pid].capital_planet_id.clone();
+
+    let mut axes1 = TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::ResearchAndTalent);
+    let dag = MethodDag::default();
+    let h1 = super::institutions::canonical_institution_hash(InstitutionDomain::ResearchAndTalent, &axes1, &dag);
+    super::institutions::apply_save_institution_blueprint(
+        &mut w, &pid, InstitutionDomain::ResearchAndTalent, "方案甲".into(), axes1.clone(), dag.clone(), "k1".into(),
+    ).unwrap();
+    // Renaming identical structure produces exact same canonical version_id
+    super::institutions::apply_save_institution_blueprint(
+        &mut w, &pid, InstitutionDomain::ResearchAndTalent, "方案甲改名".into(), axes1.clone(), dag.clone(), "k2".into(),
+    ).unwrap();
+    assert_eq!(w.society.polities[&pid].institution_blueprints.len(), 1);
+
+    // Changing one axis produces a brand-new canonical hash (cannot inherit maturity!)
+    axes1.liability = TypedAxisChoice::single("joint_liability");
+    let h2 = super::institutions::canonical_institution_hash(InstitutionDomain::ResearchAndTalent, &axes1, &dag);
+    assert_ne!(h1, h2);
+    super::institutions::apply_save_institution_blueprint(
+        &mut w, &pid, InstitutionDomain::ResearchAndTalent, "连带问责草案".into(), axes1.clone(), dag.clone(), "k3".into(),
+    ).unwrap();
+
+    // Unbounded joint_liability MUST be rejected from capped pilot (closes B6!)
+    let err = super::institutions::apply_start_institution_pilot(
+        &mut w, &pid, &h2, &cap_pl, 12, 500, "p_bad".into(),
+    );
+    assert!(err.is_err(), "Unbounded joint_liability must be blocked from capped pilots!");
+
+    // Series reliability product MUST be strictly less than mean when links < 100% (closes M2!)
+    let obs = academy::build_seat_observation(&w, &pid);
+    let prev = super::institutions::compile_institution_from_obs(
+        &w.data_arc(),
+        w.try_luts(),
+        &obs,
+        InstitutionDomain::ResearchAndTalent,
+        &TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::ResearchAndTalent),
+        &dag,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let avg_rel: u32 = prev.links.iter().map(|l| u32::from(l.reliability_bp)).sum::<u32>() / (prev.links.len() as u32);
+    assert!(
+        u32::from(prev.series_reliability_bp) < avg_rel,
+        "Series product ({}) must be strictly smaller than misleading average ({})!",
+        prev.series_reliability_bp,
+        avg_rel
+    );
+    w.ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn phase1_monte_carlo_empirical_interval_coverage_ge_95_pct() {
+    // 2000 independent synthetic experiments with M = 8 blocks, true mean = 1500 bp,
+    // using the live Layer-1 JSON conservative t_crit_k1_bp[df=7]!
+    let w = make_society_test_world("phase1_mc_t_table");
+    let t_crit_df7 = w
+        .try_luts()
+        .and_then(|l| l.rule_at("/society_cohorts/t_crit_k1_bp"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|a| a.get(7))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(24_828);
+    let true_mean = 1_500i64;
+    let mut covered = 0usize;
+    let trials = 2_000usize;
+    let mut rng: u64 = 0x517cc1b727220a95;
+    let mut next_tri = || -> i64 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u1 = ((rng >> 32) & 0xfff) as i64;
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u2 = ((rng >> 32) & 0xfff) as i64;
+        // Centered symmetric noise in [-800, +800]
+        ((u1 + u2 - 4095) * 800) / 4095
+    };
+
+    for _ in 0..trials {
+        let blocks: Vec<i64> = (0..8).map(|_| true_mean + next_tri()).collect();
+        let (est_mean, hw) = super::behavior::compute_empirical_interval_bp(&blocks, t_crit_df7).unwrap();
+        if (i64::from(est_mean) - true_mean).abs() <= i64::from(hw) {
+            covered += 1;
+        }
+    }
+    assert!(
+        covered >= 1_900,
+        "Nominal 95% t-interval empirical coverage must be >= 95% (1900/2000), got {covered}/2000!"
+    );
+}
+
+#[test]
+fn phase1_twin_world_engineering_view_and_preview_zero_hidden_truth_leak() {
+    use super::institutions::{InstitutionDomain, MethodDag, TypedInstitutionAxes9};
+    let mut w_a = make_society_test_world("phase1_zero_leak");
+    let mut w_b = w_a.clone();
+    let pid = w_a.player_polity_id.clone();
+
+    for t in w_a.society.hidden_truth.values_mut() {
+        t.theta_bp = [1_000, 1_500, 1_200, 1_100, 1_400, 1_300];
+    }
+    for t in w_b.society.hidden_truth.values_mut() {
+        t.theta_bp = [9_000, 8_500, 8_800, 8_900, 8_600, 8_700];
+    }
+
+    let va = project_society_view(&w_a, &Seat::Lord { polity_id: pid.clone() });
+    let vb = project_society_view(&w_b, &Seat::Lord { polity_id: pid.clone() });
+    assert_eq!(
+        serde_json::to_string(&va.engineering).unwrap(),
+        serde_json::to_string(&vb.engineering).unwrap(),
+        "HiddenSocietyTruth leaked into ViewSociety.engineering!"
+    );
+    // Untested radar axes must remain honest Fog Zones (`tested == false, measured_bp == None`)!
+    let eng = va.engineering.as_ref().unwrap();
+    assert!(eng.observable_behavior_radar.iter().all(|ax| !ax.tested && ax.measured_bp.is_none()));
+
+    let cmd = SeatCommand::SaveInstitutionBlueprint {
+        domain: "research_and_talent".into(),
+        name_zh: "预览测试".into(),
+        axes: TypedInstitutionAxes9::default_for_domain(w_a.data(), InstitutionDomain::ResearchAndTalent),
+        method_dag: MethodDag::default(),
+        idempotency_key: "prev_1".into(),
+    };
+    let pa = academy::preview_society(&w_a.data_arc(), &academy::build_seat_observation(&w_a, &pid), &cmd, 12).unwrap();
+    let pb = academy::preview_society(&w_b.data_arc(), &academy::build_seat_observation(&w_b, &pid), &cmd, 12).unwrap();
+    assert_eq!(serde_json::to_string(&pa).unwrap(), serde_json::to_string(&pb).unwrap());
+}
+
+#[test]
+fn phase1_hot_reload_mutating_institutional_json_changes_reliability_and_method_unlocks() {
+    use super::institutions::{InstitutionDomain, MethodDag, TypedInstitutionAxes9};
+    let mut w = make_society_test_world("phase1_hot_reload");
+    let pid = w.player_polity_id.clone();
+
+    let obs = academy::build_seat_observation(&w, &pid);
+    let axes = TypedInstitutionAxes9::default_for_domain(w.data(), InstitutionDomain::ResearchAndTalent);
+    let mut unlocked = BTreeMap::new();
+    unlocked.insert("blind_merit_screen".to_string(), 8_500);
+    unlocked.insert("peer_review_autonomy".to_string(), 8_500);
+    unlocked.insert("cross_audit".to_string(), 8_500);
+    let dag = MethodDag {
+        nodes: vec!["blind_merit_screen".into(), "peer_review_autonomy".into(), "cross_audit".into()],
+        edges: vec![(0, 1), (1, 2)],
+    };
+    let before = super::institutions::compile_institution_from_obs(
+        &w.data_arc(), w.try_luts(), &obs, InstitutionDomain::ResearchAndTalent, &axes, &dag, &unlocked, None,
+    ).unwrap();
+
+    // Mutate Layer-1 JSON `m_floor_bp` from 6800 -> 9200 & re-bake Lua LUTs WITHOUT Rust recompile!
+    let mut data = (*w.data_arc()).clone();
+    data.bundle_hash = "phase1_inst_hot_reload_v2".to_string();
+    data.merged_json_root["society"]["institutional_engineering"]["reliability_rules"]["m_floor_bp"] = json!(9_200);
+    let data_arc = Arc::new(data);
+    let luts = V2LuaPolicyHost::compile_and_bake(data_arc.clone()).expect("re-bake").luts();
+    w.bundle_hash = data_arc.bundle_hash.clone();
+    w.bind_runtime(data_arc, luts);
+
+    let after = super::institutions::compile_institution_from_obs(
+        &w.data_arc(), w.try_luts(), &obs, InstitutionDomain::ResearchAndTalent, &axes, &dag, &unlocked, None,
+    ).unwrap();
+    assert!(
+        after.series_reliability_bp > before.series_reliability_bp + 1_000,
+        "Hot-reloaded m_floor_bp must raise compiled series_reliability_bp live: before={} after={}",
+        before.series_reliability_bp,
+        after.series_reliability_bp
+    );
+}

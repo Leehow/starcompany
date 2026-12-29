@@ -171,7 +171,11 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
   const recentToasts = new Map();
 
+  // The room includes the machine version in blueprint receipts for CLI consumers.
+  const playerMessage = text => String(text).replace(/ · 规范版本 inst_[a-z0-9_]+/g, '');
+
   function showToast(message, kind = 'info', durationMs = 3400) {
+    message = playerMessage(message);
     if (destroyed || !toastsEl) return;
     const key = `${kind}:${message}`;
     const now = Date.now();
@@ -906,7 +910,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         </div>
         <div class="v2-drawer-body">
           ${logs.length === 0 ? '<div class="v2-empty">尚未记录星区事件。</div>' : logs.map((e) => {
-            const rawTxt = String(e.text || '');
+            const rawTxt = playerMessage(e.text || '');
             const hasStamp = /^\d{4}\.\d{2}\.\d{2}\s*·/.test(rawTxt);
             return `
             <div class="v2-log-item">

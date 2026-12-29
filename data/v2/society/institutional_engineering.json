@@ -1,0 +1,619 @@
+{
+  "schema_version": 1,
+  "reliability_rules": {
+    "scale_bp": 10000,
+    "m_floor_bp": 6800,
+    "m_ceil_bp": 9900,
+    "default_half_saturation_exposure": 900,
+    "max_monthly_exposure_per_counterparty": 240,
+    "pilot_min_months": 6,
+    "pilot_max_months": 60,
+    "min_study_months": 12,
+    "max_study_months": 60,
+    "stratified_blocks_m": 8,
+    "baseline_method_quality_bp": 7600,
+    "max_method_quality_bp": 9800,
+    "research_talent_min_eff_bp": 7000,
+    "research_talent_max_eff_bp": 15500
+  },
+  "disciplines": {
+    "psychology": {
+      "label_zh": "心理学",
+      "focus_zh": "动机结构、内在好奇心筛选与风险偏好",
+      "base_monthly_budget_cr": 12,
+      "max_monthly_budget_cr": 200,
+      "xp_per_cr_bp": 10000
+    },
+    "sociology": {
+      "label_zh": "社会学",
+      "focus_zh": "群体认同、学术声誉机制与跨阶层流动",
+      "base_monthly_budget_cr": 12,
+      "max_monthly_budget_cr": 200,
+      "xp_per_cr_bp": 10000
+    },
+    "economics": {
+      "label_zh": "经济学",
+      "focus_zh": "激励相容、产权核算与风险共担契约",
+      "base_monthly_budget_cr": 12,
+      "max_monthly_budget_cr": 200,
+      "xp_per_cr_bp": 10000
+    },
+    "education": {
+      "label_zh": "教育学",
+      "focus_zh": "课程选拔、盲审考评与代际能力培养",
+      "base_monthly_budget_cr": 12,
+      "max_monthly_budget_cr": 200,
+      "xp_per_cr_bp": 10000
+    },
+    "political_science": {
+      "label_zh": "政治学",
+      "focus_zh": "权责边界、行政执行与独立审计监督",
+      "base_monthly_budget_cr": 12,
+      "max_monthly_budget_cr": 200,
+      "xp_per_cr_bp": 10000
+    }
+  },
+  "methods": {
+    "blind_merit_screen": {
+      "label_zh": "匿名盲审与公开选拔",
+      "short_zh": "盲审筛选",
+      "disciplines": ["education", "psychology"],
+      "unlock_xp": 80,
+      "monthly_upkeep_cr": 8,
+      "base_quality_bp": 8200,
+      "max_quality_bp": 9800,
+      "effect_zh": "按好奇心与探索倾向盲筛候选人，显著抑制高薪逆向选择与关系户涌入",
+      "mechanic_kind": "screening_precision",
+      "screening_boost_bp": 4800,
+      "curiosity_weight_bp": 3400,
+      "admin_load_bp": 900
+    },
+    "peer_review_autonomy": {
+      "label_zh": "同行评议与独立实验室规程",
+      "short_zh": "同行自治",
+      "disciplines": ["psychology", "sociology"],
+      "unlock_xp": 110,
+      "monthly_upkeep_cr": 10,
+      "base_quality_bp": 8200,
+      "max_quality_bp": 9800,
+      "effect_zh": "用同行复现取代行政审批，保障高自主探索不被权威压制并放大真实创新产出",
+      "mechanic_kind": "autonomy_validation",
+      "innovation_yield_bp": 3200,
+      "autonomy_guard_bp": 3800,
+      "admin_load_bp": 700
+    },
+    "honor_citation": {
+      "label_zh": "学术荣誉谱系与成果署名制",
+      "short_zh": "荣誉署名",
+      "disciplines": ["sociology", "psychology"],
+      "unlock_xp": 50,
+      "monthly_upkeep_cr": 4,
+      "base_quality_bp": 8400,
+      "max_quality_bp": 9800,
+      "effect_zh": "将科研贡献转化为公开学术荣誉与社会声望，以较低财政成本留住内驱型学者",
+      "mechanic_kind": "honor_signaling",
+      "honor_pull_bp": 3200,
+      "fiscal_saving_bp": 1800,
+      "admin_load_bp": 400
+    },
+    "cross_audit": {
+      "label_zh": "独立交叉审计与账目披露",
+      "short_zh": "独立审计",
+      "disciplines": ["economics", "political_science"],
+      "unlock_xp": 120,
+      "monthly_upkeep_cr": 12,
+      "base_quality_bp": 8100,
+      "max_quality_bp": 9800,
+      "effect_zh": "核查资金流向与真实成果账目，阻断虚假经费套取、内部利益输送与报表粉饰",
+      "mechanic_kind": "audit_enforcement",
+      "leakage_reduction_bp": 5500,
+      "admin_load_bp": 1200
+    },
+    "verify_delivery": {
+      "label_zh": "独立矿石过磅与品位核验",
+      "short_zh": "交货核验",
+      "disciplines": ["economics", "sociology"],
+      "unlock_xp": 90,
+      "monthly_upkeep_cr": 8,
+      "base_quality_bp": 6500,
+      "max_quality_bp": 9600,
+      "effect_zh": "在星港交割环节独立核对原矿数量与品位，防止封地虚报交货套取首都股权",
+      "mechanic_kind": "delivery_verification",
+      "leakage_reduction_bp": 5200,
+      "admin_load_bp": 800
+    },
+    "property_registry": {
+      "label_zh": "星际产权登记与司法确权",
+      "short_zh": "产权登记",
+      "disciplines": ["political_science", "economics"],
+      "unlock_xp": 140,
+      "monthly_upkeep_cr": 14,
+      "base_quality_bp": 6000,
+      "max_quality_bp": 9600,
+      "effect_zh": "确权跨星股份与有限责任边界，防止股权争议与恶意逃废债",
+      "mechanic_kind": "title_enforcement",
+      "contract_enforce_bp": 5000,
+      "admin_load_bp": 1100
+    },
+    "escrow_milestone": {
+      "label_zh": "里程碑托管与敞口封顶",
+      "short_zh": "托管封顶",
+      "disciplines": ["economics", "political_science"],
+      "unlock_xp": 95,
+      "monthly_upkeep_cr": 6,
+      "base_quality_bp": 6600,
+      "max_quality_bp": 9500,
+      "effect_zh": "按阶段实绩拨付资金并锁定最大赔付敞口，防止试点与长期契约财政失控",
+      "mechanic_kind": "escrow_cap",
+      "exposure_guard_bp": 4800,
+      "admin_load_bp": 600
+    },
+    "task_command_delegation": {
+      "label_zh": "任务式指挥与基层授权",
+      "short_zh": "任务指挥",
+      "disciplines": ["political_science", "psychology"],
+      "unlock_xp": 130,
+      "monthly_upkeep_cr": 9,
+      "base_quality_bp": 6200,
+      "max_quality_bp": 9500,
+      "effect_zh": "明确战略目标并下放现场裁量权，在崇尚自由的社会中维持高战斗力与高士气",
+      "mechanic_kind": "mission_autonomy",
+      "autonomy_guard_bp": 4200,
+      "admin_load_bp": 800
+    }
+  },
+  "axes_catalog": {
+    "ownership": {
+      "label_zh": "所有权",
+      "options": [
+        { "id": "state_owned", "label_zh": "皇室国有", "cost_bp": 1800, "autonomy_bp": -1200, "curiosity_pull_bp": -400, "extrinsic_pull_bp": 400, "screening_bp": 400, "audit_need_bp": 1800 },
+        { "id": "private_owned", "label_zh": "民间私有", "cost_bp": 400, "autonomy_bp": 1400, "curiosity_pull_bp": 600, "extrinsic_pull_bp": 1200, "screening_bp": 600, "audit_need_bp": 2400 },
+        { "id": "joint_owned", "label_zh": "联合共持", "cost_bp": 1000, "autonomy_bp": 900, "curiosity_pull_bp": 1000, "extrinsic_pull_bp": 600, "screening_bp": 900, "audit_need_bp": 2800 },
+        { "id": "family_held", "label_zh": "世家持有", "cost_bp": 600, "autonomy_bp": -600, "curiosity_pull_bp": -1000, "extrinsic_pull_bp": 800, "screening_bp": -1200, "audit_need_bp": 2200 }
+      ]
+    },
+    "distribution": {
+      "label_zh": "收益分配",
+      "options": [
+        { "id": "fixed_salary", "label_zh": "固定薪俸", "cost_bp": 1400, "autonomy_bp": 200, "curiosity_pull_bp": 400, "extrinsic_pull_bp": 800, "screening_bp": 200, "audit_need_bp": 1000 },
+        { "id": "high_salary", "label_zh": "高额薪酬", "cost_bp": 3400, "autonomy_bp": 400, "curiosity_pull_bp": 200, "extrinsic_pull_bp": 3800, "screening_bp": -800, "audit_need_bp": 2600 },
+        { "id": "profit_share", "label_zh": "成果分成", "cost_bp": 1800, "autonomy_bp": 1000, "curiosity_pull_bp": 1400, "extrinsic_pull_bp": 1600, "screening_bp": 800, "audit_need_bp": 2400 },
+        { "id": "equity_dividend", "label_zh": "股权分红", "cost_bp": 1200, "autonomy_bp": 1200, "curiosity_pull_bp": 1100, "extrinsic_pull_bp": 1900, "screening_bp": 700, "audit_need_bp": 3200 }
+      ]
+    },
+    "incentives": {
+      "label_zh": "激励方式",
+      "options": [
+        { "id": "money", "label_zh": "金钱重奖", "cost_bp": 3000, "autonomy_bp": 200, "curiosity_pull_bp": -200, "extrinsic_pull_bp": 4200, "screening_bp": -600, "audit_need_bp": 2400 },
+        { "id": "honor", "label_zh": "荣誉声望", "cost_bp": 900, "autonomy_bp": 1200, "curiosity_pull_bp": 2600, "extrinsic_pull_bp": 500, "screening_bp": 1100, "audit_need_bp": 1000 },
+        { "id": "authority", "label_zh": "权力爵位", "cost_bp": 1100, "autonomy_bp": -1200, "curiosity_pull_bp": -1000, "extrinsic_pull_bp": 2400, "screening_bp": -900, "audit_need_bp": 2600 },
+        { "id": "autonomy_grant", "label_zh": "课题自由", "cost_bp": 1300, "autonomy_bp": 3200, "curiosity_pull_bp": 3400, "extrinsic_pull_bp": -400, "screening_bp": 1400, "audit_need_bp": 1400 },
+        { "id": "privilege", "label_zh": "身份特权", "cost_bp": 1600, "autonomy_bp": -900, "curiosity_pull_bp": -1200, "extrinsic_pull_bp": 2800, "screening_bp": -1400, "audit_need_bp": 2800 }
+      ]
+    },
+    "decision_making": {
+      "label_zh": "决策方式",
+      "options": [
+        { "id": "autocratic", "label_zh": "长官拍板", "cost_bp": 500, "autonomy_bp": -2000, "curiosity_pull_bp": -1200, "extrinsic_pull_bp": 400, "screening_bp": -800, "audit_need_bp": 2200 },
+        { "id": "consultative", "label_zh": "多方协商", "cost_bp": 1100, "autonomy_bp": 800, "curiosity_pull_bp": 900, "extrinsic_pull_bp": 400, "screening_bp": 800, "audit_need_bp": 1500 },
+        { "id": "peer_vote", "label_zh": "同行评议", "cost_bp": 1300, "autonomy_bp": 2200, "curiosity_pull_bp": 2400, "extrinsic_pull_bp": 200, "screening_bp": 2200, "audit_need_bp": 1300 },
+        { "id": "representative", "label_zh": "代表议决", "cost_bp": 1400, "autonomy_bp": 1200, "curiosity_pull_bp": 800, "extrinsic_pull_bp": 500, "screening_bp": 900, "audit_need_bp": 1600 }
+      ]
+    },
+    "risk_bearing": {
+      "label_zh": "风险承担",
+      "options": [
+        { "id": "individual", "label_zh": "个人自担", "cost_bp": 300, "autonomy_bp": 800, "curiosity_pull_bp": -600, "extrinsic_pull_bp": 600, "screening_bp": 600, "audit_need_bp": 1000 },
+        { "id": "enterprise", "label_zh": "机构共担", "cost_bp": 1200, "autonomy_bp": 1200, "curiosity_pull_bp": 1200, "extrinsic_pull_bp": 600, "screening_bp": 900, "audit_need_bp": 1800 },
+        { "id": "local_fief", "label_zh": "地方托底", "cost_bp": 1400, "autonomy_bp": 300, "curiosity_pull_bp": 400, "extrinsic_pull_bp": 800, "screening_bp": 200, "audit_need_bp": 2000 },
+        { "id": "state_backstop", "label_zh": "国库兜底", "cost_bp": 2400, "autonomy_bp": 600, "curiosity_pull_bp": 1000, "extrinsic_pull_bp": 1200, "screening_bp": -400, "audit_need_bp": 3000 }
+      ]
+    },
+    "talent_selection": {
+      "label_zh": "人才选拔",
+      "options": [
+        { "id": "hereditary", "label_zh": "世袭推举", "cost_bp": 300, "autonomy_bp": -1400, "curiosity_pull_bp": -2000, "extrinsic_pull_bp": 1200, "screening_bp": -2600, "audit_need_bp": 2400 },
+        { "id": "open_exam", "label_zh": "公开考选", "cost_bp": 1200, "autonomy_bp": 800, "curiosity_pull_bp": 1800, "extrinsic_pull_bp": 700, "screening_bp": 2600, "audit_need_bp": 1500 },
+        { "id": "recommendation", "label_zh": "名家举荐", "cost_bp": 700, "autonomy_bp": 400, "curiosity_pull_bp": 700, "extrinsic_pull_bp": 900, "screening_bp": 600, "audit_need_bp": 2100 },
+        { "id": "merit_track", "label_zh": "实绩盲评", "cost_bp": 1600, "autonomy_bp": 1800, "curiosity_pull_bp": 3000, "extrinsic_pull_bp": 200, "screening_bp": 3800, "audit_need_bp": 1400 },
+        { "id": "open_signup", "label_zh": "宽进自报", "cost_bp": 400, "autonomy_bp": 600, "curiosity_pull_bp": -600, "extrinsic_pull_bp": 2600, "screening_bp": -2000, "audit_need_bp": 2600 }
+      ]
+    },
+    "information_flow": {
+      "label_zh": "信息传递",
+      "options": [
+        { "id": "open_public", "label_zh": "公开透明", "cost_bp": 1100, "autonomy_bp": 1800, "curiosity_pull_bp": 1800, "extrinsic_pull_bp": -200, "screening_bp": 1600, "audit_need_bp": 800 },
+        { "id": "tiered_report", "label_zh": "分级呈报", "cost_bp": 800, "autonomy_bp": -400, "curiosity_pull_bp": -300, "extrinsic_pull_bp": 600, "screening_bp": 200, "audit_need_bp": 2200 },
+        { "id": "classified", "label_zh": "内部保密", "cost_bp": 1200, "autonomy_bp": -1500, "curiosity_pull_bp": -1400, "extrinsic_pull_bp": 900, "screening_bp": -900, "audit_need_bp": 3200 },
+        { "id": "independent_audit", "label_zh": "独立审计", "cost_bp": 1600, "autonomy_bp": 1000, "curiosity_pull_bp": 1200, "extrinsic_pull_bp": -400, "screening_bp": 1800, "audit_need_bp": 400 }
+      ]
+    },
+    "org_structure": {
+      "label_zh": "组织结构",
+      "options": [
+        { "id": "centralized", "label_zh": "高度集中", "cost_bp": 900, "autonomy_bp": -2200, "curiosity_pull_bp": -1400, "extrinsic_pull_bp": 800, "screening_bp": -400, "audit_need_bp": 2000 },
+        { "id": "decentralized", "label_zh": "分权协同", "cost_bp": 1300, "autonomy_bp": 1600, "curiosity_pull_bp": 1500, "extrinsic_pull_bp": 400, "screening_bp": 1100, "audit_need_bp": 1600 },
+        { "id": "autonomous_labs", "label_zh": "独立实验群", "cost_bp": 1700, "autonomy_bp": 3200, "curiosity_pull_bp": 3000, "extrinsic_pull_bp": -200, "screening_bp": 1800, "audit_need_bp": 1500 },
+        { "id": "federated", "label_zh": "跨星联邦", "cost_bp": 1500, "autonomy_bp": 1800, "curiosity_pull_bp": 1600, "extrinsic_pull_bp": 600, "screening_bp": 1200, "audit_need_bp": 1900 }
+      ]
+    },
+    "liability": {
+      "label_zh": "责任机制",
+      "options": [
+        { "id": "joint_liability", "label_zh": "连带问责", "cost_bp": 600, "autonomy_bp": -1800, "curiosity_pull_bp": -1600, "extrinsic_pull_bp": 200, "screening_bp": -600, "audit_need_bp": 1600, "unbounded_exposure": 1 },
+        { "id": "personal_liability", "label_zh": "个人担责", "cost_bp": 800, "autonomy_bp": -400, "curiosity_pull_bp": -400, "extrinsic_pull_bp": 400, "screening_bp": 600, "audit_need_bp": 1400, "unbounded_exposure": 0 },
+        { "id": "limited_liability", "label_zh": "有限责任", "cost_bp": 1100, "autonomy_bp": 1800, "curiosity_pull_bp": 1600, "extrinsic_pull_bp": 800, "screening_bp": 1000, "audit_need_bp": 2600, "unbounded_exposure": 0 }
+      ]
+    }
+  },
+  "domains": {
+    "research_and_talent": {
+      "label_zh": "科研与人才培养",
+      "short_zh": "科研人才",
+      "phase": 1,
+      "summary_zh": "决定青年与技工如何自我筛选进入研究院、真实创新转化率以及向巨企输送的科研人才纯度",
+      "primary_axes": ["talent_selection", "incentives", "org_structure", "information_flow"],
+      "default_axes": {
+        "ownership": "state_owned",
+        "distribution": "fixed_salary",
+        "incentives": "money",
+        "decision_making": "consultative",
+        "risk_bearing": "enterprise",
+        "talent_selection": "open_signup",
+        "information_flow": "tiered_report",
+        "org_structure": "centralized",
+        "liability": "limited_liability"
+      },
+      "required_links": [
+        {
+          "link_id": "talent_screening",
+          "label_zh": "候选人筛选",
+          "actor_from_zh": "适龄青年库",
+          "actor_to_zh": "帝国研究院",
+          "flow_label_zh": "盲审择优分流",
+          "required_method_id": "blind_merit_screen",
+          "half_saturation_exposure": 900,
+          "failure_mode_id": "adverse_selection",
+          "failure_label_zh": "高薪逆向选择：大量逐利者涌入但真实创新率停滞"
+        },
+        {
+          "link_id": "research_validation",
+          "label_zh": "独立复现评审",
+          "actor_from_zh": "帝国研究院",
+          "actor_to_zh": "成果专利库",
+          "flow_label_zh": "同行评议与实验自由",
+          "required_method_id": "peer_review_autonomy",
+          "half_saturation_exposure": 1100,
+          "failure_mode_id": "authority_chilling",
+          "failure_label_zh": "权威压制：基层不敢探索未知路径，只产出安全平庸报告"
+        },
+        {
+          "link_id": "industry_transfer",
+          "label_zh": "人才与账目核验",
+          "actor_from_zh": "成果专利库",
+          "actor_to_zh": "本土巨企与产业",
+          "flow_label_zh": "真实雇佣与薪资转化",
+          "required_method_id": "cross_audit",
+          "half_saturation_exposure": 1000,
+          "failure_mode_id": "grant_rent_seeking",
+          "failure_label_zh": "经费套利：科研经费被虚报消耗，巨企难以招到真才实学者"
+        }
+      ]
+    },
+    "resource_consortium": {
+      "label_zh": "跨星资源与封地协作",
+      "short_zh": "封地协作",
+      "phase": 2,
+      "summary_zh": "以矿石交割换取首都精密产业股权与分红，让贵族出于家族利益主动长期供矿",
+      "primary_axes": ["ownership", "distribution", "incentives", "risk_bearing", "information_flow"],
+      "default_axes": {
+        "ownership": "joint_owned",
+        "distribution": "equity_dividend",
+        "incentives": "money",
+        "decision_making": "consultative",
+        "risk_bearing": "enterprise",
+        "talent_selection": "recommendation",
+        "information_flow": "independent_audit",
+        "org_structure": "federated",
+        "liability": "limited_liability"
+      },
+      "required_links": [
+        {
+          "link_id": "ore_delivery_verify",
+          "label_zh": "原矿过磅核验",
+          "actor_from_zh": "外围封地矿区",
+          "actor_to_zh": "首都精炼商港",
+          "flow_label_zh": "实物原矿交割",
+          "required_method_id": "verify_delivery",
+          "half_saturation_exposure": 1200,
+          "failure_mode_id": "ghost_delivery",
+          "failure_label_zh": "虚报交货：外围掺假虚报吨位，首都产线缺料停工"
+        },
+        {
+          "link_id": "equity_title_reg",
+          "label_zh": "跨星股权确权",
+          "actor_from_zh": "首都精炼商港",
+          "actor_to_zh": "股权登记册",
+          "flow_label_zh": "原子以矿换股",
+          "required_method_id": "property_registry",
+          "half_saturation_exposure": 1200,
+          "failure_mode_id": "title_dispute",
+          "failure_label_zh": "产权扯皮：贵族担忧股权被赖账，拒绝继续发货"
+        },
+        {
+          "link_id": "dividend_audit",
+          "label_zh": "分红账目审计",
+          "actor_from_zh": "股权登记册",
+          "actor_to_zh": "封地家族金库",
+          "flow_label_zh": "月度红利回流",
+          "required_method_id": "cross_audit",
+          "half_saturation_exposure": 1200,
+          "failure_mode_id": "insider_tunneling",
+          "failure_label_zh": "做假账侵吞：首都账面零利润，封地怒毁供矿契约"
+        }
+      ]
+    },
+    "corporate_governance": {
+      "label_zh": "企业治理与产权审计",
+      "short_zh": "企业治理",
+      "phase": 3,
+      "summary_zh": "决定本土十一大行业公司融资活力、内部人掏空风险与破产清算秩序",
+      "primary_axes": ["ownership", "distribution", "liability", "information_flow"],
+      "default_axes": {
+        "ownership": "private_owned",
+        "distribution": "equity_dividend",
+        "incentives": "money",
+        "decision_making": "representative",
+        "risk_bearing": "enterprise",
+        "talent_selection": "merit_track",
+        "information_flow": "independent_audit",
+        "org_structure": "decentralized",
+        "liability": "limited_liability"
+      },
+      "required_links": [
+        {
+          "link_id": "corp_registry",
+          "label_zh": "产权与有限责任确权",
+          "actor_from_zh": "民间投资者",
+          "actor_to_zh": "本土企业",
+          "flow_label_zh": "资本入股",
+          "required_method_id": "property_registry",
+          "half_saturation_exposure": 1400,
+          "failure_mode_id": "capital_flight",
+          "failure_label_zh": "投资寒冬：产权无保障，民间资本拒绝扩张产能"
+        },
+        {
+          "link_id": "corp_audit",
+          "label_zh": "独立会计审计",
+          "actor_from_zh": "本土企业",
+          "actor_to_zh": "债权与股东",
+          "flow_label_zh": "真实利润与分红",
+          "required_method_id": "cross_audit",
+          "half_saturation_exposure": 1400,
+          "failure_mode_id": "insider_tunneling",
+          "failure_label_zh": "掏空欺诈：高管借有限责任转移资产，坏账飙升"
+        }
+      ]
+    },
+    "military_organization": {
+      "label_zh": "军队组织与征募体系",
+      "short_zh": "军队组织",
+      "phase": 3,
+      "summary_zh": "决定舰队与陆军如何从非冲突人口池征募、维持纪律或在自由文化下采用任务指挥",
+      "primary_axes": ["talent_selection", "incentives", "org_structure", "decision_making"],
+      "default_axes": {
+        "ownership": "state_owned",
+        "distribution": "fixed_salary",
+        "incentives": "honor",
+        "decision_making": "autocratic",
+        "risk_bearing": "state_backstop",
+        "talent_selection": "open_exam",
+        "information_flow": "tiered_report",
+        "org_structure": "centralized",
+        "liability": "personal_liability"
+      },
+      "required_links": [
+        {
+          "link_id": "officer_selection",
+          "label_zh": "军官选拔与荣誉激励",
+          "actor_from_zh": "适龄青年池",
+          "actor_to_zh": "帝国舰队陆军",
+          "flow_label_zh": "自愿从军与筛选",
+          "required_method_id": "honor_citation",
+          "half_saturation_exposure": 1100,
+          "failure_mode_id": "recruitment_shortfall",
+          "failure_label_zh": "征兵困难：高自由社会抗拒强硬服从，军饷暴涨"
+        },
+        {
+          "link_id": "field_command",
+          "label_zh": "前线任务授权",
+          "actor_from_zh": "军部统帅部",
+          "actor_to_zh": "舰队与营团",
+          "flow_label_zh": "战术自主执行",
+          "required_method_id": "task_command_delegation",
+          "half_saturation_exposure": 1100,
+          "failure_mode_id": "rigid_paralysis",
+          "failure_label_zh": "僵化迟钝：基层等待上级请示导致战机延误"
+        }
+      ]
+    },
+    "fiscal_and_administration": {
+      "label_zh": "地方行政与财政监督",
+      "short_zh": "地方行政",
+      "phase": 3,
+      "summary_zh": "与皇家议事厅宪章协同运行，决定总督抽成、奏报失真与政令落地的真实行政效率",
+      "primary_axes": ["talent_selection", "information_flow", "org_structure", "liability"],
+      "default_axes": {
+        "ownership": "state_owned",
+        "distribution": "fixed_salary",
+        "incentives": "authority",
+        "decision_making": "consultative",
+        "risk_bearing": "state_backstop",
+        "talent_selection": "open_exam",
+        "information_flow": "tiered_report",
+        "org_structure": "decentralized",
+        "liability": "personal_liability"
+      },
+      "required_links": [
+        {
+          "link_id": "fiscal_audit",
+          "label_zh": "地方财政审计",
+          "actor_from_zh": "边疆行星税署",
+          "actor_to_zh": "帝国国库",
+          "flow_label_zh": "税款实解与核账",
+          "required_method_id": "cross_audit",
+          "half_saturation_exposure": 1300,
+          "failure_mode_id": "governor_skim",
+          "failure_label_zh": "税款跑冒滴漏：地方总督虚报账目中饱私囊"
+        },
+        {
+          "link_id": "escrow_execution",
+          "label_zh": "政令分期核验",
+          "actor_from_zh": "皇家议事厅",
+          "actor_to_zh": "各星区行政署",
+          "flow_label_zh": "预算托管与考核",
+          "required_method_id": "escrow_milestone",
+          "half_saturation_exposure": 1300,
+          "failure_mode_id": "telemetry_sycophancy",
+          "failure_label_zh": "报喜不报忧：地方掩盖动荡直到叛乱爆发"
+        }
+      ]
+    }
+  },
+  "study_topics": {
+    "research_talent_pipeline": {
+      "label_zh": "提高本国有效科研人才与创新产出",
+      "domain": "research_and_talent",
+      "estimand_kind": "within_planet_stratified",
+      "default_months": 24,
+      "min_budget_cr": 60,
+      "default_budget_cr": 160,
+      "max_budget_cr": 1200,
+      "quantity_label_zh": "科研人员增长",
+      "quality_label_zh": "有效创新增长",
+      "schools": [
+        {
+          "school_id": "school_a_salary",
+          "label_zh": "学派A · 科研薪酬改革",
+          "hypothesis_zh": "认为科研人员收入偏低，大幅提薪即可迅速扩充科研队伍",
+          "cost_tier_zh": "高",
+          "fiscal_cost_mult_bp": 16000,
+          "recommended_axes": {
+            "talent_selection": "open_signup",
+            "incentives": "money",
+            "distribution": "high_salary",
+            "org_structure": "centralized",
+            "information_flow": "tiered_report"
+          },
+          "recommended_methods": [],
+          "material_payoff_bp": 3400,
+          "trait_exposures_bp": [-400, 300, 200, 1200, 400, 800],
+          "curiosity_filter_bp": -1200,
+          "autonomy_effect_bp": -200,
+          "is_high_order": 0
+        },
+        {
+          "school_id": "school_b_honor",
+          "label_zh": "学派B · 学术荣誉与声望制度",
+          "hypothesis_zh": "认为社会对知识尊重不足，用荣誉署名和声望体系更能吸引真学者",
+          "cost_tier_zh": "低",
+          "fiscal_cost_mult_bp": 6500,
+          "recommended_axes": {
+            "talent_selection": "recommendation",
+            "incentives": "honor",
+            "distribution": "fixed_salary",
+            "org_structure": "decentralized",
+            "information_flow": "open_public"
+          },
+          "recommended_methods": ["honor_citation"],
+          "material_payoff_bp": 900,
+          "trait_exposures_bp": [600, -400, 1000, 3200, 1800, 600],
+          "curiosity_filter_bp": 1600,
+          "autonomy_effect_bp": 1200,
+          "is_high_order": 1
+        },
+        {
+          "school_id": "school_c_open_screen",
+          "label_zh": "学派C · 基础教育普及与公开盲审选拔",
+          "hypothesis_zh": "认为旧选拔浪费了底层天才，应以公开考评和盲审发掘高潜青年",
+          "cost_tier_zh": "高",
+          "fiscal_cost_mult_bp": 14500,
+          "recommended_axes": {
+            "talent_selection": "merit_track",
+            "incentives": "honor",
+            "distribution": "profit_share",
+            "org_structure": "decentralized",
+            "information_flow": "open_public"
+          },
+          "recommended_methods": ["blind_merit_screen", "honor_citation"],
+          "material_payoff_bp": 1600,
+          "trait_exposures_bp": [-800, -1000, 2200, 1400, 2600, 1400],
+          "curiosity_filter_bp": 3400,
+          "autonomy_effect_bp": 1800,
+          "is_high_order": 1
+        },
+        {
+          "school_id": "school_d_autonomy",
+          "label_zh": "学派D · 独立实验室与自由探索制度",
+          "hypothesis_zh": "认为学术权威压制了原创突破，应赋予基层团队课题自治与同行评议",
+          "cost_tier_zh": "中",
+          "fiscal_cost_mult_bp": 10000,
+          "recommended_axes": {
+            "talent_selection": "merit_track",
+            "incentives": "autonomy_grant",
+            "distribution": "profit_share",
+            "org_structure": "autonomous_labs",
+            "information_flow": "open_public"
+          },
+          "recommended_methods": ["blind_merit_screen", "peer_review_autonomy", "honor_citation"],
+          "material_payoff_bp": 1100,
+          "trait_exposures_bp": [-600, -2400, 1800, 800, 3800, 2400],
+          "curiosity_filter_bp": 4200,
+          "autonomy_effect_bp": 3800,
+          "is_high_order": 1
+        }
+      ]
+    },
+    "noble_ore_supply_compact": {
+      "label_zh": "促使外围封地主动向首都持续供应基础矿产",
+      "domain": "resource_consortium",
+      "estimand_kind": "market_descriptive",
+      "default_months": 24,
+      "min_budget_cr": 80,
+      "default_budget_cr": 180,
+      "max_budget_cr": 1200,
+      "quantity_label_zh": "原矿履约率提升",
+      "quality_label_zh": "贵族合作意愿提升",
+      "schools": [
+        {
+          "school_id": "ore_a_honor",
+          "label_zh": "学派A · 国家贡献荣誉体系",
+          "hypothesis_zh": "以宫廷勋位与家族荣誉激励贵族稳定供矿",
+          "cost_tier_zh": "低",
+          "fiscal_cost_mult_bp": 7000,
+          "recommended_axes": { "incentives": "honor", "distribution": "fixed_salary", "ownership": "family_held" },
+          "recommended_methods": ["honor_citation"],
+          "material_payoff_bp": 800,
+          "trait_exposures_bp": [400, 1200, 600, 3400, 200, -200],
+          "curiosity_filter_bp": 400,
+          "autonomy_effect_bp": 200,
+          "is_high_order": 1
+        },
+        {
+          "school_id": "ore_b_joint_equity",
+          "label_zh": "学派B · 跨星联合持股与以矿换股",
+          "hypothesis_zh": "让贵族持有首都精密加工股权，使首都繁荣直接转化为家族分红",
+          "cost_tier_zh": "中",
+          "fiscal_cost_mult_bp": 11000,
+          "recommended_axes": { "ownership": "joint_owned", "distribution": "equity_dividend", "incentives": "money", "information_flow": "independent_audit" },
+          "recommended_methods": ["verify_delivery", "property_registry", "cross_audit"],
+          "material_payoff_bp": 2800,
+          "trait_exposures_bp": [200, -600, 2600, 1400, 1200, 1800],
+          "curiosity_filter_bp": 2400,
+          "autonomy_effect_bp": 1600,
+          "is_high_order": 0
+        }
+      ]
+    }
+  }
+}

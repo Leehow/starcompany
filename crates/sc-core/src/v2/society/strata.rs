@@ -426,6 +426,14 @@ pub fn settle_monthly_education_with_mach(
         let mut ideology_edu_bonus_bp: i64 = 0;
         let mut ideology_edu_openness_bp: i64 = 0;
         let mut suppress_private_edu_bp: i64 = 0;
+        // Per-domain sole-executor handover (`06_final_design.md` §3.7): when ResearchAndTalent v2
+        // is enacted on this polity, bypass legacy 30-practice education hooks (zero double-stacking!).
+        let rt_v2_sole_executor = world.society.migration_flags.research_and_talent_v2
+            && world.society.polities.get(pol_id).is_some_and(|ps| {
+                ps.enacted_by_domain
+                    .contains_key(&crate::v2::society::institutions::InstitutionDomain::ResearchAndTalent)
+            });
+        if !rt_v2_sole_executor {
         if let Some(ps) = world.society.polities.get(pol_id) {
             let practices_sec = data.section("/society/practices_and_strata/practices");
             if let Some(adopts) = ps.planet_adoptions.get(&pl.id) {
@@ -484,6 +492,7 @@ pub fn settle_monthly_education_with_mach(
                     }
                 }
             }
+        }
         }
 
         // Real physical machinery automation K and real physical ai_cores supply on this planet!

@@ -2779,7 +2779,16 @@ fn dispatch_command_inner(
             | SeatCommand::TerminateCapitalCompact { .. }
             | SeatCommand::AmendCouncilCharter { .. }
             | SeatCommand::AppointCouncilSeat { .. }
-            | SeatCommand::SetContingencyRule { .. }),
+            | SeatCommand::SetContingencyRule { .. }
+            | SeatCommand::SetCulturalVision { .. }
+            | SeatCommand::SetSocialResearchPlan { .. }
+            | SeatCommand::LaunchCompetingStudy { .. }
+            | SeatCommand::CancelSocialStudy { .. }
+            | SeatCommand::SaveInstitutionBlueprint { .. }
+            | SeatCommand::StartInstitutionPilot { .. }
+            | SeatCommand::CancelInstitutionPilot { .. }
+            | SeatCommand::SubmitInstitutionForEnactment { .. }
+            | SeatCommand::RetireInstitution { .. }),
         ) => super::society::apply_society_command(world, polity_id, cmd),
 
         (

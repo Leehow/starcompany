@@ -2,14 +2,8 @@
 // Persisted policy, channels, risk and diagnostics come from the room.
 import { LORD_ART, RESOURCE_ZH } from './lord_art.js';
 import { renderPortraitMedallionSvg } from './noble_portraits.js';
-function escapeHtml(val) {
-  return String(val ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+import { esc, key, art, badge, row, group, fold, button } from './lord_society_controls.js';
+import { renderEngineering, engineeringAction, engineeringInput, syncEngineering, routeLinks } from './lord_institution_ui.js';
 
 function num(v, fallback = 0) {
   const n = Number(v);
@@ -51,39 +45,20 @@ export function renderCorpSovereignTitleBannerHtml(view) {
       <div class="v2-between" style="flex-wrap:wrap;gap:8px">
         <div class="v2-row" style="gap:8px;flex-wrap:wrap;align-items:center">
           <span class="v2-pill v2-pill-gold">👑 御号通告</span>
-          <strong style="color:#fef3c7;font-size:13px">${escapeHtml(soc.sovereign_grand_title_zh)}</strong>
+          <strong style="color:#fef3c7;font-size:13px">${esc(soc.sovereign_grand_title_zh)}</strong>
           ${soc.living_deity_proclaimed ? '<span class="v2-pill v2-pill-danger">⚡ 活体真神宣称</span>' : ''}
         </div>
         <div class="v2-row" style="gap:6px;flex-wrap:wrap">
-          <span class="v2-pill v2-pill-cyan">政体：${escapeHtml(soc.emergent_regime_zh || '星际封建君主专制')}</span>
-          ${mono.length > 0 ? `<span class="v2-pill v2-pill-warn">首都专营：${escapeHtml(mono.map(s => SECTOR_ZH[s] || s).join(' / '))}</span>` : ''}
+          <span class="v2-pill v2-pill-cyan">政体：${esc(soc.emergent_regime_zh || '星际封建君主专制')}</span>
+          ${mono.length > 0 ? `<span class="v2-pill v2-pill-warn">首都专营：${esc(mono.map(s => SECTOR_ZH[s] || s).join(' / '))}</span>` : ''}
         </div>
       </div>
-      ${soc.active_compact_summary_zh && mono.length > 0 ? `<div class="v2-muted" style="font-size:11.5px;margin-top:5px">${escapeHtml(soc.active_compact_summary_zh)}</div>` : ''}
+      ${soc.active_compact_summary_zh && mono.length > 0 ? `<div class="v2-muted" style="font-size:11.5px;margin-top:5px">${esc(soc.active_compact_summary_zh)}</div>` : ''}
     </div>
   `;
 }
 
-const esc = escapeHtml;
-const key = id => `data-morph-key="${esc(id)}"`;
 const pct = v => `${num(v) / 100}%`;
-const art = url => `<img class="sc-art" decoding="sync" alt="" src="${esc(url)}">`;
-const badge = (text, tone = '') => `<span class="sc-tag ${tone}">${esc(text)}</span>`;
-const row = content => `<div class="sc-row">${content}</div>`;
-const group = (label, body) => `<div class="sc-group"><b>${esc(label)}</b>${row(body)}</div>`;
-function fold(id, label, body, open = false) {
-  return `<details class="v2-fold" ${key(id)} data-fold-key="${esc(id)}" ${open ? 'open' : ''}>
-    <summary>${esc(label)}<span class="v2-fold-chevron"></span></summary>
-    <div class="v2-fold-body">${body}</div></details>`;
-}
-
-// Commands and identifiers are carried only as escaped attributes, never as labels.
-function button(args, content, cls = '', pressed = null, disabled = false, title = '') {
-  const action = JSON.stringify(args);
-  return `<button type="button" ${key(action)} data-soc="${esc(action)}" class="sc-btn ${cls}"
-    ${pressed == null ? '' : `aria-pressed="${pressed}"`} ${disabled ? 'disabled' : ''}
-    ${title ? `title="${esc(title)}"` : ''}>${content}</button>`;
-}
 const command = (cmd, label, cls) => button(['cmd', cmd], label, cls);
 function picks(args, choices, selected) {
   return choices.map(([v, label]) => button([...args, v], esc(label), '', v === selected)).join('');
@@ -129,13 +104,14 @@ const exclusions = {
   legitimacy_compact: '法统',
 };
 function crest(path) {
-  return `<svg class="sc-crest" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+  return `<svg ${key(path)} class="sc-crest" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
     <circle cx="16" cy="16" r="15" opacity=".45"/><path transform="translate(4 4)" stroke-width="1.45" d="${path}"/></svg>`;
 }
 
 export function createSocietyUiState() {
   return {
     subTab: 'chamber',
+    engineering: { page: 'portrait', designs: {}, studies: {}, vision: {}, budgets: {} },
     charterDraft: null,
     force: false,
     previews: {},
@@ -365,7 +341,7 @@ function dock(s, u, p) {
 }
 
 function horizon(s) {
-  return `<section ${key('horizon')}><h2>✦ 飞升地平线</h2><div class="sc-horizon">
+  return `<section ${key('horizon')}><h2>✦ 飞升星图</h2><div class="sc-horizon">
     ${Object.values(s.ascension_routes)
       .map(r => {
         const targets = s.ascension_targets?.[r.route_id];
@@ -383,6 +359,7 @@ function horizon(s) {
           )
           .join('')}
         <div class="sc-between">${badge('⚠ 反噬 ' + pct(r.blowback_pressure_bp), 'gold')}${badge(`共振 ${r.covered_layers} 层`)}</div>
+        ${routeLinks(s.engineering, r.route_id)}
         ${r.blockers_zh.length ? fold('route-' + r.route_id, '未达条件', r.blockers_zh.map(t => esc(t.replace(/(\d+)\/(\d+) bp/g, (_, a, b) => pct(a) + '/' + pct(b)))).join('<br>')) : ''}
       </article>`;
       })
@@ -445,9 +422,17 @@ function archives(s) {
   );
 }
 
-export function renderLordIdeologyTabHtml(view, u) {
+export function renderLordIdeologyTabHtml(view, u, ctx) {
   const s = view.society;
-  if (!s?.is_lord_view || !s.practice_catalog.length) return '';
+  if (!s?.is_lord_view) return '';
+  if (!s.engineering) return `<main class="sc-studio" ${key('ideology')}>${culture(s, u)}${horizon(s)}</main>`;
+  syncEngineering(view, ctx, preview);
+  return `<main class="sc-studio sc-engineering" ${key('ideology')}>
+    ${renderEngineering(view, u, () => culture(s, u), () => horizon(s))}</main>`;
+}
+
+function culture(s, u) {
+  if (!s.practice_catalog.length) return '';
   const ids = new Set([
     ...Object.keys(s.practice_versions),
     ...Object.keys(s.steer_orders),
@@ -468,15 +453,14 @@ export function renderLordIdeologyTabHtml(view, u) {
   const cards = [...ids].map(id => idea(s, id)).filter(Boolean);
   const decrees = Object.values(s.steer_orders).filter(o => o.posture === 'enact_decree').length;
   const target = s.planets.find(p => p.planet_id === u.fields.survey) || capital(s);
-  return `<main class="sc-studio" ${key('ideology')}>
-    <header class="sc-hero" ${key('hero')}>${art(LORD_ART.cartography)}
+  return `<header class="sc-hero" ${key('hero')}>${art(LORD_ART.cartography)}
       <h1>✦ 帝国主体思想设计器</h1>
       ${row(badge('生效政令 ' + decrees, 'gold') + badge('进行中试点 ' + s.active_pilots.length, 'mint') + badge('飞升倾向 · ' + (s.leading_route_zh || '未显现')))}
       ${row(button(['survey'], '🔍 派调研团', 'primary', null, !target) + badge((target?.planet_name || '暂无领地') + ' · ' + u.fields.surveyCost + ' Cr'))}
       ${fold('survey', '调研安排', planetPicks(s, 'survey', target?.planet_id) + amount('surveyCost', '经费 Cr', u.fields.surveyCost, 20, 2000))}
     </header>
     <div class="sc-layout" ${key('studio')}><div class="sc-tiers">${tiers(s, u, cards)}</div>${dock(s, u, idea(s, u.selected))}</div>
-    ${horizon(s)}${archives(s)}</main>`;
+    ${archives(s)}`;
 }
 export const renderLordSocietyTabHtml = renderLordIdeologyTabHtml;
 
@@ -1134,6 +1118,7 @@ function setField(u, field, value) {
 export function handleLordSocietyInput(input, ctx) {
   const field = input.dataset.socField,
     u = ctx.uiState;
+  if (field === 'engineering') return engineeringInput(input, ctx);
   if (u.enacting && (field === 'force' || field === 'route')) return;
   if (field === 'force') {
     draft(ctx);
@@ -1225,6 +1210,7 @@ export function handleLordSocietyUiClick(btn, stage, ctx) {
   const u = ctx.uiState,
     view = ctx.getView(),
     s = view.society;
+  if (action === 'engineering') return engineeringAction(args.slice(1), stage, ctx);
   if (['pilot', 'steer', 'survey', 'sign', 'compact'].includes(action)) {
     const relevant = {
       survey: ['surveyCost'],

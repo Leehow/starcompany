@@ -1185,6 +1185,12 @@ pub struct SeatObservation {
     pub contract_adoption_bp: i64,
     pub noble_public_retention: BTreeMap<HouseId, Milli>,
     pub foreign_trade_partners: BTreeSet<PolityId>,
+    /// Publicly unlocked organizational methods (`method_id -> quality_bp`). Zero hidden truth!
+    pub unlocked_methods: BTreeMap<String, u16>,
+    /// Publicly accumulated exposure per canonical blueprint version & link (`version_id -> link_id -> exp`).
+    pub version_link_exposures: BTreeMap<String, BTreeMap<String, i64>>,
+    /// Publicly saved institutional blueprints for previewing pilots/enactments.
+    pub institution_blueprints: BTreeMap<String, super::institutions::InstitutionVersion>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1203,6 +1209,7 @@ pub struct SocietyPreview {
     pub triggers_crisis: Option<bool>,
     pub estimated_cost: Milli,
     pub warnings_zh: Vec<String>,
+    pub institution_preview: Option<super::institutions::InstitutionCompilePreview>,
 }
 
 // ============================= 8. Top-Level Per-Polity & World Society Containers =============================
@@ -1228,6 +1235,17 @@ pub struct PolitySocietyState {
     pub active_compact: Option<CapitalCompactRecord>,
     pub directive: StrategicDirective,
     pub ascension_routes: BTreeMap<String, AscensionRouteState>,
+    // --- Phase 1 Institutional Engineering & 5-Discipline Social Science ---
+    pub cultural_vision_bp: BTreeMap<String, u16>,
+    pub research_plan: super::studies::SocialResearchPlan,
+    pub active_studies: Vec<super::studies::ActiveCompetingStudy>,
+    pub completed_studies: Vec<super::studies::CompletedCompetingStudy>,
+    pub institution_blueprints: BTreeMap<String, super::institutions::InstitutionVersion>,
+    pub institution_runtimes: BTreeMap<String, super::institutions::InstitutionRuntimeRecord>,
+    pub enacted_by_domain: BTreeMap<super::institutions::InstitutionDomain, String>,
+    pub version_link_exposures: BTreeMap<String, BTreeMap<String, i64>>,
+    pub research_talent_telemetry: super::institutions::ResearchTalentTelemetry,
+    pub seen_idempotency_keys: BTreeSet<String>,
 }
 
 /// Explicit per-domain sole-executor migration flags (`06_final_design.md` §3.7 — closes B6).

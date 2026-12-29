@@ -3633,6 +3633,84 @@ fn render_society(out: &mut String, view: &Value) {
             }
         }
     }
+    if let Some(eng) = soc.get("engineering").filter(|v| v.is_object()) {
+        out.push_str("  [SOCIAL SCIENCE & INSTITUTIONAL ENGINEERING]\n");
+        if let Some(discs) = eng.get("disciplines").and_then(Value::as_array) {
+            let d_str: Vec<String> = discs
+                .iter()
+                .map(|d| format!("{}={}Cr/xp{}", s(d, "/id"), i(d, "/monthly_budget_cr"), i(d, "/xp")))
+                .collect();
+            out.push_str(&format!("    disciplines: {}\n", d_str.join(" | ")));
+        }
+        if let Some(meths) = eng.get("methods_catalog").and_then(Value::as_array) {
+            let unlocked: Vec<String> = meths
+                .iter()
+                .filter(|m| b(m, "/unlocked"))
+                .map(|m| format!("{}:{}", s(m, "/id"), fmt_bp(i(m, "/quality_bp"))))
+                .collect();
+            out.push_str(&format!(
+                "    unlocked_methods({}): {}\n",
+                unlocked.len(),
+                if unlocked.is_empty() { "none".to_string() } else { unlocked.join(", ") }
+            ));
+        }
+        if let Some(studies) = eng.get("active_studies").and_then(Value::as_array) {
+            for st in studies {
+                out.push_str(&format!(
+                    "    active_study={} topic={} schools={} budget={}Cr completes_d{}\n",
+                    s(st, "/study_id"),
+                    s(st, "/topic_id"),
+                    st.get("school_ids").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+                    i(st, "/budget_cr"),
+                    i(st, "/completes_day"),
+                ));
+            }
+        }
+        if let Some(done) = eng.get("completed_studies").and_then(Value::as_array) {
+            for st in done.iter().rev().take(2) {
+                out.push_str(&format!(
+                    "    completed_study={} topic={} winner={} | {}\n",
+                    s(st, "/study_id"),
+                    s(st, "/topic_id"),
+                    s(st, "/winner_school_id"),
+                    s(st, "/summary_zh"),
+                ));
+            }
+        }
+        if let Some(bps) = eng.get("blueprints").and_then(Value::as_array) {
+            for bp in bps {
+                out.push_str(&format!(
+                    "    blueprint={} domain={} name={}\n",
+                    s(bp, "/version_id"),
+                    s(bp, "/domain"),
+                    s(bp, "/name_zh"),
+                ));
+            }
+        }
+        if let Some(rts) = eng.get("runtimes").and_then(Value::as_array) {
+            for rt in rts {
+                out.push_str(&format!(
+                    "    runtime={} ver={} domain={} state={} rel={} bottleneck={}\n",
+                    s(rt, "/runtime_id"),
+                    s(rt, "/version_id"),
+                    s(rt, "/domain"),
+                    s(rt, "/lifecycle"),
+                    fmt_bp(i(rt, "/series_reliability_bp")),
+                    s(rt, "/bottleneck_reason_zh"),
+                ));
+            }
+        }
+        if let Some(tel) = eng.get("research_talent_telemetry").filter(|v| v.is_object()) {
+            out.push_str(&format!(
+                "    research_talent: pool={} last_recruited={} purity={} megacorp_yield={} rel={}\n",
+                fmt_pop(i(tel, "/academy_research_pool")),
+                fmt_pop(i(tel, "/recruited_researchers_last_month")),
+                fmt_bp(i(tel, "/curiosity_purity_bp")),
+                fmt_bp(i(tel, "/realized_research_talent_eff_bp")),
+                fmt_bp(i(tel, "/series_reliability_bp")),
+            ));
+        }
+    }
 }
 
 fn render_logs(out: &mut String, view: &Value) {
