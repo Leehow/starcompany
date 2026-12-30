@@ -1643,24 +1643,46 @@ fn render_fleets(out: &mut String, view: &Value) {
             i(vg, "/evolution/level"),
             s(vg, "/evolution/stage_label_zh")
         ));
+        out.push_str(&format!(
+            "  [VANGUARD GATES & UPKEEP] active_route={} warrior_unlocked={} next_cost={}Cr ({}d/{}p, upkeep={}Cr/m) | champion_unlocked={} (subject={}Cr / monarch_self={}Cr, upkeep={}Cr/m) | total_upkeep={}Cr/m\n",
+            s(vg, "/active_route_key"),
+            b(vg, "/warrior_eligible"),
+            i(vg, "/next_warrior_cost_cr"),
+            i(vg, "/warrior_recruit_days"),
+            i(vg, "/warrior_manpower_draft"),
+            i(vg, "/warrior_monthly_upkeep_cr"),
+            b(vg, "/apex_eligible"),
+            i(vg, "/apex_cost_cr"),
+            i(vg, "/apex_monarch_self_cost_cr"),
+            i(vg, "/apex_monthly_upkeep_cr"),
+            i(vg, "/total_vanguard_monthly_upkeep_cr"),
+        ));
+        if b(vg, "/monarch_away_direct_rule_locked") {
+            out.push_str(&format!(
+                "  [MONARCH CAMPAIGN LOCK] {}\n",
+                s(vg, "/monarch_away_reason_zh")
+            ));
+        }
         if let Some(apex) = vg.get("apex").filter(|v| v.is_object()) {
             out.push_str(&format!(
-                "  [APEX] id={} 「{}」{} ({}) status={} armor={} pen={} fp={} hp={}\n",
+                "  [APEX] id={} 「{}」{} ({}) monarch_self={} status={} armor={} pen={} fp={} hp={} ready={}\n",
                 s(apex, "/id"),
                 s(apex, "/honorific_title"),
                 s(apex, "/name"),
                 s(apex, "/title_zh"),
+                b(apex, "/is_monarch_self"),
                 s(apex, "/status_kind"),
                 i(apex, "/stats/armor_tier"),
                 i(apex, "/stats/penetration"),
                 i(apex, "/stats/firepower"),
                 fmt_bp(i(apex, "/hp_bp")),
+                fmt_bp(i(apex, "/readiness_bp")),
             ));
         }
         if let Some(ws) = vg.get("warriors").and_then(Value::as_array) {
             for w in ws {
                 out.push_str(&format!(
-                    "  [WARRIOR] id={} 「{}」{} status={} loc={} armor={} pen={} fp={} hp={} kills={}\n",
+                    "  [WARRIOR] id={} 「{}」{} status={} loc={} armor={} pen={} fp={} hp={} ready={} kills={}\n",
                     s(w, "/id"),
                     s(w, "/honorific_title"),
                     s(w, "/name"),
@@ -1670,6 +1692,7 @@ fn render_fleets(out: &mut String, view: &Value) {
                     i(w, "/stats/penetration"),
                     i(w, "/stats/firepower"),
                     fmt_bp(i(w, "/hp_bp")),
+                    fmt_bp(i(w, "/readiness_bp")),
                     i(w, "/kills_total"),
                 ));
             }

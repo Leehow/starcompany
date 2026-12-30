@@ -3155,3 +3155,28 @@
 .v2-work-progress .v2-between { gap: 6px; flex-wrap: wrap; }
 .v2-work-progress progress { width: 100%; height: 6px; accent-color: #52ceef; }
 .v2-work-progress small { font-size: 11px; }
+
+.sc-studio .sc-champion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  border-color: #d5ae5c85;
+}
+.sc-champion .vg-likeness,
+.sc-crown-seal {
+  flex: none;
+  width: 76px;
+  height: 90px;
+  object-fit: cover;
+  border-radius: 40px 40px 12px 12px;
+  border: 1px solid #dfb761;
+}
+.sc-crown-seal {
+  display: grid;
+  place-items: center;
+  background: radial-gradient(#664424, #20162a);
+  color: #ffdf99;
+  font-size: 26px;
+}

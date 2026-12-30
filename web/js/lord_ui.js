@@ -1549,6 +1549,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
 
   // ==================== TAB 1B: PURE-CREDIT FISCAL, 8-SECTOR INDEPENDENT FIRMS & LOCAL PROTECTION ====================
   function renderPlanetsTab(ctx) {
+    const vg = ctx.raw?.military?.vanguard;
     const sorted = [...ctx.ownedPlanets].sort((a, b) => {
       const capA = a.id === ctx.myPolity?.capital_planet_id ? 0 : 1;
       const capB = b.id === ctx.myPolity?.capital_planet_id ? 0 : 1;
@@ -1645,6 +1646,11 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             </div>
           `,
         })}
+
+        ${isDirect && vg?.monarch_away_direct_rule_locked ? `<aside class="vg-royal-alert" role="alert" data-morph-key="planet-royal-alert">
+          <strong>⚠ 御驾离京 · ${escapeHtml(vg.monarch_away_reason_zh)}</strong>
+          <button type="button" class="v2-btn" data-jump-tab="warroom" data-jump-section="army">⚔ 前往装甲整备殿召回皇帝</button>
+        </aside>` : ''}
 
         ${p.queue?.length || civicQueue.length ? `
           <section class="v2-card" data-morph-key="construction-${escapeHtml(p.id)}">
@@ -2806,8 +2812,8 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             </div>
           `,
         })}
-        <!-- 5-Tier Elite Army, 4-Path/5-Crisis Evolution & Apex/10-Warrior 6-Slot Wargear Studio -->
-        ${renderLordVanguardStudioHtml(ctx.raw, ctx.royalFleets, [...ctx.shipsMap.values()], openFoldKeys, ctx.ownedPlanets)}
+        <!-- 5-Tier Elite Army, 4-Path/5-Crisis Evolution & Vanguard 6-Slot Wargear Studio -->
+        ${renderLordVanguardStudioHtml({ ...ctx.raw, my_polity: ctx.myPolity }, ctx.royalFleets, [...ctx.shipsMap.values()], openFoldKeys, ctx.ownedPlanets)}
 
         <!-- Multi-Branch Ground Warfare & Boarding Corps -->
         ${renderLordGroundWarfareHtml(ctx.raw, ctx.royalFleets, [...ctx.shipsMap.values()], openFoldKeys)}
@@ -4052,7 +4058,13 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       renderCurrentTab(true);
       return;
     }
-    if (btn.dataset.jumpTab) return setTab(btn.dataset.jumpTab);
+    if (btn.dataset.jumpTab) {
+      if (btn.dataset.jumpSocietySubtab) societyUiState.subTab = btn.dataset.jumpSocietySubtab;
+      if (btn.dataset.jumpSocietyPage && societyUiState.engineering) {
+        societyUiState.engineering.page = btn.dataset.jumpSocietyPage;
+      }
+      return setTab(btn.dataset.jumpTab, '', btn.dataset.jumpSection || '');
+    }
     if (btn.dataset.pickRfqHull) {
       const h = btn.dataset.pickRfqHull;
       const presets = {

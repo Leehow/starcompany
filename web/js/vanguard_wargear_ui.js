@@ -1,5 +1,5 @@
 // StarCompany V2 — 5-Tier Elite Army, 4-Path & 5-Crisis Gradual Evolution,
-// National Apex Champion (1) & Individually Kitted Space Warriors (<=10) 6-Slot SVG Wargear Designer,
+// National Apex Champion (1) & Individually Kitted Space Warriors 6-Slot SVG Wargear Designer,
 // Drag-and-Drop Individual Ship Embarkation, Personal Titles, & High-Stakes Revival UI.
 //
 // Strict Engineering Rules:
@@ -58,6 +58,7 @@ const ROUTE_PILLS = [
 ];
 
 let currentRoom;
+let selectedRecruitRouteKey = null;
 let selectedWarriorId = null;
 let selectedSlotKey = 'armor_shell';
 // Discard an old draft when a completed refit changes the authoritative mount list.
@@ -486,12 +487,97 @@ function rack(w, draft, options, parts) {
     ${!options.length ? '<small>暂无适用部件，可在下方军械署锻造。</small>' : ''}
   </section>`;
 }
+export function vanguardPortrait(route, kind) {
+  const file = portraits[route]?.[kind]?.[0];
+  return file ? `<img class="vg-likeness" src="/assets/vanguard/armor_${file}.jpg" decoding="sync" alt="">` : '';
+}
+
+function serviceBadges(w) {
+  return `${w.is_monarch_self ? '<span class="v2-pill v2-pill-gold">👑 皇帝御驾</span>' : ''}
+    <span class="${w.readiness_bp < 10000 ? 'vg-amber' : 'v2-good'}">战备 ${pct(w.readiness_bp)}</span>`;
+}
+
+const starMap = '<button type="button" class="v2-btn v2-btn-sm" data-jump-tab="ideology" data-jump-society-page="horizon">✦ 飞升星图</button>';
+const selectable = (g) => !g.superseded && (g.warrior_unlocked || g.apex_unlocked);
+
+function routeCard(g, selected) {
+  const hint = g.warrior_unlocked ? g.apex_gate_hint_zh : g.warrior_gate_hint_zh;
+  const stage = (open, name) => `<span class="${open ? 'v2-good' : ''}">${open ? '✓' : '锁'} ${name}</span>`;
+  return `<article class="vg-route" data-morph-key="vg-route-${h(g.route_key)}">
+    <button type="button" data-vg-recruit-route="${h(g.route_key)}" aria-pressed="${selected}" ${selectable(g) ? '' : 'disabled'} title="${h(hint)}">
+      ${vanguardPortrait(g.route_key, 'warrior')}
+      <span><b>${h(g.label_zh)}</b><small>${g.superseded ? '已取代' : g.is_active_path ? '当前路线' : selected ? '已选征募' : selectable(g) ? '可选' : '未解锁'}</small></span>
+      <progress aria-label="${h(g.label_zh)}解锁进度" max="10000" value="${h(g.progress_bp)}"></progress>
+      <span class="vg-chips">${stage(g.warrior_unlocked, '一阶·战士')}${stage(g.apex_unlocked, '二阶·冠军')}</span>
+      <small class="vg-hint">${h(hint)}</small>
+    </button>
+    ${g.superseded || (g.warrior_unlocked && g.apex_unlocked) ? '' : g.route_key === 'mortal_sovereign'
+      ? '<small>龙骨与重炮 · 一阶 G3 / 二阶 G4</small>' : starMap}
+  </article>`;
+}
+
+function recruitHall(vg, planets, capital, incumbent, job) {
+  const gates = vg.route_gates || [];
+  const gate = gates.find(g => g.route_key === selectedRecruitRouteKey && selectable(g))
+    || gates.find(g => g.route_key === vg.active_route_key) || gates[0];
+  if (!gate) return '';
+  if (selectedRecruitRouteKey !== gate.route_key) selectedRecruitRouteKey = null;
+  const rk = gate.route_key;
+  const fields = `<input type="hidden" name="route_kind" value="${h(rk)}">
+    <div class="vg-line">
+      <select class="v2-select" aria-label="遴选星球" name="planet_id">
+        ${planets.map(p => `<option value="${h(p.id)}">${h(p.name)}</option>`).join('') || '<option value="">暂无可用兵源星</option>'}
+      </select>
+      <input class="v2-input" name="custom_name" aria-label="自定义名号" placeholder="自定义名号（选填）">
+    </div>`;
+  const apexOpen = gate.apex_unlocked && !gate.superseded;
+  const seat = incumbent || job;
+  const apexDetails = seat ? `<div class="vg-stack" data-morph-key="vg-seat-summary">
+    <strong>${seat.is_monarch_self ? '👑 皇帝御驾 · ' : ''}${incumbent
+      ? h(incumbent.name) : `觉醒锻造中 · 余 ${h(job.days_left)} 日 ${h(job.custom_name)}`}</strong>
+    ${incumbent ? `${statusPillHtml(incumbent)}
+      <button type="button" class="v2-btn" data-vanguard-pick="${h(incumbent.id)}">检阅国家冠军</button>` : ''}
+  </div>` : `<form class="vg-stack" data-form-vg-recruit data-morph-key="vg-recruit-apex">
+    ${!apexOpen ? `<div class="vg-amber">${h(gate.apex_gate_hint_zh)} ${rk !== 'mortal_sovereign' ? starMap : ''}</div>` : ''}
+    ${fields}
+    <input type="hidden" name="capital_planet_id" value="${h(capital)}">
+    <div>${h(vg.apex_cost_cr)} Cr · 兵源 ${h(vg.apex_manpower_draft)} 人 · ${h(vg.apex_awaken_days)} 日 · 维保 ${h(vg.apex_monthly_upkeep_cr)} Cr/月</div>
+    <button type="submit" class="v2-btn v2-btn-amber" data-vg-recruit-kind="apex" ${apexOpen && planets.length ? '' : 'disabled'}>册封臣下觉醒冠军</button>
+    <div class="vg-self">${h(vg.apex_monarch_self_cost_cr)} Cr · 0 征兵（于首都启封）· ${h(vg.apex_awaken_days)} 日 · 维保 ${h(vg.apex_monthly_upkeep_cr)} Cr/月</div>
+    <small class="vg-warning">⚠ 代价：皇帝登舰或离京出征期间，全部直辖星行政/建设/征兵操控将被锁定，班师回首都下舰即恢复亲政（封臣与总督星自主运作不受影响）！</small>
+    <button type="submit" class="v2-btn v2-btn-amber" data-vg-recruit-kind="monarch_self" ${apexOpen && capital ? '' : 'disabled'}>👑 皇帝亲身自我改造（御驾亲征）</button>
+  </form>`;
+  return `<section class="vg-stack" data-morph-key="vg-recruit-hall">
+    <strong>精英征募与飞升解锁大厅</strong>
+    <div class="vg-routes">${gates.map(g => routeCard(g, g === gate)).join('')}</div>
+    <div class="vg-recruits" data-morph-key="vg-recruit-row">
+      <form class="vg-stack vg-enlist" data-morph-key="vg-recruit" data-form-vg-recruit>
+        <header>${vanguardPortrait(rk, 'warrior')}<div><strong>⚔ 遴选星际战士</strong><b>${h(gate.warrior_title_zh)}</b></div></header>
+        <div>本次造价 <b>${h(vg.next_warrior_cost_cr)} Cr</b>（战舰级累进造价 · 无硬人数上限）</div>
+        <div>月度维保 <b>${h(vg.warrior_monthly_upkeep_cr)} Cr/月</b>（欠饷将自然衰减战备）</div>
+        <div>遴选兵源 ${h(vg.warrior_manpower_draft)} 人 · 工期 ${h(vg.warrior_recruit_days)} 日</div>
+        ${!gate.warrior_unlocked || gate.superseded ? `<div class="vg-amber">${h(gate.warrior_gate_hint_zh)}</div>` : ''}
+        ${fields}
+        <button type="submit" class="v2-btn v2-btn-primary" data-vg-recruit-kind="warrior" ${gate.warrior_unlocked && !gate.superseded && planets.length ? '' : 'disabled'}>⚔ 遴选星际战士</button>
+      </form>
+      <article class="vg-stack vg-enlist vg-crown" data-morph-key="vg-crown">
+        <header>${vanguardPortrait(seat?.route_kind || rk, 'apex')}<div>
+          <strong>👑 圣殿与桂冠殿堂 · 国家冠军（唯一席位）</strong>
+          <b>${h(incumbent?.title_zh || gates.find(g => g.route_key === job?.route_kind)?.apex_title_zh || gate.apex_title_zh)}</b>
+          <button type="button" class="v2-btn v2-btn-sm" data-jump-tab="council" data-jump-section="inner" data-jump-society-subtab="wings">🎭 查看圣殿与桂冠殿堂</button>
+        </div></header>
+        ${apexDetails}
+      </article>
+    </div>
+  </section>`;
+}
+
 function warriorCard(w) {
   const mobile = ['planet', 'ship'].includes(w.status_kind);
   return `<button type="button" class="vg-tile" data-morph-key="vg-card-${h(w.id)}" data-vanguard-pick="${h(w.id)}"
     aria-pressed="${w.id === selectedWarriorId}" draggable="${mobile}" data-drag-warrior-id="${h(w.id)}">
     <strong>${w.is_apex ? orbitalCrest() : ''}${h(w.name)} ${h(w.honorific_title)}</strong>
-    <span>${h(w.title_zh)} · 生命 ${pct(w.hp_bp)}</span>${statusPillHtml(w)}
+    <span>${h(w.title_zh)} · 生命 ${pct(w.hp_bp)}</span>${statusPillHtml(w)} ${serviceBadges(w)}
     <small>甲 ${num(w.stats?.armor_tier)} · 穿 ${num(w.stats?.penetration)} · 战 ${num(w.xp_battles)} · 斩 ${num(w.kills_total)}</small>
   </button>`;
 }
@@ -524,6 +610,7 @@ function casket(w, pending) {
 export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], openFoldKeys = new Set(), ownedPlanets = []) {
   if (currentRoom !== undefined && view?.room_id !== currentRoom) {
     selectedSlotKey = filters.lord = 'armor_shell';
+    selectedRecruitRouteKey = null;
     selectedWarriorId = null;
     baselines.clear();
     pendingDraftSlotsByWarrior.clear();
@@ -555,7 +642,10 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
   const opPlanets = (Array.isArray(ownedPlanets) ? ownedPlanets : []).filter(
     (p) => p && (p.stage === 'operational' || p.stage?.kind === 'operational'),
   );
-  const defaultPlanetId = opPlanets[0]?.id || '';
+  const capital = view.my_polity?.capital_planet_id || view.polity?.capital_planet_id || opPlanets[0]?.id || '';
+  const incumbent = vg.apex?.status_kind === 'hall_of_heroes' ? null : vg.apex;
+  const apexJob = recruitQueue.find(j => j.is_apex);
+  const activeCount = warriors.filter(w => w.status_kind !== 'fallen' && w.status_kind !== 'hall_of_heroes').length;
 
   const draftSlots = activeChamp ? getVanguardDraftSlots(activeChamp) : {};
   const pvKey = activeChamp ? getWargearPreviewKey(activeChamp.id, draftSlots) : '';
@@ -574,20 +664,16 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
   const mobile = ['ship', 'planet'].includes(w?.status_kind);
   return `<section class="vg vg-stack" data-morph-key="lord-vanguard-studio">
     <div class="vg-between" data-morph-key="vg-heading">
-      <strong class="vg-title">战神与星际战士 · 装甲整备殿</strong>
-      <span>战神 ${vg.apex ? 1 : 0}/1　战士 ${warriors.filter((x) => x.status_kind !== 'hall_of_heroes').length}/${num(vg.max_warriors)}</span>
+      <strong class="vg-title">国家冠军与星际战士 · 装甲整备殿</strong>
+      <span>国家冠军 ${incumbent ? '在任' : apexJob ? '觉醒中' : '虚席'} · 现役战士 ${activeCount} 名 · 月度战舰级维保 ${h(vg.total_vanguard_monthly_upkeep_cr)} Cr/月</span>
     </div>
-    <div class="vg-line" data-morph-key="vg-recruit-row">
-      <form class="v2-row" data-morph-key="vg-recruit" data-form-vg-recruit style="gap:6px;flex-wrap:wrap">
-              <select class="v2-select" aria-label="遴选星球" name="planet_id" style="font-size:11.5px;min-width:120px">
-                ${opPlanets.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === defaultPlanetId ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
-              </select>
-              <input class="v2-input" name="custom_name" placeholder="自定义名号（选填）" style="width:125px;font-size:11.5px"/>
-              <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary" data-vg-recruit-kind="warrior">⚔ 遴选星际战士</button>
-              <button type="submit" class="v2-btn v2-btn-sm v2-btn-amber" data-vg-recruit-kind="apex" ${vg.apex_eligible && !vg.apex ? '' : 'disabled'}>觉醒国家战神</button>
-            </form>
-      <small>${h(vg.apex_gate_hint_zh)}</small>
-    </div>
+    <aside class="vg-royal-alert" role="alert" data-morph-key="vg-royal-alert" ${vg.monarch_away_direct_rule_locked ? '' : 'hidden'}>
+      ${vg.monarch_away_direct_rule_locked ? `
+        <strong>⚠ 御驾离京 · ${h(vg.monarch_away_reason_zh)}</strong>
+        ${vg.apex ? `<button type="button" class="v2-btn" data-vanguard-pick="${h(vg.apex.id)}">检阅御驾 · 前往登舰坞</button>` : ''}
+      ` : ''}
+    </aside>
+    ${recruitHall(vg, opPlanets, capital, incumbent, apexJob)}
     <div class="vg-roster" data-morph-key="vg-roster-list">${allChamps.map(warriorCard).join('')}</div>
     <div class="vg-dock" ${w ? '' : 'hidden'} data-morph-key="vg-drag-dock">
       <div class="vg-between"><b>个人登舰坞 · 拖入一名战士</b>
@@ -620,7 +706,7 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
         w
           ? `<div class="vg-between" data-morph-key="identity-${h(w.id)}">
         <div><strong class="vg-title">${w.is_apex ? orbitalCrest() : ''}${h(w.name)} ${h(w.honorific_title)}</strong>
-          ${statusPillHtml(w)} <small>${h(w.title_zh)} · 战 ${num(w.xp_battles)} · 斩 ${num(w.kills_total)} · 复生 ${num(w.revivals_succeeded)}</small></div>
+          ${statusPillHtml(w)} ${serviceBadges(w)} <small>${h(w.title_zh)} · 战 ${num(w.xp_battles)} · 斩 ${num(w.kills_total)} · 复生 ${num(w.revivals_succeeded)}</small></div>
         <form class="vg-line" data-form-vg-customize="${h(w.id)}">
           <input class="v2-input" aria-label="名号" name="custom_name" value="${h(w.name)}" placeholder="战士名号">
           <input class="v2-input" aria-label="称号" name="honorific_title" value="${h(w.honorific_title)}" placeholder="专属称号">
@@ -643,7 +729,7 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
       }
     </div>
     <div class="vg-grid" ${recruitQueue.length || refitQueue.length || revivalQueue.length ? '' : 'hidden'} data-morph-key="vg-active-queues">
-      ${recruitQueue.map((j) => jobCard(j, 'recruit', `${j.is_apex ? '战神觉醒' : '战士遴选'} · ${j.custom_name || ''}`)).join('')}
+      ${recruitQueue.map((j) => jobCard(j, 'recruit', `${j.is_monarch_self ? '👑 皇帝亲身改造' : j.is_apex ? '冠军觉醒' : '战士遴选'} · ${j.custom_name || ''}`)).join('')}
       ${refitQueue.map((j) => jobCard(j, 'refit', '换装调试 · ' + j.warrior_name)).join('')}
       ${revivalQueue.map((j) => jobCard(j, 'revival', `${j.deluxe_protocol ? '圣匣抢救' : '标准复活'} · ${j.warrior_name} · 成功率 ${pct(j.success_chance_bp)}`)).join('')}
     </div>
@@ -741,7 +827,7 @@ function jobCard(j, kind, title, slot) {
   return `<article class="vg-job ${j.is_rd_prototype ? 'vg-rd' : ''}" data-morph-key="job-${h(j.job_id)}">
     <div class="vg-between"><div class="vg-line">${kind === 'forge' ? gearArt(j.part_id, slot, j.is_rd_prototype) : ''}<strong>${h(title)}</strong></div><span>${num(j.completed_days)} / ${num(j.total_days)} 日 · 余 ${num(j.days_left)} 日</span></div>
     <progress aria-label="${h(title)}" value="${num(j.completed_days)}" max="${Math.max(1, num(j.total_days))}"></progress>
-    <div class="vg-between"><small>${kind === 'refit' ? '调试期间保留原装' : `可退 ${num(j.refundable)} 信用点${kind === 'recruit' ? '及全部兵源' : ''}`}</small>
+    <div class="vg-between"><small>${kind === 'refit' ? '调试期间保留原装' : `可退 ${num(j.refundable)} 信用点${kind === 'recruit' && !j.is_monarch_self ? '及全部兵源' : ''}`}</small>
       <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-vg-cancel-${kind}="${h(j.job_id)}">取消工单</button></div>
   </article>`;
 }
@@ -880,6 +966,12 @@ async function fetchWargearPreview(getRoomAuth, warriorId, draftSlots, onDone) {
 }
 
 export function handleVanguardUiClick(targetEl, rootEl, sendCmd, rerender, getRoomAuth) {
+  const recruitRoute = targetEl.closest?.('[data-vg-recruit-route]');
+  if (recruitRoute && !recruitRoute.disabled) {
+    selectedRecruitRouteKey = recruitRoute.dataset.vgRecruitRoute;
+    rerender?.();
+    return true;
+  }
   const filter = targetEl.closest?.('[data-vg-filter]');
   if (filter) {
     const { vgRole, vgFilter } = filter.dataset;
@@ -906,8 +998,10 @@ export function handleVanguardUiClick(targetEl, rootEl, sendCmd, rerender, getRo
   }
   const pickCard = targetEl.closest?.('[data-vanguard-pick]');
   if (pickCard) {
+    const revealDock = pickCard.closest?.('.vg-royal-alert, .vg-crown');
     setSelectedVanguardWarriorId(pickCard.dataset.vanguardPick);
     rerender?.();
+    if (revealDock) rootEl?.querySelector('.vg-dock')?.scrollIntoView({ block: 'center' });
     return true;
   }
   const slotNode = targetEl.closest?.('[data-vanguard-select-slot]');
@@ -1002,11 +1096,14 @@ export function handleVanguardUiChange(targetEl, rerender, getRoomAuth) {
 export function handleVanguardUiSubmit(form, submitter, sendCmd) {
   if (form.matches?.('[data-form-vg-recruit]')) {
     const fd = new FormData(form);
-    const isApex = submitter?.dataset?.vgRecruitKind === 'apex';
+    const recruitKind = submitter?.dataset?.vgRecruitKind;
+    const self = recruitKind === 'monarch_self';
     sendCmd?.({
       type: 'start_vanguard_recruit',
-      planet_id: String(fd.get('planet_id') || ''),
-      is_apex: isApex,
+      planet_id: String((self && fd.get('capital_planet_id')) || fd.get('planet_id') || ''),
+      is_apex: self || recruitKind === 'apex',
+      is_monarch_self: self,
+      route_kind: fd.get('route_kind') || null,
       custom_name: String(fd.get('custom_name') || '').trim() || null,
     });
     return true;

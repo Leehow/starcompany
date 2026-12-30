@@ -53,7 +53,7 @@ function M.evaluate_wargear_loadout(ctx)
   local heat_cap = is_apex and 120 or 55
   local heat_gen = 0
   local mass = is_apex and 90 or 55
-  local aura_bp = is_apex and 1200 or 250
+  local aura_bp = is_apex and (1200 + (rdef.base_cohesion_aura_bp or 0)) or (250 + (rdef.warrior_cohesion_aura_bp or 0))
 
   local equipped = ctx.equipped_part_ids or {}
   local errors = {}
@@ -207,6 +207,35 @@ function M.evaluate_polity_army_evolution(ctx)
     regen_recovery_bp = ((best.regen_recovery_bp or 0) * scale_bp) // 10000,
     upkeep_good = best.upkeep_good or "armaments",
     supply_scale_bp = scale_bp,
+  }
+end
+
+-- 3. 战舰级单兵征募边际成本与月维护费报价（无人数硬上限，靠真实国库/人才筛选边际递涨与月维护自然限流）
+function M.compute_vanguard_recruit_quote(ctx)
+  local root = wg_root()
+  local tp = root.tier_physics or {}
+  local is_apex = ctx.is_apex == true
+  local is_monarch = ctx.is_monarch_self == true
+  local active_warriors = math.max(0, ctx.active_warrior_count or 0)
+  if is_apex then
+    local cost = is_monarch and (tp.apex_monarch_self_cost_cr or 6500) or (tp.apex_awaken_cost_cr or 4500)
+    local draft = is_monarch and 0 or (tp.apex_awaken_manpower_draft or 25000)
+    return {
+      cost_cr = math.max(100, cost),
+      manpower_draft = math.max(0, draft),
+      total_days = math.max(10, tp.apex_awaken_days or 360),
+      monthly_upkeep_cr = math.max(10, tp.apex_monthly_upkeep_cr or 120),
+    }
+  end
+  local base_cost = math.max(100, tp.warrior_recruit_cost_cr or 1800)
+  local step_bp = math.max(0, tp.warrior_marginal_cost_step_bp or 2500)
+  local mult_bp = 10000 + active_warriors * step_bp
+  local cost = (base_cost * mult_bp) // 10000
+  return {
+    cost_cr = math.max(base_cost, cost),
+    manpower_draft = math.max(100, tp.warrior_recruit_manpower_draft or 10000),
+    total_days = math.max(10, tp.warrior_recruit_days or 180),
+    monthly_upkeep_cr = math.max(5, tp.warrior_monthly_upkeep_cr or 45),
   }
 end
 

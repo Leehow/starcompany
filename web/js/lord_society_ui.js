@@ -1,6 +1,7 @@
 // All selections and unsent drafts are local to one mounted Lord seat.
 // Persisted policy, channels, risk and diagnostics come from the room.
 import { LORD_ART, RESOURCE_ZH } from './lord_art.js';
+import { vanguardPortrait } from './vanguard_wargear_ui.js';
 import { renderPortraitMedallionSvg } from './noble_portraits.js';
 import { esc, key, art, badge, row, group, fold, button } from './lord_society_controls.js';
 import { renderEngineering, engineeringAction, engineeringInput, syncEngineering, routeLinks } from './lord_institution_ui.js';
@@ -923,6 +924,37 @@ export function renderOuterPolicyHtml(view, u) {
     ${p?.compact_acceptance_band_zh ? badge(invited ? p.compact_acceptance_band_zh : '暂无可邀封臣', 'gold') : ''}${verdict(p)}
   </section>`;
 }
+function championSeat(cs) {
+  if (!cs) return '';
+  const vacant = cs.status === 'vacant';
+  const portrait = vacant ? '<span class="sc-crown-seal" aria-hidden="true">👑⚔</span>' : vanguardPortrait(cs.route_kind, 'apex');
+  let detail;
+  switch (cs.status) {
+    case 'vacant':
+      detail = `虚席以待 · 帝国唯一冠军席位 ${cs.eligible ? badge('二阶已解锁', 'mint') : esc(cs.gate_hint_zh)}`;
+      break;
+    case 'awakening':
+      detail = `🔥 觉醒锻造中 · 余 ${esc(cs.days_left)} 日 ${cs.is_monarch_self ? badge('👑 皇帝亲身改造', 'gold') : ''}`;
+      break;
+    case 'appointed':
+      detail = `${esc(cs.champion_name)} · ${esc(cs.title_zh)} ${badge(`战 ${cs.xp_battles} · 斩 ${cs.kills_total}`, 'gold')}`;
+      break;
+    case 'monarch_self':
+      detail = `👑 皇帝御驾亲任 · ${esc(cs.champion_name)} ${cs.monarch_away_direct_rule_locked
+        ? badge('⚠ 御驾离京 · 直辖领锁定', 'red') : badge('✓ 在京坐镇 · 直辖正常', 'mint')}`;
+      break;
+    case 'fallen':
+      detail = `${esc(cs.champion_name)} ${badge('⚰ 重伤休眠待抢救', 'red')}`;
+      break;
+    default:
+      return '';
+  }
+  return `<article class="sc-panel sc-portrait sc-champion wide" ${key('imperial-champion')}>
+    <header>${portrait}<div><h3>国家冠军 · 帝国唯一席位</h3>${detail}</div></header>
+    <button type="button" class="sc-btn royal" data-jump-tab="warroom" data-jump-section="army">⚔ 前往装甲整备殿${vacant ? '册封 / 皇帝改造' : cs.status === 'fallen' ? '抢救' : '检阅'}</button>
+  </article>`;
+}
+
 function wingsHall(view) {
   const w = view.society.wings;
   const mood = {
@@ -940,6 +972,7 @@ function wingsHall(view) {
     )}
     <div class="sc-portraits">
       ${portraitCard(view, 'ecclesiastical', 'ecclesiastical_head', '⛪ 星域圣殿大祭司', w.ecclesiastical_seat, w.living_deity_proclaimed ? '活体真神' : '祭仪与信仰', true)}
+      ${championSeat(w.champion_seat)}
       ${laureates.map(([id, label, hint]) => portraitCard(view, 'laureate', id, label, w.laureate_seats[id], hint)).join('')}
     </div></section>`;
 }

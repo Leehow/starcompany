@@ -1086,6 +1086,35 @@ fn apply_command_core(
     }
 }
 
+fn ensure_monarch_direct_rule_available(
+    world: &WorldV2,
+    polity_id: &str,
+    planet_id: Option<&str>,
+) -> Result<(), CoreError> {
+    let Some(lock_reason) = crate::v2::vanguard::is_monarch_away_direct_rule_locked(world, polity_id)
+    else {
+        return Ok(());
+    };
+    if let Some(pid) = planet_id {
+        if let Some(planet) = world.galaxy.planets.get(pid) {
+            if planet.owner_polity.as_deref() == Some(polity_id) {
+                let is_direct = world
+                    .governance
+                    .planets
+                    .get(pid)
+                    .map(|r| matches!(r.governance, PlanetGovernance::DirectRule))
+                    .unwrap_or(true);
+                if !is_direct {
+                    // Vassal fiefs and Governor planets continue running autonomously;
+                    // only direct-rule royal domains are locked while the Emperor campaigns away.
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(CoreError::InvalidAction(lock_reason))
+}
+
 fn dispatch_command_inner(
     world: &mut WorldV2,
     seat: &Seat,
@@ -1146,38 +1175,54 @@ fn dispatch_command_inner(
                 industry_tax_bp,
                 consumption_tax_goods,
             },
-        ) => crate::v2::planetary::set_planet_tax(
-            world,
-            polity_id,
-            planet_id,
-            *use_empire_default,
-            *poll_tax_tier,
-            *industry_tax_bp,
-            consumption_tax_goods.clone(),
-        ),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            crate::v2::planetary::set_planet_tax(
+                world,
+                polity_id,
+                planet_id,
+                *use_empire_default,
+                *poll_tax_tier,
+                *industry_tax_bp,
+                consumption_tax_goods.clone(),
+            )
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::BuildPlanetDistrict {
                 planet_id,
                 district,
             },
-        ) => crate::v2::planetary::lord_build_district(world, polity_id, planet_id, *district),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            crate::v2::planetary::lord_build_district(world, polity_id, planet_id, *district)
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::BuildPlanetBuilding {
                 planet_id,
                 building,
             },
-        ) => crate::v2::planetary::lord_build_building(world, polity_id, planet_id, *building),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            crate::v2::planetary::lord_build_building(world, polity_id, planet_id, *building)
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::DemolishPlanetStructure { planet_id, target },
-        ) => crate::v2::planetary::lord_demolish_structure(world, polity_id, planet_id, *target),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            crate::v2::planetary::lord_demolish_structure(world, polity_id, planet_id, *target)
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::SetPlanetDevFocus { planet_id, focus },
-        ) => crate::v2::planetary::set_planet_dev_focus(world, polity_id, planet_id, *focus),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            crate::v2::planetary::set_planet_dev_focus(world, polity_id, planet_id, *focus)
+        }
         (Seat::Lord { polity_id }, SeatCommand::InvestPlanet { planet_id, amount }) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
             crate::v2::planetary::invest_planet(world, polity_id, planet_id, *amount)
         }
         (
@@ -1187,22 +1232,28 @@ fn dispatch_command_inner(
                 tax_bp,
                 planet_id,
             },
-        ) => crate::v2::planetary::set_sector_tax(
-            world,
-            polity_id,
-            *sector,
-            *tax_bp,
-            planet_id.as_deref(),
-        ),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, planet_id.as_deref())?;
+            crate::v2::planetary::set_sector_tax(
+                world,
+                polity_id,
+                *sector,
+                *tax_bp,
+                planet_id.as_deref(),
+            )
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::SetCityConsumptionTax { tax_bp, planet_id },
-        ) => crate::v2::planetary::set_city_consumption_tax(
-            world,
-            polity_id,
-            *tax_bp,
-            planet_id.as_deref(),
-        ),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, planet_id.as_deref())?;
+            crate::v2::planetary::set_city_consumption_tax(
+                world,
+                polity_id,
+                *tax_bp,
+                planet_id.as_deref(),
+            )
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::SubsidizeFirm {
@@ -1210,18 +1261,27 @@ fn dispatch_command_inner(
                 sector,
                 amount,
             },
-        ) => crate::v2::planetary::subsidize_firm(world, polity_id, planet_id, *sector, *amount),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            crate::v2::planetary::subsidize_firm(world, polity_id, planet_id, *sector, *amount)
+        }
         (Seat::Lord { polity_id }, SeatCommand::SubsidizePlayerCorp { amount }) => {
             crate::v2::planetary::subsidize_player_corp(world, polity_id, *amount)
         }
         (
             Seat::Lord { polity_id },
             SeatCommand::BuildImperialProject { planet_id, project },
-        ) => crate::v2::planetary::build_imperial_project(world, polity_id, planet_id, *project),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            crate::v2::planetary::build_imperial_project(world, polity_id, planet_id, *project)
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::StartEmpireWonder { wonder },
-        ) => crate::v2::planetary::start_empire_wonder(world, polity_id, *wonder),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, None)?;
+            crate::v2::planetary::start_empire_wonder(world, polity_id, *wonder)
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::SetLocalIndustryPolicy {
@@ -1231,16 +1291,19 @@ fn dispatch_command_inner(
                 enable_anti_takeover,
                 protected_sector,
             },
-        ) => crate::v2::corporate_market::set_local_industry_policy(
-            world,
-            polity_id,
-            planet_id,
-            *import_barrier_bp,
-            *local_preference_bp,
-            *enable_anti_takeover,
-            *protected_sector,
-            false,
-        ),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            crate::v2::corporate_market::set_local_industry_policy(
+                world,
+                polity_id,
+                planet_id,
+                *import_barrier_bp,
+                *local_preference_bp,
+                *enable_anti_takeover,
+                *protected_sector,
+                false,
+            )
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::SetPlanetRouting {
@@ -1250,15 +1313,18 @@ fn dispatch_command_inner(
                 sell_domestic_bp,
                 export_intl_bp,
             },
-        ) => vic3_economy::set_planet_routing(
-            world,
-            polity_id,
-            planet_id,
-            depot_system_id.clone(),
-            *store_depot_bp,
-            *sell_domestic_bp,
-            *export_intl_bp,
-        ),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            vic3_economy::set_planet_routing(
+                world,
+                polity_id,
+                planet_id,
+                depot_system_id.clone(),
+                *store_depot_bp,
+                *sell_domestic_bp,
+                *export_intl_bp,
+            )
+        }
         (Seat::Lord { polity_id }, SeatCommand::SetRdSubsidy { monthly_amount }) => {
             if monthly_amount.raw() < 0 {
                 return Err(CoreError::InvalidAction("研发补贴不能为负".into()));
@@ -2548,9 +2614,12 @@ fn dispatch_command_inner(
                 unit_kind,
                 count_k,
             },
-        ) => super::ground_warfare::recruit_ground_regiment(
-            world, polity_id, planet_id, unit_kind, *count_k,
-        ),
+        ) => {
+            ensure_monarch_direct_rule_available(world, polity_id, Some(planet_id))?;
+            super::ground_warfare::recruit_ground_regiment(
+                world, polity_id, planet_id, unit_kind, *count_k,
+            )
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::EmbarkGroundForces {
@@ -2592,6 +2661,7 @@ fn dispatch_command_inner(
             SeatCommand::StartVanguardRecruit {
                 planet_id,
                 is_apex,
+                is_monarch_self,
                 route_kind,
                 custom_name,
             },
@@ -2600,6 +2670,7 @@ fn dispatch_command_inner(
             polity_id,
             planet_id,
             *is_apex,
+            *is_monarch_self,
             route_kind.as_deref(),
             custom_name.as_deref(),
         ),
@@ -3860,8 +3931,9 @@ fn step_day_v2_inner(
         // --- [p5a-swarm-multicorp] Slot 9a: Lua SwarmDirector (authorizes Cycle 1 & 2+ strain/scale/breach) + Slot 9b: Rust settlement ---
         notes.extend(super::void_swarm::run_swarm_director_month(world, host)?);
         notes.extend(super::void_swarm::settle_void_swarm_month(world)?);
-        // --- [ground-boarding-multi-branch] Slot 10: Ground warfare settlement (updates colony ownership!) ---
+        // --- [ground-boarding-multi-branch] Slot 10: Ground warfare & Vanguard upkeep settlement ---
         notes.extend(super::ground_warfare::settle_ground_warfare_month(world)?);
+        notes.extend(super::vanguard::settle_vanguard_month(world)?);
         // --- [wild-deep-space-factions] Slot 11a: Rust ecology/purge + Slot 11b: Lua WildDirector ---
         notes.extend(super::wild_factions::settle_wild_factions_month_core(world)?);
         notes.extend(super::wild_factions::run_wild_director_month(world, host)?);

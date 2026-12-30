@@ -241,7 +241,11 @@ pub struct WargearItem {
     pub crafted_by_corp_id: Option<String>,
 }
 
-/// One individually named & kitted Vanguard Champion (1 Apex + up to 10 Space Warriors per polity).
+fn default_readiness_bp() -> u32 {
+    10_000
+}
+
+/// One individually named & kitted Vanguard Champion (Hall-of-Laureates unique Apex + battleship-cost Space Warriors).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VanguardWarrior {
     pub id: String,
@@ -251,11 +255,18 @@ pub struct VanguardWarrior {
     #[serde(default)]
     pub honorific_title: String,
     pub is_apex: bool,
+    /// True when the reigning Monarch personally underwent royal self-augmentation to take the
+    /// Hall of Laureates Champion seat (campaigning away from the capital locks direct-rule planets!).
+    #[serde(default)]
+    pub is_monarch_self: bool,
     pub route_kind: VanguardRouteKind,
     pub origin_planet_id: PlanetId,
     pub location: VanguardLocation,
     /// Current integrity / health (`0..=10_000 bp`; `0` -> Fallen awaiting costly Revival!).
     pub hp_bp: u32,
+    /// Real upkeep-backed combat readiness (`3_500..=10_000 bp`; decays organically when battleship-grade upkeep is underfunded!).
+    #[serde(default = "default_readiness_bp")]
+    pub readiness_bp: u32,
     pub xp_battles: u32,
     pub kills_total: i64,
     #[serde(default)]
@@ -280,11 +291,13 @@ pub struct VanguardRevivalJob {
     pub cost_escrowed: Milli,
 }
 
-/// Timed escrow job for recruiting a Space Warrior or awakening the unique National Apex Champion.
+/// Timed escrow job for recruiting a Space Warrior or awakening the Hall-of-Laureates Champion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VanguardRecruitJob {
     pub job_id: String,
     pub is_apex: bool,
+    #[serde(default)]
+    pub is_monarch_self: bool,
     pub route_kind: VanguardRouteKind,
     pub planet_id: PlanetId,
     pub custom_name: String,
@@ -392,10 +405,20 @@ pub struct VanguardDailyCfg {
     pub apex_reawaken_cooldown_days: u64,
     pub warrior_recruit_days: u32,
     pub warrior_recruit_cost_cr: i64,
+    pub warrior_marginal_cost_step_bp: i64,
     pub warrior_recruit_manpower_draft: i64,
+    pub warrior_monthly_upkeep_cr: i64,
     pub apex_awaken_days: u32,
     pub apex_awaken_cost_cr: i64,
+    pub apex_monarch_self_cost_cr: i64,
     pub apex_awaken_manpower_draft: i64,
+    pub apex_monthly_upkeep_cr: i64,
+    pub warrior_unlock_mortal_min_gen: u8,
+    pub apex_unlock_mortal_min_gen: u8,
+    pub warrior_unlock_ascension_progress_bp: i64,
+    pub unfunded_upkeep_readiness_decay_bp: u32,
+    pub funded_upkeep_readiness_recover_bp: u32,
+    pub min_unfunded_readiness_bp: u32,
     pub wargear_refit_base_days: u32,
     pub wargear_rd_base_days: u32,
     pub wargear_rd_cost_cr: i64,
@@ -432,16 +455,26 @@ impl VanguardDailyCfg {
             fort_breach_max_reduction_bp: get("fort_breach_max_reduction_bp", 7_500).clamp(0, 9_500),
             vanguard_embark_days: get("vanguard_embark_days", 1).max(1) as u32,
             apex_max_per_polity: get("apex_max_per_polity", 1).max(1) as usize,
-            warriors_max_per_polity: get("warriors_max_per_polity", 10).max(1) as usize,
+            warriors_max_per_polity: get("warriors_max_per_polity", 0).max(0) as usize,
             warrior_wound_recovery_days: get("warrior_wound_recovery_days", 90).max(1) as u32,
             apex_wound_recovery_days: get("apex_wound_recovery_days", 180).max(1) as u32,
             apex_reawaken_cooldown_days: get("apex_reawaken_cooldown_days", 720).max(30) as u64,
-            warrior_recruit_days: get("warrior_recruit_days", 60).max(1) as u32,
-            warrior_recruit_cost_cr: get("warrior_recruit_cost_cr", 180).max(10),
-            warrior_recruit_manpower_draft: get("warrior_recruit_manpower_draft", 1_000).max(100),
+            warrior_recruit_days: get("warrior_recruit_days", 180).max(1) as u32,
+            warrior_recruit_cost_cr: get("warrior_recruit_cost_cr", 1_800).max(100),
+            warrior_marginal_cost_step_bp: get("warrior_marginal_cost_step_bp", 2_500).max(0),
+            warrior_recruit_manpower_draft: get("warrior_recruit_manpower_draft", 10_000).max(100),
+            warrior_monthly_upkeep_cr: get("warrior_monthly_upkeep_cr", 45).max(5),
             apex_awaken_days: get("apex_awaken_days", 360).max(10) as u32,
-            apex_awaken_cost_cr: get("apex_awaken_cost_cr", 1_200).max(100),
-            apex_awaken_manpower_draft: get("apex_awaken_manpower_draft", 10_000).max(1_000),
+            apex_awaken_cost_cr: get("apex_awaken_cost_cr", 4_500).max(100),
+            apex_monarch_self_cost_cr: get("apex_monarch_self_cost_cr", 6_500).max(100),
+            apex_awaken_manpower_draft: get("apex_awaken_manpower_draft", 25_000).max(1_000),
+            apex_monthly_upkeep_cr: get("apex_monthly_upkeep_cr", 120).max(10),
+            warrior_unlock_mortal_min_gen: get("warrior_unlock_mortal_min_gen", 3).clamp(1, 6) as u8,
+            apex_unlock_mortal_min_gen: get("apex_unlock_mortal_min_gen", 4).clamp(1, 6) as u8,
+            warrior_unlock_ascension_progress_bp: get("warrior_unlock_ascension_progress_bp", 5_000).clamp(1_000, 10_000),
+            unfunded_upkeep_readiness_decay_bp: get("unfunded_upkeep_readiness_decay_bp", 1_800).clamp(100, 5_000) as u32,
+            funded_upkeep_readiness_recover_bp: get("funded_upkeep_readiness_recover_bp", 1_200).clamp(100, 5_000) as u32,
+            min_unfunded_readiness_bp: get("min_unfunded_readiness_bp", 3_500).clamp(1_000, 8_000) as u32,
             wargear_refit_base_days: get("wargear_refit_base_days", 6).max(1) as u32,
             wargear_rd_base_days: get("wargear_rd_base_days", 30).max(1) as u32,
             wargear_rd_cost_cr: get("wargear_rd_cost_cr", 140).max(10),
@@ -950,31 +983,372 @@ pub fn set_force_doctrine(
     ))
 }
 
-/// Queue timed recruitment of an individually named Space Warrior (max 10) OR awakening of the unique National Apex (max 1).
-/// Strictly conserves manpower (`PlanetPopPool::naval_reserve_persons` or `civilian_persons`) and holds funds in `work_orders` escrow!
+/// Evaluate strict 2-stage route-locked unlock eligibility for ALL 4 vanguard routes:
+/// - Transcendent Ascensions (`gene_splicing`, `silicon_singularity`, `noosphere_resonance`):
+///   Stage 1 (Space Warriors): Phase-transition depth (`covered_layers >= req`, `tag_coverage >= req * 50%`,
+///     `material_coverage >= req * 50%`, `corp_gen >= min_gen - 1`) OR already proclaimed.
+///   Stage 2 (National Champion in Hall of Laureates): Corresponding ascension `proclaimed == true`.
+/// - Pure Unascended Humanity (`mortal_sovereign`, Option A):
+///   Superseded once any of the 3 transcendent ascensions is proclaimed!
+///   Stage 1 (Space Warriors): `keel_gravity_materials >= G3 && heavy_naval_ordnance >= G3`.
+///   Stage 2 (National Champion): `(keel_gravity_materials >= G4 && heavy_naval_ordnance >= G4) || cosmopolitan_ark.proclaimed`.
+pub fn evaluate_vanguard_route_gates(
+    world: &WorldV2,
+    polity_id: &str,
+) -> (VanguardRouteKind, Vec<ViewVanguardRouteGate>) {
+    let cfg = VanguardDailyCfg::from_world(world);
+    let data = world.data();
+    let gens = polity_frontier_gens(world, polity_id);
+    let ps = world.society.polities.get(polity_id);
+
+    // Check if any of the 3 transcendent ascensions is already proclaimed (locks empire strictly to that path!)
+    let proclaimed_transcendent: Option<VanguardRouteKind> = [
+        VanguardRouteKind::GeneSplicing,
+        VanguardRouteKind::SiliconSingularity,
+        VanguardRouteKind::NoosphereResonance,
+    ]
+    .into_iter()
+    .find(|r| {
+        r.society_ascension_key()
+            .and_then(|k| ps.and_then(|s| s.ascension_routes.get(k)))
+            .is_some_and(|ar| ar.proclaimed)
+    });
+
+    let cosmopolitan_proclaimed = ps
+        .and_then(|s| s.ascension_routes.get("cosmopolitan_ark"))
+        .is_some_and(|ar| ar.proclaimed);
+
+    let keel_gen = gens.get("keel_gravity_materials").copied().unwrap_or(1);
+    let ord_gen = gens.get("heavy_naval_ordnance").copied().unwrap_or(1);
+
+    let all_routes = [
+        VanguardRouteKind::MortalSovereign,
+        VanguardRouteKind::GeneSplicing,
+        VanguardRouteKind::SiliconSingularity,
+        VanguardRouteKind::NoosphereResonance,
+    ];
+    let mut gates = Vec::with_capacity(4);
+    for r in all_routes {
+        let superseded = proclaimed_transcendent.is_some_and(|p| p != r);
+        let (label_zh, warrior_unlocked, apex_unlocked, progress_bp, warrior_hint, apex_hint) =
+            if r == VanguardRouteKind::MortalSovereign {
+                let w_gen = cfg.warrior_unlock_mortal_min_gen;
+                let a_gen = cfg.apex_unlock_mortal_min_gen;
+                let w_ok = !superseded && keel_gen >= w_gen && ord_gen >= w_gen;
+                let a_ok = !superseded
+                    && ((keel_gen >= a_gen && ord_gen >= a_gen) || cosmopolitan_proclaimed);
+                let p_bp = if superseded {
+                    0
+                } else if a_ok {
+                    10_000
+                } else {
+                    let denom = (i64::from(a_gen) * 2).max(2);
+                    let num = i64::from(keel_gen.min(a_gen)) + i64::from(ord_gen.min(a_gen));
+                    ((num * 10_000) / denom).clamp(0, 9_500) as u32
+                };
+                let w_hint = if superseded {
+                    format!(
+                        "本国已宣告「{}」，精英体系已唯一绑定该飞升路线",
+                        proclaimed_transcendent.unwrap().apex_title_zh()
+                    )
+                } else if w_ok {
+                    format!("已解锁：纯人类军工达标（龙骨 G{keel_gen} / 重炮 G{ord_gen}），可遴选「铁誓破阵者」")
+                } else {
+                    format!(
+                        "未解锁：需龙骨材料与电磁重炮基础科研均达 G{w_gen}（当前 龙骨 G{keel_gen} / 重炮 G{ord_gen}）"
+                    )
+                };
+                let a_hint = if superseded {
+                    w_hint.clone()
+                } else if a_ok {
+                    "已解锁：可铸造名人堂唯一冠军「万军执旗者」，或由皇帝亲身自我改造御驾亲征".to_string()
+                } else {
+                    format!(
+                        "未解锁：需龙骨材料与电磁重炮均达 G{a_gen}（当前 G{keel_gen}/G{ord_gen}）或完成「星城启蒙共同体」宣告"
+                    )
+                };
+                ("凡人巅峰 · 纯工业重装", w_ok, a_ok, p_bp, w_hint, a_hint)
+            } else {
+                let soc_key = r.society_ascension_key().unwrap_or("");
+                let rdef = data.section(&format!("/society/compact_and_ascension/ascension_routes/{soc_key}"));
+                let soc_label = rdef
+                    .and_then(|v| v.get("label_zh"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(soc_key);
+                let req_layers = rdef
+                    .and_then(|v| v.get("required_layers"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3) as u8;
+                let req_tag = rdef
+                    .and_then(|v| v.get("min_tag_coverage_bp"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(16_000);
+                let req_mat = rdef
+                    .and_then(|v| v.get("min_material_intensity_bp"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(4_000);
+                let req_frontier = rdef
+                    .and_then(|v| v.get("min_corp_frontier"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("closed_loop_biosphere");
+                let req_gen = rdef
+                    .and_then(|v| v.get("min_corp_gen"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4) as u8;
+                let stage1_gen = req_gen.saturating_sub(1).max(2);
+                let stage1_tag = (req_tag * cfg.warrior_unlock_ascension_progress_bp) / 10_000;
+                let stage1_mat = (req_mat * cfg.warrior_unlock_ascension_progress_bp) / 10_000;
+
+                let ar = ps.and_then(|s| s.ascension_routes.get(soc_key));
+                let cur_layers = ar.map(|a| a.covered_layers).unwrap_or(0);
+                let cur_tag = ar.map(|a| i64::from(a.tag_coverage_bp)).unwrap_or(0);
+                let cur_mat = ar.map(|a| i64::from(a.material_coverage_bp)).unwrap_or(0);
+                let proclaimed = ar.is_some_and(|a| a.proclaimed);
+                let cur_gen = gens.get(req_frontier).copied().unwrap_or(1);
+
+                let phase_ready = cur_layers >= req_layers
+                    && cur_tag >= stage1_tag
+                    && cur_mat >= stage1_mat
+                    && cur_gen >= stage1_gen;
+                let w_ok = !superseded && (proclaimed || phase_ready);
+                let a_ok = !superseded && proclaimed;
+
+                let p_bp = if superseded {
+                    0
+                } else if proclaimed {
+                    10_000
+                } else {
+                    let l_p = ((i64::from(cur_layers.min(req_layers)) * 10_000) / i64::from(req_layers.max(1))).min(10_000);
+                    let t_p = ((cur_tag.min(req_tag) * 10_000) / req_tag.max(1)).min(10_000);
+                    let m_p = ((cur_mat.min(req_mat) * 10_000) / req_mat.max(1)).min(10_000);
+                    let g_p = ((i64::from(cur_gen.min(req_gen)) * 10_000) / i64::from(req_gen.max(1))).min(10_000);
+                    ((l_p + t_p + m_p + g_p) / 4).clamp(0, 9_500) as u32
+                };
+
+                let w_hint = if superseded {
+                    format!(
+                        "本国已锁定其他飞升路线，无法跨线征募「{}」",
+                        r.warrior_title_zh()
+                    )
+                } else if w_ok {
+                    format!("第一段已解锁：「{soc_label}」已进入相变期，可遴选「{}」", r.warrior_title_zh())
+                } else {
+                    format!(
+                        "第一段未解锁：需「{soc_label}」三层思潮齐全（{cur_layers}/{req_layers}层）、思潮≥{}%（{}%）、产业≥{}%（{}%）且核心科研≥G{stage1_gen}（G{cur_gen}）",
+                        stage1_tag / 100,
+                        cur_tag / 100,
+                        stage1_mat / 100,
+                        cur_mat / 100,
+                    )
+                };
+                let a_hint = if superseded {
+                    w_hint.clone()
+                } else if a_ok {
+                    format!("第二段已解锁：已完成「{soc_label}」宣告，可觉醒名人堂唯一冠军「{}」或由皇帝自我改造", r.apex_title_zh())
+                } else {
+                    format!("第二段未解锁：需在「主体思想 → 飞升相变征兆」正式完成「{soc_label}」飞升宣告")
+                };
+                (soc_label, w_ok, a_ok, p_bp, w_hint, a_hint)
+            };
+
+        gates.push(ViewVanguardRouteGate {
+            route_key: r.as_str().to_string(),
+            label_zh: label_zh.to_string(),
+            warrior_title_zh: r.warrior_title_zh().to_string(),
+            apex_title_zh: r.apex_title_zh().to_string(),
+            warrior_unlocked,
+            apex_unlocked,
+            superseded,
+            is_active_path: false,
+            progress_bp,
+            warrior_gate_hint_zh: warrior_hint,
+            apex_gate_hint_zh: apex_hint,
+        });
+    }
+
+    let pref = world
+        .governance
+        .vanguard
+        .polities
+        .get(polity_id)
+        .map(|v| v.preferred_route)
+        .unwrap_or(VanguardRouteKind::MortalSovereign);
+    let active_route = if let Some(p) = proclaimed_transcendent {
+        p
+    } else if gates
+        .iter()
+        .any(|g| g.route_key == pref.as_str() && g.warrior_unlocked)
+    {
+        pref
+    } else if let Some(best) = gates
+        .iter()
+        .filter(|g| g.warrior_unlocked)
+        .max_by_key(|g| g.progress_bp)
+    {
+        VanguardRouteKind::parse_str(&best.route_key).unwrap_or(VanguardRouteKind::MortalSovereign)
+    } else {
+        pref
+    };
+
+    for g in &mut gates {
+        if g.route_key == active_route.as_str() {
+            g.is_active_path = true;
+        }
+    }
+
+    (active_route, gates)
+}
+
+/// Authoritative battleship-grade recruitment cost & upkeep quote via `combat/vanguard_wargear.lua`.
+pub fn quote_vanguard_recruit_via_lua(
+    world: &WorldV2,
+    is_apex: bool,
+    is_monarch_self: bool,
+    active_warrior_count: usize,
+) -> (i64, i64, u32, i64) {
+    let cfg = VanguardDailyCfg::from_world(world);
+    let ctx = json!({
+        "is_apex": is_apex,
+        "is_monarch_self": is_monarch_self,
+        "active_warrior_count": active_warrior_count as i64,
+    });
+    if let Ok(val) = eval_world_lua_policy(
+        world,
+        "combat/vanguard_wargear.lua",
+        "compute_vanguard_recruit_quote",
+        &ctx,
+    ) {
+        let cost = val.get("cost_cr").and_then(Value::as_i64).unwrap_or(0);
+        let draft = val.get("manpower_draft").and_then(Value::as_i64).unwrap_or(-1);
+        let days = val.get("total_days").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let upkeep = val.get("monthly_upkeep_cr").and_then(Value::as_i64).unwrap_or(0);
+        if cost > 0 && draft >= 0 && days > 0 && upkeep > 0 {
+            return (cost, draft, days, upkeep);
+        }
+    }
+    if is_apex {
+        let cost = if is_monarch_self {
+            cfg.apex_monarch_self_cost_cr
+        } else {
+            cfg.apex_awaken_cost_cr
+        };
+        let draft = if is_monarch_self {
+            0
+        } else {
+            cfg.apex_awaken_manpower_draft
+        };
+        (cost, draft, cfg.apex_awaken_days, cfg.apex_monthly_upkeep_cr)
+    } else {
+        let mult_bp = 10_000 + (active_warrior_count as i64) * cfg.warrior_marginal_cost_step_bp;
+        let cost = ((cfg.warrior_recruit_cost_cr * mult_bp) / 10_000).max(cfg.warrior_recruit_cost_cr);
+        (
+            cost,
+            cfg.warrior_recruit_manpower_draft,
+            cfg.warrior_recruit_days,
+            cfg.warrior_monthly_upkeep_cr,
+        )
+    }
+}
+
+/// Returns `Some(reason_zh)` whenever the reigning Emperor personally underwent self-augmentation
+/// (`apex.is_monarch_self == true`) and is currently away from the Empire's capital planet on campaign,
+/// locking all manual Direct-Rule planetary controls until the Monarch returns home to the capital!
+pub fn is_monarch_away_direct_rule_locked(world: &WorldV2, polity_id: &str) -> Option<String> {
+    let apex = world
+        .governance
+        .vanguard
+        .polities
+        .get(polity_id)
+        .and_then(|vs| vs.apex.as_ref())?;
+    if !apex.is_monarch_self {
+        return None;
+    }
+    let cap_pl = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_planet_id.as_str())
+        .unwrap_or("");
+    match &apex.location {
+        VanguardLocation::Planet { planet_id } if planet_id == cap_pl => None,
+        VanguardLocation::HallOfHeroes { .. } => None,
+        VanguardLocation::Ship { ship_id } => {
+            let sname = world
+                .assets
+                .ships
+                .get(ship_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or(ship_id.as_str());
+            Some(format!(
+                "皇帝正御驾亲征在舰「{sname}」，离京出征期间所有直辖领无法亲自操控！请让皇帝返回首都行星下舰即可恢复亲政。"
+            ))
+        }
+        VanguardLocation::Planet { planet_id } => {
+            let pname = world
+                .galaxy
+                .planets
+                .get(planet_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or(planet_id.as_str());
+            Some(format!(
+                "皇帝正亲征驻守外星「{pname}」，未坐镇首都期间所有直辖领无法亲自操控！班师回首都即可恢复亲政。"
+            ))
+        }
+        VanguardLocation::Recovering { days_left, .. } => Some(format!(
+            "皇帝御驾亲征重伤休养中（余 {days_left} 日），伤愈归朝前所有直辖领暂无法亲自操控！"
+        )),
+        VanguardLocation::Fallen { .. } => Some(
+            "皇帝御驾亲征陨落停灵休眠棺，直辖领陷入摄政停摆！请立即前往装甲整备殿启动圣匣抢救复活皇帝！"
+                .to_string(),
+        ),
+    }
+}
+
+/// Queue timed recruitment of an individually named Space Warrior (NO hard count cap — naturally limited
+/// by battleship-grade progressive cost, manpower screening & monthly upkeep!) OR awakening of the
+/// Hall-of-Laureates unique National Apex Champion (subject OR Emperor self-augmentation).
+/// Strictly enforces 2-stage route-locked unlock gates and conserves money & natural persons!
 pub fn start_vanguard_recruit(
     world: &mut WorldV2,
     polity_id: &str,
     planet_id: &str,
     is_apex: bool,
+    is_monarch_self: bool,
     route_str: Option<&str>,
     custom_name: Option<&str>,
 ) -> Result<String, CoreError> {
     let cfg = VanguardDailyCfg::from_world(world);
-    let Some(pl) = world.galaxy.planets.get(planet_id) else {
-        return Err(CoreError::InvalidAction(format!("找不到星球: {planet_id}")));
+    let cap_pl = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_planet_id.clone())
+        .unwrap_or_default();
+    let effective_planet_id = if is_apex && is_monarch_self {
+        cap_pl.clone()
+    } else {
+        planet_id.to_string()
+    };
+    let Some(pl) = world.galaxy.planets.get(&effective_planet_id) else {
+        return Err(CoreError::InvalidAction(format!(
+            "找不到星球: {effective_planet_id}"
+        )));
     };
     if pl.owner_polity.as_deref() != Some(polity_id) || pl.stage != ColonizationStage::Operational {
-        return Err(CoreError::InvalidAction("只能在已运营的本国星球启动遴选/觉醒试炼".into()));
+        return Err(CoreError::InvalidAction(
+            "只能在已运营的本国星球启动遴选/觉醒试炼".into(),
+        ));
     }
-    let evo = resolve_polity_army_evolution(world, polity_id);
+
+    let (active_route, route_gates) = evaluate_vanguard_route_gates(world, polity_id);
     let route_kind = match route_str {
         Some(s) if !s.trim().is_empty() => VanguardRouteKind::parse_str(s)?,
-        _ => VanguardRouteKind::parse_str(&evo.route_key).unwrap_or(VanguardRouteKind::MortalSovereign),
+        _ => active_route,
     };
+    let gate = route_gates
+        .iter()
+        .find(|g| g.route_key == route_kind.as_str())
+        .ok_or_else(|| CoreError::InvalidAction("未知精英演化路线".into()))?;
 
-    // Check strict polity caps (1 Apex, 10 Warriors) and Ascension/Tech gates for Apex
-    {
+    let active_warrior_count = {
         let vs = world
             .governance
             .vanguard
@@ -987,7 +1361,7 @@ pub fn start_vanguard_recruit(
             });
             if apex_active || vs.recruit_queue.iter().any(|j| j.is_apex) {
                 return Err(CoreError::InvalidAction(
-                    "每国严格至多拥有 1 位国家顶点战神（现役、待复活或在孕育中）".into(),
+                    "圣殿与桂冠殿堂的「帝国至高战神（国家冠军）」席位已有在任或在铸者，该席位天然唯一".into(),
                 ));
             }
             if world.clock.day < vs.apex_reawaken_ready_day {
@@ -996,85 +1370,62 @@ pub fn start_vanguard_recruit(
                     vs.apex_reawaken_ready_day - world.clock.day
                 )));
             }
-            // Verify Ascension proclaimed (or Mortal G4+ peak tech)
-            let gens = polity_frontier_gens(world, polity_id);
-            let ok_gate = match route_kind {
-                VanguardRouteKind::MortalSovereign => {
-                    gens.get("heavy_naval_ordnance").copied().unwrap_or(1) >= 4
-                        && gens.get("keel_gravity_materials").copied().unwrap_or(1) >= 4
-                }
-                _ => route_kind
-                    .society_ascension_key()
-                    .and_then(|k| {
-                        world
-                            .society
-                            .polities
-                            .get(polity_id)
-                            .and_then(|ps| ps.ascension_routes.get(k))
-                    })
-                    .is_some_and(|ar| ar.proclaimed),
-            };
-            if !ok_gate {
-                return Err(CoreError::InvalidAction(
-                    if route_kind == VanguardRouteKind::MortalSovereign {
-                        "铸造凡人巅峰「天穹大元帅」需要重炮与龙骨材料基础科研均达 G4 及以上".into()
-                    } else {
-                        format!(
-                            "觉醒「{}」需要先在社科商议中完成对应飞升宣告",
-                            route_kind.apex_title_zh()
-                        )
-                    },
-                ));
+            if !gate.apex_unlocked {
+                return Err(CoreError::InvalidAction(gate.apex_gate_hint_zh.clone()));
             }
         } else {
+            if is_monarch_self {
+                return Err(CoreError::InvalidAction(
+                    "皇帝亲身自我改造仅适用于进入圣殿与桂冠殿堂的「国家冠军（战神）」唯一席位".into(),
+                ));
+            }
+            if !gate.warrior_unlocked {
+                return Err(CoreError::InvalidAction(gate.warrior_gate_hint_zh.clone()));
+            }
             let cur_cnt = vs
                 .warriors
                 .iter()
                 .filter(|w| !matches!(w.location, VanguardLocation::HallOfHeroes { .. }))
                 .count()
                 + vs.recruit_queue.iter().filter(|j| !j.is_apex).count();
-            if cur_cnt >= cfg.warriors_max_per_polity {
+            if cfg.warriors_max_per_polity > 0 && cur_cnt >= cfg.warriors_max_per_polity {
                 return Err(CoreError::InvalidAction(format!(
                     "独立星际战士编制已达上限（{}/{} 名）",
                     cur_cnt, cfg.warriors_max_per_polity
                 )));
             }
         }
-    }
-
-    let draft_need = if is_apex {
-        cfg.apex_awaken_manpower_draft
-    } else {
-        cfg.warrior_recruit_manpower_draft
-    };
-    let cost = Milli::from_int(if is_apex {
-        cfg.apex_awaken_cost_cr
-    } else {
-        cfg.warrior_recruit_cost_cr
-    });
-    let total_days = if is_apex {
-        cfg.apex_awaken_days
-    } else {
-        cfg.warrior_recruit_days
+        vs.warriors
+            .iter()
+            .filter(|w| !matches!(w.location, VanguardLocation::HallOfHeroes { .. }))
+            .count()
+            + vs.recruit_queue.iter().filter(|j| !j.is_apex).count()
     };
 
-    // Check & reserve conserved candidate manpower (`naval_reserve` first, then `civilian_persons`)
-    let pool = world
-        .polities
-        .get_mut(polity_id)
-        .and_then(|p| p.pop_pools.get_mut(planet_id))
-        .ok_or_else(|| CoreError::InvalidAction("找不到星球人口池".into()))?;
-    let avail = pool.naval_reserve_persons + pool.civilian_persons;
-    if avail < draft_need {
-        return Err(CoreError::InvalidAction(format!(
-            "星球可遴选兵源不足（需 {draft_need} 人参与淬炼，当前可用 {avail} 人）"
-        )));
+    let (cost_cr, draft_need, total_days, _upkeep_cr) =
+        quote_vanguard_recruit_via_lua(world, is_apex, is_apex && is_monarch_self, active_warrior_count);
+    let cost = Milli::from_int(cost_cr);
+
+    // Reserve conserved candidate manpower when drafting subjects (Emperor self-augmentation drafts 0 conscripts!)
+    let (mut from_res, mut from_civ) = (0i64, 0i64);
+    if draft_need > 0 {
+        let pool = world
+            .polities
+            .get_mut(polity_id)
+            .and_then(|p| p.pop_pools.get_mut(&effective_planet_id))
+            .ok_or_else(|| CoreError::InvalidAction("找不到星球人口池".into()))?;
+        let avail = pool.naval_reserve_persons + pool.civilian_persons;
+        if avail < draft_need {
+            return Err(CoreError::InvalidAction(format!(
+                "星球可遴选兵源不足（需 {draft_need} 人参与淬炼，当前可用 {avail} 人）"
+            )));
+        }
+        from_res = pool.naval_reserve_persons.min(draft_need);
+        from_civ = draft_need - from_res;
+        pool.naval_reserve_persons -= from_res;
+        pool.civilian_persons -= from_civ;
+        pool.ground_training_persons += draft_need;
     }
-    let from_res = pool.naval_reserve_persons.min(draft_need);
-    let from_civ = draft_need - from_res;
-    pool.naval_reserve_persons -= from_res;
-    pool.civilian_persons -= from_civ;
-    pool.ground_training_persons += draft_need;
 
     let job_id = world.ids.alloc(if is_apex { "vapx" } else { "vwarr" });
     if let Err(e) = super::work_orders::hold(
@@ -1084,38 +1435,42 @@ pub fn start_vanguard_recruit(
         AccountId::Households(polity_id.to_string()),
         cost,
         u64::from(total_days),
-        if is_apex {
-            format!("国家战神觉醒铸造：{}", route_kind.apex_title_zh())
+        if is_apex && is_monarch_self {
+            format!("皇帝亲身终极改造：{}", route_kind.apex_title_zh())
+        } else if is_apex {
+            format!("国家冠军觉醒铸造：{}", route_kind.apex_title_zh())
         } else {
-            format!("星际战士遴选淬炼：{}", route_kind.warrior_title_zh())
+            format!("星际战士战舰级遴选淬炼：{}", route_kind.warrior_title_zh())
         },
     ) {
-        // Atomic rollback of manpower if treasury insufficient!
-        if let Some(pool) = world
-            .polities
-            .get_mut(polity_id)
-            .and_then(|p| p.pop_pools.get_mut(planet_id))
-        {
-            pool.ground_training_persons -= draft_need;
-            pool.naval_reserve_persons += from_res;
-            pool.civilian_persons += from_civ;
+        if draft_need > 0 {
+            if let Some(pool) = world
+                .polities
+                .get_mut(polity_id)
+                .and_then(|p| p.pop_pools.get_mut(&effective_planet_id))
+            {
+                pool.ground_training_persons -= draft_need;
+                pool.naval_reserve_persons += from_res;
+                pool.civilian_persons += from_civ;
+            }
         }
         return Err(e);
     }
 
-    let next_idx = world
-        .governance
-        .vanguard
+    let next_idx = active_warrior_count + 1;
+    let monarch_title = world
         .polities
         .get(polity_id)
-        .map(|v| v.warriors.len() + v.recruit_queue.len() + 1)
-        .unwrap_or(1);
+        .map(|p| format!("{}·御驾亲征", p.name))
+        .unwrap_or_else(|| "帝国皇帝·御驾亲征".to_string());
     let name = custom_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            if is_apex {
+            if is_apex && is_monarch_self {
+                monarch_title
+            } else if is_apex {
                 route_kind.apex_title_zh().to_string()
             } else {
                 format!("{}·第{}号", route_kind.warrior_title_zh(), next_idx)
@@ -1132,8 +1487,9 @@ pub fn start_vanguard_recruit(
         .push(VanguardRecruitJob {
             job_id: job_id.clone(),
             is_apex,
+            is_monarch_self: is_apex && is_monarch_self,
             route_kind,
-            planet_id: planet_id.to_string(),
+            planet_id: effective_planet_id,
             custom_name: name.clone(),
             drafted_persons: draft_need,
             started_day: world.clock.day,
@@ -1142,10 +1498,15 @@ pub fn start_vanguard_recruit(
             cost_escrowed: cost,
         });
 
-    Ok(format!(
-        "已立项「{name}」试炼工单（{job_id} · 工期 {total_days} 日 · 托管 {} Cr，可随时取消）",
-        cost.raw() / 1_000
-    ))
+    if is_apex && is_monarch_self {
+        Ok(format!(
+            "👑 已启动皇帝亲身终极改造「{name}」（{job_id} · 工期 {total_days} 日 · 托管 {cost_cr} Cr；改造完成并登舰出征离京期间，所有直辖领将锁定无法亲自操控）"
+        ))
+    } else {
+        Ok(format!(
+            "已立项「{name}」试炼工单（{job_id} · 工期 {total_days} 日 · 托管 {cost_cr} Cr · 抽调 {draft_need} 兵源，可随时取消）"
+        ))
+    }
 }
 
 /// Fair regret/cancellation for any in-progress Space Warrior recruit or Apex awakening job (100% conserved!).
@@ -1170,13 +1531,15 @@ pub fn cancel_vanguard_recruit(
         .recruit_queue
         .remove(idx);
     let refund = super::work_orders::settle(&mut world.ledger, &job.job_id, u64::from(job.days_left))?;
-    if let Some(pool) = world
-        .polities
-        .get_mut(polity_id)
-        .and_then(|p| p.pop_pools.get_mut(&job.planet_id))
-    {
-        pool.ground_training_persons -= job.drafted_persons;
-        pool.naval_reserve_persons += job.drafted_persons;
+    if job.drafted_persons > 0 {
+        if let Some(pool) = world
+            .polities
+            .get_mut(polity_id)
+            .and_then(|p| p.pop_pools.get_mut(&job.planet_id))
+        {
+            pool.ground_training_persons -= job.drafted_persons;
+            pool.naval_reserve_persons += job.drafted_persons;
+        }
     }
     Ok(format!(
         "已取消「{}」试炼，退回 {} Cr 且 {} 名候选人全数归队",
@@ -1913,15 +2276,17 @@ pub fn step_vanguard_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> 
     // Commit completed recruits/awakenings with exact manpower & escrow conservation
     for (pid, job) in completed_recruits {
         let _ = super::work_orders::settle(&mut world.ledger, &job.job_id, 0);
-        // 1 champion emerges; remaining candidates return to `naval_reserve_persons` (0 person drift!)
-        if let Some(pool) = world
-            .polities
-            .get_mut(&pid)
-            .and_then(|p| p.pop_pools.get_mut(&job.planet_id))
-        {
-            pool.ground_training_persons -= job.drafted_persons;
-            pool.ground_garrison_persons += 1;
-            pool.naval_reserve_persons += job.drafted_persons - 1;
+        // 1 subject champion emerges; remaining candidates return to `naval_reserve_persons` (0 person drift!)
+        if job.drafted_persons > 0 {
+            if let Some(pool) = world
+                .polities
+                .get_mut(&pid)
+                .and_then(|p| p.pop_pools.get_mut(&job.planet_id))
+            {
+                pool.ground_training_persons -= job.drafted_persons;
+                pool.ground_garrison_persons += 1;
+                pool.naval_reserve_persons += job.drafted_persons - 1;
+            }
         }
         let wid = world.ids.alloc(if job.is_apex { "apex" } else { "swar" });
         let base_stats = compute_baked_loadout_stats(
@@ -1940,14 +2305,20 @@ pub fn step_vanguard_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> 
             } else {
                 job.route_kind.warrior_title_zh().to_string()
             },
-            honorific_title: String::new(),
+            honorific_title: if job.is_monarch_self {
+                "御驾亲征".to_string()
+            } else {
+                String::new()
+            },
             is_apex: job.is_apex,
+            is_monarch_self: job.is_monarch_self,
             route_kind: job.route_kind,
             origin_planet_id: job.planet_id.clone(),
             location: VanguardLocation::Planet {
                 planet_id: job.planet_id.clone(),
             },
             hp_bp: 10_000,
+            readiness_bp: 10_000,
             xp_battles: 0,
             kills_total: 0,
             revivals_succeeded: 0,
@@ -1957,11 +2328,18 @@ pub fn step_vanguard_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> 
         let vs = world.governance.vanguard.polities.entry(pid.clone()).or_default();
         if job.is_apex {
             vs.apex = Some(warrior);
-            notes.push(format!(
-                "👑 【国家战神降临】「{}」觉醒铸成，可在军械库装配六槽位圣物神装并乘高速快舰出征！",
-                job.custom_name
-            ));
-        } else if vs.warriors.len() < cfg.warriors_max_per_polity {
+            if job.is_monarch_self {
+                notes.push(format!(
+                    "👑 【皇帝亲身改造完成】「{}」已入驻圣殿与桂冠殿堂唯一冠军席位！登舰出征离京期间，帝国所有直辖领将暂锁定无法操控。",
+                    job.custom_name
+                ));
+            } else {
+                notes.push(format!(
+                    "👑 【帝国冠军降临】「{}」觉醒铸成并入驻圣殿与桂冠殿堂唯一冠军席位，可在军械库装配六槽神装出征！",
+                    job.custom_name
+                ));
+            }
+        } else if cfg.warriors_max_per_polity == 0 || vs.warriors.len() < cfg.warriors_max_per_polity {
             vs.warriors.push(warrior);
             notes.push(format!(
                 "⚔ 【星际战士入列】「{}」完成淬炼，现可单独配置六槽位战斗部件！",
@@ -2203,7 +2581,11 @@ pub fn compute_baked_loadout_stats(
     let mut heat_cap = if is_apex { 120i64 } else { 55i64 };
     let mut heat_gen = 0i64;
     let mut mass = if is_apex { 90i64 } else { 55i64 };
-    let mut aura_bp = if is_apex { 1200i64 } else { 250i64 };
+    let mut aura_bp = if is_apex {
+        1_200i64 + rg("base_cohesion_aura_bp", 0)
+    } else {
+        250i64 + rg("warrior_cohesion_aura_bp", 0)
+    };
 
     for pid in equipped_part_ids {
         let Some(part) = find_catalog_part(data, pid) else {
@@ -2314,10 +2696,12 @@ pub fn collect_deployed_vanguard_for_fleet(
             return;
         }
         let hp_scale = i128::from(w.hp_bp.clamp(2_000, 10_000));
+        let ready_scale = i128::from(w.readiness_bp.clamp(3_500, 10_000));
+        let eff_scale = (hp_scale * ready_scale) / 10_000;
         out.count += 1;
         out.has_apex |= w.is_apex;
-        out.total_firepower += (i128::from(w.stats.firepower) * hp_scale) / 10_000;
-        out.total_defense += (i128::from(w.stats.defense) * hp_scale) / 10_000;
+        out.total_firepower += (i128::from(w.stats.firepower) * eff_scale) / 10_000;
+        out.total_defense += (i128::from(w.stats.defense) * eff_scale) / 10_000;
         out.peak_armor_tier = out.peak_armor_tier.max(w.stats.armor_tier);
         out.peak_penetration = out.peak_penetration.max(w.stats.penetration);
         out.peak_shock = out.peak_shock.max(w.stats.shock_pressure);
@@ -2352,10 +2736,12 @@ pub fn collect_deployed_vanguard_for_planet(
             return;
         }
         let hp_scale = i128::from(w.hp_bp.clamp(2_000, 10_000));
+        let ready_scale = i128::from(w.readiness_bp.clamp(3_500, 10_000));
+        let eff_scale = (hp_scale * ready_scale) / 10_000;
         out.count += 1;
         out.has_apex |= w.is_apex;
-        out.total_firepower += (i128::from(w.stats.firepower) * hp_scale) / 10_000;
-        out.total_defense += (i128::from(w.stats.defense) * hp_scale) / 10_000;
+        out.total_firepower += (i128::from(w.stats.firepower) * eff_scale) / 10_000;
+        out.total_defense += (i128::from(w.stats.defense) * eff_scale) / 10_000;
         out.peak_armor_tier = out.peak_armor_tier.max(w.stats.armor_tier);
         out.peak_penetration = out.peak_penetration.max(w.stats.penetration);
         out.peak_shock = out.peak_shock.max(w.stats.shock_pressure);
@@ -2370,6 +2756,85 @@ pub fn collect_deployed_vanguard_for_planet(
         add(w);
     }
     out
+}
+
+/// Monthly conserved battleship-grade upkeep settlement for all active Space Warriors and Apex Champions.
+/// Naturally bounds elite roster size by fiscal solvency without hardcoded count caps!
+pub fn settle_vanguard_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    let cfg = VanguardDailyCfg::from_world(world);
+    let pids: Vec<String> = world.governance.vanguard.polities.keys().cloned().collect();
+
+    for pid in pids {
+        let (apex_alive, alive_warriors) = {
+            let Some(vs) = world.governance.vanguard.polities.get(&pid) else {
+                continue;
+            };
+            let is_live = |loc: &VanguardLocation| {
+                !matches!(
+                    loc,
+                    VanguardLocation::Fallen { .. } | VanguardLocation::HallOfHeroes { .. }
+                )
+            };
+            let a = vs.apex.as_ref().is_some_and(|w| is_live(&w.location));
+            let wc = vs.warriors.iter().filter(|w| is_live(&w.location)).count() as i64;
+            (a, wc)
+        };
+        let due_cr = (if apex_alive { cfg.apex_monthly_upkeep_cr } else { 0 })
+            + alive_warriors * cfg.warrior_monthly_upkeep_cr;
+        if due_cr <= 0 {
+            continue;
+        }
+        let due_m = Milli::from_int(due_cr);
+        let bal = world.ledger.balance(&AccountId::Polity(pid.clone()));
+        let pay_m = bal.min(due_m).max(Milli::ZERO);
+        if pay_m > Milli::ZERO {
+            world.ledger.transfer(
+                AccountId::Polity(pid.clone()),
+                AccountId::Households(pid.clone()),
+                pay_m,
+                format!("精锐战神与星际战士月度战舰级维保（{due_cr} Cr/月）"),
+                None,
+            )?;
+        }
+        let funded = pay_m >= due_m;
+        if let Some(vs) = world.governance.vanguard.polities.get_mut(&pid) {
+            let adjust = |w: &mut VanguardWarrior| {
+                if matches!(
+                    w.location,
+                    VanguardLocation::Fallen { .. } | VanguardLocation::HallOfHeroes { .. }
+                ) {
+                    return;
+                }
+                if funded {
+                    w.readiness_bp = w
+                        .readiness_bp
+                        .saturating_add(cfg.funded_upkeep_readiness_recover_bp)
+                        .min(10_000);
+                } else {
+                    w.readiness_bp = w
+                        .readiness_bp
+                        .saturating_sub(cfg.unfunded_upkeep_readiness_decay_bp)
+                        .max(cfg.min_unfunded_readiness_bp);
+                }
+            };
+            if let Some(ref mut a) = vs.apex {
+                adjust(a);
+            }
+            for w in &mut vs.warriors {
+                adjust(w);
+            }
+        }
+        if !funded {
+            notes.push(format!(
+                "⚠ 【精锐维保欠费】国库无法全额支付战神与星际战士月度维保（实付 {}/{} Cr），全员战备度下滑！",
+                pay_m.raw() / 1_000,
+                due_cr
+            ));
+        }
+    }
+
+    Ok(notes)
 }
 
 /// Record battle XP for any Wild / Crisis faction so factions (especially Ironfang!) organically
@@ -2699,12 +3164,14 @@ pub struct ViewVanguardWarrior {
     pub title_zh: String,
     pub honorific_title: String,
     pub is_apex: bool,
+    pub is_monarch_self: bool,
     pub route_kind: String,
     pub origin_planet_id: String,
     pub status_kind: String,
     pub location_id: String,
     pub location_label_zh: String,
     pub hp_bp: u32,
+    pub readiness_bp: u32,
     pub xp_battles: u32,
     pub kills_total: i64,
     pub revivals_succeeded: u32,
@@ -2760,9 +3227,25 @@ pub struct ViewCrisisEvolution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ViewVanguardRouteGate {
+    pub route_key: String,
+    pub label_zh: String,
+    pub warrior_title_zh: String,
+    pub apex_title_zh: String,
+    pub warrior_unlocked: bool,
+    pub apex_unlocked: bool,
+    pub superseded: bool,
+    pub is_active_path: bool,
+    pub progress_bp: u32,
+    pub warrior_gate_hint_zh: String,
+    pub apex_gate_hint_zh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ViewVanguardRecruitJob {
     pub job_id: String,
     pub is_apex: bool,
+    pub is_monarch_self: bool,
     pub route_kind: String,
     pub planet_id: String,
     pub custom_name: String,
@@ -2818,6 +3301,22 @@ pub struct ViewVanguardSummary {
     pub apex: Option<ViewVanguardWarrior>,
     pub warriors: Vec<ViewVanguardWarrior>,
     pub max_warriors: usize,
+    pub active_route_key: String,
+    pub route_gates: Vec<ViewVanguardRouteGate>,
+    pub warrior_eligible: bool,
+    pub warrior_gate_hint_zh: String,
+    pub next_warrior_cost_cr: i64,
+    pub warrior_recruit_days: u32,
+    pub warrior_manpower_draft: i64,
+    pub warrior_monthly_upkeep_cr: i64,
+    pub apex_cost_cr: i64,
+    pub apex_monarch_self_cost_cr: i64,
+    pub apex_awaken_days: u32,
+    pub apex_manpower_draft: i64,
+    pub apex_monthly_upkeep_cr: i64,
+    pub total_vanguard_monthly_upkeep_cr: i64,
+    pub monarch_away_direct_rule_locked: bool,
+    pub monarch_away_reason_zh: String,
     pub armory: Vec<WargearItem>,
     pub catalog: Vec<ViewWargearCatalogEntry>,
     pub recruit_queue: Vec<ViewVanguardRecruitJob>,
@@ -2929,12 +3428,14 @@ fn project_warrior(
         title_zh: w.title_zh.clone(),
         honorific_title: w.honorific_title.clone(),
         is_apex: w.is_apex,
+        is_monarch_self: w.is_monarch_self,
         route_kind: w.route_kind.as_str().to_string(),
         origin_planet_id: w.origin_planet_id.clone(),
         status_kind,
         location_id,
         location_label_zh,
         hp_bp: w.hp_bp,
+        readiness_bp: w.readiness_bp,
         xp_battles: w.xp_battles,
         kills_total: w.kills_total,
         revivals_succeeded: w.revivals_succeeded,
@@ -2963,34 +3464,49 @@ pub fn project_vanguard_summary(world: &WorldV2, polity_id: &str) -> ViewVanguar
         .get(polity_id)
         .unwrap_or(&empty_vs);
 
-    let active_route = VanguardRouteKind::parse_str(&evo.route_key)
-        .unwrap_or(VanguardRouteKind::MortalSovereign);
-    let apex_eligible = match active_route {
-        VanguardRouteKind::MortalSovereign => {
-            gens.get("heavy_naval_ordnance").copied().unwrap_or(1) >= 4
-                && gens.get("keel_gravity_materials").copied().unwrap_or(1) >= 4
-        }
-        _ => active_route
-            .society_ascension_key()
-            .and_then(|k| {
-                world
-                    .society
-                    .polities
-                    .get(polity_id)
-                    .and_then(|ps| ps.ascension_routes.get(k))
-            })
-            .is_some_and(|ar| ar.proclaimed),
-    };
-    let apex_gate_hint_zh = if apex_eligible {
-        format!("已满足觉醒条件：可铸造「{}」", active_route.apex_title_zh())
-    } else if active_route == VanguardRouteKind::MortalSovereign {
-        "觉醒「天穹大元帅」需重炮与龙骨材料基础科学均达 G4".to_string()
-    } else {
-        format!(
-            "觉醒「{}」需先在社科商议完成对应飞升宣告",
-            active_route.apex_title_zh()
+    let (active_route, route_gates) = evaluate_vanguard_route_gates(world, polity_id);
+    let active_gate = route_gates
+        .iter()
+        .find(|g| g.route_key == active_route.as_str())
+        .cloned()
+        .unwrap_or_default();
+    let warrior_eligible = active_gate.warrior_unlocked;
+    let warrior_gate_hint_zh = active_gate.warrior_gate_hint_zh.clone();
+    let apex_eligible = active_gate.apex_unlocked;
+    let apex_gate_hint_zh = active_gate.apex_gate_hint_zh.clone();
+
+    let active_warrior_count = vs
+        .warriors
+        .iter()
+        .filter(|w| !matches!(w.location, VanguardLocation::HallOfHeroes { .. }))
+        .count()
+        + vs.recruit_queue.iter().filter(|j| !j.is_apex).count();
+    let (next_warrior_cost_cr, warrior_manpower_draft, warrior_recruit_days, warrior_monthly_upkeep_cr) =
+        quote_vanguard_recruit_via_lua(world, false, false, active_warrior_count);
+    let (apex_cost_cr, apex_manpower_draft, apex_awaken_days, apex_monthly_upkeep_cr) =
+        quote_vanguard_recruit_via_lua(world, true, false, active_warrior_count);
+    let (apex_monarch_self_cost_cr, _, _, _) =
+        quote_vanguard_recruit_via_lua(world, true, true, active_warrior_count);
+
+    let live_warriors = vs
+        .warriors
+        .iter()
+        .filter(|w| {
+            !matches!(
+                w.location,
+                VanguardLocation::Fallen { .. } | VanguardLocation::HallOfHeroes { .. }
+            )
+        })
+        .count() as i64;
+    let live_apex = vs.apex.as_ref().is_some_and(|a| {
+        !matches!(
+            a.location,
+            VanguardLocation::Fallen { .. } | VanguardLocation::HallOfHeroes { .. }
         )
-    };
+    });
+    let total_vanguard_monthly_upkeep_cr =
+        (if live_apex { apex_monthly_upkeep_cr } else { 0 }) + live_warriors * warrior_monthly_upkeep_cr;
+    let monarch_lock = is_monarch_away_direct_rule_locked(world, polity_id);
 
     let catalog: Vec<ViewWargearCatalogEntry> = data
         .section("/combat/vanguard_wargear/wargear_catalog")
@@ -3113,6 +3629,22 @@ pub fn project_vanguard_summary(world: &WorldV2, polity_id: &str) -> ViewVanguar
             .map(|w| project_warrior(world, polity_id, vs, w))
             .collect(),
         max_warriors: cfg.warriors_max_per_polity,
+        active_route_key: active_route.as_str().to_string(),
+        route_gates,
+        warrior_eligible,
+        warrior_gate_hint_zh,
+        next_warrior_cost_cr,
+        warrior_recruit_days,
+        warrior_manpower_draft,
+        warrior_monthly_upkeep_cr,
+        apex_cost_cr,
+        apex_monarch_self_cost_cr,
+        apex_awaken_days,
+        apex_manpower_draft,
+        apex_monthly_upkeep_cr,
+        total_vanguard_monthly_upkeep_cr,
+        monarch_away_direct_rule_locked: monarch_lock.is_some(),
+        monarch_away_reason_zh: monarch_lock.unwrap_or_default(),
         armory: vs.armory.values().cloned().collect(),
         catalog,
         recruit_queue: vs
@@ -3121,6 +3653,7 @@ pub fn project_vanguard_summary(world: &WorldV2, polity_id: &str) -> ViewVanguar
             .map(|j| ViewVanguardRecruitJob {
                 job_id: j.job_id.clone(),
                 is_apex: j.is_apex,
+                is_monarch_self: j.is_monarch_self,
                 route_kind: j.route_kind.as_str().to_string(),
                 planet_id: j.planet_id.clone(),
                 custom_name: j.custom_name.clone(),
@@ -3299,6 +3832,42 @@ mod tests {
         assert!(psi_hit > normal_hit * 5, "Psionic armor bypass must pierce heavy armor ({normal_hit} vs {psi_hit})");
     }
 
+    fn unlock_route_stage1(w: &mut WorldV2, pid: &str, route: VanguardRouteKind) {
+        let set_frontier_gen = |w: &mut WorldV2, f: TechFrontier, g: u8| {
+            let cid = w.host_corp_id_for_polity(pid);
+            if let Some(fp) = cid
+                .as_deref()
+                .and_then(|c| w.contracts.patent_ecosystem.corp_rd_plans.get_mut(c))
+                .and_then(|p| p.frontiers.get_mut(&f))
+            {
+                fp.own_gen = fp.own_gen.max(g);
+            } else {
+                w.contracts.patent_ecosystem.public_pool_gen.insert(f, g);
+            }
+        };
+        if route == VanguardRouteKind::MortalSovereign {
+            for f in [TechFrontier::KeelGravityMaterials, TechFrontier::HeavyNavalOrdnance] {
+                set_frontier_gen(w, f, 3);
+            }
+            return;
+        }
+        let soc_key = route.society_ascension_key().unwrap();
+        let frontier = match route {
+            VanguardRouteKind::SiliconSingularity => TechFrontier::FireControlSupercomputing,
+            VanguardRouteKind::GeneSplicing | VanguardRouteKind::NoosphereResonance => {
+                TechFrontier::ClosedLoopBiosphere
+            }
+            VanguardRouteKind::MortalSovereign => TechFrontier::KeelGravityMaterials,
+        };
+        set_frontier_gen(w, frontier, 3);
+        let ps = w.society.polities.entry(pid.to_string()).or_default();
+        let ar = ps.ascension_routes.entry(soc_key.to_string()).or_default();
+        ar.route_id = soc_key.to_string();
+        ar.covered_layers = 3;
+        ar.tag_coverage_bp = 9_000;
+        ar.material_coverage_bp = 2_600;
+    }
+
     #[test]
     fn timed_warrior_recruit_forge_equip_cancel_and_hot_reload_conserve_everything() {
         let mut w = make_world("lifecycle");
@@ -3306,21 +3875,25 @@ mod tests {
         let cap_pl = w.polities[&pid].capital_planet_id.clone();
         let ext0 = w.ledger.cumulative_external_flow;
 
+        // Day 0 unascended empire CANNOT recruit before unlocking Stage 1!
+        assert!(start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("silicon_singularity"), Some("铁卫一号")).is_err());
+        unlock_route_stage1(&mut w, &pid, VanguardRouteKind::SiliconSingularity);
+
         // 1. Start timed warrior recruit -> cancel -> 100% manpower & escrow conserved!
         let bal0 = w.ledger.balance(&AccountId::Polity(pid.clone()));
         let res0 = w.polities[&pid].pop_pools[&cap_pl].total_persons();
-        start_vanguard_recruit(&mut w, &pid, &cap_pl, false, Some("silicon_singularity"), Some("铁卫一号")).unwrap();
+        start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("silicon_singularity"), Some("铁卫一号")).unwrap();
         let jid = w.governance.vanguard.polities[&pid].recruit_queue[0].job_id.clone();
         cancel_vanguard_recruit(&mut w, &pid, &jid).unwrap();
         assert_eq!(w.ledger.balance(&AccountId::Polity(pid.clone())), bal0);
         assert_eq!(w.polities[&pid].pop_pools[&cap_pl].total_persons(), res0);
 
-        // 2. Complete timed recruit + forge 2 items + timed equip refit!
-        start_vanguard_recruit(&mut w, &pid, &cap_pl, false, Some("silicon_singularity"), Some("铁卫阿尔法")).unwrap();
+        // 2. Complete timed recruit (180d battleship-grade trial) + forge 3 items + timed equip refit!
+        start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("silicon_singularity"), Some("铁卫阿尔法")).unwrap();
         start_wargear_forge_or_rd(&mut w, &pid, None, "wg_micro_fusion_core_mk1", false).unwrap();
         start_wargear_forge_or_rd(&mut w, &pid, None, "wg_carapace_mk1", false).unwrap();
         start_wargear_forge_or_rd(&mut w, &pid, None, "wg_rail_bolter_mk1", false).unwrap();
-        for _ in 0..65 {
+        for _ in 0..185 {
             step_vanguard_day(&mut w).unwrap();
         }
         assert_eq!(w.governance.vanguard.polities[&pid].warriors.len(), 1);
@@ -3339,11 +3912,12 @@ mod tests {
         let armed_armor = w.governance.vanguard.polities[&pid].warriors[0].stats.armor_tier;
         assert!(armed_armor > base_armor + 100, "Equipping armor must raise warrior armor tier ({base_armor} -> {armed_armor})");
 
-        // 3. Hot-reload override proof: mutating `vanguard_wargear.json` changes cubic floor without Rust recompile!
+        // 3. Hot-reload override proof: mutating `vanguard_wargear.json` changes cubic floor & marginal cost without Rust recompile!
         let mut custom = (*w.data_arc()).clone();
         custom.bundle_hash = format!("{}-vanguard-override", custom.bundle_hash);
         if let Some(tp) = custom.merged_json_root.pointer_mut("/combat/vanguard_wargear/tier_physics") {
             tp["glancing_min_bp"] = json!(1500);
+            tp["warrior_recruit_cost_cr"] = json!(3200);
         }
         let custom_arc = Arc::new(custom);
         let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
@@ -3351,6 +3925,8 @@ mod tests {
         w.bind_runtime(custom_arc, host.luts());
         let cfg2 = VanguardDailyCfg::from_world(&w);
         assert_eq!(compute_armor_pen_mult_bp(120, 960, 0, &cfg2), 1500);
+        let (q_cost, _, _, _) = quote_vanguard_recruit_via_lua(&w, false, false, 0);
+        assert_eq!(q_cost, 3200, "Hot-reloaded warrior_recruit_cost_cr must change Lua quote live!");
 
         assert_eq!(w.ledger.cumulative_external_flow, ext0);
         assert_eq!(w.polities[&pid].pop_pools[&cap_pl].total_persons(), res0);
@@ -3362,8 +3938,9 @@ mod tests {
         let mut w = make_world("revival");
         let pid = w.player_polity_id.clone();
         let cap_pl = w.polities[&pid].capital_planet_id.clone();
-        start_vanguard_recruit(&mut w, &pid, &cap_pl, false, Some("gene_splicing"), Some("阿瑞斯")).unwrap();
-        for _ in 0..65 {
+        unlock_route_stage1(&mut w, &pid, VanguardRouteKind::GeneSplicing);
+        start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("gene_splicing"), Some("阿瑞斯")).unwrap();
+        for _ in 0..185 {
             step_vanguard_day(&mut w).unwrap();
         }
         let wid = w.governance.vanguard.polities[&pid].warriors[0].id.clone();
@@ -3398,6 +3975,125 @@ mod tests {
             matches!(loc_after, VanguardLocation::Planet { .. } | VanguardLocation::Fallen { .. }),
             "Revival must either restore warrior or degrade core integrity for retry (got {loc_after:?})"
         );
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn two_stage_ascension_mortal_option_a_progressive_cost_and_emperor_campaign_direct_rule_lock() {
+        let mut w = make_world("ascension-gates-emperor");
+        let pid = w.player_polity_id.clone();
+        let cap_pl = w.polities[&pid].capital_planet_id.clone();
+
+        // 1. Day 0: ALL 4 routes strictly locked (neither warriors nor apex can be recruited!).
+        for rk in ["mortal_sovereign", "gene_splicing", "silicon_singularity", "noosphere_resonance"] {
+            assert!(
+                start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some(rk), None).is_err(),
+                "Day 0 must block {rk} Space Warrior!"
+            );
+            assert!(
+                start_vanguard_recruit(&mut w, &pid, &cap_pl, true, false, Some(rk), None).is_err(),
+                "Day 0 must block {rk} Apex!"
+            );
+        }
+
+        // 2. Option A Pure Humanity: G3 Keel + G3 Ordnance unlocks Mortal Warrior, NOT Mortal Apex (needs G4).
+        unlock_route_stage1(&mut w, &pid, VanguardRouteKind::MortalSovereign);
+        let (_, gates_m3) = evaluate_vanguard_route_gates(&w, &pid);
+        let mg = gates_m3.iter().find(|g| g.route_key == "mortal_sovereign").unwrap();
+        assert!(mg.warrior_unlocked && !mg.apex_unlocked);
+        // Transcendent routes remain strictly locked!
+        assert!(start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("gene_splicing"), None).is_err());
+
+        // 3. Zero hardcoded 10-cap + progressive battleship-grade cost scaling (+25%/warrior)!
+        let (c0, _, _, _) = quote_vanguard_recruit_via_lua(&w, false, false, 0);
+        let (c1, _, _, _) = quote_vanguard_recruit_via_lua(&w, false, false, 1);
+        let (c12, _, _, _) = quote_vanguard_recruit_via_lua(&w, false, false, 12);
+        assert_eq!(c0, 1800);
+        assert_eq!(c1, 2250);
+        assert!(c12 > c0 * 3, "Progressive battleship-grade scarcity must scale smoothly past 10 without hard cap!");
+        start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("mortal_sovereign"), Some("铁誓一")).unwrap();
+        let bal_after_1 = w.ledger.balance(&AccountId::Polity(pid.clone()));
+        start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("mortal_sovereign"), Some("铁誓二")).unwrap();
+        let paid_second = bal_after_1 - w.ledger.balance(&AccountId::Polity(pid.clone()));
+        assert_eq!(paid_second, Milli::from_int(2250), "2nd warrior must pay +25% marginal cost (2250 Cr)");
+
+        // 4. Proclaiming Gene Ascension exclusively binds empire to Gene (superseding Mortal!) & unlocks Stage-2 Apex.
+        unlock_route_stage1(&mut w, &pid, VanguardRouteKind::GeneSplicing);
+        w.society.polities.entry(pid.clone()).or_default()
+            .ascension_routes.entry("bio_evolution".into()).or_default().proclaimed = true;
+        assert!(
+            start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("mortal_sovereign"), None).is_err(),
+            "Proclaimed Gene Ascension must supersede Mortal recruitment!"
+        );
+        assert!(
+            start_vanguard_recruit(&mut w, &pid, &cap_pl, false, false, Some("silicon_singularity"), None).is_err(),
+            "Proclaimed Gene Ascension must reject Silicon recruitment!"
+        );
+
+        // 5. Emperor Self-Augmentation into unique Hall of Laureates Champion Seat (6500 Cr, 0 conscripts drafted)!
+        let pop_before_emp = w.polities[&pid].pop_pools[&cap_pl].total_persons();
+        start_vanguard_recruit(&mut w, &pid, &cap_pl, true, true, Some("gene_splicing"), Some("神皇亲征")).unwrap();
+        for _ in 0..365 {
+            step_vanguard_day(&mut w).unwrap();
+        }
+        assert_eq!(w.polities[&pid].pop_pools[&cap_pl].total_persons(), pop_before_emp, "Emperor self-aug must not change total pop");
+        let apex_id = w.governance.vanguard.polities[&pid].apex.as_ref().unwrap().id.clone();
+        assert!(w.governance.vanguard.polities[&pid].apex.as_ref().unwrap().is_monarch_self);
+        // On capital -> direct rule unlocked!
+        assert!(is_monarch_away_direct_rule_locked(&w, &pid).is_none());
+
+        // 6. Monthly upkeep settles conserved funds; underfunded treasury decays readiness_bp naturally!
+        let due_before = w.ledger.balance(&AccountId::Polity(pid.clone()));
+        settle_vanguard_month(&mut w).unwrap();
+        let paid_upkeep = due_before - w.ledger.balance(&AccountId::Polity(pid.clone()));
+        assert_eq!(paid_upkeep, Milli::from_int(120 + 2 * 45), "1 Apex (120) + 2 Warriors (90) = 210 Cr/month");
+        assert_eq!(w.governance.vanguard.polities[&pid].apex.as_ref().unwrap().readiness_bp, 10_000);
+
+        // Drain polity treasury to 0 -> next month upkeep underfunded -> readiness decays smoothly!
+        let cur_bal = w.ledger.balance(&AccountId::Polity(pid.clone()));
+        w.ledger
+            .transfer(
+                AccountId::Polity(pid.clone()),
+                AccountId::Households(pid.clone()),
+                cur_bal,
+                "drain test",
+                None,
+            )
+            .unwrap();
+        settle_vanguard_month(&mut w).unwrap();
+        assert!(w.governance.vanguard.polities[&pid].apex.as_ref().unwrap().readiness_bp < 10_000);
+
+        // 7. Emperor embarks onto capital warship -> ALL direct-rule controls LOCKED until return!
+        let cap_sys = w.galaxy.planets[&cap_pl].system_id.clone();
+        let ship_id = w.assets.ships.values()
+            .find(|s| s.owner == OwnerId::Polity(pid.clone()) && matches!(&s.location, LocationId::System(sid) if sid == &cap_sys))
+            .unwrap().id.clone();
+        embark_vanguard_warrior(&mut w, &pid, &apex_id, Some(&ship_id)).unwrap();
+        assert!(is_monarch_away_direct_rule_locked(&w, &pid).is_some(), "Emperor away in ship MUST lock direct-rule!");
+
+        // Execute real SeatCommand on direct-rule planet -> MUST be rejected!
+        let lock_res = crate::v2::engine::apply_internal_command(
+            &mut w,
+            &Seat::Lord { polity_id: pid.clone() },
+            &crate::v2::types::SeatCommand::SetPlanetDevFocus {
+                planet_id: cap_pl.clone(),
+                focus: crate::v2::types::PlanetDevFocus::Industry,
+            },
+        );
+        assert!(!lock_res.ok, "Direct-rule planet command must be blocked while Emperor campaigns away!");
+
+        // Emperor disembarks back onto capital planet -> direct-rule control IMMEDIATELY restored!
+        embark_vanguard_warrior(&mut w, &pid, &apex_id, None).unwrap();
+        assert!(is_monarch_away_direct_rule_locked(&w, &pid).is_none());
+        let unlock_res = crate::v2::engine::apply_internal_command(
+            &mut w,
+            &Seat::Lord { polity_id: pid.clone() },
+            &crate::v2::types::SeatCommand::SetPlanetDevFocus {
+                planet_id: cap_pl.clone(),
+                focus: crate::v2::types::PlanetDevFocus::Industry,
+            },
+        );
+        assert!(unlock_res.ok, "Direct-rule planet command must succeed once Emperor returns to capital: {}", unlock_res.message);
         w.ledger.verify_invariants().unwrap();
     }
 }

@@ -218,12 +218,31 @@ pub struct ViewPlanetSocietyRow {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ViewImperialChampionSeat {
+    pub status: String, // "vacant" | "awakening" | "appointed" | "monarch_self" | "fallen"
+    pub champion_id: String,
+    pub champion_name: String,
+    pub title_zh: String,
+    pub route_kind: String,
+    pub is_monarch_self: bool,
+    pub monarch_away_direct_rule_locked: bool,
+    pub monarch_away_reason_zh: String,
+    pub eligible: bool,
+    pub gate_hint_zh: String,
+    pub days_left: u32,
+    pub xp_battles: u32,
+    pub kills_total: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ViewCeremonialWingsSummary {
     pub sanctum_unlocked: bool,
     pub laureate_hall_unlocked: bool,
     pub ecclesiastical_seat: CeremonialSeatState,
     pub living_deity_proclaimed: bool,
     pub laureate_seats: BTreeMap<String, CeremonialSeatState>,
+    pub champion_seat: ViewImperialChampionSeat,
     pub self_held_title_count: u32,
     pub last_self_crown_mode: String,
     pub cumulative_brain_drain_persons: i64,
@@ -587,12 +606,83 @@ pub fn project_society_view(world: &WorldV2, seat: &Seat) -> ViewSociety {
         );
     }
 
+    let (vg_active_route, vg_gates) = crate::v2::vanguard::evaluate_vanguard_route_gates(world, &polity_id);
+    let vg_active_gate = vg_gates
+        .iter()
+        .find(|g| g.route_key == vg_active_route.as_str())
+        .cloned()
+        .unwrap_or_default();
+    let vg_monarch_lock = crate::v2::vanguard::is_monarch_away_direct_rule_locked(world, &polity_id);
+    let champion_seat = {
+        let vs_opt = world.governance.vanguard.polities.get(&polity_id);
+        if let Some(apex) = vs_opt.and_then(|v| v.apex.as_ref()).filter(|a| {
+            !matches!(a.location, crate::v2::vanguard::VanguardLocation::HallOfHeroes { .. })
+        }) {
+            let is_fallen = matches!(apex.location, crate::v2::vanguard::VanguardLocation::Fallen { .. });
+            ViewImperialChampionSeat {
+                status: if is_fallen {
+                    "fallen"
+                } else if apex.is_monarch_self {
+                    "monarch_self"
+                } else {
+                    "appointed"
+                }
+                .to_string(),
+                champion_id: apex.id.clone(),
+                champion_name: apex.name.clone(),
+                title_zh: apex.title_zh.clone(),
+                route_kind: apex.route_kind.as_str().to_string(),
+                is_monarch_self: apex.is_monarch_self,
+                monarch_away_direct_rule_locked: vg_monarch_lock.is_some(),
+                monarch_away_reason_zh: vg_monarch_lock.clone().unwrap_or_default(),
+                eligible: vg_active_gate.apex_unlocked,
+                gate_hint_zh: vg_active_gate.apex_gate_hint_zh.clone(),
+                days_left: 0,
+                xp_battles: apex.xp_battles,
+                kills_total: apex.kills_total,
+            }
+        } else if let Some(job) = vs_opt.and_then(|v| v.recruit_queue.iter().find(|j| j.is_apex)) {
+            ViewImperialChampionSeat {
+                status: "awakening".to_string(),
+                champion_id: job.job_id.clone(),
+                champion_name: job.custom_name.clone(),
+                title_zh: job.route_kind.apex_title_zh().to_string(),
+                route_kind: job.route_kind.as_str().to_string(),
+                is_monarch_self: job.is_monarch_self,
+                monarch_away_direct_rule_locked: false,
+                monarch_away_reason_zh: String::new(),
+                eligible: vg_active_gate.apex_unlocked,
+                gate_hint_zh: vg_active_gate.apex_gate_hint_zh.clone(),
+                days_left: job.days_left,
+                xp_battles: 0,
+                kills_total: 0,
+            }
+        } else {
+            ViewImperialChampionSeat {
+                status: "vacant".to_string(),
+                champion_id: String::new(),
+                champion_name: String::new(),
+                title_zh: vg_active_route.apex_title_zh().to_string(),
+                route_kind: vg_active_route.as_str().to_string(),
+                is_monarch_self: false,
+                monarch_away_direct_rule_locked: false,
+                monarch_away_reason_zh: String::new(),
+                eligible: vg_active_gate.apex_unlocked,
+                gate_hint_zh: vg_active_gate.apex_gate_hint_zh.clone(),
+                days_left: 0,
+                xp_battles: 0,
+                kills_total: 0,
+            }
+        }
+    };
+
     let wings = ViewCeremonialWingsSummary {
         sanctum_unlocked: ps.wings.sanctum_unlocked,
         laureate_hall_unlocked: ps.wings.laureate_hall_unlocked,
         ecclesiastical_seat: ps.wings.ecclesiastical_seat.clone(),
         living_deity_proclaimed: ps.wings.living_deity_proclaimed,
         laureate_seats,
+        champion_seat,
         self_held_title_count: ps.wings.self_held_title_count(),
         last_self_crown_mode: ps.wings.last_self_crown_mode.clone(),
         cumulative_brain_drain_persons: ps.wings.cumulative_brain_drain_persons,

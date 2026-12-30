@@ -4891,6 +4891,8 @@ pub enum SeatCommand {
         #[serde(default)]
         is_apex: bool,
         #[serde(default)]
+        is_monarch_self: bool,
+        #[serde(default)]
         route_kind: Option<String>,
         #[serde(default)]
         custom_name: Option<String>,
@@ -6516,14 +6518,15 @@ impl SeatCommand {
                   f("preferred_route", "enum(gene_splicing|silicon_singularity|noosphere_resonance|mortal_sovereign)", false, "偏好演化路线"),
               ],
               r#"{"type":"set_force_doctrine","posture":"elite_spearhead","preferred_route":"silicon_singularity"}"#),
-            c("start_vanguard_recruit", "lord", "military", "排入国家战神（每国至多1人）或独立星际战士（至多10人）的定时托管遴选/觉醒试炼工单",
+            c("start_vanguard_recruit", "lord", "military", "排入国家冠军（名人堂唯一席位，支持皇帝亲身自我改造）或星际战士（无硬人数上限，按战舰级递涨造价与月维护自然约束）的定时托管遴选/觉醒工单",
               vec![
-                  f("planet_id", "string", true, "遴选星球 ID"),
-                  f("is_apex", "bool", false, "true=觉醒国家顶点战神，false=遴选星际战士"),
-                  f("route_kind", "string", false, "路线（留空自动沿用当前演化路线）"),
+                  f("planet_id", "string", true, "遴选星球 ID（皇帝自我改造须在首都执行）"),
+                  f("is_apex", "bool", false, "true=觉醒名人堂唯一国家冠军，false=遴选星际战士"),
+                  f("is_monarch_self", "bool", false, "仅 is_apex=true 时有效：true=皇帝亲身砸重金自我改造并亲任冠军（出征离京期间所有直辖领将锁定无法操控）"),
+                  f("route_kind", "string", false, "路线（留空自动沿用当前已解锁路线；禁止跨未解锁飞升路线征募）"),
                   f("custom_name", "string", false, "自定义战神/战士名号"),
               ],
-              r#"{"type":"start_vanguard_recruit","planet_id":"pl_0","is_apex":false,"route_kind":"silicon_singularity","custom_name":"铁卫一号"}"#),
+              r#"{"type":"start_vanguard_recruit","planet_id":"pl_0","is_apex":false,"is_monarch_self":false,"route_kind":"mortal_sovereign","custom_name":"铁卫一号"}"#),
             c("cancel_vanguard_recruit", "lord", "military", "取消进行中的战神或星际战士试炼工单并全额守恒退还剩余托管资金与兵源",
               vec![f("job_id", "string", true, "试炼工单 ID")],
               r#"{"type":"cancel_vanguard_recruit","job_id":"vwarr_1"}"#),
@@ -7707,7 +7710,8 @@ mod schema_tests {
             SeatCommand::StartVanguardRecruit {
                 planet_id: "pl_0".into(),
                 is_apex: false,
-                route_kind: Some("silicon_singularity".into()),
+                is_monarch_self: false,
+                route_kind: Some("mortal_sovereign".into()),
                 custom_name: Some("铁卫一号".into()),
             },
             SeatCommand::CancelVanguardRecruit {
