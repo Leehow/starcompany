@@ -113,22 +113,40 @@ export function getWargearPreviewKey(warriorId, draftSlots) {
 }
 
 const SUITS = {
-  mortal_sovereign: ['凡人巅峰动力重甲', '#deebfa', '#657e97', '#233349', '#ffae53'],
-  silicon_singularity: ['机械飞升铁枢战神', '#93edff', '#34748b', '#172537', '#68ffff'],
-  gene_splicing: ['基因飞升鎏金原体圣铠', '#fffad6', '#d29b44', '#652c20', '#9affa7'],
-  noosphere_resonance: ['灵能飞升星渊巫王重铠', '#e5dbff', '#8161c4', '#29174e', '#ff91ff'],
+  mortal_sovereign: ['凡人巅峰', '#deebfa', '#657e97', '#233349', '#ffae53'],
+  silicon_singularity: ['机械飞升', '#93edff', '#34748b', '#172537', '#68ffff'],
+  gene_splicing: ['基因飞升', '#fffad6', '#d29b44', '#652c20', '#9affa7'],
+  noosphere_resonance: ['灵能飞升', '#e5dbff', '#8161c4', '#29174e', '#ff91ff'],
 };
 
 const stations = ['外甲锻铸台', '主武兵工线', '副手护盾台', '微聚变核坊', '推进包工位', '神经维生室'];
-// All mounts use the same coordinate system as the sculpture. Keep slot order for the preview key.
-const mounts = [
-  [155, 134, 2],
-  [79, 241, 3],
-  [321, 241, 3],
-  [200, 185, 2],
-  [274, 80, 1],
-  [200, 57, 1],
-];
+// In SLOT_META order, keeping the preview serialization independent of display order.
+const mountRows = [2, 3, 3, 2, 1, 1];
+const GEAR_ART_BY_PART_ID = new Map([
+  'wg_chain_sabre', 'wg_chain_greatsword', 'wg_chain_glaive', 'wg_resonant_chainblade',
+  'wg_heavy_boltgun', 'wg_relic_twin_boltgun', 'wg_bolt_pistol', 'wg_wrist_rotary',
+  'wg_storm_aegis_shield', 'wg_relic_bastion_shield', 'wg_breacher_melta_claw', 'wg_chain_bayonet',
+  'wg_battle_helm', 'wg_multioptic_helm', 'wg_gene_stim_symbiote', 'wg_noosphere_crown',
+  'wg_carapace_mk1', 'wg_micro_fusion_core_mk1', 'wg_assault_jump_rig', 'wg_phase_blink_fold_pack',
+  'wg_bio_rending_claws', 'wg_bio_venom_stinger_tail', 'wg_arm_flamethrower', 'wg_psionic_micro_sun',
+  'wg_swarm_micro_drones',
+].map((id) => [id, `assets/vanguard/gear/${id}.jpg`]));
+
+function gearArt(id, slot, blueprint = false) {
+  const src = GEAR_ART_BY_PART_ID.get(id);
+  return `<span class="vg-gear${blueprint ? ' vg-blueprint' : ''}" data-morph-key="gear-${h(id || slot)}">
+    ${src ? `<img src="${src}" alt="" decoding="sync">` : emblem(slot)}
+  </span>`;
+}
+
+function orbitalCrest() {
+  return `<svg class="vg-crest" viewBox="-32 -32 64 64" aria-hidden="true">
+    <g fill="none" stroke="currentColor" stroke-width="2">
+      ${[0, 60, 120].map((angle) => `<path transform="rotate(${angle})" d="M-28 -4A30 12 0 0 1 29 3M27 5A30 12 0 0 1 -30 0"/>`).join('')}
+    </g><path fill="currentColor" stroke="#39250e" d="M0 -26L5 -5 22 0 5 5 0 26 -5 5 -22 0 -5 -5Z"/>
+  </svg>`;
+}
+
 const symbols = [
   'M4 9 12 4l5 6h6l5-6 8 5-4 9-4-1-1 17H13l-1-17-4 1ZM12 17l8 5 8-5M20 22v12',
   'M4 26 23 7l3 3 7-7 4 4-7 7 3 3-11 11-5-3-8 8ZM13 17l-3-3 7-7 3 3M22 21l5-5',
@@ -295,9 +313,23 @@ const gen = (n) => (n == null ? '—' : `第${num(n)}代`);
 const slotMeta = (key) => SLOT_META.find((s) => s.key === key);
 const filters = { lord: 'armor_shell', corp: 'armor_shell' };
 
-function chips(p, compact = false) {
+const bladeParts = new Set([
+  'wg_chain_sabre', 'wg_chain_greatsword', 'wg_chain_glaive', 'wg_resonant_chainblade',
+  'wg_chain_bayonet', 'wg_psionic_void_glaive', 'wg_primarch_sunder_blade', 'wg_breacher_melta_claw',
+  'wg_bio_rending_claws', 'wg_bio_venom_stinger_tail',
+]);
+function statOrder(p) {
+  if (bladeParts.has(p.id)) return ['破防', '震慑', '穿', '火力'];
+  if (p.slot === 'primary_weapon' || ['wg_bolt_pistol', 'wg_wrist_rotary', 'wg_arm_flamethrower', 'wg_swarm_micro_drones'].includes(p.id))
+    return ['火力', '穿', '震慑', '破防'];
+  if (p.slot === 'micro_reactor') return ['供能', '散热', '产热', '质量'];
+  if (['mobility_pack', 'neural_lifesupport'].includes(p.slot)) return ['防御', '耗能', '产热', '质量'];
+  return ['甲', '防御', '耗能', '质量'];
+}
+
+function chips(p, compact = false, limit = compact ? 2 : Infinity) {
   if (!p) return '';
-  const stats = [
+  const stats = new Map([
     ['甲', p.armor_tier],
     ['穿', p.penetration],
     ['供能', p.power_output],
@@ -309,9 +341,12 @@ function chips(p, compact = false) {
     ['震慑', p.shock_pressure],
     ['破防', p.fort_breach_bp],
     ['质量', p.mass],
-  ].filter(([, v]) => v);
-  return `<span class="vg-chips">${compact ? '图纸' : ''}${stats
-    .slice(0, compact ? 2 : stats.length)
+  ]);
+  const ordered = [...new Set([...statOrder(p), ...stats.keys()])];
+  return `<span class="vg-chips">${compact ? '图纸' : ''}${ordered
+    .map((label) => [label, stats.get(label)])
+    .filter(([, value]) => value)
+    .slice(0, limit)
     .map(([k, v]) => `<span>${k} ${k === '破防' ? pct(v) : num(v)}</span>`)
     .join('')}</span>`;
 }
@@ -319,64 +354,36 @@ function piece(item, part) {
   return `<strong>${h(item.label_zh)}</strong>
     <span class="vg-grade"><b>${gen(item.forged_gen)}</b> 品质 ${pct(item.quality_bp)}</span>${chips(part, true)}`;
 }
-// Portrait coordinates in the rig's viewBox, after the centered 3:4 crop.
+// Native 864 × 1152 pixels, in SLOT_META order: shell, weapon, offhand, core, pack, temple.
 const portraits = {
-  mortal_sovereign: [
-    'mortal',
-    [
-      [165, 132],
-      [99, 253],
-      [322, 242],
-      [188, 187],
-      [271, 85],
-      [203, 65],
-    ],
-  ],
-  gene_splicing: [
-    'gene',
-    [
-      [176, 151],
-      [83, 206],
-      [315, 244],
-      [192, 202],
-      [277, 79],
-      [200, 90],
-    ],
-  ],
-  silicon_singularity: [
-    'silicon',
-    [
-      [156, 122],
-      [309, 237],
-      [97, 220],
-      [186, 147],
-      [265, 55],
-      [200, 63],
-    ],
-  ],
-  noosphere_resonance: [
-    'psionic',
-    [
-      [195, 151],
-      [99, 205],
-      [306, 218],
-      [190, 220],
-      [260, 120],
-      [201, 82],
-    ],
-  ],
+  mortal_sovereign: {
+    warrior: ['mortal_warrior', '铁誓破阵者', [[262, 303], [212, 634], [731, 554], [425, 361], [584, 154], [390, 245]]],
+    apex: ['mortal_apex', '万军执旗者', [[286, 377], [186, 593], [738, 591], [517, 406], [625, 258], [419, 324]]],
+  },
+  gene_splicing: {
+    warrior: ['gene_warrior', '原铸异骸卫', [[340, 445], [155, 760], [755, 740], [575, 465], [495, 270], [515, 290]]],
+    apex: ['gene_apex', '创世血肉原体', [[305, 480], [145, 545], [755, 560], [495, 555], [695, 165], [395, 315]]],
+  },
+  silicon_singularity: {
+    warrior: ['silicon_warrior', '铁枢融合卫', [[285, 385], [195, 650], [735, 640], [570, 445], [680, 185], [380, 210]]],
+    apex: ['silicon_apex', '超智终裁战神', [[265, 425], [185, 675], [725, 645], [515, 505], [655, 195], [385, 290]]],
+  },
+  noosphere_resonance: {
+    warrior: ['psionic_warrior', '星渊虚影卫', [[420, 340], [255, 485], [565, 815], [525, 465], [565, 290], [415, 195]]],
+    apex: ['psionic_apex', '星渊虚空巫王', [[260, 385], [320, 445], [565, 780], [525, 435], [650, 290], [385, 190]]],
+  },
 };
 
-function leaders(points, draft, reverseArms = false) {
-  return `<svg class="vg-links" viewBox="0 0 400 480" aria-hidden="true">
+function leaders(points, draft, reverseArms) {
+  return `<svg class="vg-links" viewBox="0 0 864 1152" aria-hidden="true">
     ${SLOT_META.map(({ key }, i) => {
       const [x, y] = points[i];
       const left = mountColumn(i, reverseArms) === 1;
-      const level = mounts[i][2] * 160 - 80;
-      const bend = left ? Math.min(x, 72) : Math.max(x, 328);
+      const level = mountRows[i] * 384 - 192;
+      const bend = left ? Math.min(x, 155) : Math.max(x, 709);
       return `<g class="${key === selectedSlotKey ? 'chosen' : draft[key] ? 'fitted' : ''}" data-vanguard-select-slot="${key}">
-        <path d="M${left ? 0 : 400} ${level}H${left ? 24 : 376}L${bend} ${y}H${x}"/>
-        <circle cx="${x}" cy="${y}" r="8"/><circle cx="${x}" cy="${y}" r="3" fill="currentColor"/>
+        <path d="M${left ? 0 : 864} ${level}H${left ? 42 : 822}L${bend} ${y}H${x}"/>
+        <circle cx="${x}" cy="${y}" r="12"/><circle cx="${x}" cy="${y}" r="5" fill="currentColor"/>
       </g>`;
     }).join('')}
   </svg>`;
@@ -389,13 +396,14 @@ function mountColumn(i, reverseArms) {
 
 function rig(w, route, draft, items, parts) {
   const [name, , , , light] = SUITS[route];
-  const [file, points] = portraits[route];
-  const reversed = route === 'silicon_singularity';
-  return `<div class="vg-rig ${w?.is_apex ? 'vg-apex' : ''}" data-morph-key="vg-rig" style="--light:${light}">
-    ${art('armory_bay_bg')}
+  const apex = w?.is_apex === true;
+  const [file, title, points] = portraits[route][apex ? 'apex' : 'warrior'];
+  const reversed = false;
+  return `<div class="vg-rig ${apex ? 'vg-apex' : ''}" data-morph-key="vg-rig" style="--light:${light}">
+    ${art(apex ? 'armory_apex_vault' : 'armory_bay_bg')}
+    ${apex ? `<div class="vg-heraldry" data-morph-key="vg-heraldry">${orbitalCrest()}国家顶点战神 · 唯一</div>` : ''}
     <div class="vg-axis" data-morph-key="vg-axis">
-      ${sculpture(route, w?.is_apex)}
-      ${leaders(reversed ? mounts.map(([x, y]) => [400 - x, y]) : mounts, draft, reversed)}
+      ${sculpture(route, apex)}
       <div class="vg-portrait" data-morph-key="portrait-${file}">
         ${art('armor_' + file)}
         ${leaders(points, draft, reversed)}
@@ -404,13 +412,13 @@ function rig(w, route, draft, items, parts) {
     ${SLOT_META.map(({ key, label }, i) => {
       const item = items.get(draft[key]);
       const current = w?.slots?.find((s) => s.slot === key)?.item_id;
-      return `<button type="button" class="vg-tile vg-slot" style="grid-area:${mounts[i][2]} / ${mountColumn(i, reversed)}"
+      return `<button type="button" class="vg-tile vg-slot" style="grid-area:${mountRows[i]} / ${mountColumn(i, reversed)}"
         aria-pressed="${key === selectedSlotKey}" data-vanguard-select-slot="${key}" data-morph-key="mount-${key}">
-        <span class="vg-line">${emblem(key)}${label}${(current || null) !== (draft[key] || null) ? '<b>试装</b>' : ''}</span>
+        <span class="vg-line">${gearArt(item?.part_id, key)}${label}${(current || null) !== (draft[key] || null) ? '<b>试装</b>' : ''}</span>
         ${item ? piece(item, parts.get(item.part_id)) : `<strong>${draft[key] ? '库存已变动' : '空置'}</strong><small>${w ? '选取军械' : '待战士入列'}</small>`}
       </button>`;
     }).join('')}
-    <span class="vg-caption">${name}</span>
+    <span class="vg-caption">${name} · ${title}</span>
   </div>`;
 }
 
@@ -440,16 +448,39 @@ function gauges(stats, preview) {
     <div class="v2-fold-body">破防 ${pct(stats.fort_breach_bp)} · 跳帮规避 ${pct(stats.pd_evasion_bp)} · 自愈 ${pct(stats.regen_bp)} · 机动 ${pct(stats.mobility_bp)} · 凝聚力 ${num(stats.cohesion)} · 凝聚光环 ${pct(stats.cohesion_aura_bp)}</div>
   </details>`;
 }
-function rack(w, draft, options, parts, preview) {
+function showcase(w, draft, item, part, preview, changed) {
+  const key = selectedSlotKey;
+  const installed = w.slots?.find((s) => s.slot === key)?.item_id || null;
+  const staged = installed !== draft[key];
+  const stats = changed ? preview?.stats : w.stats;
+  const suitStat = key === 'neural_lifesupport' ? stats?.cohesion_aura_bp
+    : key === 'mobility_pack' ? stats?.pd_evasion_bp : null;
+  const canSubmit = changed && preview?.ok && preview.stats && preview.stats.valid !== false;
+  return `<section class="vg-showcase" data-morph-key="vg-showcase">
+    ${gearArt(item?.part_id, key)}
+    <div class="vg-stack" aria-live="polite">
+      <div class="vg-line"><small>实时军械展示台 ／ ${slotMeta(key).label}</small>
+        <b class="vg-state ${staged ? 'vg-amber' : 'v2-good'}">${staged ? '试装中 · 待提交' : installed ? '现役' : '空置'}</b></div>
+      <strong class="vg-title">${item ? h(item.label_zh) : draft[key] ? '库存已变动' : staged ? '卸空槽位' : '从军械架选取部件'}</strong>
+      ${item ? `<div class="vg-grade"><b>${gen(item.forged_gen)}</b> 品质 ${pct(item.quality_bp)}
+        ${suitStat != null ? ` · 整套${key === 'mobility_pack' ? '跳帮规避' : '凝聚光环'} ${pct(suitStat)}` : ''}</div>
+        ${chips(part, true, 4)}` : ''}
+    </div>
+    <div class="vg-stack">
+      <button type="button" class="v2-btn v2-btn-primary" data-vg-commit-refit="${h(w.id)}" ${canSubmit ? '' : 'disabled'}>提交换装工单</button>
+      <button type="button" class="v2-btn" data-vg-revert="${h(w.id)}" ${changed ? '' : 'disabled'}>撤销全部试装</button>
+    </div>
+  </section>`;
+}
+
+function rack(w, draft, options, parts) {
   const key = selectedSlotKey;
   const button = (id, body) => `<button type="button" class="vg-tile" data-morph-key="rack-${h(id) || 'empty'}"
     data-vg-slot-picker="${h(w.id)}" data-slot-key="${key}" value="${h(id)}" aria-pressed="${(draft[key] || '') === id}">${body}</button>`;
   return `<section data-morph-key="vg-rack" class="vg-stack">
-    <div class="vg-between"><strong>军械架 · ${slotMeta(key).label}</strong>
-      <button type="button" class="v2-btn v2-btn-primary" data-vg-commit-refit="${h(w.id)}"
-        ${preview?.pending || preview?.ok === false || preview?.stats?.valid === false ? 'disabled' : ''}>排入换装调试工单</button></div>
+    <div class="vg-between"><strong>军械架 · ${slotMeta(key).label}</strong></div>
     <div class="vg-grid">
-      ${options.map((it) => button(it.item_id, `<span class="vg-line">${emblem(key)}${it.equipped_by ? '现役' : '可试装'} ${parts.get(it.part_id)?.apex_only ? '· 战神专属' : ''}</span>${piece(it, parts.get(it.part_id))}`)).join('')}
+      ${options.map((it) => button(it.item_id, `<span class="vg-line">${gearArt(it.part_id, key)}${it.equipped_by ? '现役' : '可试装'} ${parts.get(it.part_id)?.apex_only ? '· 战神专属' : ''}</span>${piece(it, parts.get(it.part_id))}`)).join('')}
       ${button('', '<strong>卸空槽位</strong>')}
     </div>
     ${!options.length ? '<small>暂无适用部件，可在下方军械署锻造。</small>' : ''}
@@ -459,7 +490,7 @@ function warriorCard(w) {
   const mobile = ['planet', 'ship'].includes(w.status_kind);
   return `<button type="button" class="vg-tile" data-morph-key="vg-card-${h(w.id)}" data-vanguard-pick="${h(w.id)}"
     aria-pressed="${w.id === selectedWarriorId}" draggable="${mobile}" data-drag-warrior-id="${h(w.id)}">
-    <strong>${w.is_apex ? '♛ ' : ''}${h(w.name)} ${h(w.honorific_title)}</strong>
+    <strong>${w.is_apex ? orbitalCrest() : ''}${h(w.name)} ${h(w.honorific_title)}</strong>
     <span>${h(w.title_zh)} · 生命 ${pct(w.hp_bp)}</span>${statusPillHtml(w)}
     <small>甲 ${num(w.stats?.armor_tier)} · 穿 ${num(w.stats?.penetration)} · 战 ${num(w.xp_battles)} · 斩 ${num(w.kills_total)}</small>
   </button>`;
@@ -530,6 +561,7 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
   const pvKey = activeChamp ? getWargearPreviewKey(activeChamp.id, draftSlots) : '';
   const changed = activeChamp && baselines.get(activeChamp.id) !== pvKey;
   const livePv = changed && pvKey ? livePreviewCache.get(pvKey) : null;
+  const selectedItem = armoryById.get(draftSlots[selectedSlotKey]);
   const dispStats = livePv?.stats || activeChamp?.stats || {};
   const slotArmoryOptions = armory.filter(
     (it) => it.slot === selectedSlotKey && (!it.equipped_by || it.equipped_by === activeChamp?.id),
@@ -552,7 +584,7 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
               </select>
               <input class="v2-input" name="custom_name" placeholder="自定义名号（选填）" style="width:125px;font-size:11.5px"/>
               <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary" data-vg-recruit-kind="warrior">⚔ 遴选星际战士</button>
-              <button type="submit" class="v2-btn v2-btn-sm v2-btn-amber" data-vg-recruit-kind="apex" ${vg.apex_eligible && !vg.apex ? '' : 'disabled'}>👑 觉醒国家战神</button>
+              <button type="submit" class="v2-btn v2-btn-sm v2-btn-amber" data-vg-recruit-kind="apex" ${vg.apex_eligible && !vg.apex ? '' : 'disabled'}>觉醒国家战神</button>
             </form>
       <small>${h(vg.apex_gate_hint_zh)}</small>
     </div>
@@ -587,7 +619,7 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
       ${
         w
           ? `<div class="vg-between" data-morph-key="identity-${h(w.id)}">
-        <div><strong class="vg-title">${w.is_apex ? '♛ ' : ''}${h(w.name)} ${h(w.honorific_title)}</strong>
+        <div><strong class="vg-title">${w.is_apex ? orbitalCrest() : ''}${h(w.name)} ${h(w.honorific_title)}</strong>
           ${statusPillHtml(w)} <small>${h(w.title_zh)} · 战 ${num(w.xp_battles)} · 斩 ${num(w.kills_total)} · 复生 ${num(w.revivals_succeeded)}</small></div>
         <form class="vg-line" data-form-vg-customize="${h(w.id)}">
           <input class="v2-input" aria-label="名号" name="custom_name" value="${h(w.name)}" placeholder="战士名号">
@@ -605,7 +637,9 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
           : w?.status_kind === 'hall_of_heroes'
             ? `<div class="vg-title">英灵殿永铭 · ${h(w.epitaph_zh)}</div>`
             : `${rig(w, route, draftSlots, armoryById, parts)}
-        ${w ? gauges(dispStats, livePv) + rack(w, draftSlots, slotArmoryOptions, parts, livePv) : ''}`
+        ${w ? gauges(dispStats, livePv)
+          + showcase(w, draftSlots, selectedItem, parts.get(selectedItem?.part_id), livePv, changed)
+          + rack(w, draftSlots, slotArmoryOptions, parts) : ''}`
       }
     </div>
     <div class="vg-grid" ${recruitQueue.length || refitQueue.length || revivalQueue.length ? '' : 'hidden'} data-morph-key="vg-active-queues">
@@ -703,9 +737,9 @@ function hall() {
       .join('')}
   </svg>`;
 }
-function jobCard(j, kind, title) {
+function jobCard(j, kind, title, slot) {
   return `<article class="vg-job ${j.is_rd_prototype ? 'vg-rd' : ''}" data-morph-key="job-${h(j.job_id)}">
-    <div class="vg-between"><strong>${h(title)}</strong><span>${num(j.completed_days)} / ${num(j.total_days)} 日 · 余 ${num(j.days_left)} 日</span></div>
+    <div class="vg-between"><div class="vg-line">${kind === 'forge' ? gearArt(j.part_id, slot, j.is_rd_prototype) : ''}<strong>${h(title)}</strong></div><span>${num(j.completed_days)} / ${num(j.total_days)} 日 · 余 ${num(j.days_left)} 日</span></div>
     <progress aria-label="${h(title)}" value="${num(j.completed_days)}" max="${Math.max(1, num(j.total_days))}"></progress>
     <div class="vg-between"><small>${kind === 'refit' ? '调试期间保留原装' : `可退 ${num(j.refundable)} 信用点${kind === 'recruit' ? '及全部兵源' : ''}`}</small>
       <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-vg-cancel-${kind}="${h(j.job_id)}">取消工单</button></div>
@@ -735,8 +769,8 @@ export function renderWargearCatalogGridHtml(catalog, role = 'lord') {
       ${
         shown
           .map(
-            (p) => `<article class="vg-plan" data-morph-key="wgp-${h(role)}-${h(p.id)}">
-        <div class="vg-line">${emblem(p.slot)}<strong>${h(p.label_zh)}</strong></div>
+            (p) => `<article class="vg-plan vg-rd" data-morph-key="wgp-${h(role)}-${h(p.id)}">
+        <div class="vg-line">${gearArt(p.id, p.slot, true)}<strong>${h(p.label_zh)}</strong></div>
         <div class="vg-line"><b class="${p.unlocked ? 'v2-good' : 'v2-warn'}">${p.unlocked ? '已解锁' : '未解锁'}</b>
           ${h(frontierNames[p.frontier] || '科技')}${gen(p.current_gen)} · 需${gen(p.min_gen)}</div>
         <div class="vg-grade"><b>品质 ${pct(p.quality_bp)}</b>${slotMeta(p.slot)?.label || ''}</div>
@@ -768,11 +802,13 @@ function foundry(vg, role) {
     <div class="vg-stations" data-morph-key="vg-stations">
       ${SLOT_META.map(({ key }, i) => {
         const work = jobs.filter((j) => parts.get(j.part_id)?.slot === key);
-        const gens = new Set(catalog.filter((p) => p.slot === key).map((p) => gen(p.current_gen)));
+        const plans = catalog.filter((p) => p.slot === key);
+        const sample = plans.find((p) => GEAR_ART_BY_PART_ID.has(p.id));
+        const gens = new Set(plans.map((p) => gen(p.current_gen)));
         return tab(
           role,
           key,
-          `${emblem(key)}<strong>${stations[i]}</strong>
+          `${gearArt(work.length ? work[0].part_id : sample?.id, key, work[0]?.is_rd_prototype)}<strong>${stations[i]}</strong>
           <small>${[...gens].join(' / ') || '—'}</small>
           <span>${work.some((j) => j.is_rd_prototype) ? '<b class="vg-blue">试制迭代中</b>' : ''}
           ${work.some((j) => !j.is_rd_prototype) ? '<b class="vg-amber">锻造中</b>' : ''}${work.length ? '' : '待命'}</span>`,
@@ -786,6 +822,7 @@ function foundry(vg, role) {
           j,
           'forge',
           `${j.sponsor_is_corp ? '巨企' : '军械署'} · ${j.is_rd_prototype ? '试制迭代' : '实体锻造'} ／ ${j.label_zh}`,
+          parts.get(j.part_id)?.slot,
         ),
       )
       .join('')}</div>
@@ -796,7 +833,7 @@ function foundry(vg, role) {
       armory
         .map(
           (it) => `<article data-morph-key="stock-${h(it.item_id)}">
-      <div class="vg-line">${emblem(it.slot)}<b class="${it.equipped_by ? 'vg-amber' : 'v2-good'}">${it.equipped_by ? '在役 · ' + h(names.get(it.equipped_by) || it.equipped_by) : '待装'}</b></div>
+      <div class="vg-line">${gearArt(it.part_id, it.slot)}<b class="${it.equipped_by ? 'vg-amber' : 'v2-good'}">${it.equipped_by ? '在役 · ' + h(names.get(it.equipped_by) || it.equipped_by) : '待装'}</b></div>
       ${piece(it, parts.get(it.part_id))}</article>`,
         )
         .join('') || '<small>库架空置 · 锻造完成后入库</small>'
@@ -886,6 +923,12 @@ export function handleVanguardUiClick(targetEl, rootEl, sendCmd, rerender, getRo
     const sel = rootEl?.querySelector(`[data-vg-embark-select="${CSS.escape(wid)}"]`);
     const sid = sel?.value ? String(sel.value) : null;
     sendCmd?.({ type: 'embark_vanguard_warrior', warrior_id: wid, ship_id: sid });
+    return true;
+  }
+  const revert = targetEl.closest?.('[data-vg-revert]');
+  if (revert) {
+    resetVanguardDraftSlots(revert.dataset.vgRevert);
+    rerender?.();
     return true;
   }
   const commitRefit = targetEl.closest?.('[data-vg-commit-refit]');
