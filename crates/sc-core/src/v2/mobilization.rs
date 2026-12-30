@@ -116,7 +116,15 @@ pub fn limit(w: &WorldV2, id: &str) -> Milli {
     )
     .max(1);
     // A household can devote more of its surplus to defence, never its living reserve.
-    let weight = weight + (10000 - weight) * super::policy::mandate_bp(w, id) / mandate_den;
+    // Savings ideology + stranger trust organically deepen household war-bond absorption!
+    let fx = crate::v2::society::effects::authoritative_polity_effects(w, id);
+    let sav_wb_w = crate::v2::society::effects::coupling_i64(w, "savings_to_war_bond_scale_bp", 5_000);
+    let wb_soc_mult_bp = (10_000
+        + crate::v2::society::effects::bp_delta(fx.hooks.savings_bp, sav_wb_w)
+        + crate::v2::society::effects::bp_delta(fx.theta_bp[2] - 5_000, sav_wb_w / 2))
+    .clamp(6_500, 15_000);
+    let base_weight = weight + (10000 - weight) * super::policy::mandate_bp(w, id) / mandate_den;
+    let weight = (base_weight * wb_soc_mult_bp / 10_000).clamp(0, 10_000);
     let target = (cash + p.war_bonds_issued).mul_bp_floor(weight);
     room.min(cash)
         .min((target - p.war_bonds_issued).max(Milli::ZERO))
@@ -923,6 +931,7 @@ pub(in crate::v2) struct OwnedDomesticPlanCtx {
     pub(in crate::v2) days_per_hop: u64,
     pub(in crate::v2) owned_planets: Vec<(PlanetId, u32)>,
     pub(in crate::v2) free_space: Milli,
+    pub(in crate::v2) open_partners_with_hops: Vec<(String, u32)>,
 }
 
 impl OwnedDomesticPlanCtx {
@@ -948,11 +957,14 @@ impl OwnedDomesticPlanCtx {
             }
         }
         let free_space = free(w, id);
+        let open_partners_with_hops =
+            crate::v2::vic3_economy::open_market_partners_with_hops(w, id);
         Self {
             cap_hops,
             days_per_hop,
             owned_planets,
             free_space,
+            open_partners_with_hops,
         }
     }
 }
@@ -1551,9 +1563,16 @@ mod tests {
         assert!(order(&mut w, Milli(1)).is_err());
         assert_eq!(w.ledger.tx_count, tx_count);
         assert_eq!(w.assets.stocks, stocks);
-        w.clock.day += 7;
-        assert_eq!(free(&w, &id), Milli::ZERO);
-        w.clock.day += 1;
+        let max_until = w.ledger.mobilization[&id]
+            .trips
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(w.clock.day + 8);
+        assert!(max_until > w.clock.day + 1);
+        w.clock.day = max_until - 1;
+        assert!(free(&w, &id) < initial);
+        w.clock.day = max_until;
         assert_eq!(free(&w, &id), initial);
         w.ledger.verify_invariants().unwrap();
     }

@@ -390,7 +390,7 @@ mod tests {
         let dev = &mut pl.dev;
         dev.districts.insert(PlanetDistrictKind::City, 1);
         dev.districts.insert(PlanetDistrictKind::Agri, 2);
-        dev.economy.housing_cap = 120_000_000;
+        dev.economy.housing_cap = 1_200 * PERSONS_PER_POP;
         dev.economy.household_wage_income = Milli::from_int(100);
         dev.economy.city_consumption_spend = Milli::from_int(100);
         dev.economy.city_consumption_tax = Milli::from_int(10);

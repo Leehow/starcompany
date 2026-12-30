@@ -94,6 +94,9 @@ pub struct SeatView {
     /// strictly isolated per seat and diffed via `"ui_ext"` WebSocket patches!
     #[serde(default)]
     pub ui_ext: BTreeMap<String, serde_json::Value>,
+    /// Unified live timed work-order & interstellar dispatch queue (zero instant actions; fair cancellation).
+    #[serde(default)]
+    pub timed_ops: Vec<crate::v2::timed_ops::ViewTimedOpItem>,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
 }
@@ -107,6 +110,8 @@ pub struct ViewSurveyShip {
     pub capability_bp: u32,
     pub origin: String,
     pub assigned_system_id: Option<String>,
+    #[serde(default)]
+    pub current_system_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +128,12 @@ pub struct ViewSurveyOrder {
     pub assigned_ship_id: Option<String>,
     pub assigned_ship_name: Option<String>,
     pub queued: bool,
+    #[serde(default)]
+    pub transit_days_left: u32,
+    #[serde(default)]
+    pub transit_total_days: u32,
+    #[serde(default)]
+    pub discovery_stage: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +392,8 @@ pub struct ViewSystem {
     /// `"sensor"` (adjacent unknown frontier, surveyable) | `"unexplored"` (deep fog).
     pub visibility: String,
     pub can_survey: bool,
+    #[serde(default)]
+    pub partial_survey_stage: u8,
     pub survey_order: Option<ViewSurveyOrder>,
     pub settle_quote: Option<ViewSystemSettleQuote>,
     pub habitable_planet_count: u8,
@@ -395,6 +408,24 @@ pub struct ViewSystem {
     /// Pure-Rust BFS hops from viewer's capital & exact direct-rule tax efficiency (bp).
     pub capital_hops: Option<u32>,
     pub direct_rule_eff_bp: Option<u32>,
+    /// First-principles interstellar space-time telemetry from viewer's capital system:
+    /// straight-line Euclidean distance in milli-light-years (`1_000` = `1.000 ly`),
+    /// pure vacuum speed-of-light delay (`1.0c`), fastest active comm channel & delay,
+    /// warship space-fold transit days, and whether an active Subspace Relay is online here.
+    #[serde(default)]
+    pub distance_from_capital_mly: Option<u64>,
+    #[serde(default)]
+    pub light_speed_days: Option<u32>,
+    #[serde(default)]
+    pub comm_delay_days: Option<u32>,
+    #[serde(default)]
+    pub comm_channel: Option<String>,
+    #[serde(default)]
+    pub comm_channel_zh: Option<String>,
+    #[serde(default)]
+    pub fold_transit_days: Option<u32>,
+    #[serde(default)]
+    pub has_subspace_relay: bool,
     /// Precomputed bounded-Voronoi world-space polygon vertices `[[x, y], ...]` for Canvas painting.
     pub cell_poly: Vec<[i32; 2]>,
     pub planets: Vec<ViewPlanet>,
@@ -413,6 +444,15 @@ pub struct ViewGalaxy {
     pub spiral_arms: u8,
     pub spiral_base_angle_milli: i32,
     pub spiral_twist_milli: i32,
+    /// Viewer polity's live Space-Fold & Subspace Comms physical capability (from Gen 1..6 basic science).
+    #[serde(default)]
+    pub fold_gen: u8,
+    #[serde(default)]
+    pub fold_cruise_milli_c: u64,
+    #[serde(default)]
+    pub direct_comm_milli_c: u64,
+    #[serde(default)]
+    pub relay_comm_milli_c: u64,
     pub district_catalog: Vec<ViewDistrictSpec>,
     pub building_catalog: Vec<ViewBuildingSpec>,
     pub sector_catalog: Vec<ViewFirmSectorSpec>,
@@ -702,6 +742,8 @@ pub struct ViewOpenMarketPartner {
     pub polity_id: String,
     pub polity_name: String,
     pub color: String,
+    #[serde(default)]
+    pub is_trade_pact: bool,
     pub prices: BTreeMap<String, Milli>,
     pub landed_import: BTreeMap<String, Milli>,
     pub net_export: BTreeMap<String, Milli>,
@@ -788,6 +830,7 @@ pub struct ViewDomesticFirmListing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewMarkets {
     pub interstellar_market_open: bool,
+    pub signed_trade_pact_count: u32,
     pub open_market_partners: Vec<ViewOpenMarketPartner>,
     pub rows: Vec<ViewMarketRow>,
     /// All operational domestic competing firms in viewer's empire (for both Lord and Player B M&A/sourcing!).
@@ -1235,6 +1278,12 @@ pub struct ViewCorpSummary {
     pub rd_team_capacity: u32,
     pub unlocked_tags: BTreeSet<String>,
     pub receivership_active: bool,
+    #[serde(default)]
+    pub distress_months: u32,
+    #[serde(default)]
+    pub bank_overdue: Option<Milli>,
+    #[serde(default)]
+    pub recovery_cash_floor: Option<Milli>,
     pub matching_suspended_until_month: u32,
     pub total_deliveries: u32,
     #[serde(default)]
@@ -1279,6 +1328,9 @@ pub struct ViewCorpSummary {
     pub smuggling_heat_bp: Option<u32>,
     pub corp_bonds_issued: Option<Milli>,
     pub tutorial: Option<ViewCorpTutorial>,
+    // --- [vanguard-elite-wargear] ---
+    #[serde(default)]
+    pub vanguard_workshop: Option<crate::v2::vanguard::ViewVanguardSummary>,
 }
 
 // ============================= Contracts =============================
@@ -1287,6 +1339,8 @@ pub struct ViewCorpSummary {
 pub struct ViewRfqTender {
     pub id: String,
     pub buyer_polity: String,
+    #[serde(default)]
+    pub buyer_polity_name: String,
     pub title: String,
     pub hull_class: HullClass,
     pub quantity: u32,
@@ -1302,6 +1356,12 @@ pub struct ViewRfqTender {
     // --- [p5a-swarm-multicorp] ---
     #[serde(default)]
     pub corp_quote_seller_id: Option<String>,
+    #[serde(default)]
+    pub corp_quote_seller_name: Option<String>,
+    #[serde(default)]
+    pub corp_quote_seller_polity_id: Option<String>,
+    #[serde(default)]
+    pub corp_quote_seller_polity_name: Option<String>,
     /// Populated ONLY when `charter.audit_right == true` (or viewer is Corp/System) and Corp has quoted.
     pub corp_audited_unit_cost: Option<Milli>,
     #[serde(default)]
@@ -1824,6 +1884,9 @@ pub struct ViewMilitary {
     // --- [ground-boarding-multi-branch] ---
     #[serde(default)]
     pub ground_warfare: crate::v2::ground_warfare::ViewGroundWarfareSummary,
+    // --- [vanguard-elite-wargear] ---
+    #[serde(default)]
+    pub vanguard: crate::v2::vanguard::ViewVanguardSummary,
 }
 
 // ============================= Charter =============================
@@ -2174,7 +2237,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             let daily_rate_bp =
                 crate::v2::survey::compute_order_daily_rate_bp_with_luts(world.luts(), ag, ord);
             let rem_bp = 10_000u32.saturating_sub(ord.progress_bp);
-            let eta_days = rem_bp.div_ceil(daily_rate_bp.max(1));
+            let eta_days = ord
+                .transit_days_left
+                .saturating_add(rem_bp.div_ceil(daily_rate_bp.max(1)));
             let assigned_ship_name = ord.assigned_ship_id.as_deref().and_then(|sid| {
                 ag.ships
                     .iter()
@@ -2194,6 +2259,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 assigned_ship_id: ord.assigned_ship_id.clone(),
                 assigned_ship_name,
                 queued: ord.assigned_ship_id.is_none(),
+                transit_days_left: ord.transit_days_left,
+                transit_total_days: ord.transit_total_days,
+                discovery_stage: ord.discovery_stage,
             };
             viewer_survey_orders_by_sys.insert(ord.system_id.clone(), vo.clone());
             view_orders.push(vo);
@@ -2208,6 +2276,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     capability_bp: sh.capability_bp,
                     origin: sh.origin.clone(),
                     assigned_system_id: sh.assigned_system_id.clone(),
+                    current_system_id: sh.current_system_id.clone(),
                 })
                 .collect();
             let active_ship_offer = ag.active_ship_offer.as_ref().map(|o| ViewSurveyShipOrder {
@@ -2400,9 +2469,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     let p_direct_freight_bp =
                         crate::v2::planetary::direct_rule_build_freight_bp_with_data(&world.data_arc(), eff_hops_for_dev) as u32;
                     let p_direct_lag_months =
-                        crate::v2::planetary::direct_rule_remote_approval_lag_months_with_data(
-                            &world.data_arc(),
-                            eff_hops_for_dev,
+                        crate::v2::spacetime::direct_rule_approval_lag_months(
+                            world,
+                            owner_pid_str,
+                            &pl.system_id,
                             p_domain.over_domain as u32,
                             p_domain.direct_limit as u32,
                         );
@@ -2563,7 +2633,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         // --- [gov-charter-dev] ---
                         direct_rule_dev_eff_bp: p_direct_dev_eff,
                         direct_rule_build_freight_bp: p_direct_freight_bp,
-                        direct_rule_approval_lag_months: p_direct_lag_months,
+                        direct_rule_approval_lag_months: p_direct_lag_months
+                            .min(u32::from(u8::MAX)) as u8,
                         enfeoff_charter_fee_to_lord: p_enfeoff_fee_default,
                         enfeoff_charter_fees_by_due_bp: p_enfeoff_fees_map,
                     });
@@ -2732,6 +2803,49 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             None
         };
 
+        let viewer_cap_sys = world
+            .polities
+            .get(viewer_polity_id)
+            .map(|p| p.capital_system_id.as_str())
+            .unwrap_or("");
+        let (
+            dist_from_cap_mly,
+            light_speed_days,
+            comm_delay_days,
+            comm_channel,
+            comm_channel_zh,
+            fold_transit_days,
+        ) = if in_frontier && !viewer_cap_sys.is_empty() {
+            let link = crate::v2::spacetime::comm_link_between(
+                world,
+                viewer_polity_id,
+                viewer_cap_sys,
+                &sys.id,
+            );
+            let f_days = crate::v2::spacetime::ship_path_transit(
+                world,
+                viewer_polity_id,
+                viewer_cap_sys,
+                &sys.id,
+                0,
+                crate::v2::spacetime::MassTransitClass::Warship,
+                true,
+            )
+            .map(|p| p.total_days);
+            (
+                Some(link.direct_distance_mly),
+                Some(link.direct_light_days),
+                Some(link.days),
+                Some(link.channel.as_str().to_string()),
+                Some(link.channel.label_zh().to_string()),
+                f_days,
+            )
+        } else {
+            (None, None, None, None, None, None)
+        };
+        let has_subspace_relay =
+            reveal_owner && crate::v2::spacetime::system_has_subspace_relay(world, &sys.id, viewer_polity_id);
+
         systems_view.push(ViewSystem {
             id: sys.id.clone(),
             name: visible_name,
@@ -2780,6 +2894,14 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             blockaded_days: if reveal_owner { sys.blockaded_days } else { 0 },
             visibility: visibility.to_string(),
             can_survey: !is_surveyed && in_frontier && !has_active_survey_order,
+            partial_survey_stage: if is_surveyed {
+                3
+            } else {
+                sys.partial_survey_stage_by
+                    .get(viewer_polity_id)
+                    .copied()
+                    .unwrap_or(0)
+            },
             survey_order: sys_survey_order,
             settle_quote,
             habitable_planet_count: hab_count,
@@ -2803,6 +2925,13 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             },
             capital_hops: cap_hops,
             direct_rule_eff_bp: eff_bp,
+            distance_from_capital_mly: dist_from_cap_mly,
+            light_speed_days,
+            comm_delay_days,
+            comm_channel,
+            comm_channel_zh,
+            fold_transit_days,
+            has_subspace_relay,
             cell_poly,
             planets: planets_view,
         });
@@ -2940,6 +3069,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             .unwrap_or(350_000)
             .max(0),
     );
+    let st_tech = crate::v2::spacetime::polity_spacetime_tech(world, viewer_polity_id);
     let galaxy = ViewGalaxy {
         system_count: world.galaxy.report.system_count,
         empire_count: world.galaxy.report.empire_count,
@@ -2952,6 +3082,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         spiral_arms: world.galaxy.report.spiral_arms,
         spiral_base_angle_milli: world.galaxy.report.spiral_base_angle_milli,
         spiral_twist_milli: world.galaxy.report.spiral_twist_milli,
+        fold_gen: st_tech.fold_gen,
+        fold_cruise_milli_c: st_tech.fold_cruise_milli_c,
+        direct_comm_milli_c: st_tech.direct_comm_milli_c,
+        relay_comm_milli_c: st_tech.relay_comm_milli_c,
         district_catalog,
         building_catalog,
         sector_catalog,
@@ -3677,10 +3811,16 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 landed_import.insert(res.clone(), imp_q);
                 net_export.insert(res.clone(), exp_q);
             }
+            let is_trade_pact = world
+                .polities
+                .get(viewer_polity_id)
+                .and_then(|vp| vp.diplomacy.get(pid))
+                .is_some_and(|d| matches!(d, DiplomaticState::TradePact));
             Some(ViewOpenMarketPartner {
                 polity_id: pid.clone(),
                 polity_name: pol.name.clone(),
                 color: pol.color.clone(),
+                is_trade_pact,
                 prices,
                 landed_import,
                 net_export,
@@ -3939,8 +4079,23 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         });
     }
 
+    let signed_trade_pact_count = world
+        .polities
+        .get(viewer_polity_id)
+        .map(|pol| {
+            pol.diplomacy
+                .iter()
+                .filter(|(other, st)| {
+                    matches!(st, DiplomaticState::TradePact)
+                        && !crate::v2::wild_factions::is_non_civilized_polity(other)
+                        && world.polities.get(*other).is_some_and(|op| !op.defeated)
+                })
+                .count() as u32
+        })
+        .unwrap_or(0);
     let markets = ViewMarkets {
         interstellar_market_open: interstellar_open,
+        signed_trade_pact_count,
         open_market_partners,
         rows: market_rows,
         domestic_firms,
@@ -4711,6 +4866,20 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             rd_team_capacity: c.rd_team_capacity,
             unlocked_tags: c.unlocked_tags.clone(),
             receivership_active: c.receivership_active,
+            distress_months: c.distress_months,
+            bank_overdue: if can_see_corp_bom || c.receivership_active || c.distress_months > 0 {
+                let cseat = Seat::Corp {
+                    corp_id: c.id.clone(),
+                };
+                Some(crate::v2::banking::view(world, &cseat).map_or(Milli::ZERO, |v| v.overdue))
+            } else {
+                None
+            },
+            recovery_cash_floor: if can_see_corp_bom || c.receivership_active || c.distress_months > 0 {
+                Some(crate::v2::planetary::estimate_corp_recovery_cash_floor(world, c))
+            } else {
+                None
+            },
             matching_suspended_until_month: c.matching_suspended_until_month,
             total_deliveries: c.total_deliveries,
             advance_purchases: can_see_corp_bom.then(||world.ledger.yard_batches.get(&c.id).copied().unwrap_or_default()),
@@ -4806,6 +4975,14 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 None
             },
             tutorial: tutorial_view,
+            vanguard_workshop: if is_corp || is_system {
+                Some(crate::v2::vanguard::project_vanguard_summary(
+                    world,
+                    &c.host_polity_id,
+                ))
+            } else {
+                None
+            },
         }
     } else {
         ViewCorpSummary {
@@ -4819,6 +4996,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             rd_team_capacity: 0,
             unlocked_tags: BTreeSet::new(),
             receivership_active: false,
+            distress_months: 0,
+            bank_overdue: None,
+            recovery_cash_floor: None,
             matching_suspended_until_month: 0,
             total_deliveries: 0,
             unsold_hulls: None,
@@ -4858,6 +5038,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             smuggling_heat_bp: None,
             corp_bonds_issued: None,
             tutorial: None,
+            vanguard_workshop: None,
         }
     };
 
@@ -4889,9 +5070,32 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 || (can_see_corp_bom
                     && t.buyer_polity == viewer_polity_id
                     && quoted_seller == viewer_corp_id);
+            let buyer_polity_name = world
+                .polities
+                .get(&t.buyer_polity)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| t.buyer_polity.clone());
+            let (seller_name, seller_polity_id, seller_polity_name) = t
+                .corp_quote_seller_id
+                .as_deref()
+                .and_then(|sid| world.corps.get(sid))
+                .map(|c| {
+                    let pname = world
+                        .polities
+                        .get(&c.host_polity_id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| c.host_polity_id.clone());
+                    (
+                        Some(c.name.clone()),
+                        Some(c.host_polity_id.clone()),
+                        Some(pname),
+                    )
+                })
+                .unwrap_or((None, None, None));
             ViewRfqTender {
                 id: t.id.clone(),
                 buyer_polity: t.buyer_polity.clone(),
+                buyer_polity_name,
                 title: t.title.clone(),
                 hull_class: t.spec.hull_class,
                 quantity: t.spec.quantity,
@@ -4905,6 +5109,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 corp_quote_unit_price: t.corp_quote_unit_price,
                 corp_quote_blueprint_id: t.corp_quote_blueprint_id.clone(),
                 corp_quote_seller_id: t.corp_quote_seller_id.clone(),
+                corp_quote_seller_name: seller_name,
+                corp_quote_seller_polity_id: seller_polity_id,
+                corp_quote_seller_polity_name: seller_polity_name,
                 corp_audited_unit_cost: if show_bom {
                     t.corp_quote_blueprint_id.as_ref().and_then(|bp_id| {
                         world
@@ -5766,6 +5973,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     } else {
         crate::v2::ground_warfare::ViewGroundWarfareSummary::default()
     };
+    let vanguard = if is_lord || is_system {
+        crate::v2::vanguard::project_vanguard_summary(world, viewer_polity_id)
+    } else {
+        crate::v2::vanguard::ViewVanguardSummary::default()
+    };
 
     let military = ViewMilitary {
         pop_pools,
@@ -5782,6 +5994,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         combat_intel,
         // --- [ground-boarding-multi-branch] ---
         ground_warfare,
+        // --- [vanguard-elite-wargear] ---
+        vanguard,
     };
 
     // 9. Imperial Charter View
@@ -6064,6 +6278,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         ]),
         lord_tutorial,
         ui_ext,
+        timed_ops: crate::v2::timed_ops::project_timed_ops_for_seat(
+            world,
+            viewer_polity_id,
+            if is_corp { Some(viewer_corp_id) } else { None },
+        ),
         recent_logs,
         view_hash: String::new(),
     };
@@ -6163,6 +6382,9 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     }
     if prev.ui_ext != next.ui_ext {
         dirty.push("ui_ext".to_string());
+    }
+    if prev.timed_ops != next.timed_ops {
+        dirty.push("timed_ops".to_string());
     }
     if prev.recent_logs != next.recent_logs {
         dirty.push("logs".to_string());

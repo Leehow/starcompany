@@ -261,10 +261,27 @@ end
 -- 8. 征兵训练与退伍复员指令规则 (`draft_and_train_crew` / `demobilize_reserve_crew`)
 function M.evaluate_draft_and_demob_policy(ctx)
   local cd = DATA.combat.naval_and_regional.commands_and_diplomacy
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
   local total_persons = ctx.total_persons or 0
   local civilian_persons = ctx.civilian_persons or 0
   local already_drafted = ctx.monthly_drafted_persons or 0
-  local max_draft_rate_bp = ctx.max_draft_rate_bp or 500
+  local base_draft_rate_bp = ctx.max_draft_rate_bp or 500
+  local cent_bonus = cpl.centralized_draft_rate_bonus_bp or 1500
+  local is_cent = ctx.is_centralized_mil == true
+  local has_task = ctx.has_task_command == true
+  local def_bp = ctx.deference_bp or 5000
+  -- Two-sided military organization trade-off:
+  -- Centralized/high-deference conscript forces expand mass draft ceiling;
+  -- task-command professional forces keep a tighter draft ceiling in exchange for elite crew training.
+  local draft_rate_mult_bp = CTX.clamp(
+    10000
+      + (is_cent and cent_bonus or 0)
+      - (has_task and (cent_bonus // 2) or 0)
+      + (((def_bp - 5000) * cent_bonus) // 25000),
+    7500,
+    14000
+  )
+  local max_draft_rate_bp = math.max(100, CTX.mul_bp(base_draft_rate_bp, draft_rate_mult_bp))
   local surv_floor_bp = cd.survival_workforce_floor_bp or 2500
 
   local protected_bp = ctx.reserved_labor_bp
@@ -302,7 +319,17 @@ function M.evaluate_draft_and_demob_policy(ctx)
     actual = 0
   end
 
-  local rate = math.max(1, cd.training_cost_per_1k_persons_milli or 15000)
+  local res_pool = math.max(0, ctx.mil_reserve_persons or 0)
+  local res_cover_bp = (actual > 0) and CTX.clamp((res_pool * 10000) // math.max(1, actual), 0, 10000) or 0
+  local res_disc_w = cpl.mil_reserve_draft_discount_bp or 3000
+  local honor_disc = (ctx.has_mil_honor_citation == true) and 600 or 0
+  local status_disc = (((ctx.status_sensitivity_bp or 5000) - 5000) * 1000) // 10000
+  local cost_mult_bp = CTX.clamp(
+    10000 - ((res_cover_bp * res_disc_w) // 10000) - honor_disc - status_disc + (has_task and 1000 or 0),
+    5500,
+    13500
+  )
+  local rate = math.max(1, CTX.mul_bp(cd.training_cost_per_1k_persons_milli or 15000, cost_mult_bp))
   local fee_milli = 0
   if actual > 0 then
     fee_milli = (actual * rate + 999) // 1000
@@ -310,6 +337,16 @@ function M.evaluate_draft_and_demob_policy(ctx)
       fee_milli = 1000
     end
   end
+
+  local sk_bp = ctx.skilled_plus_bp or 2000
+  local mil_kpi = ctx.mil_org_kpi_bp or 10000
+  local sk_shift = (sk_bp > 2500) and ((sk_bp - 2500) // 4) or 0
+  local days_mult_bp = CTX.clamp(
+    10000 - ((res_cover_bp * res_disc_w) // 15000) - sk_shift - ((mil_kpi - 10000) // 4),
+    5500,
+    13000
+  )
+  local train_days = math.max(10, CTX.mul_bp(cd.training_duration_days or 60, days_mult_bp))
 
   return {
     monthly_cap = monthly_cap,
@@ -320,7 +357,7 @@ function M.evaluate_draft_and_demob_policy(ctx)
     clamped_persons = clamped,
     actual_persons = actual,
     fee_milli = fee_milli,
-    training_duration_days = cd.training_duration_days,
+    training_duration_days = train_days,
     demob_duration_days = cd.demob_duration_days,
   }
 end
@@ -425,7 +462,14 @@ function M.evaluate_mobilization_month(ctx)
   end
 
   local hh_bal_milli = ctx.households_balance_milli or 0
-  local max_sub_bp = ctx.max_household_sub_bp or 3500
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local sav_wb_w = cpl.savings_to_war_bond_scale_bp or 5000
+  local wb_mult_bp = CTX.clamp(
+    10000 + (((ctx.savings_bp or 0) * sav_wb_w) // 10000) + ((((ctx.stranger_trust_bp or 5000) - 5000) * sav_wb_w) // 20000),
+    6500,
+    15000
+  )
+  local max_sub_bp = CTX.clamp(CTX.mul_bp(ctx.max_household_sub_bp or 3500, wb_mult_bp), 1500, 7500)
   local sub_limit_milli = (hh_bal_milli * max_sub_bp) // 10000
 
   local offer_milli = ctx.monthly_offer_milli or 0

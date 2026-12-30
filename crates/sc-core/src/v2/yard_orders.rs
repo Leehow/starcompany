@@ -131,9 +131,8 @@ fn backlog(
     free_berths_filter: Option<&[u32; 3]>,
     active_corp_procurements: Option<&[String]>,
 ) -> Vec<Order> {
-    if c.receivership_active {
-        return vec![];
-    }
+    // Allow Chapter-11 debtor-in-possession execution of already-prepaid procurement contracts
+    // so a distressed shipyard can fulfill buyer-funded orders and earn its way back to solvency!
     let mut contracts: Vec<&ProcurementContract> = match active_corp_procurements {
         Some(ids) => ids
             .iter()
@@ -624,15 +623,55 @@ fn stage_inner(
                     .get(&ship_id)
                     .map(|s| s.name.clone())
                     .unwrap_or_else(|| ship_id.clone());
-                if let Some(pol) = w.polities.get_mut(buyer_polity) {
-                    if let Some(s) = w.assets.ships.get_mut(&ship_id) {
-                        s.location = LocationId::System(pol.capital_system_id.clone());
+                let buyer_cap_sys = w
+                    .polities
+                    .get(buyer_polity)
+                    .map(|p| p.capital_system_id.clone())
+                    .unwrap_or_default();
+                let retreat_bp = w.data().u16_at(
+                    "/economy/finance_contracts_supply/rfq_and_requisition/capital_fleet_retreat_threshold_bp",
+                    3_500,
+                );
+                if let Some(s) = w.assets.ships.get_mut(&ship_id) {
+                    s.location = LocationId::System(buyer_cap_sys.clone());
+                }
+                let existing_fid = w.polities.get(buyer_polity).and_then(|pol| {
+                    pol.fleets
+                        .values()
+                        .find(|f| f.owner_house.is_none() && f.system_id == buyer_cap_sys)
+                        .or_else(|| pol.fleets.values().find(|f| f.owner_house.is_none()))
+                        .map(|f| f.id.clone())
+                });
+                let target_fid = match existing_fid {
+                    Some(fid) => fid,
+                    None => {
+                        let fid = w.ids.alloc("flt");
+                        if let Some(pol) = w.polities.get_mut(buyer_polity) {
+                            pol.fleets.insert(
+                                fid.clone(),
+                                crate::v2::types::FleetV2 {
+                                    id: fid.clone(),
+                                    name: "帝国首都舰队".into(),
+                                    owner_polity: buyer_polity.to_string(),
+                                    owner_house: None,
+                                    system_id: buyer_cap_sys,
+                                    route: vec![],
+                                    travel_days_left: 0,
+                                    ship_ids: vec![],
+                                    doctrine: crate::v2::types::FleetDoctrine::BattleLine,
+                                    retreat_threshold_bp: u32::from(retreat_bp),
+                                },
+                            );
+                        }
+                        fid
                     }
-                    if let Some(flt) = pol.fleets.values_mut().find(|f| f.owner_house.is_none()) {
+                };
+                if let Some(pol) = w.polities.get_mut(buyer_polity) {
+                    if let Some(flt) = pol.fleets.get_mut(&target_fid) {
                         let was_empty = flt.ship_ids.is_empty();
                         flt.ship_ids.push(ship_id.clone());
                         if let Some(s) = w.assets.ships.get_mut(&ship_id) {
-                            s.fleet_id = Some(flt.id.clone());
+                            s.fleet_id = Some(target_fid);
                         }
                         if was_empty {
                             if let Some(cache) = supply_cache.as_deref_mut() {
@@ -653,9 +692,6 @@ fn stage_inner(
     let mut any_free_berth = false;
     {
         let c = &w.corps[cid];
-        if c.receivership_active {
-            return Ok(());
-        }
         for sc in YardScale::ALL {
             let berths = c.assembly_yards.get(&sc).map(|y| y.berths).unwrap_or(0);
             let busy = c

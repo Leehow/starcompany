@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "spatial_scale": {
+    "scale_mly_per_1000_map_units": 3333,
+    "days_per_year": 360,
+    "min_interstellar_mly": 250,
+    "intra_system_comm_days": 1
+  },
+  "fold_propulsion": {
+    "fold_cruise_milli_c_by_gen": [180000, 260000, 380000, 560000, 820000, 1200000],
+    "fom_speed_anchor_bp": 10000,
+    "fom_speed_sensitivity_bp": 8000,
+    "fom_speed_min_mult_bp": 8500,
+    "fom_speed_max_mult_bp": 14500,
+    "in_system_burn_numerator_days_milli": 6500,
+    "in_system_burn_min_days": 1,
+    "in_system_burn_max_days": 4,
+    "edge_min_transit_days": 2,
+    "edge_max_transit_days": 120,
+    "mass_class_mult_bp": {
+      "courier": 6500,
+      "survey": 9000,
+      "warship": 10000,
+      "freighter": 11500,
+      "troop_transport": 12000,
+      "voyager_ark": 14500,
+      "colony_ark": 15500
+    },
+    "default_ship_accel_milli": {
+      "courier": 8500,
+      "survey": 4800,
+      "warship": 4000,
+      "freighter": 2600,
+      "troop_transport": 3200,
+      "voyager_ark": 2200,
+      "colony_ark": 1800
+    }
+  },
+  "interstellar_comms": {
+    "vacuum_light_milli_c": 1000,
+    "direct_comm_milli_c_by_gen": [1000, 1000, 4500, 48000, 220000, 900000],
+    "relay_comm_milli_c_by_gen": [480000, 960000, 1900000, 3800000, 7500000, 14000000],
+    "relay_edge_min_days": 1,
+    "relay_hop_handover_days": 0,
+    "astral_beacon_direct_bonus_milli_c": 180000,
+    "noosphere_direct_bonus_milli_c": 420000,
+    "silicon_relay_mult_bp": 13500,
+    "max_comm_delay_days": 3600
+  },
+  "intra_system_logistics": {
+    "shuttle_base_days": 2,
+    "shuttle_min_days": 1,
+    "shuttle_max_days": 12,
+    "shuttle_persons_per_extra_day": 25000
+  },
+  "governance_latency_physics": {
+    "days_per_month": 30,
+    "autocracy_processing_days": 20,
+    "cabinet_processing_days": 8,
+    "assembly_processing_days": 4,
+    "silicon_processing_days": 0,
+    "direct_rule_roundtrip_mult": 2,
+    "direct_rule_lag_max_months": 36,
+    "oversight_delay_ref_days": 15,
+    "freight_cost_per_ly_cr": 18
+  }
+}

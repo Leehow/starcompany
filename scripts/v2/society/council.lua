@@ -98,7 +98,7 @@ function M.evaluate_polity_council_month(ctx)
   local laureate_lit_th = cnc.laureate_unlock_literacy_bp or 2400
   local laureate_hum_th = cnc.laureate_unlock_humanist_bp or 500
   local drain_denom = math.max(1, cnc.brain_drain_rate_denom or 100000)
-  local drain_max = cnc.brain_drain_max_persons_per_month or 2000
+  local drain_max_share_bp = CTX.clamp(cnc.brain_drain_max_share_bp or 25, 1, 1000)
   local deity_cas_th = cnc.living_deity_casualty_shock_threshold or 20000
   local deity_fam_th = cnc.living_deity_famine_fatigue_threshold_bp or 5500
   local deity_defeat_shock = cnc.living_deity_defeat_faith_shock_bp or 1800
@@ -124,13 +124,15 @@ function M.evaluate_polity_council_month(ctx)
     end
     local is_cap = (pl.planet_id == cap_id)
     local transparent = is_cap or has_chambers or silicon_online
-    local lag = auto_lag
+    -- Physical reporting lag derives strictly from interstellar light-speed / courier / relay physics
+    -- plus bureaucratic processing time; chambers & independent audits eliminate *sycophancy masking*,
+    -- NEVER the physical speed of light!
+    local lag = is_cap and 0 or (pl.phys_lag_months or auto_lag)
     local masked = true
     local ru = fatigue
     local rs = skim
     local source = "governor_memorial"
     if transparent then
-      lag = 0
       masked = false
       if silicon_online then
         source = "silicon_telemetry"
@@ -141,7 +143,6 @@ function M.evaluate_polity_council_month(ctx)
       end
     elseif has_cabinet then
       local att = CTX.clamp(syc_bp // cab_div, 0, cab_max)
-      lag = cab_lag
       masked = true
       ru = (fatigue * (10000 - att)) // 10000
       rs = (skim * (10000 - att)) // 10000
@@ -185,7 +186,8 @@ function M.evaluate_polity_council_month(ctx)
   local drain_persons = 0
   if (self_out.brain_drain_bp or 0) > 0 then
     local avail_res = math.max(0, ctx.cap_avail_researchers_and_skilled or 0)
-    drain_persons = CTX.clamp((avail_res * self_out.brain_drain_bp) // drain_denom, 0, drain_max)
+    local drain_cap = math.max(1, (avail_res * drain_max_share_bp) // 10000)
+    drain_persons = CTX.clamp((avail_res * self_out.brain_drain_bp) // drain_denom, 0, drain_cap)
   end
 
   -- 活体真神战败/饥荒神性反噬（严格使用配置表中的战败与饥荒冲击参数）
@@ -210,6 +212,8 @@ function M.evaluate_polity_council_month(ctx)
     self_crown_mode = self_out.mode,
     noble_art_buy_cr = self_out.noble_art_buy_cr or 0,
     brain_drain_persons = drain_persons,
+    cult_zeal_bp = self_out.cult_zeal_bp or 0,
+    satire_spark_bp = self_out.satire_spark_bp or 0,
     deity_faith_shock_bp = CTX.clamp(deity_shock_bp, 0, 10000),
     deity_shock_reason = deity_shock_reason,
   }

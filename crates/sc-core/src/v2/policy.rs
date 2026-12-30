@@ -236,11 +236,17 @@ pub struct Pressure {
     pub cumulative_casualties: i64,
     /// FIFO queue of recent monthly birth cohorts (pop units) awaiting maturation into adult workforce.
     pub youth_cohorts: Vec<i64>,
+    /// Smooth monthly entry rate (`ppm`) recorded alongside each queued birth cohort for jitter-free display.
+    pub youth_cohort_rates_ppm: Vec<i32>,
     pub last_births: i64,
     pub baseline_births: i64,
     pub last_maturing_workforce: i64,
     pub birth_trend_bp: i64,
     pub cumulative_birth_deficit: i64,
+    /// Exact integer remainder (`0..1_000_000`) for smooth sub-pop monthly cohort entry accumulation.
+    pub birth_rem_ppm_pop: i64,
+    /// Exact integer remainder (`0..1_000_000`) for smooth sub-pop monthly retirement & excess exit accumulation.
+    pub exit_rem_ppm_pop: i64,
     pub stage: UnrestStage,
     pub warning_months: u32,
     pub last_incident: Option<String>,
@@ -958,15 +964,73 @@ pub(super) fn advance_support(w: &mut WorldV2) {
                 .planets
                 .get(&p.capital_planet_id)
                 .map_or(0, |pl| pl.stability_bp.clamp(0, 10000) as i64 / base_div);
-            let casualty_drag = s.recent_casualty_drag_bp.clamp(0, casualty_drag_cap);
+            let raw_casualty_drag = s.recent_casualty_drag_bp.clamp(0, casualty_drag_cap);
+            let (soc_rally_bonus, eff_casualty_drag, eff_offensive_weariness, satire_drag) =
+                if exposed == 0 && raw_casualty_drag == 0 && s.offensive_weariness_bp == 0 {
+                    // O(1) peacetime fast path: zero planet scans (100% bit-exact!)
+                    let sat = w
+                        .society
+                        .polities
+                        .get(id)
+                        .map_or(0, |ps| i64::from(ps.wings.last_satire_spark_bp));
+                    (0, 0, 0, (sat / 4).clamp(0, 1_200))
+                } else {
+                    let mut soc_fx =
+                        crate::v2::society::effects::polity_structural_effects(w, id);
+                    soc_fx.hooks = if let Some(pls) = planets_by_polity.get(id) {
+                        crate::v2::society::effects::authoritative_polity_hooks_for_planets(
+                            w, id, pls,
+                        )
+                    } else {
+                        crate::v2::society::effects::authoritative_polity_hooks(w, id)
+                    };
+                    let ort_rally_w =
+                        crate::v2::society::effects::coupling_i64(w, "orthodoxy_to_rally_bp", 4_000);
+                    let ort_signal = soc_fx.hooks.orthodoxy_convergence_bp
+                        + if soc_fx.living_deity_proclaimed { 1_200 } else { 0 }
+                        + soc_fx.cult_zeal_bp;
+                    let rally = if exposed > 0 {
+                        crate::v2::society::effects::bp_delta(
+                            ort_signal + soc_fx.hooks.edu_openness_bp / 2,
+                            ort_rally_w,
+                        )
+                        .clamp(-400, 1_400)
+                    } else {
+                        0
+                    };
+                    let casualty_drag_mult_bp = (10_000
+                        - crate::v2::society::effects::bp_delta(ort_signal, ort_rally_w / 2))
+                    .clamp(6_500, 12_500);
+                    let eff_cas = if raw_casualty_drag > 0 {
+                        ((raw_casualty_drag * casualty_drag_mult_bp + 5_000) / 10_000).max(1)
+                    } else {
+                        0
+                    };
+                    let eff_off = if s.offensive_weariness_bp > 0 {
+                        let open_wear_mult_bp = (10_000
+                            + crate::v2::society::effects::bp_delta(
+                                soc_fx.hooks.edu_openness_bp
+                                    + (soc_fx.hooks.literate_plus_bp - 3_000) / 2,
+                                ort_rally_w / 2,
+                            ))
+                        .clamp(7_000, 15_000);
+                        (s.offensive_weariness_bp * open_wear_mult_bp) / 10_000
+                    } else {
+                        0
+                    };
+                    let sat_drag = (soc_fx.satire_spark_bp / 4).clamp(0, 1_200);
+                    (rally, eff_cas, eff_off, sat_drag)
+                };
             let old = s.current.unwrap_or(base_bp).clamp(0, 10000);
             s.target_bp = (base_bp
                 + homeland_rally_bp
+                + soc_rally_bonus
                 + (exposed * exposure_wt / total.max(1)) as i64
                 + if capital { cap_danger_bonus } else { 0 }
                 - shortage_drag_bp
-                - casualty_drag
-                - s.offensive_weariness_bp)
+                - eff_casualty_drag
+                - eff_offensive_weariness
+                - satire_drag)
                 .clamp(0, 10000);
             let mut value = old + (s.target_bp - old).clamp(-decay_cap, gain_cap);
             if shock
@@ -1386,72 +1450,359 @@ pub fn preview_plans_batch(w: &WorldV2, id: &str, plans: &[Plan]) -> Vec<PolicyP
 /// - `actual_births_pop` is added to total planet population immediately (reflecting birth drop right away).
 /// - `maturing_workforce_pop` is added to `PlanetPopPool::civilian_persons` ONLY after the cohort ages
 ///   through `rules_cfg.policy_birth_workforce_lag_months` (default 18 months).
+#[derive(Debug, Clone)]
+pub(super) struct DemographicStepOutcome {
+    #[cfg(test)]
+    pub actual_births: i64,
+    pub maturing_workforce: i64,
+    pub total_exits: i64,
+    pub breakdown: crate::v2::types::PlanetDemographicBreakdown,
+}
+
+#[derive(Debug, Clone)]
+struct PlanetDemoInput {
+    current_pop: i64,
+    housing_cap: i64,
+    net_food_milli: i64,
+    happiness_bp: i64,
+    city_tax_bp: i64,
+    unskilled_bp: i64,
+    literate_bp: i64,
+    skilled_bp: i64,
+    researcher_bp: i64,
+    local_blockade: bool,
+    fatigue_bp: i64,
+    birth_rem_ppm_pop: i64,
+    exit_rem_ppm_pop: i64,
+    bio_career_bonus_months: i64,
+}
+
+fn collect_planet_demo_input(
+    w: &WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    current_pop: i64,
+) -> PlanetDemoInput {
+    let pl_opt = w.galaxy.planets.get(planet_id);
+    let pop_persons = current_pop.max(0).saturating_mul(PERSONS_PER_POP);
+    let housing_cap = pl_opt
+        .map(|pl| pl.dev.economy.housing_cap)
+        .filter(|&c| c > 0)
+        .unwrap_or_else(|| pop_persons.saturating_mul(2).max(PERSONS_PER_POP));
+    let local_blockade = pl_opt
+        .and_then(|pl| w.galaxy.systems.get(&pl.system_id))
+        .is_some_and(|s| {
+            s.blockaded_days > 0 || s.occupied_by.as_deref().is_some_and(|o| o != polity_id)
+        });
+    let local_net_food = pl_opt.map_or(0, |pl| pl.dev.economy.net_food.raw());
+    // Real food availability: a non-blockaded importing city/industrial world does NOT suffer
+    // famine simply because local farms produce less than urban residents eat—imperial grain
+    // shipping feeds it whenever the empire's domestic food supply + reserves cover demand.
+    // Real famine strikes ONLY under siege blockade (`local_blockade && local_net_food < 0`)
+    // OR an actual empire-wide domestic food shortage (`dom_sup + dom_reserves < dom_dem`).
+    let net_food_milli = if local_net_food >= 0 || local_blockade {
+        local_net_food
+    } else if let Some(dom) = w.markets.domestic.get(polity_id) {
+        let dom_dem = dom
+            .last_monthly_demand
+            .get("food")
+            .copied()
+            .unwrap_or(Milli::ZERO)
+            .raw();
+        if dom_dem <= 0 {
+            local_net_food
+        } else {
+            let dom_sup = dom
+                .last_monthly_supply
+                .get("food")
+                .copied()
+                .unwrap_or(Milli::ZERO)
+                .raw();
+            let mut dom_reserves = 0i64;
+            for other in w.galaxy.planets.values() {
+                if other.owner_polity.as_deref() == Some(polity_id)
+                    && other.stage == ColonizationStage::Operational
+                    && !w
+                        .galaxy
+                        .systems
+                        .get(&other.system_id)
+                        .is_some_and(|s| s.blockaded_days > 0)
+                {
+                    if let Some(af) = other.dev.firms.get(&crate::v2::types::FirmSector::AgriFood) {
+                        dom_reserves = dom_reserves.saturating_add(
+                            af.output_inventory
+                                .get("food")
+                                .copied()
+                                .unwrap_or(Milli::ZERO)
+                                .raw(),
+                        );
+                    }
+                }
+            }
+            let empire_balance = dom_sup.saturating_add(dom_reserves) - dom_dem;
+            if empire_balance >= 0 {
+                empire_balance
+            } else {
+                local_net_food
+            }
+        }
+    } else {
+        local_net_food
+    };
+    let happiness_bp = pl_opt.map_or(6_500, |pl| i64::from(pl.happiness_bp));
+    let city_tax_bp = pl_opt.map_or(1_000, |pl| {
+        i64::from(super::planetary::effective_city_consumption_tax_bp(
+            w, polity_id, pl,
+        ))
+    });
+    let (unskilled_bp, literate_bp, skilled_bp, researcher_bp) = w
+        .society
+        .strata
+        .planet_civilians
+        .get(planet_id)
+        .map(|sv| {
+            let tot = sv.total().max(1);
+            (
+                (sv.unskilled.max(0) * 10_000) / tot,
+                (sv.literate.max(0) * 10_000) / tot,
+                (sv.skilled.max(0) * 10_000) / tot,
+                (sv.researcher.max(0) * 10_000) / tot,
+            )
+        })
+        .unwrap_or((5_500, 2_700, 1_400, 400));
+    let (fatigue_bp, birth_rem_ppm_pop, exit_rem_ppm_pop) = w
+        .ledger
+        .mobilization
+        .get(polity_id)
+        .and_then(|b| b.policy.planets.get(planet_id))
+        .map_or((0, 0, 0), |p| {
+            (p.fatigue_bp, p.birth_rem_ppm_pop, p.exit_rem_ppm_pop)
+        });
+    let bio_career_bonus_months = if w
+        .society
+        .polities
+        .get(polity_id)
+        .and_then(|ps| ps.ascension_routes.get("bio_evolution"))
+        .is_some_and(|r| r.proclaimed)
+    {
+        w.data().i64_at(
+            "/society/compact_and_ascension/ascension_rules/proclamation_bio_career_bonus_months",
+            120,
+        )
+    } else {
+        0
+    };
+    PlanetDemoInput {
+        current_pop,
+        housing_cap,
+        net_food_milli,
+        happiness_bp,
+        city_tax_bp,
+        unskilled_bp,
+        literate_bp,
+        skilled_bp,
+        researcher_bp,
+        local_blockade,
+        fatigue_bp,
+        birth_rem_ppm_pop,
+        exit_rem_ppm_pop,
+        bio_career_bonus_months,
+    }
+}
+
+fn demo_input_to_json(inp: &PlanetDemoInput, birth_pen_bp: i64) -> serde_json::Value {
+    serde_json::json!({
+        "op": "demographics",
+        "current_pop": inp.current_pop,
+        "persons_per_pop": PERSONS_PER_POP,
+        "housing_cap": inp.housing_cap,
+        "net_food_milli": inp.net_food_milli,
+        "happiness_bp": inp.happiness_bp,
+        "city_tax_bp": inp.city_tax_bp,
+        "unskilled_bp": inp.unskilled_bp,
+        "literate_bp": inp.literate_bp,
+        "skilled_bp": inp.skilled_bp,
+        "researcher_bp": inp.researcher_bp,
+        "local_blockade": inp.local_blockade,
+        "fatigue_bp": inp.fatigue_bp,
+        "birth_penalty_bp": birth_pen_bp,
+        "birth_rem_ppm_pop": inp.birth_rem_ppm_pop,
+        "exit_rem_ppm_pop": inp.exit_rem_ppm_pop,
+        "bio_career_bonus_months": inp.bio_career_bonus_months,
+    })
+}
+
+fn parse_demo_eval(
+    dem_eval: &serde_json::Value,
+    current_pop: i64,
+    lag_months: u32,
+) -> (i64, i64, i64, i64, i64, i64, crate::v2::types::PlanetDemographicBreakdown) {
+    let gi = |k: &str, fb: i64| dem_eval.get(k).and_then(serde_json::Value::as_i64).unwrap_or(fb);
+    let baseline_births = gi("baseline_births", (current_pop * 3_300) / 1_000_000);
+    let actual_births = gi("actual_births", baseline_births);
+    let next_birth_rem = gi("next_birth_rem", 0);
+    let total_exits = gi("total_exits", (current_pop * 2_083) / 1_000_000);
+    let next_exit_rem = gi("next_exit_rem", 0);
+    let trend_bp = gi("birth_trend_bp", 10_000);
+
+    let effective_birth_entry_ppm = gi("effective_birth_entry_ppm", 3_000) as i32;
+    let retirement_outflow_ppm = gi("retirement_outflow_ppm", 2_083) as i32;
+    let excess_mortality_ppm = gi("excess_mortality_ppm", 0) as i32;
+
+    let breakdown = crate::v2::types::PlanetDemographicBreakdown {
+        working_career_months: gi("working_career_months", 480).max(1) as u32,
+        lag_months,
+        base_entry_ppm: gi("base_entry_ppm", 3_300) as i32,
+        weighted_skill_bp: gi("weighted_skill_bp", 0).clamp(0, 10_000) as u16,
+        rearing_drag_ppm: gi("rearing_drag_ppm", 0) as i32,
+        housing_occupancy_bp: gi("housing_occupancy_bp", 5_000).clamp(0, 15_000) as u16,
+        housing_effect_ppm: gi("housing_effect_ppm", 0) as i32,
+        food_effect_ppm: gi("food_effect_ppm", 0) as i32,
+        happiness_effect_ppm: gi("happiness_effect_ppm", 0) as i32,
+        city_tax_effect_ppm: gi("city_tax_effect_ppm", 0) as i32,
+        war_fatigue_bp: gi("war_fatigue_bp", 0).clamp(0, 10_000) as u16,
+        war_fatigue_drag_ppm: gi("war_fatigue_drag_ppm", 0) as i32,
+        peacetime_entry_ppm: gi("peacetime_entry_ppm", 3_000) as i32,
+        effective_birth_entry_ppm,
+        maturing_inflow_ppm: effective_birth_entry_ppm,
+        retirement_outflow_ppm,
+        excess_mortality_ppm,
+        net_natural_ppm: effective_birth_entry_ppm - retirement_outflow_ppm - excess_mortality_ppm,
+        annualized_natural_bp: ((effective_birth_entry_ppm - retirement_outflow_ppm - excess_mortality_ppm) * 12) / 100,
+        last_maturing_persons: 0,
+        last_exits_persons: total_exits * PERSONS_PER_POP,
+        last_migration_persons: 0,
+        net_change_persons: 0,
+    };
+    (
+        baseline_births,
+        actual_births,
+        next_birth_rem,
+        total_exits,
+        next_exit_rem,
+        trend_bp,
+        breakdown,
+    )
+}
+
+/// Populate read-only initial Day-0 `PlanetDemographicBreakdown` snapshots across operational planets
+/// so players can inspect every demographic factor immediately upon entering Year 2200.01.01.
+pub(super) fn refresh_initial_demographic_breakdowns(w: &mut WorldV2) {
+    let lag_months = w.rules_cfg.policy_birth_workforce_lag_months.max(1);
+    let birth_pen_bp = w.rules_cfg.policy_fatigue_birth_penalty_bp.clamp(0, 10_000);
+    let targets: Vec<(String, String, PlanetDemoInput)> = w
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| {
+            pl.stage == ColonizationStage::Operational && pl.owner_polity.is_some()
+        })
+        .map(|pl| {
+            let pid = pl.owner_polity.clone().unwrap_or_default();
+            let inp = collect_planet_demo_input(w, &pid, &pl.id, pl.population);
+            (pid, pl.id.clone(), inp)
+        })
+        .collect();
+    let data_arc = w.data_arc();
+    for (_, pl_id, inp) in targets {
+        let payload = demo_input_to_json(&inp, birth_pen_bp);
+        if let Ok(dem_eval) = crate::v2::policy_host::eval_data_lua_policy(
+            &data_arc,
+            "governance/court_and_policy.lua",
+            "evaluate_policy_planet",
+            &payload,
+        ) {
+            let (_, _, _, _, _, _, mut bd) = parse_demo_eval(&dem_eval, inp.current_pop, lag_months);
+            // At Day 0 before Month 1 settlement, maturing inflow equals peacetime entry rate.
+            bd.maturing_inflow_ppm = bd.peacetime_entry_ppm;
+            bd.net_natural_ppm =
+                bd.maturing_inflow_ppm - bd.retirement_outflow_ppm - bd.excess_mortality_ppm;
+            bd.annualized_natural_bp = (bd.net_natural_ppm * 12) / 100;
+            if let Some(pl) = w.galaxy.planets.get_mut(&pl_id) {
+                pl.dev.economy.demographics = bd;
+            }
+        }
+    }
+}
+
 pub(super) fn advance_planet_demographics(
     w: &mut WorldV2,
     polity_id: &str,
     planet_id: &str,
     current_pop: i64,
-) -> (i64, i64) {
+) -> DemographicStepOutcome {
     let lag = w.rules_cfg.policy_birth_workforce_lag_months.max(1) as usize;
     let birth_pen_bp = w.rules_cfg.policy_fatigue_birth_penalty_bp.clamp(0, 10_000);
-    let cur_fatigue = w
-        .ledger
-        .mobilization
-        .get(polity_id)
-        .and_then(|b| b.policy.planets.get(planet_id))
-        .map_or(0, |p| p.fatigue_bp);
-
+    let inp = collect_planet_demo_input(w, polity_id, planet_id, current_pop);
+    let payload = demo_input_to_json(&inp, birth_pen_bp);
     let dem_eval = crate::v2::policy_host::eval_world_lua_policy(
         w,
         "governance/court_and_policy.lua",
         "evaluate_policy_planet",
-        &serde_json::json!({
-            "op": "demographics",
-            "current_pop": current_pop,
-            "fatigue_bp": cur_fatigue,
-            "birth_penalty_bp": birth_pen_bp,
-        }),
+        &payload,
     )
     .unwrap_or_default();
-    let baseline_births = dem_eval
-        .get("baseline_births")
-        .and_then(|v| v.as_i64())
-        .unwrap_or_else(|| ((current_pop * 4) / 1_000).max(2));
-    let actual_births = dem_eval
-        .get("actual_births")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(baseline_births);
-    let trend_bp = dem_eval
-        .get("birth_trend_bp")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(10_000);
+    let (
+        baseline_births,
+        actual_births,
+        next_birth_rem,
+        total_exits,
+        next_exit_rem,
+        trend_bp,
+        mut breakdown,
+    ) = parse_demo_eval(&dem_eval, current_pop, lag as u32);
 
     let policy = &mut ensure_mob_book(w, polity_id).policy;
     let pressure = policy.planets.entry(planet_id.into()).or_default();
 
     pressure.youth_cohorts.push(actual_births);
-    let maturing = if pressure.youth_cohorts.len() > lag {
-        pressure.youth_cohorts.remove(0)
+    pressure
+        .youth_cohort_rates_ppm
+        .push(breakdown.effective_birth_entry_ppm);
+    let (maturing, maturing_ppm) = if pressure.youth_cohorts.len() > lag {
+        let m = pressure.youth_cohorts.remove(0);
+        let r = if pressure.youth_cohort_rates_ppm.len() > lag {
+            pressure.youth_cohort_rates_ppm.remove(0)
+        } else {
+            breakdown.effective_birth_entry_ppm
+        };
+        (m, r)
     } else {
-        // Pre-war cohort born before tracking started matures at peacetime baseline rate.
-        baseline_births
+        // Pre-war cohort born before tracking started matures at peacetime entry rate.
+        (baseline_births, breakdown.peacetime_entry_ppm)
     };
 
     pressure.baseline_births = baseline_births;
     pressure.last_births = actual_births;
     pressure.last_maturing_workforce = maturing;
     pressure.birth_trend_bp = trend_bp;
+    pressure.birth_rem_ppm_pop = next_birth_rem;
+    pressure.exit_rem_ppm_pop = next_exit_rem;
     pressure.cumulative_birth_deficit = pressure
         .cumulative_birth_deficit
         .saturating_add((baseline_births - actual_births).max(0));
 
-    (actual_births, maturing)
+    breakdown.maturing_inflow_ppm = maturing_ppm;
+    breakdown.net_natural_ppm =
+        maturing_ppm - breakdown.retirement_outflow_ppm - breakdown.excess_mortality_ppm;
+    breakdown.annualized_natural_bp = (breakdown.net_natural_ppm * 12) / 100;
+    breakdown.last_maturing_persons = maturing.saturating_mul(PERSONS_PER_POP);
+    breakdown.last_exits_persons = total_exits.saturating_mul(PERSONS_PER_POP);
+    breakdown.net_change_persons = (maturing - total_exits).saturating_mul(PERSONS_PER_POP);
+
+    DemographicStepOutcome {
+        #[cfg(test)]
+        actual_births,
+        maturing_workforce: maturing,
+        total_exits,
+        breakdown,
+    }
 }
 
 pub(super) fn advance_planet_demographics_batch(
     w: &mut WorldV2,
     operational_planets: &[(String, String, i64)],
-) -> Vec<(i64, i64)> {
+) -> Vec<DemographicStepOutcome> {
     if operational_planets.len() < PAR_POLICY_SETTLE_THRESHOLD || w.runtime_data.is_none() {
         return operational_planets
             .iter()
@@ -1462,68 +1813,80 @@ pub(super) fn advance_planet_demographics_batch(
     let lag = w.rules_cfg.policy_birth_workforce_lag_months.max(1) as usize;
     let birth_pen_bp = w.rules_cfg.policy_fatigue_birth_penalty_bp.clamp(0, 10_000);
     let data_arc = w.data_arc();
-    let inputs: Vec<(i64, i64)> = operational_planets
+    let inputs: Vec<PlanetDemoInput> = operational_planets
         .iter()
-        .map(|(pid, pl_id, cur_pop)| {
-            let cur_fatigue = w
-                .ledger
-                .mobilization
-                .get(pid)
-                .and_then(|b| b.policy.planets.get(pl_id))
-                .map_or(0, |p| p.fatigue_bp);
-            (*cur_pop, cur_fatigue)
-        })
+        .map(|(pid, pl_id, cur_pop)| collect_planet_demo_input(w, pid, pl_id, *cur_pop))
         .collect();
 
-    let evals: Vec<(i64, i64, i64)> =
-        crate::v2::daily_pool::daily_par_map(&inputs, |&(current_pop, cur_fatigue)| {
-            let dem_eval = crate::v2::policy_host::eval_data_lua_policy(
-                &data_arc,
-                "governance/court_and_policy.lua",
-                "evaluate_policy_planet",
-                &serde_json::json!({
-                    "op": "demographics",
-                    "current_pop": current_pop,
-                    "fatigue_bp": cur_fatigue,
-                    "birth_penalty_bp": birth_pen_bp,
-                }),
-            )
-            .unwrap_or_default();
-            let baseline_births = dem_eval
-                .get("baseline_births")
-                .and_then(|v| v.as_i64())
-                .unwrap_or_else(|| ((current_pop * 4) / 1_000).max(2));
-            let actual_births = dem_eval
-                .get("actual_births")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(baseline_births);
-            let trend_bp = dem_eval
-                .get("birth_trend_bp")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(10_000);
-            (baseline_births, actual_births, trend_bp)
-        });
+    let evals = crate::v2::daily_pool::daily_par_map(&inputs, |inp| {
+        let payload = demo_input_to_json(inp, birth_pen_bp);
+        let dem_eval = crate::v2::policy_host::eval_data_lua_policy(
+            &data_arc,
+            "governance/court_and_policy.lua",
+            "evaluate_policy_planet",
+            &payload,
+        )
+        .unwrap_or_default();
+        parse_demo_eval(&dem_eval, inp.current_pop, lag as u32)
+    });
 
     let mut out = Vec::with_capacity(operational_planets.len());
-    for ((pid, pl_id, _), (baseline_births, actual_births, trend_bp)) in
-        operational_planets.iter().zip(evals)
+    for (
+        (pid, pl_id, cur_pop),
+        (
+            baseline_births,
+            actual_births,
+            next_birth_rem,
+            total_exits,
+            next_exit_rem,
+            trend_bp,
+            mut breakdown,
+        ),
+    ) in operational_planets.iter().zip(evals)
     {
         let policy = &mut ensure_mob_book(w, pid).policy;
         let pressure = policy.planets.entry(pl_id.clone()).or_default();
         pressure.youth_cohorts.push(actual_births);
-        let maturing = if pressure.youth_cohorts.len() > lag {
-            pressure.youth_cohorts.remove(0)
+        pressure
+            .youth_cohort_rates_ppm
+            .push(breakdown.effective_birth_entry_ppm);
+        let (maturing, maturing_ppm) = if pressure.youth_cohorts.len() > lag {
+            let m = pressure.youth_cohorts.remove(0);
+            let r = if pressure.youth_cohort_rates_ppm.len() > lag {
+                pressure.youth_cohort_rates_ppm.remove(0)
+            } else {
+                breakdown.effective_birth_entry_ppm
+            };
+            (m, r)
         } else {
-            baseline_births
+            (baseline_births, breakdown.peacetime_entry_ppm)
         };
+        let _ = cur_pop;
         pressure.baseline_births = baseline_births;
         pressure.last_births = actual_births;
         pressure.last_maturing_workforce = maturing;
         pressure.birth_trend_bp = trend_bp;
+        pressure.birth_rem_ppm_pop = next_birth_rem;
+        pressure.exit_rem_ppm_pop = next_exit_rem;
         pressure.cumulative_birth_deficit = pressure
             .cumulative_birth_deficit
             .saturating_add((baseline_births - actual_births).max(0));
-        out.push((actual_births, maturing));
+
+        breakdown.maturing_inflow_ppm = maturing_ppm;
+        breakdown.net_natural_ppm =
+            maturing_ppm - breakdown.retirement_outflow_ppm - breakdown.excess_mortality_ppm;
+        breakdown.annualized_natural_bp = (breakdown.net_natural_ppm * 12) / 100;
+        breakdown.last_maturing_persons = maturing.saturating_mul(PERSONS_PER_POP);
+        breakdown.last_exits_persons = total_exits.saturating_mul(PERSONS_PER_POP);
+        breakdown.net_change_persons = (maturing - total_exits).saturating_mul(PERSONS_PER_POP);
+
+        out.push(DemographicStepOutcome {
+            #[cfg(test)]
+            actual_births,
+            maturing_workforce: maturing,
+            total_exits,
+            breakdown,
+        });
     }
     out
 }
@@ -1765,13 +2128,23 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
             } else {
                 99_999
             };
+            let pe = crate::v2::society::effects::planet_society_effects(w, &pw.id, pid);
+            let pfx = crate::v2::society::effects::polity_structural_effects(w, &pw.id);
+            let ut_w = crate::v2::society::effects::coupling_i64(w, "unrest_tol_weight_bp", 6_500);
+            let def_w =
+                crate::v2::society::effects::coupling_i64(w, "deference_to_unrest_tol_bp", 3_000);
+            let eff_unrest_thresh = (unrest_thresh
+                + crate::v2::society::effects::bp_delta(pe.unrest_tolerance_bp, ut_w)
+                + crate::v2::society::effects::bp_delta(pfx.theta_bp[1] - 5_000, def_w)
+                - (pfx.satire_spark_bp / 4))
+                .clamp(2_500, 8_500);
             unrest_inputs.push(UnrestTaskInput {
                 polity_idx,
                 planet_id: pid.clone(),
                 ctx: serde_json::json!({
                     "op": "unrest",
                     "fatigue_bp": v.fatigue_bp,
-                    "unrest_threshold_bp": unrest_thresh,
+                    "unrest_threshold_bp": eff_unrest_thresh,
                     "support_bp": pw.support,
                     "need_milli": v.need.raw(),
                     "paid_milli": v.paid.raw(),
@@ -2167,24 +2540,153 @@ mod tests {
             .or_default()
             .fatigue_bp = 8_000;
         let pop = w.galaxy.planets[&pid].population;
-        let baseline = ((pop * 4) / 1_000).max(2);
 
-        // Months 1..=4: actual births drop immediately, while maturing workforce STILL uses pre-war baseline!
+        // Months 1..=4: actual births drop immediately under war fatigue, while maturing workforce
+        // STILL draws pre-war baseline cohort before age lag completes!
+        let mut seen_baseline = 0i64;
         for _ in 0..4 {
-            let (births, maturing) = advance_planet_demographics(&mut w, &id, &pid, pop);
-            assert!(births < baseline, "births should drop under fatigue");
-            assert_eq!(maturing, baseline, "workforce must not drop before age lag");
+            let res = advance_planet_demographics(&mut w, &id, &pid, pop);
+            let baseline = w.ledger.mobilization[&id].policy.planets[&pid].baseline_births;
+            seen_baseline = baseline;
+            assert!(res.actual_births < baseline, "births should drop under fatigue: {} vs {}", res.actual_births, baseline);
+            assert_eq!(res.maturing_workforce, baseline, "workforce must not drop before age lag");
+            assert!(res.total_exits > 0, "working-career retirement outflow must be positive");
+            assert!(res.breakdown.war_fatigue_drag_ppm > 0, "war fatigue drag must be transparent in breakdown");
         }
-        // Save/load roundtrip preserves youth_cohorts!
+        // Save/load roundtrip preserves youth_cohorts & sub-pop remainders!
         let saved = serde_json::to_string(&w.ledger.mobilization[&id].policy).unwrap();
         w.ledger.mobilization.get_mut(&id).unwrap().policy = serde_json::from_str(&saved).unwrap();
 
         // Month 5 (after lag=4): wartime low-birth cohort reaches workforce age!
-        let (births5, maturing5) = advance_planet_demographics(&mut w, &id, &pid, pop);
-        assert!(births5 < baseline);
+        let res5 = advance_planet_demographics(&mut w, &id, &pid, pop);
+        assert!(res5.actual_births < seen_baseline);
         assert!(
-            maturing5 < baseline,
-            "after lag=4 months, reduced birth cohort must hit workforce: maturing={maturing5} vs baseline={baseline}"
+            res5.maturing_workforce < seen_baseline,
+            "after lag=4 months, reduced birth cohort must hit workforce: maturing={} vs baseline={seen_baseline}",
+            res5.maturing_workforce
+        );
+    }
+
+    #[test]
+    fn first_principles_demography_emerges_frontier_boom_mature_slowdown_and_famine_shrinkage() {
+        let mut w = world();
+        let id = w.player_polity_id.clone();
+        let pid = w.polities[&id].capital_planet_id.clone();
+        let pop = w.galaxy.planets[&pid].population;
+
+        // 1. Frontier agrarian profile: spacious housing (30% occ), unskilled-dominant, food surplus, low city tax
+        {
+            let pl = w.galaxy.planets.get_mut(&pid).unwrap();
+            pl.dev.economy.housing_cap = (pop * PERSONS_PER_POP * 10) / 3;
+            pl.dev.economy.net_food = Milli::from_int(50);
+            pl.happiness_bp = 7_500;
+            w.polities.get_mut(&id).unwrap().fiscal.city_consumption_tax_bp = 600;
+            if let Some(sv) = w.society.strata.planet_civilians.get_mut(&pid) {
+                let tot = sv.total().max(1_000_000);
+                sv.unskilled = (tot * 85) / 100;
+                sv.literate = (tot * 12) / 100;
+                sv.skilled = tot - sv.unskilled - sv.literate;
+                sv.researcher = 0;
+            }
+        }
+        let frontier = advance_planet_demographics(&mut w, &id, &pid, pop);
+        assert!(
+            (100..=260).contains(&frontier.breakdown.annualized_natural_bp),
+            "Spacious low-skill frontier should naturally emerge ~1.0%-2.6%/yr growth, got {} bp",
+            frontier.breakdown.annualized_natural_bp
+        );
+
+        // 2. Mature educated urban core: high skill/researcher rearing cost + tight 82% housing occupancy
+        {
+            let pl = w.galaxy.planets.get_mut(&pid).unwrap();
+            pl.dev.economy.housing_cap = (pop * PERSONS_PER_POP * 100) / 82;
+            pl.dev.economy.net_food = Milli::from_int(50);
+            pl.happiness_bp = 7_000;
+            w.polities.get_mut(&id).unwrap().fiscal.city_consumption_tax_bp = 1_200;
+            if let Some(sv) = w.society.strata.planet_civilians.get_mut(&pid) {
+                let tot = sv.total().max(1_000_000);
+                sv.unskilled = (tot * 15) / 100;
+                sv.literate = (tot * 25) / 100;
+                sv.skilled = (tot * 40) / 100;
+                sv.researcher = tot - sv.unskilled - sv.literate - sv.skilled;
+            }
+        }
+        let mature = advance_planet_demographics(&mut w, &id, &pid, pop);
+        assert!(
+            mature.breakdown.rearing_drag_ppm > frontier.breakdown.rearing_drag_ppm + 350,
+            "High-skill society must emerge strictly higher Becker rearing drag"
+        );
+        assert!(
+            mature.breakdown.annualized_natural_bp < frontier.breakdown.annualized_natural_bp - 80,
+            "Mature crowded educated core ({} bp) must naturally slow down vs frontier ({} bp)",
+            mature.breakdown.annualized_natural_bp,
+            frontier.breakdown.annualized_natural_bp
+        );
+
+        // 3. Real empire-wide famine + war fatigue -> genuine negative natural growth!
+        {
+            let pl = w.galaxy.planets.get_mut(&pid).unwrap();
+            pl.dev.economy.net_food = Milli::from_int(-40);
+            pl.happiness_bp = 3_800;
+            if let Some(dom) = w.markets.domestic.get_mut(&id) {
+                dom.last_monthly_demand.insert("food".into(), Milli::from_int(200));
+                dom.last_monthly_supply.insert("food".into(), Milli::from_int(20));
+            }
+            for other in w.galaxy.planets.values_mut() {
+                if let Some(af) = other.dev.firms.get_mut(&crate::v2::types::FirmSector::AgriFood) {
+                    af.output_inventory.insert("food".into(), Milli::ZERO);
+                }
+            }
+            w.ledger.mobilization.entry(id.clone()).or_default().policy.planets.entry(pid.clone()).or_default().fatigue_bp = 7_000;
+        }
+        let famine = advance_planet_demographics(&mut w, &id, &pid, pop);
+        assert!(
+            famine.breakdown.excess_mortality_ppm > 0 && famine.breakdown.annualized_natural_bp < 0,
+            "Famine + war must produce real excess mortality & negative natural growth, got {} bp",
+            famine.breakdown.annualized_natural_bp
+        );
+    }
+
+    #[test]
+    fn first_principles_demography_json_hot_reload_overrides_career_and_rearing_drag() {
+        let mut w = world();
+        let id = w.player_polity_id.clone();
+        let pid = w.polities[&id].capital_planet_id.clone();
+        let pop = w.galaxy.planets[&pid].population;
+
+        let base = advance_planet_demographics(&mut w, &id, &pid, pop);
+
+        // Mutate Layer-1 JSON in memory (working_career_months 480 -> 300, rearing_cost_max_drag_ppm 1350 -> 2600)
+        // and verify live demographic rates update immediately without recompiling Rust!
+        let mut patched = (*w.data_arc()).clone();
+        let dem = patched
+            .merged_json_root
+            .pointer_mut("/governance/court_dynasty_policy/policy/demographics")
+            .expect("policy.demographics JSON object");
+        dem["working_career_months"] = serde_json::json!(300);
+        dem["rearing_cost_max_drag_ppm"] = serde_json::json!(2600);
+        patched.bundle_hash = format!("{}_demo_override", patched.bundle_hash);
+        w.runtime_data = Some(std::sync::Arc::new(patched));
+
+        let mutated = advance_planet_demographics(&mut w, &id, &pid, pop);
+        assert_eq!(mutated.breakdown.working_career_months, 300);
+        assert!(
+            mutated.breakdown.retirement_outflow_ppm > base.breakdown.retirement_outflow_ppm + 1_000,
+            "Shorter working career in JSON must raise retirement outflow live: {} vs {}",
+            mutated.breakdown.retirement_outflow_ppm,
+            base.breakdown.retirement_outflow_ppm
+        );
+        assert!(
+            mutated.breakdown.rearing_drag_ppm > base.breakdown.rearing_drag_ppm,
+            "Higher rearing drag in JSON must lower entry live: {} vs {}",
+            mutated.breakdown.rearing_drag_ppm,
+            base.breakdown.rearing_drag_ppm
+        );
+        assert!(
+            mutated.breakdown.annualized_natural_bp < base.breakdown.annualized_natural_bp - 100,
+            "Hot-reloaded JSON must immediately shift annualized growth: {} vs {}",
+            mutated.breakdown.annualized_natural_bp,
+            base.breakdown.annualized_natural_bp
         );
     }
 

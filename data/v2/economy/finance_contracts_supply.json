@@ -174,6 +174,8 @@
     "max_quantity": 20,
     "matching_window_days": 3,
     "failed_fair_tender_cap_mult_bp": 11000,
+    "home_corp_rfq_preference_bp": 800,
+    "foreign_rfq_undercut_step_bp": 9800,
     "requisition_cooldown_days": 180,
     "requisition_gouging_mult_bp": 15000,
     "requisition_labor_wage_milli": 60,
@@ -193,8 +195,8 @@
     "service_progress_bp": 7000
   },
   "receivership": {
-    "branch1_cash_buffer_cr": 1200,
-    "branch1_min_bailout_cr": 1500,
+    "branch1_cash_buffer_cr": 500,
+    "branch1_min_bailout_cr": 600,
     "branch1_profit_share_add_bp": 800,
     "branch1_profit_share_cap_bp": 4500,
     "branch2_stock_discount_bp": 7500,

@@ -969,6 +969,31 @@ pub fn step_day_expiry_buckets(world: &mut WorldV2) -> Vec<String> {
                     "[LORD_ONLY] 【社会试点届满】{pol_name} 一项社会试点已到期，将于月末出具四色实证评估报告。"
                 ));
             }
+        } else if kind == "inst_pilot" {
+            let mut retired_name: Option<(String, u16)> = None;
+            if let Some(ps) = world.society.polities.get_mut(pol_id) {
+                if let Some(rt) = ps.institution_runtimes.get_mut(item_id) {
+                    if rt.lifecycle == crate::v2::society::institutions::InstitutionLifecycle::Piloting {
+                        rt.lifecycle = crate::v2::society::institutions::InstitutionLifecycle::Retired;
+                        rt.unsettled_max_liability_cr = 0;
+                        let bp_name = ps
+                            .institution_blueprints
+                            .get(&rt.version_id)
+                            .map(|b| b.name_zh.clone())
+                            .unwrap_or_else(|| "制度试点".to_string());
+                        retired_name = Some((bp_name, rt.series_reliability_bp));
+                    }
+                }
+            }
+            if let Some((bp_name, rel_bp)) = retired_name {
+                if pol_id == world.player_polity_id {
+                    notes.push(format!(
+                        "[LORD_ONLY] 【制度试点届满】制度试点「{bp_name}」已期满结项（串联可靠度 {}.{}%），已释放剩余敞口额度。",
+                        rel_bp / 100,
+                        (rel_bp % 100) / 10
+                    ));
+                }
+            }
         }
     }
     notes

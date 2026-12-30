@@ -145,21 +145,29 @@ pub fn dispatch_warehouse_haul(
             )
         });
 
+    let freighter_accel = idle_freighter.as_ref().map(|x| x.2).unwrap_or(0);
+    let phys_plan = crate::v2::spacetime::ship_path_transit(
+        world,
+        &host_pid,
+        from_sys,
+        to_sys,
+        freighter_accel,
+        crate::v2::spacetime::MassTransitClass::Freighter,
+        false,
+    );
+    let phys_transit_days = phys_plan.as_ref().map(|p| p.total_days.max(1));
+    let phys_dist_mly = phys_plan
+        .as_ref()
+        .map(|p| p.total_distance_mly)
+        .unwrap_or_else(|| crate::v2::spacetime::direct_distance_mly(world, from_sys, to_sys));
+
     let (ship_qty, transit_days, freight_fee, reserve_days) =
         if crate::v2::policy_host::is_in_daily_sim_phase() {
             let hops_i64 = i64::from(hops).max(1);
             let is_free_trader = doctrine == CorpDoctrine::FreeTrader;
             let luts_opt = world.try_luts();
-            let reserve_per_hop = log_rule_i64(
-                &rules_data,
-                luts_opt,
-                "/logistics_daily/charter_reserve_days_per_hop",
-                "/shipbuilding/logistics_and_overhaul/convoys/charter_reserve_days_per_hop",
-                8,
-            );
-            let reserve_days = (hops_i64 * reserve_per_hop).max(1) as u64;
             let (ship_qty, transit_days, freight_fee) =
-                if let Some((_, _, acc, cap_milli)) = &idle_freighter {
+                if let Some((_, _, _, cap_milli)) = &idle_freighter {
                     let min_cap = log_rule_i64(
                         &rules_data,
                         luts_opt,
@@ -181,18 +189,7 @@ pub fn dispatch_warehouse_haul(
                         base_cap
                     };
                     let sq = Milli(quantity.raw().min(eff_cap));
-                    let hop_days = i64::from(crate::v2::military::hop_travel_days_for_data(
-                        &rules_data,
-                        *acc,
-                    ));
-                    let min_td = log_rule_i64(
-                        &rules_data,
-                        luts_opt,
-                        "/logistics_daily/min_freighter_transit_days",
-                        "/shipbuilding/logistics_and_overhaul/convoys/min_freighter_transit_days",
-                        1,
-                    );
-                    let td = (hops_i64 * hop_days).max(min_td).max(1) as u32;
+                    let td = phys_transit_days.unwrap_or(hops.saturating_mul(4).max(2));
                     (sq, td, Milli::ZERO)
                 } else {
                     let min_per_hop = log_rule_i64(
@@ -213,7 +210,10 @@ pub fn dispatch_warehouse_haul(
                         );
                         per_hop = ((i128::from(per_hop) * i128::from(fee_mult_bp)) / 10_000) as i64;
                     }
-                    let unit_fee = per_hop * hops_i64;
+                    // Scale freight fee with physical light-years traveled (normalized by 3.0 ly per typical hop).
+                    let dist_scale_bp = ((phys_dist_mly * 10_000) / 3_000).clamp(5_000, 120_000) as i64;
+                    let unit_fee = ((i128::from(per_hop) * i128::from(dist_scale_bp)) / 10_000)
+                        .max(i128::from(per_hop)) as i64;
                     let raw_fee =
                         sc_v2_data::ops::math::mul_div_round(quantity.raw(), unit_fee, 1_000);
                     let min_fee = log_rule_i64(
@@ -224,27 +224,16 @@ pub fn dispatch_warehouse_haul(
                         100,
                     );
                     let fee = Milli(raw_fee.max(min_fee));
-                    let charter_hop_days = log_rule_i64(
-                        &rules_data,
-                        luts_opt,
-                        "/logistics_daily/charter_transit_days_per_hop",
-                        "/shipbuilding/logistics_and_overhaul/convoys/charter_transit_days_per_hop",
-                        4,
-                    );
-                    let min_charter_td = log_rule_i64(
-                        &rules_data,
-                        luts_opt,
-                        "/logistics_daily/min_charter_transit_days",
-                        "/shipbuilding/logistics_and_overhaul/convoys/min_charter_transit_days",
-                        2,
-                    );
-                    let td = (hops_i64 * charter_hop_days).max(min_charter_td).max(1) as u32;
+                    let td = phys_transit_days.unwrap_or((hops_i64 * 4).max(2) as u32);
                     (quantity, td, fee)
                 };
+            let reserve_days = u64::from(transit_days).saturating_mul(2).max(2);
             (ship_qty, transit_days, freight_fee, reserve_days)
         } else {
             let conv_ctx = serde_json::json!({
                 "hops": i64::from(hops),
+                "distance_mly": phys_dist_mly as i64,
+                "physical_transit_days": phys_transit_days.map(i64::from),
                 "is_free_trader": doctrine == CorpDoctrine::FreeTrader,
                 "has_idle_freighter": idle_freighter.is_some(),
                 "freighter_cargo_cap_milli": idle_freighter.as_ref().map(|x| x.3).unwrap_or(0),
@@ -262,12 +251,13 @@ pub fn dispatch_warehouse_haul(
                 &conv_ctx,
             )?;
             let ship_qty = Milli(conv_eval["ship_qty_milli"].as_i64().unwrap_or(quantity.raw()));
-            let transit_days = conv_eval["transit_days"].as_i64().unwrap_or(3).max(1) as u32;
+            let transit_days = phys_transit_days
+                .unwrap_or_else(|| conv_eval["transit_days"].as_i64().unwrap_or(3).max(1) as u32);
             let freight_fee = Milli(conv_eval["freight_fee_milli"].as_i64().unwrap_or(0));
             let reserve_days = conv_eval["reserve_days"]
                 .as_i64()
-                .unwrap_or(i64::from(hops) * 8)
-                .max(1) as u64;
+                .unwrap_or(i64::from(transit_days) * 2)
+                .max(i64::from(transit_days) * 2) as u64;
             (ship_qty, transit_days, freight_fee, reserve_days)
         };
 
@@ -338,6 +328,59 @@ pub fn dispatch_warehouse_haul(
     ))
 }
 
+/// Recall an in-transit corporate logistics convoy, returning cargo stock and attached freighter
+/// cleanly back to `from_system_id` (`0` lost cargo, `0` stranded vessels).
+pub fn cancel_logistics_convoy(
+    world: &mut WorldV2,
+    corp_id: &str,
+    convoy_id: &str,
+) -> Result<String, CoreError> {
+    let cvy = {
+        let corp = world
+            .corps
+            .get_mut(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        let idx = corp
+            .convoys
+            .iter()
+            .position(|c| c.id == convoy_id)
+            .ok_or_else(|| CoreError::InvalidAction("未找到对应在途物流船队".into()))?;
+        corp.convoys.remove(idx)
+    };
+    let owner = OwnerId::Corp(corp_id.to_string());
+    let from_transit = LocationId::InTransit {
+        from: cvy.from_system_id.clone(),
+        to: cvy.to_system_id.clone(),
+    };
+    let origin_loc = LocationId::System(cvy.from_system_id.clone());
+    let have_transit = world.assets.stock(&owner, &from_transit, &cvy.item, None);
+    let ret_q = cvy.quantity.min(have_transit);
+    if ret_q.raw() > 0 {
+        world.assets.transfer_stock(
+            &owner,
+            &from_transit,
+            None,
+            owner.clone(),
+            origin_loc.clone(),
+            None,
+            &cvy.item,
+            ret_q,
+        )?;
+    }
+    if let Some(ref sid) = cvy.ship_id {
+        if let Some(sh) = world.assets.ships.get_mut(sid) {
+            sh.location = origin_loc;
+        }
+    }
+    Ok(format!(
+        "已召回在途物流船队 `{}`：{} 单位 `{}` 与货船已安全退回 `{}` 仓库",
+        cvy.id,
+        fmt_milli(ret_q),
+        cvy.item.item_id,
+        cvy.from_system_id
+    ))
+}
+
 /// Assign or unassign a corporate `Mining` vessel to an active corporate `ConcessionContract`
 /// to boost monthly ore/energy extraction efficiency (+20%..+45%).
 pub fn assign_mining_vessel(
@@ -401,6 +444,82 @@ pub fn assign_mining_vessel(
         }
         Ok(format!("采矿作业船「{ship_name}」已撤回公司总部星港待命"))
     }
+}
+
+/// Sell or scrap an idle Corp-owned commercial/mining/demonstrator hull on the domestic secondary market
+/// (`Households(host_polity) -> Corp(corp_id)`, 100% SFC & cohort conserving).
+pub fn sell_corp_ship(
+    world: &mut WorldV2,
+    corp_id: &str,
+    ship_id: &str,
+) -> Result<String, CoreError> {
+    let host_polity = world
+        .corps
+        .get(corp_id)
+        .map(|c| c.host_polity_id.clone())
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+    let owner = OwnerId::Corp(corp_id.to_string());
+    let (ship_name, est_cost, hp_milli, max_hp_milli) = {
+        let sh = world
+            .assets
+            .ships
+            .get(ship_id)
+            .ok_or_else(|| CoreError::InvalidAction("找不到指定公司自营舰船".into()))?;
+        if sh.owner != owner {
+            return Err(CoreError::InvalidAction("该舰船不属于本公司自营资产".into()));
+        }
+        if world.assets.active_boardings.contains_key(ship_id) {
+            return Err(CoreError::InvalidAction("该舰船正处于交战或跳帮状态，暂不可出售".into()));
+        }
+        (
+            sh.name.clone(),
+            sh.specs.estimated_cost,
+            sh.hp_milli.max(1),
+            sh.specs.max_hp_milli.max(1),
+        )
+    };
+    let resale_bp = world
+        .data()
+        .i64_at(
+            "/economy/macro_and_sectors/corporate_market/corp_ship_resale_bp",
+            7_000,
+        )
+        .clamp(3_000, 9_500);
+    let hp_bp = ((i128::from(hp_milli) * 10_000) / i128::from(max_hp_milli)).clamp(2_000, 10_000) as i64;
+    let ask_val = est_cost
+        .mul_bp_floor(resale_bp)
+        .mul_bp_floor(hp_bp)
+        .max(Milli::from_int(40));
+
+    let hh_acc = AccountId::Households(host_polity.clone());
+    let corp_acc = AccountId::Corp(corp_id.to_string());
+    let proceeds = ask_val.min(world.ledger.balance(&hh_acc));
+    if proceeds <= Milli::ZERO {
+        return Err(CoreError::InvalidAction(
+            "当前国内二手船市买方现金不足，暂无法完成变现".into(),
+        ));
+    }
+
+    world.ledger.transfer(
+        hh_acc,
+        corp_acc,
+        proceeds,
+        format!("corp_ship_resale:{ship_id}"),
+        None,
+    )?;
+    if let Some(corp) = world.corps.get_mut(corp_id) {
+        corp.mining_assignments.remove(ship_id);
+        corp.monthly_revenue_acc += proceeds;
+    }
+    world.ledger.offers.remove(ship_id);
+    crate::v2::force_transfer::finalize_ship_removal(world, ship_id, "公司二手船市变现出售");
+    world.assets.ships.remove(ship_id);
+
+    Ok(format!(
+        "已在二手船市售出公司舰船「{ship_name}」，回笼现金 {}.{} 信用币",
+        proceeds.raw() / 1_000,
+        (proceeds.raw().abs() % 1_000) / 100
+    ))
 }
 
 /// Compute extraction yield bonus in bp from corporate `Mining` ships deployed on `concession_id`.

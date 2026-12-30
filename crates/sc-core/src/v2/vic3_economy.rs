@@ -266,9 +266,14 @@ fn vic3_rule_i64(world: &WorldV2, baked_ptr: &str, data_ptr: &str, fallback: i64
     world.data().i64_at(data_ptr, fallback)
 }
 
-/// Unified smuggling tariff-retention & heat-gain lookup from `macro_and_sectors.json` + `baked_economy.lua`.
+/// Unified smuggling tariff-retention & heat-gain lookup from `macro_and_sectors.json` + `baked_economy.lua`,
+/// modulated by the host polity's enacted `FiscalAndAdministration` & `silicon_coprocessor_online`.
 /// Returns `(tariff_keep_bp, heat_gain_bp, max_heat_bp)`.
-fn smuggling_posture_params(world: &WorldV2, level: SmugglingLevel) -> (i64, u32, u32) {
+fn smuggling_posture_params(
+    world: &WorldV2,
+    polity_id: &str,
+    level: SmugglingLevel,
+) -> (i64, u32, u32) {
     let key = match level {
         SmugglingLevel::None => "none",
         SmugglingLevel::Discreet => "discreet",
@@ -279,8 +284,31 @@ fn smuggling_posture_params(world: &WorldV2, level: SmugglingLevel) -> (i64, u32
     let heat_baked = format!("/vic3_daily/smuggling_postures/{key}/heat_gain_bp");
     let heat_data = format!("/economy/macro_and_sectors/smuggling_postures/{key}/heat_gain_bp");
 
-    let keep_bp = vic3_rule_i64(world, &keep_baked, &keep_data, 10_000).clamp(0, 10_000);
-    let heat_bp = vic3_rule_i64(world, &heat_baked, &heat_data, 0).clamp(0, 10_000) as u32;
+    let mut keep_bp = vic3_rule_i64(world, &keep_baked, &keep_data, 10_000).clamp(0, 10_000);
+    let mut heat_bp = vic3_rule_i64(world, &heat_baked, &heat_data, 0).clamp(0, 10_000);
+    if level != SmugglingLevel::None {
+        let fx = crate::v2::society::effects::polity_structural_effects(world, polity_id);
+        let heat_w = crate::v2::society::effects::coupling_i64(
+            world,
+            "fiscal_admin_smuggle_heat_bp",
+            4_000,
+        );
+        let customs_signal = (fx.fiscal_admin_kpi_bp - 10_000)
+            + if fx.has_fiscal_independent_audit { 1_200 } else { 0 }
+            + if fx.has_fiscal_cross_audit { 1_200 } else { 0 }
+            + if fx.silicon_coprocessor_online { 1_500 } else { 0 };
+        let heat_mult_bp = (10_000
+            + crate::v2::society::effects::bp_delta(customs_signal, heat_w))
+        .clamp(7_000, 17_500);
+        heat_bp = ((heat_bp * heat_mult_bp) / 10_000).clamp(0, 10_000);
+        // Stronger customs administration also narrows tariff evasion leakage (pulls `keep_bp` toward 10_000).
+        if customs_signal > 0 && keep_bp < 10_000 {
+            let gap = 10_000 - keep_bp;
+            let tighten_bp =
+                crate::v2::society::effects::bp_delta(customs_signal, heat_w / 2).clamp(0, 4_000);
+            keep_bp = (keep_bp + (gap * tighten_bp) / 10_000).clamp(0, 10_000);
+        }
+    }
     let max_heat = vic3_rule_i64(
         world,
         "/vic3_daily/smuggling_postures/max_heat_bp",
@@ -288,7 +316,7 @@ fn smuggling_posture_params(world: &WorldV2, level: SmugglingLevel) -> (i64, u32
         10_000,
     )
     .clamp(1_000, 100_000) as u32;
-    (keep_bp, heat_bp, max_heat)
+    (keep_bp, heat_bp as u32, max_heat)
 }
 
 /// Map a `TariffPolicy` tier to its signed basis-point rate from `V2RulesConfig`.
@@ -313,8 +341,165 @@ pub fn trade_hops(w: &WorldV2, home: &str, partner: &str) -> Option<u32> {
     super::corporate_market::system_hop_distance(w, home, from, to).map(|h| h.max(1))
 }
 
-/// Return deterministic sorted list of civilizations that currently have an active
-/// mutual Open-Market treaty (`DiplomaticState::TradePact`) with `polity_id`, paired with
+/// Collect all non-defeated civilized polities that `polity_id` has met (symmetric first contact):
+/// - Any non-default diplomatic relation (`TradePact`, `Truce`, `War`), OR
+/// - Either side owns/occupies/surveyed a system owned/occupied/bordered by the other, OR
+/// - Either side has a fleet stationed in a system owned/occupied by or sharing space with the other.
+/// Runs in a single O(S + F) deterministic scan with zero persistent schema changes.
+pub fn met_polities_for<'a>(world: &'a WorldV2, polity_id: &str) -> BTreeSet<&'a str> {
+    let mut met: BTreeSet<&'a str> = BTreeSet::new();
+    let Some(pol) = world.polities.get(polity_id) else {
+        return met;
+    };
+    if pol.defeated || super::wild_factions::is_non_civilized_polity(polity_id) {
+        return met;
+    }
+
+    let is_valid_other = |other: &str| -> bool {
+        other != polity_id
+            && !super::wild_factions::is_non_civilized_polity(other)
+            && world.polities.get(other).is_some_and(|p| !p.defeated)
+    };
+
+    for (other, state) in &pol.diplomacy {
+        if !matches!(state, DiplomaticState::Peace) && is_valid_other(other) {
+            met.insert(other.as_str());
+        }
+    }
+    for (other_id, other_pol) in &world.polities {
+        if other_id != polity_id
+            && !other_pol.defeated
+            && !super::wild_factions::is_non_civilized_polity(other_id)
+            && other_pol
+                .diplomacy
+                .get(polity_id)
+                .is_some_and(|st| !matches!(st, DiplomaticState::Peace))
+        {
+            met.insert(other_id.as_str());
+        }
+    }
+
+    for sys in world.galaxy.systems.values() {
+        let own_is_me = sys.owner_polity.as_deref() == Some(polity_id);
+        let occ_is_me = sys.occupied_by.as_deref() == Some(polity_id);
+        let i_surveyed = sys.surveyed_by.contains(polity_id);
+
+        if own_is_me || occ_is_me {
+            for surveyor in &sys.surveyed_by {
+                if is_valid_other(surveyor) {
+                    met.insert(surveyor.as_str());
+                }
+            }
+            if let Some(ref own) = sys.owner_polity {
+                if is_valid_other(own) {
+                    met.insert(own.as_str());
+                }
+            }
+            if let Some(ref occ) = sys.occupied_by {
+                if is_valid_other(occ) {
+                    met.insert(occ.as_str());
+                }
+            }
+            for nbr_id in &sys.neighbors {
+                if let Some(nbr) = world.galaxy.systems.get(nbr_id) {
+                    if let Some(ref own) = nbr.owner_polity {
+                        if is_valid_other(own) {
+                            met.insert(own.as_str());
+                        }
+                    }
+                    if let Some(ref occ) = nbr.occupied_by {
+                        if is_valid_other(occ) {
+                            met.insert(occ.as_str());
+                        }
+                    }
+                    for surveyor in &nbr.surveyed_by {
+                        if is_valid_other(surveyor) {
+                            met.insert(surveyor.as_str());
+                        }
+                    }
+                }
+            }
+        } else if i_surveyed {
+            if let Some(ref own) = sys.owner_polity {
+                if is_valid_other(own) {
+                    met.insert(own.as_str());
+                }
+            }
+            if let Some(ref occ) = sys.occupied_by {
+                if is_valid_other(occ) {
+                    met.insert(occ.as_str());
+                }
+            }
+            for nbr_id in &sys.neighbors {
+                if let Some(nbr) = world.galaxy.systems.get(nbr_id) {
+                    if let Some(ref own) = nbr.owner_polity {
+                        if is_valid_other(own) {
+                            met.insert(own.as_str());
+                        }
+                    }
+                    if let Some(ref occ) = nbr.occupied_by {
+                        if is_valid_other(occ) {
+                            met.insert(occ.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active fleet contact (fleet in other polity's territory or sharing a star system).
+    let mut my_fleet_systems: BTreeSet<&str> = BTreeSet::new();
+    for flt in pol.fleets.values() {
+        if flt.ship_ids.is_empty() {
+            continue;
+        }
+        my_fleet_systems.insert(flt.system_id.as_str());
+        if let Some(sys) = world.galaxy.systems.get(&flt.system_id) {
+            if let Some(ref own) = sys.owner_polity {
+                if is_valid_other(own) {
+                    met.insert(own.as_str());
+                }
+            }
+            if let Some(ref occ) = sys.occupied_by {
+                if is_valid_other(occ) {
+                    met.insert(occ.as_str());
+                }
+            }
+        }
+    }
+    for (other_id, other_pol) in &world.polities {
+        if !is_valid_other(other_id) || met.contains(other_id.as_str()) {
+            continue;
+        }
+        for flt in other_pol.fleets.values() {
+            if flt.ship_ids.is_empty() {
+                continue;
+            }
+            if my_fleet_systems.contains(flt.system_id.as_str())
+                || world.galaxy.systems.get(&flt.system_id).is_some_and(|s| {
+                    s.owner_polity.as_deref() == Some(polity_id)
+                        || s.occupied_by.as_deref() == Some(polity_id)
+                })
+            {
+                met.insert(other_id.as_str());
+                break;
+            }
+        }
+    }
+
+    met
+}
+
+/// Symmetric check: have civilized non-defeated polities `a` and `b` established first contact?
+pub fn polities_have_met(world: &WorldV2, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    met_polities_for(world, a).contains(b)
+}
+
+/// Return deterministic sorted list of civilizations that have met `polity_id` and are currently
+/// non-hostile (`Peace`, `Truce`, or `TradePact`) with an unblocked hyperlane route, paired with
 /// their unblocked hop count (`>= 1`), using at most ONE multi-target BFS from `polity_id`'s capital.
 pub(in crate::v2) fn open_market_partners_with_hops_using_enemies(
     world: &WorldV2,
@@ -324,14 +509,28 @@ pub(in crate::v2) fn open_market_partners_with_hops_using_enemies(
     let Some(pol) = world.polities.get(polity_id) else {
         return Vec::new();
     };
+    if pol.defeated || super::wild_factions::is_non_civilized_polity(polity_id) {
+        return Vec::new();
+    }
+    let met = met_polities_for(world, polity_id);
+    if met.is_empty() {
+        return Vec::new();
+    }
     let mut candidates: Vec<(&str, &str)> = Vec::new();
-    for (other, state) in &pol.diplomacy {
-        if matches!(state, DiplomaticState::TradePact) {
-            if let Some(other_pol) = world.polities.get(other) {
-                if !other_pol.defeated {
-                    candidates.push((other.as_str(), other_pol.capital_system_id.as_str()));
-                }
-            }
+    for &other in &met {
+        let Some(other_pol) = world.polities.get(other) else {
+            continue;
+        };
+        if other_pol.defeated || super::wild_factions::is_non_civilized_polity(other) {
+            continue;
+        }
+        let at_war = matches!(pol.diplomacy.get(other), Some(DiplomaticState::War { .. }))
+            || matches!(
+                other_pol.diplomacy.get(polity_id),
+                Some(DiplomaticState::War { .. })
+            );
+        if !at_war {
+            candidates.push((other, other_pol.capital_system_id.as_str()));
         }
     }
     if candidates.is_empty() {
@@ -341,10 +540,26 @@ pub(in crate::v2) fn open_market_partners_with_hops_using_enemies(
     if candidates.len() == 1 {
         let (other, to_sys) = candidates[0];
         let dist = match enemies {
-            Some(en) => super::corporate_market::system_hop_distance_with_enemies(
-                world, polity_id, from_sys, to_sys, en,
+            Some(en) => super::corporate_market::system_hop_distance_with_enemies_and_met(
+                world,
+                polity_id,
+                from_sys,
+                to_sys,
+                en,
+                Some(&met),
             ),
-            None => super::corporate_market::system_hop_distance(world, polity_id, from_sys, to_sys),
+            None => {
+                let owned_en =
+                    super::corporate_market::compute_hostile_systems_for_polity(world, polity_id);
+                super::corporate_market::system_hop_distance_with_enemies_and_met(
+                    world,
+                    polity_id,
+                    from_sys,
+                    to_sys,
+                    &owned_en,
+                    Some(&met),
+                )
+            }
         };
         return dist
             .map(|h| vec![(other.to_string(), h.max(1))])
@@ -360,12 +575,13 @@ pub(in crate::v2) fn open_market_partners_with_hops_using_enemies(
         }
     };
     let targets: Vec<&str> = candidates.iter().map(|(_, sys)| *sys).collect();
-    let dists = super::corporate_market::system_hop_distances_multi_target(
+    let dists = super::corporate_market::system_hop_distances_multi_target_with_met(
         world,
         polity_id,
         from_sys,
         &targets,
         enemies_ref,
+        Some(&met),
     );
     candidates
         .into_iter()
@@ -493,6 +709,31 @@ pub fn international_price(world: &WorldV2, res: &str) -> Milli {
         .unwrap_or_else(|| default_base_price_with_data(world.data(), res))
 }
 
+/// Non-treaty border customs surcharge (bp) applied to met non-`TradePact` partners;
+/// `0` when both sides have signed a formal `TradePact` (free-trade tariff regime).
+#[inline]
+pub(in crate::v2) fn non_pact_tariff_surcharge_bp(
+    world: &WorldV2,
+    host_pid: &str,
+    partner_pid: &str,
+) -> i32 {
+    let is_pact = world
+        .polities
+        .get(host_pid)
+        .and_then(|p| p.diplomacy.get(partner_pid))
+        .is_some_and(|d| matches!(d, DiplomaticState::TradePact));
+    if is_pact {
+        return 0;
+    }
+    vic3_rule_i64(
+        world,
+        "/vic3_daily/shipping_and_tariffs/non_pact_tariff_surcharge_bp",
+        "/economy/macro_and_sectors/shipping_and_tariffs/non_pact_tariff_surcharge_bp",
+        800,
+    )
+    .clamp(0, 5_000) as i32
+}
+
 /// Bilateral landed unit import price from a specific open-market partner civilization,
 /// using precomputed `shipping` and `min_landed` to avoid repeated BFS and rule lookups.
 #[inline]
@@ -505,12 +746,13 @@ pub(in crate::v2) fn partner_import_quote_with_shipping(
     min_landed: Milli,
 ) -> (Milli, Milli, Milli) {
     let p_partner = domestic_price(world, partner_pid, res);
-    let import_bp = world
+    let base_import_bp = world
         .polities
         .get(host_pid)
         .and_then(|p| p.fiscal.tariffs.get(res))
         .map(|t| t.import_bp)
         .unwrap_or(world.rules_cfg.tariff_import_bp[1]);
+    let import_bp = base_import_bp + non_pact_tariff_surcharge_bp(world, host_pid, partner_pid);
     let tariff_signed = p_partner.mul_bp(import_bp as i64);
     let total = (p_partner + tariff_signed + shipping).max(min_landed);
     (total, tariff_signed, shipping)
@@ -563,12 +805,13 @@ pub(in crate::v2) fn partner_export_quote_with_cached_hops(
     cached_hops: Option<Option<u32>>,
 ) -> (Milli, Milli, Milli) {
     let p_partner = domestic_price(world, partner_pid, res);
-    let export_bp = world
+    let base_export_bp = world
         .polities
         .get(host_pid)
         .and_then(|p| p.fiscal.tariffs.get(res))
         .map(|t| t.export_bp)
         .unwrap_or(world.rules_cfg.tariff_export_bp[1]);
+    let export_bp = base_export_bp + non_pact_tariff_surcharge_bp(world, host_pid, partner_pid);
     let tariff_signed = p_partner.mul_bp(export_bp as i64);
     let hops = match cached_hops {
         Some(Some(h)) => h,
@@ -722,6 +965,8 @@ fn build_polity_planet_mood_ctx(world: &WorldV2, polity_id: &str) -> Option<serd
             .iter()
             .any(|t| t.contains("粮") || t.contains("消费"));
 
+        let pe = crate::v2::society::effects::planet_society_effects(world, polity_id, pid);
+        let pfx = crate::v2::society::effects::polity_structural_effects(world, polity_id);
         planets_ctx.push(serde_json::json!({
             "planet_id": pid,
             "tier_index": tier_idx,
@@ -736,6 +981,11 @@ fn build_polity_planet_mood_ctx(world: &WorldV2, polity_id: &str) -> Option<serd
             "forts": forts,
             "has_food_or_cg_shortage": has_shortage,
             "infra_score_bp": i64::from(pl_snap.infra_score_bp),
+            "unrest_tolerance_bp": pe.unrest_tolerance_bp,
+            "edu_openness_bp": pe.edu_openness_bp,
+            "literate_plus_bp": pe.literate_plus_bp,
+            "deference_bp": pfx.theta_bp[1],
+            "satire_spark_bp": pfx.satire_spark_bp,
         }));
     }
 
@@ -1220,7 +1470,7 @@ fn jit_quote_material_line_inner(
     let (landed, raw_tariff_unit, ship_unit) =
         effective_import_quote_with_partners(world, &host_pid, res, partners);
     let p_intl = (landed - ship_unit - raw_tariff_unit).max(Milli(1));
-    let (smug_keep_bp, _, _) = smuggling_posture_params(world, smug_lvl);
+    let (smug_keep_bp, _, _) = smuggling_posture_params(world, &host_pid, smug_lvl);
     let intl_ext_total =
         (mul_milli(order_qty, p_intl) + mul_milli(order_qty, ship_unit)).max(Milli(1));
     let raw_tariff_total = mul_milli(order_qty, raw_tariff_unit);
@@ -1397,10 +1647,15 @@ pub(in crate::v2) fn jit_quote_materials_batch_with_plan_ctx(
     if demands.values().all(|q| q.raw() <= 0) {
         return Ok((lines, total_cash_due, net_tariff_total));
     }
-    let partners_with_hops = if channel_pref == JitProcurementChannel::DomesticOnly {
-        Vec::new()
+    let owned_partners;
+    let partners_with_hops: &[(String, u32)] = if channel_pref == JitProcurementChannel::DomesticOnly
+    {
+        &[]
+    } else if let Some(ctx) = pre_plan_ctx {
+        &ctx.open_partners_with_hops
     } else {
-        open_market_partners_with_hops(world, &host_pid)
+        owned_partners = open_market_partners_with_hops(world, &host_pid);
+        &owned_partners
     };
     let hq_sys = world.corps[corp_id].hq_system_id.as_str();
     let mut plan_ctx: Option<super::mobilization::DomesticPlanCtx<'_>> =
@@ -1418,7 +1673,7 @@ pub(in crate::v2) fn jit_quote_materials_batch_with_plan_ctx(
             channel_pref,
             lien_contract_id,
             &mut remaining_subsidy_budget,
-            Some(&partners_with_hops),
+            Some(partners_with_hops),
         );
         let ctx_ref = if line.order_qty.raw() > 0 && line.channel != "blocked" {
             Some(plan_ctx.get_or_insert_with(|| {
@@ -1444,7 +1699,7 @@ pub(in crate::v2) fn jit_quote_materials_batch_with_plan_ctx(
                         JitProcurementChannel::DomesticOnly,
                         lien_contract_id,
                         &mut dom_budget,
-                        Some(&partners_with_hops),
+                        Some(partners_with_hops),
                     );
                     let dom_ctx_ref =
                         if dom_line.order_qty.raw() > 0 && dom_line.channel != "blocked" {
@@ -1659,7 +1914,7 @@ pub(super) fn settle_jit(
         )));
     }
 
-    let (_, smug_heat_per_leg, max_smug_heat) = smuggling_posture_params(world, smug_lvl);
+    let (_, smug_heat_per_leg, max_smug_heat) = smuggling_posture_params(world, &host_pid, smug_lvl);
     let hop_days = freight_days_per_hop(world);
     let mut postings: Vec<Posting> = Vec::new();
     let mut net_tariff_total = Milli::ZERO;
@@ -2103,7 +2358,7 @@ pub fn execute_corp_market_trade(
     let partners = open_market_partners_with_hops(world, &host_pid);
     if partners.is_empty() {
         return Err(CoreError::InvalidAction(
-            "星际市场尚未开启：请先在星图探明其他文明并在「列强外交」签署『互开市场条约』后方可进行跨星际贸易！".into(),
+            "星际市场尚未开启：请先在星图探明并接触其他非交战文明且保持超空间航道畅通后即可进行跨星际贸易！".into(),
         ));
     }
     let (partner_pid, hops) = if let Some(req_p) = explicit_partner {
@@ -2113,7 +2368,7 @@ pub fn execute_corp_market_trade(
             .cloned()
             .ok_or_else(|| {
                 CoreError::InvalidAction(format!(
-                    "尚未与文明 {req_p} 签署互开市场条约，禁止跨国交易"
+                    "尚未与文明 {req_p} 相遇建交或当前处于交战/航道受阻状态，暂无法跨国交易"
                 ))
             })?
     } else if side == "buy" {
@@ -2191,7 +2446,7 @@ pub fn execute_corp_market_trade(
     }
 
     let p_partner = domestic_price(world, &partner_pid, res);
-    let (smug_keep_bp, smug_heat_add, max_smug_heat) = smuggling_posture_params(world, smug_lvl);
+    let (smug_keep_bp, smug_heat_add, max_smug_heat) = smuggling_posture_params(world, &host_pid, smug_lvl);
     let hop_days = freight_days_per_hop(world);
 
     if side == "buy" {
@@ -3291,6 +3546,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             for g in &ctax_goods {
                 ctax_enabled.insert(g.clone(), serde_json::Value::Bool(true));
             }
+            let fx = crate::v2::society::effects::authoritative_polity_effects(world, pid);
             ctax_jobs.push((
                 pid.clone(),
                 serde_json::json!({
@@ -3298,6 +3554,9 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                     "baseline_colony_pop": BASELINE_COLONY_POP,
                     "domestic_prices_milli": dom_prices,
                     "ctax_enabled": ctax_enabled,
+                    "savings_bp": fx.hooks.savings_bp,
+                    "luxury_demand_bp": fx.hooks.luxury_demand_bp,
+                    "status_sensitivity_bp": fx.theta_bp[3],
                 }),
             ));
         }
@@ -3396,25 +3655,65 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     }
 
     let market_luts = world.luts().market_price_target_1d.clone();
+    let hist_cap = data_arc
+        .i64_at(
+            "/economy/macro_and_sectors/market_book_clearing/price_history_len",
+            12,
+        )
+        .max(2) as usize;
     {
-        let mut all_books: Vec<(&mut MarketBook, u32)> =
-            Vec::with_capacity(1 + world.markets.domestic.len());
-        all_books.push((&mut world.markets.international, 0));
-        all_books.extend(world.markets.domestic.values_mut().map(|b| (b, 0)));
-        if all_books.len() >= 2 {
-            crate::v2::daily_pool::daily_par_try_for_each_mut(&mut all_books, |(b, count)| {
-                *count =
-                    clear_market_book_counted(*b, floor_bp, ceil_bp, &market_luts, &data_arc)?;
-                Ok(())
-            })?;
-        } else {
-            for (b, count) in &mut all_books {
-                *count =
-                    clear_market_book_counted(*b, floor_bp, ceil_bp, &market_luts, &data_arc)?;
+        // Clear International Trade Gate book normally; for Domestic books, preserve real firm-orderbook
+        // scarcity VWAP prices discovered by `corporate_market` (never squashing them back into 0.65x..1.85x
+        // with phantom 40,000 depth!) while still recording price history and resetting monthly ledgers.
+        let intl_int = clear_market_book_counted(
+            &mut world.markets.international,
+            floor_bp,
+            ceil_bp,
+            &market_luts,
+            &data_arc,
+        )?;
+        interventions = interventions.saturating_add(intl_int);
+
+        for dom_book in world.markets.domestic.values_mut() {
+            let keys: Vec<String> = dom_book.base_prices.keys().cloned().collect();
+            for res in keys {
+                let base = dom_book
+                    .base_prices
+                    .get(&res)
+                    .copied()
+                    .unwrap_or_else(|| default_base_price_with_data(&data_arc, &res));
+                let cur = dom_book.prices.get(&res).copied().unwrap_or(base);
+                let raw_sup = dom_book
+                    .monthly_supply
+                    .get(&res)
+                    .copied()
+                    .unwrap_or(Milli::ZERO);
+                let raw_dem = dom_book
+                    .monthly_demand
+                    .get(&res)
+                    .copied()
+                    .unwrap_or(Milli::ZERO);
+                dom_book.last_monthly_supply.insert(res.clone(), raw_sup);
+                dom_book.last_monthly_demand.insert(res.clone(), raw_dem);
+                // Active goods preserve real corporate_market scarcity VWAP; dormant goods relax gently toward base
+                let next = if raw_sup.raw() > 0 || raw_dem.raw() > 0 {
+                    cur
+                } else {
+                    Milli(((i128::from(cur.raw()) * 7 + i128::from(base.raw())) / 8).max(1) as i64)
+                };
+                dom_book.prices.insert(res.clone(), next);
+                let hist = dom_book.price_history.entry(res).or_default();
+                if hist.is_empty() {
+                    hist.push(cur);
+                }
+                hist.push(next);
+                if hist.len() > hist_cap {
+                    let drop_n = hist.len() - hist_cap;
+                    hist.drain(0..drop_n);
+                }
             }
-        }
-        for (_, count) in all_books {
-            interventions = interventions.saturating_add(count);
+            dom_book.monthly_supply.clear();
+            dom_book.monthly_demand.clear();
         }
     }
     world.markets.trade_gate_interventions = interventions;
@@ -3818,15 +4117,32 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             gross_profit - rd_cur - tax_due - div_this_month,
             c_safe + wage_shortfall + next_div_payable,
         )?;
+        // 5d. Automatically apply available cash toward overdue bank arrears when in distress/receivership
+        //     so earned prepaid shipbuilding revenue organically cures loan defaults and lifts receivership!
+        let corp_seat = crate::v2::types::Seat::Corp {
+            corp_id: cid.clone(),
+        };
+        let mut bank_overdue =
+            super::banking::view(world, &corp_seat).map_or(Milli::ZERO, |v| v.overdue);
+        if bank_overdue.raw() > 0 && wage_shortfall == Milli::ZERO {
+            let cash_now = world.ledger.balance(&corp_acc);
+            let in_recv = world
+                .corps
+                .get(cid)
+                .is_some_and(|c| c.receivership_active);
+            let repayable = if in_recv {
+                cash_now
+            } else {
+                (cash_now - c_safe).max(Milli::ZERO)
+            };
+            if repayable.raw() > 0 {
+                let pay_amt = repayable.min(bank_overdue);
+                let _ = super::banking::operate(world, &corp_seat, "repay", pay_amt, 0);
+                bank_overdue =
+                    super::banking::view(world, &corp_seat).map_or(Milli::ZERO, |v| v.overdue);
+            }
+        }
         let cash_closing = world.ledger.balance(&corp_acc);
-
-        let bank_overdue = super::banking::view(
-            world,
-            &crate::v2::types::Seat::Corp {
-                corp_id: cid.clone(),
-            },
-        )
-        .map_or(Milli::ZERO, |v| v.overdue);
 
         if let Some(c) = world.corps.get_mut(cid) {
             c.rd_carryforward = next_rd_carry;
@@ -5143,6 +5459,172 @@ mod tests {
             logs.iter().any(|m| m.contains("首都沦陷满 5 个月")),
             "Expected fall log referencing overridden 5-month threshold, got: {logs:?}"
         );
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn met_peace_polities_trade_with_hot_reloadable_non_pact_surcharge() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let mut w = make_test_world();
+        let cap0 = w.polities["empire_0"].capital_system_id.clone();
+        // Add a second isolated star system + polity empire_1 connected via neutral hop (unmet at start)
+        let mid_sys = "sys_neutral_mid".to_string();
+        let cap1 = "sys_emp1_cap".to_string();
+        w.galaxy.systems.insert(
+            mid_sys.clone(),
+            crate::v2::types::SystemNode {
+                id: mid_sys.clone(),
+                name: "中继星".into(),
+                x: 50,
+                y: 0,
+                star_class: "G".into(),
+                neighbors: vec![cap0.clone(), cap1.clone()],
+                owner_polity: None,
+                occupied_by: None,
+                orbital_control_by: None,
+                starbase_hp: 0,
+                starbase_max_hp: 0,
+                is_chokepoint: false,
+                is_contested_frontier: false,
+                engagement_width: 20,
+                blockaded_days: 0,
+                planet_ids: vec![],
+                surveyed_by: BTreeSet::new(),
+                partial_survey_stage_by: BTreeMap::new(),
+            },
+        );
+        w.galaxy.systems.insert(
+            cap1.clone(),
+            crate::v2::types::SystemNode {
+                id: cap1.clone(),
+                name: "邻邦母星系".into(),
+                x: 100,
+                y: 0,
+                star_class: "G".into(),
+                neighbors: vec![mid_sys.clone()],
+                owner_polity: Some("empire_1".into()),
+                occupied_by: None,
+                orbital_control_by: None,
+                starbase_hp: 100_000,
+                starbase_max_hp: 100_000,
+                is_chokepoint: false,
+                is_contested_frontier: false,
+                engagement_width: 20,
+                blockaded_days: 0,
+                planet_ids: vec![],
+                surveyed_by: BTreeSet::from(["empire_1".to_string()]),
+                partial_survey_stage_by: BTreeMap::new(),
+            },
+        );
+        w.galaxy.systems.get_mut(&cap0).unwrap().neighbors.push(mid_sys);
+
+        let mut pol1 = w.polities["empire_0"].clone();
+        pol1.id = "empire_1".into();
+        pol1.name = "和平邻邦".into();
+        pol1.is_player_lord = false;
+        pol1.capital_system_id = cap1.clone();
+        pol1.fleets.clear();
+        pol1.diplomacy.insert("empire_0".into(), DiplomaticState::Peace);
+        w.polities.insert("empire_1".into(), pol1);
+        w.polities
+            .get_mut("empire_0")
+            .unwrap()
+            .diplomacy
+            .insert("empire_1".into(), DiplomaticState::Peace);
+        let data = w.data_arc();
+        w.markets
+            .domestic
+            .insert("empire_1".into(), make_market_book_with_data(&data));
+        w.ledger
+            .transfer(
+                AccountId::External,
+                AccountId::DomesticCorpPool("empire_1".into()),
+                Milli::from_int(5_000),
+                "genesis_emp1_pool",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+        w.assets
+            .add_stock(
+                OwnerId::Market("empire_1".into()),
+                LocationId::System(cap1.clone()),
+                ItemKey::resource("minerals"),
+                None,
+                Milli::from_int(100),
+            )
+            .unwrap();
+
+        // 1. Before first contact -> cannot trade yet
+        assert!(!polities_have_met(&w, "empire_0", "empire_1"));
+        assert!(open_market_partners(&w, "empire_0").is_empty());
+
+        // 2. Establish first contact via exploration (NO TradePact required!) -> immediately tradable under Peace!
+        w.galaxy
+            .systems
+            .get_mut(&cap1)
+            .unwrap()
+            .surveyed_by
+            .insert("empire_0".into());
+        assert!(polities_have_met(&w, "empire_0", "empire_1"));
+        assert_eq!(open_market_partners(&w, "empire_0"), vec!["empire_1".to_string()]);
+
+        set_resource_tariff(
+            &mut w,
+            "empire_0",
+            "minerals",
+            TariffPolicy::Balanced,
+            TariffPolicy::Balanced,
+        )
+        .unwrap();
+        let (_, tar_peace_default, _) =
+            partner_import_quote(&w, "empire_0", "empire_1", "minerals");
+
+        // 3. Hot-reload override proof: raising `non_pact_tariff_surcharge_bp` to 2000 bp changes Peace tariff live!
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-nonpact-2000", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/economy/macro_and_sectors/shipping_and_tariffs/non_pact_tariff_surcharge_bp")
+            .unwrap() = serde_json::json!(2000);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let (_, tar_peace_hot, _) = partner_import_quote(&w, "empire_0", "empire_1", "minerals");
+        assert!(
+            tar_peace_hot > tar_peace_default,
+            "Hot-reloading non_pact_tariff_surcharge_bp must immediately raise Peace import tariff ({tar_peace_hot:?} vs {tar_peace_default:?})"
+        );
+
+        // 4. Signing TradePact eliminates the non-pact surcharge while keeping real goods trade conserved!
+        w.polities
+            .get_mut("empire_0")
+            .unwrap()
+            .diplomacy
+            .insert("empire_1".into(), DiplomaticState::TradePact);
+        w.polities
+            .get_mut("empire_1")
+            .unwrap()
+            .diplomacy
+            .insert("empire_0".into(), DiplomaticState::TradePact);
+        let (_, tar_pact, _) = partner_import_quote(&w, "empire_0", "empire_1", "minerals");
+        assert!(
+            tar_pact < tar_peace_default,
+            "TradePact must remove non-pact customs surcharge ({tar_pact:?} < {tar_peace_default:?})"
+        );
+
+        execute_corp_market_trade(
+            &mut w,
+            "corp_0",
+            "international",
+            "buy",
+            "minerals",
+            Milli::from_int(10),
+        )
+        .unwrap();
         w.ledger.verify_invariants().unwrap();
     }
 }

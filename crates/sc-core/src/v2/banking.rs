@@ -690,6 +690,7 @@ fn firm_offer(w: &WorldV2, id: &str, fid: &str, expected: Milli) -> Option<(Mill
     let cash = w.ledger.balance(&AccountId::Bank(id.to_owned()));
     let deposits = Milli(b.deposits.values().map(|x| x.raw()).sum());
     let active = Milli(b.loans.values().map(|l| l.principal.raw()).sum());
+    let fx = crate::v2::society::effects::polity_structural_effects(w, id);
     let lua_out = crate::v2::policy_host::eval_world_lua_policy(
         w,
         "economy/finance_and_contracts.lua",
@@ -702,6 +703,10 @@ fn firm_offer(w: &WorldV2, id: &str, fid: &str, expected: Milli) -> Option<(Mill
             "bank_cash_milli": cash.raw(),
             "deposits_milli": deposits.raw(),
             "active_loans_milli": active.raw(),
+            "corp_gov_kpi_bp": fx.corp_gov_kpi_bp,
+            "stranger_trust_bp": fx.theta_bp[2],
+            "has_property_registry": fx.has_property_registry,
+            "has_corp_cross_audit": fx.has_corp_cross_audit,
         }),
     )
     .ok()?;
@@ -1132,6 +1137,7 @@ pub fn rebalance(w: &mut WorldV2) -> Result<(), CoreError> {
             continue;
         }
         let margin = liquid_margin(w, &id);
+        let fx = crate::v2::society::effects::authoritative_polity_effects(w, &id);
         let lua_out = crate::v2::policy_host::eval_world_lua_policy(
             w,
             "economy/finance_and_contracts.lua",
@@ -1139,6 +1145,8 @@ pub fn rebalance(w: &mut WorldV2) -> Result<(), CoreError> {
             &serde_json::json!({
                 "liquid_margin_milli": margin.raw(),
                 "saved_milli": saved.raw(),
+                "savings_bp": fx.hooks.savings_bp,
+                "stranger_trust_bp": fx.theta_bp[2],
             }),
         )?;
         let target = Milli(lua_out["rebalance_target_milli"].as_i64().unwrap_or(0));

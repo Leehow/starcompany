@@ -98,7 +98,7 @@
       "unlock_materials": ["superalloy", "metamaterial_armor"],
       "unlock_char_bp": 5000,
       "safe_intensity_bonus_bp": 550,
-      "mass_bp": 10500,
+      "mass_bp": 10400,
       "perf_bp": 11600,
       "heat_bp": 10300,
       "bom_bp": 12500,

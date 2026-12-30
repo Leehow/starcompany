@@ -707,6 +707,7 @@ export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch
         onSaveAndPitch?.({
           name: st.name.trim() || '天枢多甲板主力舰',
           askPrice: Math.max(100, Math.round((num(st.resp.evaluation.estimated_cost_milli) * 1.45) / 1000)),
+          alreadySubmitted: true,
         });
       }
       return true;

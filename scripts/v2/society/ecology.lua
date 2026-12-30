@@ -98,7 +98,10 @@ local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
   local q_bp = w.default_q_bp or 350
   local resistor = "none"
 
-  if base_id == "l2_night_school_craft" then
+  -- 100% 声明式读取 Layer-1 JSON 的 `ecology_driver` 属性（彻底消除硬编码 `base_id` 判定，模组/自定义模块同样自动生效！）
+  local driver = (def and def.ecology_driver) or ""
+
+  if driver == "night_school" then
     s_bp = (w.night_school_s_base or 200) + (skilled_shortage_bp // math.max(1, w.night_school_s_short_div or 4))
     u_bp = (w.night_school_u_base or 4800) + (skilled_shortage_bp // math.max(1, w.night_school_u_short_div or 3))
     f_bp = clamp_bp((media_afford_bp * (w.night_school_f_media_weight or 7) + (w.night_school_f_base or 30000)) // 10)
@@ -115,7 +118,7 @@ local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
         resistor = "wage_loss_workers"
       end
     end
-  elseif base_id == "l2_vernacular_print" then
+  elseif driver == "vernacular_print" then
     s_bp = (w.vernacular_s_base or 150) + (literate_plus_bp // math.max(1, w.vernacular_s_lit_div or 10))
     u_bp = (w.vernacular_u_base or 4500) + (literate_plus_bp // math.max(1, w.vernacular_u_lit_div or 4))
     f_bp = clamp_bp(media_afford_bp)
@@ -132,7 +135,7 @@ local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
       r_star_bp = math.max(w.vernacular_crown_tech_r_floor or 300, r_star_bp - (w.vernacular_crown_tech_r_sub or 1600))
       u_bp = u_bp - (w.vernacular_crown_tech_u_sub or 600)
     end
-  elseif base_id == "l2_cybernetic_pragmatism" or base_id == "l1_silicon_transcendence" then
+  elseif driver == "cybernetic" then
     s_bp = (machinery_intensity_bp * (w.cybernetic_s_mach_weight or 3)) // 10
     u_bp = (w.cybernetic_u_base or 3200)
       + (machinery_intensity_bp // math.max(1, w.cybernetic_u_mach_div or 2))
@@ -145,7 +148,7 @@ local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
       r_star_bp = w.cybernetic_normal_r or 1200
       resistor = "orthodox_traditionalists"
     end
-  elseif base_id == "l2_adaptive_eugenics" or base_id == "l1_somatic_perfection" then
+  elseif driver == "eugenics" then
     s_bp = (w.eugenics_s_base or 120)
       + (food_surplus_bp // math.max(1, w.eugenics_s_food_div or 6))
       + (war_trauma_bp // math.max(1, w.eugenics_s_trauma_div or 8))
@@ -153,7 +156,7 @@ local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
     f_bp = clamp_bp((w.eugenics_f_base or 5000) + (food_surplus_bp // math.max(1, w.eugenics_f_food_div or 2)))
     r_star_bp = has_syncretic_patch and (w.eugenics_syncretic_r or 900) or (w.eugenics_normal_r or 2400)
     resistor = has_syncretic_patch and "none" or "orthodox_clergy"
-  elseif base_id == "l2_void_meditation" or base_id == "l1_noospheric_awakening" then
+  elseif driver == "void_meditation" then
     s_bp = (w.void_s_base or 100)
       + (war_trauma_bp // math.max(1, w.void_s_trauma_div or 5))
       + (pp_loss_bp // math.max(1, w.void_s_pp_div or 8))
@@ -163,13 +166,13 @@ local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
     f_bp = clamp_bp((w.void_f_base or 4500) + (media_afford_bp // math.max(1, w.void_f_media_div or 2)))
     r_star_bp = w.void_normal_r or 1400
     resistor = "secular_skeptics"
-  elseif base_id == "l3_mercantilist_core" or base_id == "l4_capital_charter_monopoly" then
+  elseif driver == "mercantilist" then
     s_bp = is_capital and (w.mercantilist_cap_s or 900) or (w.mercantilist_periph_s or 200)
     u_bp = is_capital and (w.mercantilist_cap_u or 7600) or (has_compact and (w.mercantilist_compact_u or 5400) or (w.mercantilist_other_u or 2400))
     f_bp = w.mercantilist_f or 9000
     r_star_bp = is_capital and (w.mercantilist_cap_r or 600) or (has_compact and (w.mercantilist_compact_r or 1400) or (w.mercantilist_other_r or 4400))
     resistor = is_capital and "none" or (has_compact and "periphery_workers" or "excluded_fief_lords")
-  elseif base_id == "l3_mutual_aid_commune" then
+  elseif driver == "mutual_aid" then
     s_bp = (pp_loss_bp // math.max(1, w.commune_s_pp_div or 3))
       + ((has_compact and (not is_capital)) and (w.commune_compact_s_add or 600) or 0)
     u_bp = (w.commune_u_base or 3000)
@@ -178,7 +181,7 @@ local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
     f_bp = w.commune_f or 8500
     r_star_bp = is_capital and (w.commune_cap_r or 4500) or (w.commune_periph_r or 3200)
     resistor = "nobles_and_firm_owners"
-  elseif base_id == "l3_social_contract" then
+  elseif driver == "social_contract" then
     if literate_plus_bp > (w.contract_lit_threshold or 3500) then
       s_bp = (literate_plus_bp - (w.contract_lit_offset or 3000)) // math.max(1, w.contract_s_div or 4)
     else
@@ -188,13 +191,13 @@ local function evaluate_practice_drivers_vals(ctx, eco, w, sm, practices_cat)
     f_bp = clamp_bp(media_afford_bp)
     r_star_bp = is_fief and (w.contract_fief_r or 4800) or (w.contract_other_r or 1600)
     resistor = is_fief and "hereditary_nobles" or "autocratic_court"
-  elseif base_id == "l4_periphery_labor_attachment" then
+  elseif driver == "labor_attachment" then
     s_bp = 0
     u_bp = ((not is_capital) and has_compact) and (w.labor_attach_compact_u or 6400) or (w.labor_attach_other_u or 2800)
     f_bp = clamp_bp(armaments_cover_bp)
     r_star_bp = (w.labor_attach_r_base or 3600) + (literate_plus_bp // math.max(1, w.labor_attach_r_lit_div or 3))
     resistor = "periphery_workers_and_burghers"
-  elseif base_id == "l2_humanist_eminence" or base_id == "l2_courtly_patronage" then
+  elseif driver == "humanist" then
     s_bp = (w.humanist_s_base or 250) + (literate_plus_bp // math.max(1, w.humanist_s_lit_div or 8))
     u_bp = (w.humanist_u_base or 5000) + (literate_plus_bp // math.max(1, w.humanist_u_lit_div or 4))
     f_bp = clamp_bp((w.humanist_f_base or 5000) + (media_afford_bp // math.max(1, w.humanist_f_media_div or 2)))

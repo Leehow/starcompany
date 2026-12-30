@@ -578,6 +578,34 @@ async fn v2_ship_refit_preview(
 }
 
 #[derive(Debug, Deserialize)]
+struct WargearPreviewReq {
+    room_id: String,
+    token: String,
+    warrior_id: String,
+    #[serde(default)]
+    slot_items: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// Authoritative Pure-Rust/Lua Live 6-Slot Wargear Loadout Preview (`POST /api/v2/wargear.preview`, zero JS math!).
+async fn v2_wargear_preview(
+    State(st): State<ServerState>,
+    Json(req): Json<WargearPreviewReq>,
+) -> Response {
+    match st
+        .rooms
+        .preview_wargear_loadout(&req.room_id, &req.token, req.warrior_id, req.slot_items)
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error_zh": msg })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct OrderQuoteReq {
     room_id: String,
     token: String,
@@ -791,6 +819,7 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/v2/ship_layout.preview", post(v2_ship_layout_preview))
         .route("/api/v2/ship_deck.preview", post(v2_ship_deck_preview))
         .route("/api/v2/ship_refit.preview", post(v2_ship_refit_preview))
+        .route("/api/v2/wargear.preview", post(v2_wargear_preview))
         .route("/api/v2/society.preview", post(v2_society_preview))
         .route("/api/v2/order.quote", post(v2_order_quote))
         .route("/ws/rooms/{room_id}", get(ws_room_route))

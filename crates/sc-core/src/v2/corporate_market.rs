@@ -2368,7 +2368,18 @@ fn settle_market_driven_firm_entry(
                 .and_then(|dm| dm.prices.get(primary_res).copied())
                 .map(|m| m.raw())
                 .unwrap_or(base_p);
-            let price_hot = mul_div_floor(cur_p, 10_000, base_p) >= min_price_ratio_bp;
+            let pol_fx_entry = crate::v2::society::effects::polity_structural_effects(world, pol_id);
+            let cg_entry_shift = crate::v2::society::effects::bp_delta(
+                (pol_fx_entry.corp_gov_kpi_bp - 10_000)
+                    + (pol_fx_entry.theta_bp[5] - 5_000) / 2
+                    + if pol_fx_entry.has_limited_liability { 800 } else { 0 },
+                crate::v2::society::effects::coupling_i64(world, "corp_gov_kpi_to_capex_bp", 4_500),
+            );
+            // Stronger corporate governance & higher risk tolerance lower firm-entry price/util thresholds;
+            // weak governance / risk-averse cultures require higher profit margins before new firms enter.
+            let eff_min_price_ratio_bp = (min_price_ratio_bp - cg_entry_shift / 2).clamp(10_200, 14_500);
+            let eff_min_cap_util_bp = (i64::from(min_cap_util_bp) - cg_entry_shift / 3).clamp(5_500, 9_500) as u32;
+            let price_hot = mul_div_floor(cur_p, 10_000, base_p) >= eff_min_price_ratio_bp;
             let unmet_shortage =
                 super::mobilization::unmet(world, pol_id, primary_res).raw() > 0;
             let cap_busy_profitable = world
@@ -2377,7 +2388,7 @@ fn settle_market_driven_firm_entry(
                 .get(&cap_pid)
                 .and_then(|pl| pl.dev.firms.get(&sector))
                 .is_some_and(|f| {
-                    f.last_utilization_bp >= min_cap_util_bp && f.last_net_profit.raw() > 0
+                    f.last_utilization_bp >= eff_min_cap_util_bp && f.last_net_profit.raw() > 0
                 });
             if !price_hot && !unmet_shortage && !cap_busy_profitable {
                 continue;
@@ -2546,10 +2557,28 @@ pub(in crate::v2) fn system_hop_distance_with_enemies(
     to_sys: &str,
     enemies: &BTreeSet<SystemId>,
 ) -> Option<u32> {
+    system_hop_distance_with_enemies_and_met(world, polity_id, from_sys, to_sys, enemies, None)
+}
+
+pub(in crate::v2) fn system_hop_distance_with_enemies_and_met(
+    world: &WorldV2,
+    polity_id: &str,
+    from_sys: &str,
+    to_sys: &str,
+    enemies: &BTreeSet<SystemId>,
+    cached_met: Option<&BTreeSet<&str>>,
+) -> Option<u32> {
     if from_sys == to_sys {
         return Some(0);
     }
-    let pol_ref = world.polities.get(polity_id);
+    let owned_met;
+    let met_polities = match cached_met {
+        Some(m) => m,
+        None => {
+            owned_met = super::vic3_economy::met_polities_for(world, polity_id);
+            &owned_met
+        }
+    };
     let has_enemies = !enemies.is_empty();
     let passable_node = |id: &str, s: &crate::v2::types::SystemNode| -> bool {
         s.blockaded_days == 0
@@ -2557,12 +2586,8 @@ pub(in crate::v2) fn system_hop_distance_with_enemies(
             && (!has_enemies || !enemies.contains(id))
             && s.owner_polity.as_deref().is_none_or(|owner| {
                 owner == polity_id
-                    || (pol_ref.is_some_and(|p| {
-                        matches!(
-                            p.diplomacy.get(owner),
-                            Some(super::types::DiplomaticState::TradePact)
-                        )
-                    }) && !super::military::polities_at_war(world, polity_id, owner))
+                    || (met_polities.contains(owner)
+                        && !super::military::polities_at_war(world, polity_id, owner))
             })
     };
     let from_node = world.galaxy.systems.get(from_sys)?;
@@ -2607,6 +2632,7 @@ pub(in crate::v2) fn system_hop_distance_with_enemies(
 /// Single-BFS shortest unblocked hop distances from `from_sys` to multiple `targets` for `polity_id`,
 /// reusing a precomputed hostile-fleet system set (bit-exact with calling
 /// `system_hop_distance_with_enemies(world, polity_id, from_sys, to_sys, enemies)` per target).
+#[allow(dead_code)]
 pub(in crate::v2) fn system_hop_distances_multi_target<'a>(
     world: &'a WorldV2,
     polity_id: &str,
@@ -2614,61 +2640,105 @@ pub(in crate::v2) fn system_hop_distances_multi_target<'a>(
     targets: &[&'a str],
     enemies: &BTreeSet<SystemId>,
 ) -> BTreeMap<&'a str, u32> {
+    system_hop_distances_multi_target_with_met(world, polity_id, from_sys, targets, enemies, None)
+}
+
+pub(in crate::v2) fn system_hop_distances_multi_target_with_met<'a>(
+    world: &'a WorldV2,
+    polity_id: &str,
+    from_sys: &'a str,
+    targets: &[&'a str],
+    enemies: &BTreeSet<SystemId>,
+    cached_met: Option<&BTreeSet<&str>>,
+) -> BTreeMap<&'a str, u32> {
     let mut found: BTreeMap<&'a str, u32> = BTreeMap::new();
     if targets.is_empty() {
         return found;
     }
-    let passable = |id: &str| {
-        world.galaxy.systems.get(id).is_some_and(|s| {
-            s.blockaded_days == 0
-                && s.occupied_by.is_none()
-                && !enemies.contains(id)
-                && s.owner_polity.as_deref().is_none_or(|owner| {
-                    owner == polity_id
-                        || (!super::military::polities_at_war(world, polity_id, owner)
-                            && world.polities.get(polity_id).is_some_and(|p| {
-                                matches!(
-                                    p.diplomacy.get(owner),
-                                    Some(super::types::DiplomaticState::TradePact)
-                                )
-                            }))
-                })
+    let routes = crate::v2::ai_sovereign_game::SovereignRouteTable::build_cached(world);
+    let Some(start_idx) = routes.idx(from_sys) else {
+        return found;
+    };
+    let n = routes.sys_ids().len();
+    let owned_met;
+    let met_polities = match cached_met {
+        Some(m) => m,
+        None => {
+            owned_met = super::vic3_economy::met_polities_for(world, polity_id);
+            &owned_met
+        }
+    };
+    let has_enemies = !enemies.is_empty();
+    let pol_ref = world.polities.get(polity_id);
+    let is_war_with = |owner: &str| -> bool {
+        pol_ref.is_some_and(|p| {
+            matches!(
+                p.diplomacy.get(owner),
+                Some(super::types::DiplomaticState::War { .. })
+            )
+        }) || world.polities.get(owner).is_some_and(|op| {
+            matches!(
+                op.diplomacy.get(polity_id),
+                Some(super::types::DiplomaticState::War { .. })
+            )
         })
     };
-    let mut remaining: BTreeSet<&'a str> = BTreeSet::new();
+    let mut passable = vec![false; n];
+    for (i, (sid, s)) in world.galaxy.systems.iter().enumerate() {
+        debug_assert_eq!(sid.as_str(), routes.sys_ids()[i].as_str());
+        passable[i] = s.blockaded_days == 0
+            && s.occupied_by.is_none()
+            && (!has_enemies || !enemies.contains(sid.as_str()))
+            && s.owner_polity.as_deref().is_none_or(|owner| {
+                owner == polity_id || (met_polities.contains(owner) && !is_war_with(owner))
+            });
+    }
+    if !passable[start_idx] {
+        for &t in targets {
+            if t == from_sys {
+                found.insert(t, 0);
+            }
+        }
+        return found;
+    }
+
+    let mut target_idx_to_key: Vec<Option<&'a str>> = vec![None; n];
+    let mut remaining_count: usize = 0;
     for &t in targets {
         if t == from_sys {
             found.insert(t, 0);
-        } else if passable(t) {
-            remaining.insert(t);
+        } else if let Some(ti) = routes.idx(t) {
+            if passable[ti] && target_idx_to_key[ti].is_none() {
+                target_idx_to_key[ti] = Some(t);
+                remaining_count += 1;
+            }
         }
     }
-    if remaining.is_empty() || !passable(from_sys) {
+    if remaining_count == 0 {
         return found;
     }
-    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
-    let mut q: VecDeque<(&'a str, u32)> = VecDeque::new();
-    visited.insert(from_sys);
-    q.push_back((from_sys, 0u32));
+
+    let adj = routes.adj();
+    let mut visited = vec![false; n];
+    let mut q: VecDeque<(usize, u32)> = VecDeque::with_capacity(n.min(64));
+    visited[start_idx] = true;
+    q.push_back((start_idx, 0u32));
     while let Some((cur, d)) = q.pop_front() {
-        let Some(sn) = world.galaxy.systems.get(cur) else {
-            continue;
-        };
-        for nb in &sn.neighbors {
-            let nb_s = nb.as_str();
-            if visited.contains(nb_s) {
+        let next_d = d + 1;
+        for &nb_u16 in &adj[cur] {
+            let nb = nb_u16 as usize;
+            if visited[nb] || !passable[nb] {
                 continue;
             }
-            if passable(nb_s) {
-                visited.insert(nb_s);
-                if remaining.remove(nb_s) {
-                    found.insert(nb_s, d + 1);
-                    if remaining.is_empty() {
-                        return found;
-                    }
+            visited[nb] = true;
+            if let Some(t_key) = target_idx_to_key[nb].take() {
+                found.insert(t_key, next_d);
+                remaining_count -= 1;
+                if remaining_count == 0 {
+                    return found;
                 }
-                q.push_back((nb_s, d + 1));
             }
+            q.push_back((nb, next_d));
         }
     }
     found
@@ -2713,7 +2783,7 @@ impl PolityTargetHopMap {
         };
         let enemies = compute_hostile_systems_for_polity(world, polity_id);
         let has_enemies = !enemies.is_empty();
-        let pol_ref = world.polities.get(polity_id);
+        let met_polities = super::vic3_economy::met_polities_for(world, polity_id);
         let mut passable = vec![false; n];
         for (i, (sid, s)) in world.galaxy.systems.iter().enumerate() {
             debug_assert_eq!(sid.as_str(), routes.sys_ids()[i].as_str());
@@ -2722,12 +2792,8 @@ impl PolityTargetHopMap {
                 && (!has_enemies || !enemies.contains(sid.as_str()))
                 && s.owner_polity.as_deref().is_none_or(|owner| {
                     owner == polity_id
-                        || (pol_ref.is_some_and(|p| {
-                            matches!(
-                                p.diplomacy.get(owner),
-                                Some(super::types::DiplomaticState::TradePact)
-                            )
-                        }) && !super::military::polities_at_war(world, polity_id, owner))
+                        || (met_polities.contains(owner)
+                            && !super::military::polities_at_war(world, polity_id, owner))
                 });
         }
         if passable[target_idx] {
@@ -2794,6 +2860,7 @@ fn reachable_hop_map_to_dest_with_enemies(
     dest_sys: &str,
     enemies: &BTreeSet<SystemId>,
 ) -> Option<BTreeMap<SystemId, u32>> {
+    let met_polities = super::vic3_economy::met_polities_for(world, polity_id);
     let passable = |id: &str| {
         world.galaxy.systems.get(id).is_some_and(|s| {
             s.blockaded_days == 0
@@ -2801,13 +2868,8 @@ fn reachable_hop_map_to_dest_with_enemies(
                 && !enemies.contains(id)
                 && s.owner_polity.as_deref().is_none_or(|owner| {
                     owner == polity_id
-                        || (!super::military::polities_at_war(world, polity_id, owner)
-                            && world.polities.get(polity_id).is_some_and(|p| {
-                                matches!(
-                                    p.diplomacy.get(owner),
-                                    Some(super::types::DiplomaticState::TradePact)
-                                )
-                            }))
+                        || (met_polities.contains(owner)
+                            && !super::military::polities_at_war(world, polity_id, owner))
                 })
         })
     };
@@ -2991,6 +3053,7 @@ fn reachable_hop_map_to_dest<'a>(
     dest_sys: &'a str,
 ) -> Option<BTreeMap<&'a str, u32>> {
     let enemies = compute_hostile_systems_for_polity(world, polity_id);
+    let met_polities = super::vic3_economy::met_polities_for(world, polity_id);
     let passable = |id: &str| {
         world.galaxy.systems.get(id).is_some_and(|s| {
             s.blockaded_days == 0
@@ -2998,13 +3061,8 @@ fn reachable_hop_map_to_dest<'a>(
                 && !enemies.contains(id)
                 && s.owner_polity.as_deref().is_none_or(|owner| {
                     owner == polity_id
-                        || (!super::military::polities_at_war(world, polity_id, owner)
-                            && world.polities.get(polity_id).is_some_and(|p| {
-                                matches!(
-                                    p.diplomacy.get(owner),
-                                    Some(super::types::DiplomaticState::TradePact)
-                                )
-                            }))
+                        || (met_polities.contains(owner)
+                            && !super::military::polities_at_war(world, polity_id, owner))
                 })
         })
     };
@@ -3377,6 +3435,24 @@ impl<'a> PolityDomesticFillSim<'a> {
             self.postings
                 .push((from_fast, FastAccount::Other(to), amount, reason));
         }
+    }
+
+    #[inline]
+    pub(super) fn try_local_transfer(
+        &mut self,
+        from: &AccountId,
+        to: AccountId,
+        amount: Milli,
+        reason: &'static str,
+    ) -> bool {
+        if amount.raw() <= 0 {
+            return true;
+        }
+        if self.balance(from) < amount {
+            return false;
+        }
+        self.record_transfer_to_other(from, to, amount, reason);
+        true
     }
 
     #[inline]
@@ -6150,48 +6226,82 @@ fn run_phase3_shard(
         }
     }
 
-    // Tier 3b: Household Regular Consumer Goods (`consumer_goods`)
-    for (pid, pop) in &rotated {
-        let cg_need = Milli((*pop * cfg.tier3b_cg_per_pop_milli).max(cfg.tier3b_cg_min_milli));
-        let fc = buy_household_good(
-            shard,
-            pid,
-            "consumer_goods",
-            cg_need,
-            cfg.tier3b_cg_budget_share_bp,
-        )?;
+    let pol_fx_clear =
+        crate::v2::society::effects::polity_structural_effects(world_ro, &shard.pol_id);
+    let sav_cg_w =
+        crate::v2::society::effects::coupling_i64(world_ro, "savings_to_cg_drag_bp", 5_000);
+    let lux_dem_w =
+        crate::v2::society::effects::coupling_i64(world_ro, "luxury_to_demand_scale_bp", 8_000);
+    let status_lux_w =
+        crate::v2::society::effects::coupling_i64(world_ro, "status_to_luxury_scale_bp", 4_000);
+    let lit_media_w =
+        crate::v2::society::effects::coupling_i64(world_ro, "literacy_to_media_scale_bp", 6_000);
+
+    // Precompute planet society effects ONCE per planet across Tier 3b / Tier 4 / Tier 4b!
+    let rotated_pe: Vec<crate::v2::society::effects::PlanetSocietyEffects> = rotated
+        .iter()
+        .map(|(pid, _)| {
+            crate::v2::society::effects::planet_society_effects(world_ro, &shard.pol_id, pid)
+        })
+        .collect();
+
+    // Tier 3b: Household Regular Consumer Goods (`consumer_goods`) — shaped by planet savings ideology
+    for ((pid, pop), pe) in rotated.iter().zip(rotated_pe.iter()) {
+        let cg_mult_bp = (10_000
+            - crate::v2::society::effects::bp_delta(pe.savings_bp, sav_cg_w))
+        .clamp(6_500, 13_500);
+        let cg_need = Milli(
+            mul_div_floor(*pop * cfg.tier3b_cg_per_pop_milli, cg_mult_bp, 10_000)
+                .max(cfg.tier3b_cg_min_milli),
+        );
+        let cg_share_bp =
+            mul_div_floor(cfg.tier3b_cg_budget_share_bp, cg_mult_bp, 10_000).clamp(1_000, 8_500);
+        let fc = buy_household_good(shard, pid, "consumer_goods", cg_need, cg_share_bp)?;
         shard.record_fill("consumer_goods", cg_need, &fc);
     }
 
-    // ----- TIER 4: Household Luxury Goods (`luxury_goods`) -----
-    for (pid, pop) in &rotated {
-        let lux_need = Milli((*pop * cfg.tier4_lux_per_pop_milli).max(cfg.tier4_lux_min_milli));
-        let fl = buy_household_good(
-            shard,
-            pid,
-            "luxury_goods",
-            lux_need,
-            cfg.tier4_lux_budget_share_bp,
-        )?;
+    // ----- TIER 4: Household Luxury Goods (`luxury_goods`) — shaped by luxury ideology & status sensitivity -----
+    for ((pid, pop), pe) in rotated.iter().zip(rotated_pe.iter()) {
+        let lux_mult_bp = (10_000
+            + crate::v2::society::effects::bp_delta(pe.luxury_demand_bp, lux_dem_w)
+            + crate::v2::society::effects::bp_delta(pol_fx_clear.theta_bp[3] - 5_000, status_lux_w))
+        .clamp(4_500, 17_500);
+        let lux_need = Milli(
+            mul_div_floor(*pop * cfg.tier4_lux_per_pop_milli, lux_mult_bp, 10_000)
+                .max(cfg.tier4_lux_min_milli),
+        );
+        let lux_share_bp =
+            mul_div_floor(cfg.tier4_lux_budget_share_bp, lux_mult_bp, 10_000).clamp(500, 7_000);
+        let fl = buy_household_good(shard, pid, "luxury_goods", lux_need, lux_share_bp)?;
         shard.record_fill("luxury_goods", lux_need, &fl);
     }
 
     // ----- TIER 4b: Cultural Media (`cultural_media`), Industrial Tooling (`machinery`), & Civic Militia (`armaments`) -----
     // All parameters sourced from Layer-1 JSON (`macro_and_sectors.json -> domestic_clearing`) via `MarketBakedConfig`.
-    for (pid, pop) in &rotated {
+    for ((pid, pop), pe) in rotated.iter().zip(rotated_pe.iter()) {
         if cfg.tier4b_cultural_media_budget_share_bp > 0 && cfg.tier4b_cultural_media_max_milli > 0 {
+            let media_mult_bp = (10_000
+                + crate::v2::society::effects::bp_delta(
+                    (pe.literate_plus_bp - 3_000) + pe.edu_demand_bp,
+                    lit_media_w,
+                ))
+            .clamp(5_000, 17_000);
             let media_need = Milli(
-                (*pop * cfg.tier4b_cultural_media_per_pop_milli).clamp(
-                    cfg.tier4b_cultural_media_min_milli.min(cfg.tier4b_cultural_media_max_milli),
-                    cfg.tier4b_cultural_media_max_milli,
-                ),
+                mul_div_floor(*pop * cfg.tier4b_cultural_media_per_pop_milli, media_mult_bp, 10_000)
+                    .clamp(
+                        cfg.tier4b_cultural_media_min_milli.min(cfg.tier4b_cultural_media_max_milli),
+                        cfg.tier4b_cultural_media_max_milli,
+                    ),
             );
+            let media_share_bp =
+                mul_div_floor(cfg.tier4b_cultural_media_budget_share_bp, media_mult_bp, 10_000)
+                    .clamp(200, 4_500);
             let fm = buy_household_good(
                 shard,
                 pid,
                 "cultural_media",
                 media_need,
-                cfg.tier4b_cultural_media_budget_share_bp,
+                media_share_bp,
             )?;
             shard.record_fill("cultural_media", media_need, &fm);
         }
@@ -6495,6 +6605,23 @@ fn run_capex_shard(
                     .any(|(res, _)| shard.unmet_res(cfg, res) > Milli::ZERO);
                 let busy = (f.last_utilization_bp as i64) >= cfg.capex_busy_util_bp
                     || (short && physical_use >= cfg.capex_busy_util_bp);
+                let pol_fx_capex = crate::v2::society::effects::polity_structural_effects(
+                    world_ro,
+                    &shard.pol_id,
+                );
+                let capex_w = crate::v2::society::effects::coupling_i64(
+                    world_ro,
+                    "corp_gov_kpi_to_capex_bp",
+                    4_500,
+                );
+                let capex_soc_mult_bp = (10_000
+                    + crate::v2::society::effects::bp_delta(
+                        (pol_fx_capex.corp_gov_kpi_bp - 10_000)
+                            + (pol_fx_capex.theta_bp[5] - 5_000) / 2
+                            + (pol_fx_capex.theta_bp[4] - 5_000) / 4,
+                        capex_w,
+                    ))
+                .clamp(7_000, 14_500);
                 let mut grow_budget = if busy
                     && margin > 0
                     && surplus.raw()
@@ -6504,6 +6631,7 @@ fn run_capex_shard(
                         .mul_bp_floor(margin.min(cfg.capex_grow_max_margin_bp))
                         .min(Milli::from_int(cfg.capex_grow_max_cr))
                         .mul_bp_floor(dev_scale_bp)
+                        .mul_bp_floor(capex_soc_mult_bp)
                 } else {
                     Milli::ZERO
                 };
@@ -7532,6 +7660,18 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 (pl_snap.infra_score_bp as i64).clamp(cfg.infra_min_bp, cfg.infra_max_bp);
             let endow = &pl_snap.endowment;
 
+            let owner_pid_str = pl_snap.owner_polity.as_deref().unwrap_or("");
+            let planet_soc_fx = crate::v2::society::effects::planet_society_effects(
+                world_ref,
+                owner_pid_str,
+                pid.as_str(),
+            );
+            let asc_silicon_flag = world_ref
+                .society
+                .polities
+                .get(owner_pid_str)
+                .and_then(|ps| ps.ascension_routes.get("silicon_forge"))
+                .is_some_and(|r| r.proclaimed);
             let mut mineral_extracted_add = 0i64;
             let mut rare_gas_extracted_add = 0i64;
             let mut p_prod: BTreeMap<String, Milli> = BTreeMap::new();
@@ -7641,6 +7781,12 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     10_000
                 };
 
+                let skill_mult_bp = crate::v2::society::effects::sector_skill_productivity_bp(
+                    world_ref,
+                    sector,
+                    &planet_soc_fx,
+                    asc_silicon_flag,
+                );
                 let total_eff_bp =
                     (firm_snap.efficiency_bp as i64) + (firm_snap.learning_bonus_bp as i64);
                 let mut eff_scale_raw = firm_snap.installed_scale.raw();
@@ -7651,6 +7797,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 eff_scale_raw = mul_div_floor(eff_scale_raw, hub_mult_bp, 10_000);
                 eff_scale_raw = mul_div_floor(eff_scale_raw, acad_mult_bp, 10_000);
                 eff_scale_raw = mul_div_floor(eff_scale_raw, mach_mult_bp, 10_000);
+                eff_scale_raw = mul_div_floor(eff_scale_raw, skill_mult_bp, 10_000);
                 eff_scale_raw = mul_div_floor(eff_scale_raw, sub_mult_bp, 10_000);
                 eff_scale_raw = mul_div_floor(eff_scale_raw, blockade_bp, 10_000);
                 eff_scale_raw = mul_div_floor(eff_scale_raw, labor_ratio_bp, 10_000);
@@ -8609,6 +8756,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     corporate_revenue_total: corp_rev_total,
                     corporate_profit_total: corp_profit_total,
                     corporate_tax_total: corp_tax_due_total,
+                    demographics: crate::v2::types::PlanetDemographicBreakdown::default(),
                 },
             })
         };
@@ -8744,6 +8892,12 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         .min(cfg.max_infra_score_bp);
                 }
                 pl.population = (pl.population + applied_pop_delta).max(cfg.min_planet_pop);
+                // Preserve first-principles demographic breakdown & natural delta computed earlier in step_month_v2
+                // so corporate market settlement never wipes demographic telemetry; inter-planet migration adds below.
+                let mut prev_demo = std::mem::take(&mut pl.dev.economy.demographics);
+                prev_demo.last_migration_persons = 0;
+                economy.demographics = prev_demo;
+                economy.pop_growth_delta = pl.dev.economy.pop_growth_delta + applied_pop_delta;
                 pl.dev.economy = economy;
             }
             if applied_pop_delta != 0 {
@@ -8810,13 +8964,28 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     };
                 let _ = actual_persons;
                 if actual_pop > 0 {
+                    let mig_p = actual_pop.saturating_mul(PERSONS_PER_POP);
                     if let Some(sp) = world.galaxy.planets.get_mut(mig_src) {
                         sp.population -= actual_pop;
                         sp.dev.economy.pop_growth_delta -= actual_pop;
+                        sp.dev.economy.demographics.last_migration_persons -= mig_p;
+                        sp.dev.economy.demographics.net_change_persons = sp
+                            .dev
+                            .economy
+                            .demographics
+                            .net_change_persons
+                            .saturating_sub(mig_p);
                     }
                     if let Some(dp) = world.galaxy.planets.get_mut(mig_dst) {
                         dp.population += actual_pop;
                         dp.dev.economy.pop_growth_delta += actual_pop;
+                        dp.dev.economy.demographics.last_migration_persons += mig_p;
+                        dp.dev.economy.demographics.net_change_persons = dp
+                            .dev
+                            .economy
+                            .demographics
+                            .net_change_persons
+                            .saturating_add(mig_p);
                     }
                 }
             }
@@ -10713,7 +10882,12 @@ fn plan_sector_ma_for_polity_with_planets(
         return Ok(None);
     }
 
-    let ma_ctx = serde_json::json!({ "firms": lua_firms });
+    let ma_fx = crate::v2::society::effects::polity_structural_effects(world_ref, polity_id);
+    let ma_ctx = serde_json::json!({
+        "firms": lua_firms,
+        "corp_gov_kpi_bp": ma_fx.corp_gov_kpi_bp,
+        "stranger_trust_bp": ma_fx.theta_bp[2],
+    });
     let ma_out = crate::v2::policy_host::eval_data_lua_policy(
         data_arc,
         "economy/macro_and_market.lua",
@@ -11270,6 +11444,133 @@ pub fn invest_in_domestic_firm(
         } else {
             String::new()
         }
+    ))
+}
+
+/// Chartered MegaCorp divests part or all of its equity stake in a domestic planetary firm
+/// back to local households / firm buyback reserves (100% SFC conserving, unlocks liquidity!).
+pub fn divest_domestic_firm_equity(
+    world: &mut WorldV2,
+    corp_id: &str,
+    firm_id: &str,
+    sell_stake_bp: u16,
+) -> Result<String, CoreError> {
+    let cfg = MarketBakedConfig::from_world(world);
+    let host_polity = world
+        .corps
+        .get(corp_id)
+        .map(|c| c.host_polity_id.clone())
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+
+    let mut found: Option<(String, FirmSector, DomesticFirm)> = None;
+    for pl in world.galaxy.planets.values() {
+        if pl.owner_polity.as_deref() != Some(host_polity.as_str())
+            || pl.stage != ColonizationStage::Operational
+        {
+            continue;
+        }
+        for (sec, f) in &pl.dev.firms {
+            if f.id == firm_id {
+                found = Some((pl.id.clone(), *sec, f.clone()));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((planet_id, sector, target)) = found else {
+        return Err(CoreError::InvalidAction("在帝国境内找不到指定企业".into()));
+    };
+
+    let cur_corp_bp = target.ownership.player_corp_bp;
+    if cur_corp_bp == 0 {
+        return Err(CoreError::InvalidAction(format!(
+            "我司未持有「{}」的任何股权，无法减持",
+            target.name
+        )));
+    }
+    let actual_sell = sell_stake_bp.clamp(500, 10_000).min(cur_corp_bp);
+    let new_corp_bp = cur_corp_bp.saturating_sub(actual_sell);
+
+    let rules_data = world.data_arc();
+    let firm_acc = AccountId::DomesticFirm(target.id.clone());
+    let firm_bal = world.ledger.balance(&firm_acc);
+    let valuation = evaluate_firm_valuation_with_data(&rules_data, &cfg, &target, firm_bal);
+    let liquidity_bp = rules_data
+        .i64_at(
+            "/economy/macro_and_sectors/corporate_market/player_divest_liquidity_bp",
+            8_500,
+        )
+        .clamp(4_000, 10_000);
+    let target_proceeds = valuation
+        .mul_bp_floor(actual_sell as i64)
+        .mul_bp_floor(liquidity_bp)
+        .max(Milli::from_int(10));
+
+    let hh_acc = AccountId::Households(host_polity.clone());
+    let corp_acc = AccountId::Corp(corp_id.to_string());
+    let hh_avail = world.ledger.balance(&hh_acc);
+    let from_hh = target_proceeds.min(hh_avail);
+    let rem = target_proceeds - from_hh;
+    let firm_excess = (firm_bal - Milli::from_int(30)).max(Milli::ZERO);
+    let from_firm = rem.min(firm_excess);
+    let actual_proceeds = from_hh + from_firm;
+    if actual_proceeds <= Milli::ZERO {
+        return Err(CoreError::InvalidAction(
+            "当地居民与企业回购池现金不足，暂无法承接该笔股权变现".into(),
+        ));
+    }
+
+    if from_hh > Milli::ZERO {
+        world.ledger.transfer(
+            hh_acc,
+            corp_acc.clone(),
+            from_hh,
+            format!("corp_equity_divest_hh:{}", target.id),
+            None,
+        )?;
+    }
+    if from_firm > Milli::ZERO {
+        world.ledger.transfer(
+            firm_acc.clone(),
+            corp_acc,
+            from_firm,
+            format!("corp_equity_divest_buyback:{}", target.id),
+            None,
+        )?;
+    }
+
+    let new_firm_bal = world.ledger.balance(&firm_acc);
+    let ctrl_thresh = cfg.controlling_stake_threshold_bp;
+    let min_dir = cfg.tier2_direct_contract_min_equity_bp;
+    if let Some(pl) = world.galaxy.planets.get_mut(&planet_id) {
+        if let Some(fm) = pl.dev.firms.get_mut(&sector) {
+            fm.ownership.player_corp_bp = new_corp_bp;
+            if new_corp_bp <= ctrl_thresh && fm.ownership.controller_id.as_deref() == Some("player_corp") {
+                fm.ownership.controller_id = None;
+                fm.last_status = "独立经营".to_string();
+            }
+            if new_corp_bp < min_dir {
+                fm.ownership.supply_contract_player_corp = false;
+            }
+            fm.last_ma_note = if new_corp_bp > 0 {
+                format!("国家垄断公司剩余持股 {}%", new_corp_bp / 100)
+            } else {
+                "国家垄断公司已清仓退出".to_string()
+            };
+            fm.cash = new_firm_bal;
+            fm.valuation = evaluate_firm_valuation_with_data(&rules_data, &cfg, fm, new_firm_bal);
+        }
+    }
+
+    Ok(format!(
+        "已减持「{}」{}% 股权，回笼现金 {}.{} 信用币（剩余持股 {}%）",
+        target.name,
+        actual_sell / 100,
+        actual_proceeds.raw() / 1_000,
+        (actual_proceeds.raw().abs() % 1_000) / 100,
+        new_corp_bp / 100
     ))
 }
 

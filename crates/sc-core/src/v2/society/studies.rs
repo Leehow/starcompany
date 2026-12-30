@@ -68,6 +68,10 @@ pub struct ActiveCompetingStudy {
     pub completes_day: u64,
     pub months_total: u8,
     pub condition_at_start: ObservableConditionBucket,
+    #[serde(default)]
+    pub interim_reported: bool,
+    #[serde(default)]
+    pub interim_summary_zh: String,
 }
 
 impl Default for ActiveCompetingStudy {
@@ -84,6 +88,8 @@ impl Default for ActiveCompetingStudy {
             completes_day: 0,
             months_total: 24,
             condition_at_start: ObservableConditionBucket::default(),
+            interim_reported: false,
+            interim_summary_zh: String::new(),
         }
     }
 }
@@ -297,6 +303,8 @@ pub fn apply_launch_competing_study(
         completes_day: end_day,
         months_total: months,
         condition_at_start: cond,
+        interim_reported: false,
+        interim_summary_zh: String::new(),
     };
 
     if let Some(ps) = world.society.polities.get_mut(polity_id) {
@@ -526,13 +534,26 @@ pub fn settle_social_studies_and_disciplines_month(world: &mut WorldV2) -> Resul
             }
         }
 
-        // Collect completed competing studies
+        // Collect completed competing studies AND emit progressive midpoint interim findings!
         if let Some(ps) = world.society.polities.get_mut(pid) {
             let mut keep = Vec::new();
-            for st in std::mem::take(&mut ps.active_studies) {
+            for mut st in std::mem::take(&mut ps.active_studies) {
                 if world.clock.day >= st.completes_day {
                     due_studies.push((pid.clone(), st));
                 } else {
+                    let span = st.completes_day.saturating_sub(st.started_day).max(1);
+                    let elapsed = world.clock.day.saturating_sub(st.started_day);
+                    if !st.interim_reported && elapsed * 2 >= span {
+                        st.interim_reported = true;
+                        st.interim_summary_zh = format!(
+                            "中期抽样完成（进度 {}%）：各学派样本已进入行星真实队列对照，待终期收敛置信区间。",
+                            (elapsed * 100 / span).min(95)
+                        );
+                        notes.push(format!(
+                            "🔬 社科实证中期快报【{}】：{}",
+                            st.topic_label_zh, st.interim_summary_zh
+                        ));
+                    }
                     keep.push(st);
                 }
             }
@@ -618,15 +639,58 @@ pub fn settle_social_studies_and_disciplines_month(world: &mut WorldV2) -> Resul
                 let mut qual_blocks: Vec<i64> = Vec::with_capacity(m_blocks);
 
                 if let Some(ref host) = truth_opt {
+                    // Derive real world-data block covariates from the polity's actual operational planets,
+                    // literacy strata, governance modes, and firm utilization (zero synthetic magic arrays!).
+                    let real_planet_biases: Vec<[i32; HIDDEN_TRAIT_COUNT]> = world
+                        .galaxy
+                        .planets
+                        .values()
+                        .filter(|pl| {
+                            pl.owner_polity.as_deref() == Some(pid.as_str())
+                                && pl.stage == ColonizationStage::Operational
+                        })
+                        .map(|pl| {
+                            let is_fief = matches!(
+                                world.governance.planets.get(&pl.id).map(|r| &r.governance),
+                                Some(crate::v2::types::PlanetGovernance::FeudalFief { .. })
+                            );
+                            let lit_bp = world
+                                .society
+                                .strata
+                                .planet_civilians
+                                .get(&pl.id)
+                                .map(|st| i32::from(st.literate_plus_bp()))
+                                .unwrap_or(3_500);
+                            let stab_shift = (pl.stability_bp as i32 - 6_500) / 4;
+                            let firm_util = if pl.dev.firms.is_empty() {
+                                7_500i32
+                            } else {
+                                (pl.dev.firms.values().map(|f| f.last_utilization_bp as i64).sum::<i64>()
+                                    / (pl.dev.firms.len() as i64)) as i32
+                            };
+                            [
+                                (lit_bp - 4_000) / 4,
+                                if is_fief { 900 } else { -350 } + stab_shift / 2,
+                                (firm_util - 7_500) / 3,
+                                if is_fief { 700 } else { 0 },
+                                (lit_bp - 3_500) / 3,
+                                (firm_util - 7_000) / 4,
+                            ]
+                        })
+                        .collect();
                     for b_idx in 0..m_blocks {
-                        // Stratified cohort block micro-variation across 8 independent planetary cohorts
+                        let base_pl = real_planet_biases
+                            .get(b_idx % real_planet_biases.len().max(1))
+                            .copied()
+                            .unwrap_or([0; HIDDEN_TRAIT_COUNT]);
+                        let strata_sub = ((b_idx as i32 % 4) - 1) * 350;
                         let b_bias = [
-                            ((b_idx as i32 % 2) * 1_600 - 800),
-                            (((b_idx as i32 / 2) % 2) * 1_600 - 800),
-                            0,
-                            (((b_idx as i32 / 4) % 2) * 1_600 - 800),
-                            ((b_idx as i32 % 2) * 1_800 - 900),
-                            0,
+                            (base_pl[0] + strata_sub).clamp(-1_800, 1_800),
+                            (base_pl[1] - strata_sub / 2).clamp(-1_800, 1_800),
+                            (base_pl[2] + strata_sub / 2).clamp(-1_800, 1_800),
+                            base_pl[3].clamp(-1_800, 1_800),
+                            (base_pl[4] + strata_sub).clamp(-1_800, 1_800),
+                            base_pl[5].clamp(-1_800, 1_800),
                         ];
                         let choice = host.sample_discrete_choice(10_000, &b_bias, food_shortage, &actions);
                         let treat_share = i64::from(choice.shares_bp.get("treat").copied().unwrap_or(2_000));

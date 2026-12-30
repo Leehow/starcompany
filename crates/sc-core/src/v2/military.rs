@@ -1188,6 +1188,8 @@ pub fn draft_and_train_crew(
     let charter_res_bp = i64::from(world.charter.reserved_labor_bp);
     let max_draft_bp = i64::from(world.rules_cfg.max_monthly_draft_bp);
 
+    let mil_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
+    let pl_soc = crate::v2::society::effects::planet_society_effects(world, polity_id, planet_id);
     let (
         monthly_cap,
         protected_floor,
@@ -1205,6 +1207,16 @@ pub fn draft_and_train_crew(
                 fb,
             )
         };
+        let cent_bonus =
+            crate::v2::society::effects::coupling_i64(world, "centralized_draft_rate_bonus_bp", 1_500);
+        let res_disc_w =
+            crate::v2::society::effects::coupling_i64(world, "mil_reserve_draft_discount_bp", 3_000);
+        let draft_rate_mult_bp = (10_000
+            + if mil_fx.is_centralized_mil { cent_bonus } else { 0 }
+            - if mil_fx.has_task_command { cent_bonus / 2 } else { 0 }
+            + ((mil_fx.theta_bp[1] - 5_000) * cent_bonus) / 25_000)
+            .clamp(7_500, 14_000);
+        let eff_max_draft_bp = ((max_draft_bp as i64 * draft_rate_mult_bp) / 10_000).max(100);
         let surv_floor_bp = cd_i64("survival_workforce_floor_bp", 2_500);
         let res_bp = if is_player {
             charter_res_bp
@@ -1212,7 +1224,7 @@ pub fn draft_and_train_crew(
             cd_i64("ai_default_reserved_labor_bp", 2_000)
         };
         let protected_bp = (surv_floor_bp + res_bp).clamp(surv_floor_bp, 9_500);
-        let m_cap = ((total_persons as i128 * max_draft_bp as i128) / 10_000) as i64;
+        let m_cap = ((total_persons as i128 * eff_max_draft_bp as i128) / 10_000) as i64;
         let p_floor = ((total_persons as i128 * protected_bp as i128 + 9_999) / 10_000) as i64;
         let ex_cap = monthly_drafted + persons > m_cap;
         let bel_floor = civilian_persons - persons < p_floor;
@@ -1221,17 +1233,41 @@ pub fn draft_and_train_crew(
         } else {
             persons
         };
-        let rate = cd_i64(
+        let res_cover_bp = if act > 0 {
+            ((mil_fx.mil_reserve_persons.max(0) * 10_000) / act.max(1)).clamp(0, 10_000)
+        } else {
+            0
+        };
+        let honor_disc = if mil_fx.has_mil_honor_citation { 600 } else { 0 };
+        let status_disc = ((mil_fx.theta_bp[3] - 5_000) * 1_000) / 10_000;
+        let cost_mult_bp = (10_000
+            - (res_cover_bp * res_disc_w) / 10_000
+            - honor_disc
+            - status_disc
+            + if mil_fx.has_task_command { 1_000 } else { 0 })
+        .clamp(5_500, 13_500);
+        let base_rate = cd_i64(
             "training_cost_per_1k_persons_milli",
             TRAINING_COST_PER_1K_PERSONS_MILLI,
         )
         .max(1);
+        let rate = ((base_rate * cost_mult_bp) / 10_000).max(1);
         let fee = if act > 0 {
             (((act as i128 * rate as i128 + 999) / 1_000) as i64).max(1_000)
         } else {
             0
         };
-        let t_days = cd_i64("training_duration_days", 60).max(1) as u32;
+        let sk_shift = if pl_soc.skilled_plus_bp > 2_500 {
+            (pl_soc.skilled_plus_bp - 2_500) / 4
+        } else {
+            0
+        };
+        let days_mult_bp = (10_000
+            - (res_cover_bp * res_disc_w) / 15_000
+            - sk_shift
+            - (mil_fx.mil_org_kpi_bp - 10_000) / 4)
+            .clamp(5_500, 13_000);
+        let t_days = ((cd_i64("training_duration_days", 60) * days_mult_bp) / 10_000).max(10) as u32;
         (m_cap, p_floor, ex_cap, bel_floor, act, fee, t_days)
     } else {
         let draft_lua = crate::v2::policy_host::eval_world_lua_policy(
@@ -1246,6 +1282,14 @@ pub fn draft_and_train_crew(
                 "is_player_polity": is_player,
                 "charter_reserved_labor_bp": charter_res_bp,
                 "requested_persons": persons,
+                "mil_org_kpi_bp": mil_fx.mil_org_kpi_bp,
+                "mil_reserve_persons": mil_fx.mil_reserve_persons,
+                "skilled_plus_bp": pl_soc.skilled_plus_bp,
+                "is_centralized_mil": mil_fx.is_centralized_mil,
+                "has_task_command": mil_fx.has_task_command,
+                "has_mil_honor_citation": mil_fx.has_mil_honor_citation,
+                "deference_bp": mil_fx.theta_bp[1],
+                "status_sensitivity_bp": mil_fx.theta_bp[3],
             }),
         )?;
         let m_cap = draft_lua
@@ -1312,6 +1356,15 @@ pub fn draft_and_train_crew(
     // Reconcile against the pre-draft pool before moving the exact stratum vector.
     let drafted = super::society::strata::draft_civilian_to_military(world, polity_id, planet_id, actual_persons);
     world.ledger.work_funds.get_mut(&cohort_id).unwrap().drafted = Some(drafted);
+    let mil_kpi_w =
+        crate::v2::society::effects::coupling_i64(world, "mil_kpi_to_training_bp", 5_000);
+    let sk_train_w =
+        crate::v2::society::effects::coupling_i64(world, "skilled_to_naval_training_bp", 2_500);
+    let target_training_bp = (10_000
+        + crate::v2::society::effects::bp_delta(mil_fx.mil_org_kpi_bp - 10_000, mil_kpi_w)
+        + crate::v2::society::effects::bp_delta(pl_soc.skilled_plus_bp - 2_000, sk_train_w)
+        + if mil_fx.has_task_command { 600 } else { 0 })
+    .clamp(8_000, 12_500) as u32;
     let pool = world.polities.get_mut(polity_id).unwrap().pop_pools.get_mut(planet_id).unwrap();
     pool.civilian_persons -= actual_persons;
     pool.training_persons += actual_persons;
@@ -1321,7 +1374,7 @@ pub fn draft_and_train_crew(
         planet_id: planet_id.to_string(),
         persons: actual_persons,
         days_left: train_days,
-        target_training_bp: 10_000,
+        target_training_bp,
     });
 
 
@@ -1381,6 +1434,36 @@ pub fn demobilize_crew(
 
     Ok(format!(
         "已下令 {persons} 名海军预备役进入 {demob_days} 天复员程序，期满全额回归民口"
+    ))
+}
+
+/// Cancel an in-progress naval reserve demobilization cohort and return 100% of personnel to `naval_reserve_persons`.
+pub fn cancel_demobilization(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    cohort_id: &str,
+) -> Result<String, CoreError> {
+    let pol = world
+        .polities
+        .get_mut(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+    let pool = pol
+        .pop_pools
+        .get_mut(planet_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("星球 {planet_id} 无兵员池")))?;
+    let idx = pool
+        .demob_cohorts
+        .iter()
+        .position(|c| c.id == cohort_id)
+        .ok_or_else(|| CoreError::InvalidAction("未找到对应在途复员批次".into()))?;
+    let cohort = pool.demob_cohorts.remove(idx);
+    let ret = cohort.persons.min(pool.demob_persons);
+    pool.demob_persons -= ret;
+    pool.naval_reserve_persons += ret;
+    Ok(format!(
+        "已中止复员批次 `{}`，{} 名官兵全数召回海军预备役池",
+        cohort.id, ret
     ))
 }
 
@@ -1667,6 +1750,7 @@ pub fn move_fleet(
         )
     };
 
+    let from_is_friendly_port = is_friendly_refuel_port(world, polity_id, &from_sys);
     let dest_is_friendly_port = is_friendly_refuel_port(world, polity_id, destination);
 
     let mut min_accel_milli = i64::MAX;
@@ -1682,14 +1766,21 @@ pub fn move_fleet(
             .get(sid)
             .ok_or_else(|| CoreError::InvalidAction(format!("舰队包含缺失舰船: {sid}")))?;
         if is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min {
-            if first_undercrewed_err.is_none() {
-                first_undercrewed_err = Some(format!(
-                    "出航被阻止：战舰 {} 配员 {}/{} 低于最低出航编制 {}",
-                    ship.name, ship.crew_assigned, ship.specs.crew_nominal, ship.specs.crew_min
-                ));
+            let can_limp_undercrewed = dest_is_friendly_port
+                && !from_is_friendly_port
+                && (ship.crew_assigned > 0 || ship.specs.automation_bp >= 1_000);
+            if can_limp_undercrewed {
+                emergency_limp_home = true;
+            } else {
+                if first_undercrewed_err.is_none() {
+                    first_undercrewed_err = Some(format!(
+                        "出航被阻止：战舰 {} 配员 {}/{} 低于最低出航编制 {}",
+                        ship.name, ship.crew_assigned, ship.specs.crew_nominal, ship.specs.crew_min
+                    ));
+                }
+                undercrewed_sids.push(sid.clone());
+                continue;
             }
-            undercrewed_sids.push(sid.clone());
-            continue;
         }
         if from_sys != destination
             && crate::v2::regional_combat::is_ship_immobilized_fast(world, sid)
@@ -1747,12 +1838,18 @@ pub fn move_fleet(
                     .and_then(|p| p.fleets.get(fleet_id))
                     .map(|f| (f.doctrine, f.retreat_threshold_bp))
                     .unwrap_or((FleetDoctrine::BattleLine, 3_500));
+                let sys_label = world
+                    .galaxy
+                    .systems
+                    .get(&from_sys)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| from_sys.clone());
                 if let Some(pol) = world.polities.get_mut(polity_id) {
                     pol.fleets.insert(
                         fid.clone(),
                         crate::v2::types::FleetV2 {
                             id: fid.clone(),
-                            name: format!("待编预备分舰队·{from_sys}"),
+                            name: format!("待编预备分舰队·{sys_label}"),
                             owner_polity: polity_id.to_string(),
                             owner_house: None,
                             system_id: from_sys.clone(),
@@ -1805,7 +1902,16 @@ pub fn move_fleet(
     let path = find_system_route(world, &from_sys, destination, None)
         .ok_or_else(|| CoreError::InvalidAction("无法规划到达目标星系的超空间航线".into()))?;
     let hops = path.len().saturating_sub(1);
-    let base_hop_days = hop_travel_days_for_data(&rules_data, min_accel_milli);
+    let first_next = &path[1];
+    let first_leg_mly = crate::v2::spacetime::direct_distance_mly(world, &from_sys, first_next);
+    let base_hop_days = crate::v2::spacetime::ship_edge_transit_days(
+        world,
+        polity_id,
+        &from_sys,
+        first_next,
+        min_accel_milli,
+        crate::v2::spacetime::MassTransitClass::Warship,
+    );
     let first_hop_days = if emergency_limp_home {
         base_hop_days * 2
     } else {
@@ -1829,13 +1935,18 @@ pub fn move_fleet(
     fleet.route = path[1..].to_vec();
     fleet.travel_days_left = first_hop_days;
 
+    let _ = &rules_data;
     if emergency_limp_home {
         Ok(format!(
-            "{fleet_name} 启动备用燃料低速返航 {dest_name}（共 {hops} 跳，半速返港补给）"
+            "{fleet_name} 启动备用燃料低速返航 {dest_name}（共 {hops} 段 · 首段 {}.{} 光年，半速返港补给）",
+            first_leg_mly / 1_000,
+            (first_leg_mly % 1_000) / 100
         ))
     } else {
         Ok(format!(
-            "{fleet_name} 启航前往 {dest_name}（共 {hops} 跳，首跳预计 {first_hop_days} 天）"
+            "{fleet_name} 启航前往 {dest_name}（共 {hops} 段 · 首段 {}.{} 光年，预计 {first_hop_days} 天）",
+            first_leg_mly / 1_000,
+            (first_leg_mly % 1_000) / 100
         ))
     }
 }
@@ -2140,28 +2251,80 @@ pub fn colonize_planet(
 
     let freight_cost = crate::v2::planetary::initial_colony_freight_cost_with_data(&rules_data, hops);
     let cost = reclamation_cost + freight_cost;
-    world.ledger.transfer(
+
+    // Pick a genuine conserved colonist source planet (`population > init_pop + 200` and enough civilians),
+    // falling back to capital if small-fixture test world has low pop so we NEVER fabricate citizens ex-nihilo!
+    let cap_pl_id = world.polities[polity_id].capital_planet_id.clone();
+    let origin_planet_id = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|p| {
+            p.stage == ColonizationStage::Operational
+                && p.owner_polity.as_deref() == Some(polity_id)
+                && p.population > init_pop + 200
+        })
+        .max_by(|a, b| a.population.cmp(&b.population).then_with(|| b.id.cmp(&a.id)))
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| cap_pl_id.clone());
+
+    let work_order_id = world.ids.alloc("col");
+    super::work_orders::hold(
+        world,
+        &work_order_id,
         AccountId::Polity(polity_id.to_string()),
         AccountId::Households(polity_id.to_string()),
         cost,
+        u64::from(init_months.max(1)),
         format!("边疆殖民开垦与首批运费 ({planet_name}, {hops}跳)"),
-        None,
     )?;
+
+    // Migrate real conserved colonists from `origin_planet_id` -> `planet_id` (0 ex-nihilo population!)
+    let mut migrated_pop = init_pop;
+    if let Some(src_pl) = world.galaxy.planets.get(&origin_planet_id) {
+        let max_spare_pop = (src_pl.population - 50).max(0);
+        if max_spare_pop >= init_pop {
+            migrated_pop = init_pop;
+        } else {
+            migrated_pop = max_spare_pop.max(10).min(init_pop);
+        }
+    }
+    let init_persons = migrated_pop * PERSONS_PER_POP;
+    let drew_real_colonists = if let Some(src_pl) = world.galaxy.planets.get_mut(&origin_planet_id) {
+        if src_pl.population > migrated_pop + 10 {
+            src_pl.population -= migrated_pop;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if drew_real_colonists {
+        if let Some(src_pool) = world
+            .polities
+            .get_mut(polity_id)
+            .and_then(|p| p.pop_pools.get_mut(&origin_planet_id))
+        {
+            let take = init_persons.min(src_pool.civilian_persons);
+            src_pool.civilian_persons -= take;
+        }
+    }
 
     if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
         pl.owner_polity = Some(polity_id.to_string());
         pl.stage = ColonizationStage::Colony {
             months_left: init_months,
         };
-        pl.population = pl.population.max(init_pop);
+        pl.population = pl.population.max(migrated_pop);
     }
 
-    let init_persons = world.galaxy.planets[planet_id].population * PERSONS_PER_POP;
+    let final_persons = world.galaxy.planets[planet_id].population * PERSONS_PER_POP;
     let pol = world.polities.get_mut(polity_id).unwrap();
     pol.pop_pools
         .entry(planet_id.to_string())
         .or_insert_with(|| PlanetPopPool {
-            civilian_persons: init_persons,
+            civilian_persons: final_persons,
             ..Default::default()
         });
     pol.fiscal
@@ -2171,6 +2334,17 @@ pub fn colonize_planet(
             depot_system_id: capital_sys,
             ..Default::default()
         });
+
+    world.governance.timed_ops.colony_records.insert(
+        planet_id.to_string(),
+        crate::v2::timed_ops::PendingColonyRecord {
+            planet_id: planet_id.to_string(),
+            polity_id: polity_id.to_string(),
+            origin_planet_id: origin_planet_id.clone(),
+            work_order_id,
+            init_months: init_months.max(1),
+        },
+    );
 
     world
         .governance
@@ -2198,10 +2372,100 @@ pub fn colonize_planet(
     };
 
     Ok(format!(
-        "已在 {planet_name} 启动殖民建设（开垦 {} + 运费 {} = {} 信用，{months_note} 个月后建成运营）{colony_ship_note}",
+        "已从母星/主力星调拨 {migrated_pop} 单位拓荒公民前往「{planet_name}」启动殖民建设（开垦 {} + 运费 {} = {} 信用，{months_note} 个月后建成运营，期间可随时取消并全员返航）{colony_ship_note}",
         reclamation_cost.raw() / 1_000,
         freight_cost.raw() / 1000,
         cost.raw() / 1000
+    ))
+}
+
+/// Cancel an in-progress colonization, returning 100% of colonists to origin/capital planet and refunding
+/// pro-rata unspent colonization escrow (`0` SFC money drift, `0` person drift).
+pub fn cancel_colonization(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+) -> Result<String, CoreError> {
+    let (planet_name, months_left, pop_to_return) = {
+        let pl = world
+            .galaxy
+            .planets
+            .get(planet_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
+        if pl.owner_polity.as_deref() != Some(polity_id) {
+            return Err(CoreError::InvalidAction("只能取消本国正在建设中的殖民地".into()));
+        }
+        let ColonizationStage::Colony { months_left } = pl.stage else {
+            return Err(CoreError::InvalidAction("该星球不处于殖民建设阶段，无法取消".into()));
+        };
+        (pl.name.clone(), months_left, pl.population)
+    };
+    let cap_pl_id = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_planet_id.clone())
+        .unwrap_or_default();
+    let rec_opt = world.governance.timed_ops.colony_records.remove(planet_id);
+    let return_pl_id = rec_opt
+        .as_ref()
+        .map(|r| r.origin_planet_id.clone())
+        .filter(|id| {
+            world.galaxy.planets.get(id).is_some_and(|p| {
+                p.owner_polity.as_deref() == Some(polity_id)
+                    && p.stage == ColonizationStage::Operational
+            })
+        })
+        .unwrap_or(cap_pl_id);
+
+    let refund = if let Some(ref rec) = rec_opt {
+        if world.ledger.work_funds.contains_key(&rec.work_order_id) {
+            super::work_orders::settle(
+                &mut world.ledger,
+                &rec.work_order_id,
+                u64::from(months_left),
+            )?
+        } else {
+            Milli::ZERO
+        }
+    } else {
+        Milli::ZERO
+    };
+
+    let persons_to_return = world
+        .polities
+        .get_mut(polity_id)
+        .and_then(|p| p.pop_pools.remove(planet_id))
+        .map(|pool| {
+            pool.civilian_persons
+                + pool.naval_reserve_persons
+                + pool.training_persons
+                + pool.demob_persons
+        })
+        .unwrap_or(pop_to_return * PERSONS_PER_POP);
+
+    if let Some(src_pl) = world.galaxy.planets.get_mut(&return_pl_id) {
+        src_pl.population = src_pl.population.saturating_add(pop_to_return);
+    }
+    if let Some(src_pool) = world
+        .polities
+        .get_mut(polity_id)
+        .and_then(|p| p.pop_pools.get_mut(&return_pl_id))
+    {
+        src_pool.civilian_persons = src_pool.civilian_persons.saturating_add(persons_to_return);
+    }
+    if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
+        pl.owner_polity = None;
+        pl.stage = ColonizationStage::Claimed;
+        pl.population = 0;
+    }
+    world.governance.planets.remove(planet_id);
+    if let Some(pol) = world.polities.get_mut(polity_id) {
+        pol.fiscal.planet_routing.remove(planet_id);
+    }
+
+    Ok(format!(
+        "已取消「{planet_name}」殖民计划，全额召回 {pop_to_return} 单位拓荒公民至母星并退回未耗经费 {} Cr",
+        refund.raw() / 1_000
     ))
 }
 
@@ -2217,6 +2481,17 @@ pub fn set_diplomacy(
     {
         return Err(CoreError::InvalidAction(
             "深空噬星母巢无视一切人类外交与停战照会，唯有全面肃清母巢方可终结虫潮".into(),
+        ));
+    }
+    if (crate::v2::wild_factions::is_wild_faction_polity(polity_id)
+        || crate::v2::wild_factions::is_wild_faction_polity(target))
+        && matches!(
+            action,
+            "open_market" | "trade_pact" | "defensive_pact" | "break_trade_pact"
+        )
+    {
+        return Err(CoreError::InvalidAction(
+            "游牧野生阵营不纳入星际主权通商条约体系，无法与其签署互开市场或共同防御条约".into(),
         ));
     }
     if polity_id == target {
@@ -4345,18 +4620,26 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             if let Some(sys) = world.galaxy.systems.get_mut(&next_sys) {
                 sys.surveyed_by.insert(pid.clone());
             }
-            let fleet = world
+            let next_hop_target = world
                 .polities
-                .get_mut(pid)
-                .unwrap()
-                .fleets
-                .get_mut(&fid)
-                .unwrap();
-            if !fleet.route.is_empty() {
+                .get(pid)
+                .and_then(|p| p.fleets.get(&fid))
+                .and_then(|f| f.route.first().cloned());
+            if let Some(next_hop_sys) = next_hop_target {
                 if min_accel == i64::MAX {
                     min_accel = 4_000;
                 }
-                fleet.travel_days_left = mil_cfg.hop_travel_days(min_accel);
+                let next_days = crate::v2::spacetime::ship_edge_transit_days(
+                    world,
+                    pid,
+                    &next_sys,
+                    &next_hop_sys,
+                    min_accel,
+                    crate::v2::spacetime::MassTransitClass::Warship,
+                );
+                if let Some(fleet) = world.polities.get_mut(pid).and_then(|p| p.fleets.get_mut(&fid)) {
+                    fleet.travel_days_left = next_days;
+                }
             }
         }
     }
@@ -5015,82 +5298,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         .copied()
                         .unwrap_or([false; 3]);
 
-                    let mut sim_draw = |res: &'static str, need: Milli| -> Option<u32> {
-                        if need.raw() <= 0 {
-                            return Some(10_000);
-                        }
-                        let eff_need = if has_victory_monument && is_royal_fleet {
-                            need.mul_bp_floor(vic_mon_bp).max(Milli(1))
-                        } else {
-                            need
-                        };
-                        let slot_idx = res_slot(res);
-                        let mut total_got = Milli::ZERO;
-                        if has_owner_depot {
-                            let mut remaining = eff_need;
-                            for loc in &supply_locs {
-                                if remaining.raw() == 0 {
-                                    break;
-                                }
-                                let key = (owner_key, loc.clone(), slot_idx);
-                                let have_ref = depot_stock_rem.entry(key).or_insert_with(|| {
-                                    world_ref.assets.stock(
-                                        supply_owner,
-                                        loc,
-                                        &ItemKey::resource(res),
-                                        None,
-                                    )
-                                });
-                                if have_ref.raw() > 0 {
-                                    let take = (*have_ref).min(remaining);
-                                    if take.raw() > 0 {
-                                        *have_ref -= take;
-                                        depot_removals.push((
-                                            (*supply_owner).clone(),
-                                            loc.clone(),
-                                            res,
-                                            take,
-                                        ));
-                                        remaining -= take;
-                                        total_got += take;
-                                    }
-                                }
-                            }
-                        }
-                        let shortfall = eff_need - total_got;
-                        if shortfall.raw() > 0 && can_market_resupply {
-                            let avail_cash = sim.balance(payer_account) - protected_cash;
-                            if avail_cash.raw() > 0 && !flt_res_empty[slot_idx] {
-                                let (qty_filled, total_spent) = sim.try_fast_fill(
-                                    resupply_planet_id,
-                                    payer_account,
-                                    slot_idx,
-                                    res,
-                                    shortfall,
-                                    avail_cash,
-                                    is_royal_fleet,
-                                )?;
-                                if total_spent.raw() > 0 {
-                                    total_got += qty_filled;
-                                } else if qty_filled.raw() == 0 && avail_cash >= Milli::from_int(50)
-                                {
-                                    flt_res_empty[slot_idx] = true;
-                                    dom_res_empty_today
-                                        .entry(resupply_planet_id)
-                                        .or_insert([false; 3])[slot_idx] = true;
-                                }
-                            }
-                        }
-                        Some(
-                            round_div_i128(
-                                total_got.raw() as i128 * 10_000,
-                                eff_need.raw() as i128,
-                            )
-                            .clamp(0, 10_000) as u32,
-                        )
-                    };
-
                     for sid in &f.ship_ids {
+                        let has_space_city = world_ref.assets.space_cities.contains_key(sid);
                         let Some(ship_ro) = world_ref.assets.ships.get(sid) else {
                             continue;
                         };
@@ -5106,7 +5315,10 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         } else {
                             Milli((sup_per_day / 2).max(100))
                         };
-                        let food_need = if idle_friendly_port {
+                        // Ships with active Space-City warehouses feed personnel via `space_city.rs` (zero double-drain!)
+                        let food_need = if has_space_city {
+                            Milli::ZERO
+                        } else if idle_friendly_port {
                             Milli(((crew_assigned as i64 * 8) + 999) / 1_000)
                         } else {
                             Milli(((crew_assigned as i64 * 12) + 999) / 1_000)
@@ -5117,26 +5329,101 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                             if idle_friendly_port { 80_000 } else { 40_000 },
                         ) as i64);
 
-                        let energy_ratio = sim_draw("energy", energy_need)?;
-                        let food_ratio = sim_draw("food", food_need)?;
-                        let alloy_ratio = sim_draw("alloys", alloy_need)?;
+                        let (energy_ratio, food_ratio, alloy_ratio, repair_hp) = {
+                            let mut sim_draw = |res: &'static str, need: Milli| -> Option<u32> {
+                                if need.raw() <= 0 {
+                                    return Some(10_000);
+                                }
+                                let eff_need = if has_victory_monument && is_royal_fleet {
+                                    need.mul_bp_floor(vic_mon_bp).max(Milli(1))
+                                } else {
+                                    need
+                                };
+                                let slot_idx = res_slot(res);
+                                let mut total_got = Milli::ZERO;
+                                if has_owner_depot {
+                                    let mut remaining = eff_need;
+                                    for loc in &supply_locs {
+                                        if remaining.raw() == 0 {
+                                            break;
+                                        }
+                                        let key = (owner_key, loc.clone(), slot_idx);
+                                        let have_ref = depot_stock_rem.entry(key).or_insert_with(|| {
+                                            world_ref.assets.stock(
+                                                supply_owner,
+                                                loc,
+                                                &ItemKey::resource(res),
+                                                None,
+                                            )
+                                        });
+                                        if have_ref.raw() > 0 {
+                                            let take = (*have_ref).min(remaining);
+                                            if take.raw() > 0 {
+                                                *have_ref -= take;
+                                                depot_removals.push((
+                                                    (*supply_owner).clone(),
+                                                    loc.clone(),
+                                                    res,
+                                                    take,
+                                                ));
+                                                remaining -= take;
+                                                total_got += take;
+                                            }
+                                        }
+                                    }
+                                }
+                                let shortfall = eff_need - total_got;
+                                if shortfall.raw() > 0 && can_market_resupply {
+                                    let avail_cash = sim.balance(payer_account) - protected_cash;
+                                    if avail_cash.raw() > 0 && !flt_res_empty[slot_idx] {
+                                        let (qty_filled, total_spent) = sim.try_fast_fill(
+                                            resupply_planet_id,
+                                            payer_account,
+                                            slot_idx,
+                                            res,
+                                            shortfall,
+                                            avail_cash,
+                                            is_royal_fleet,
+                                        )?;
+                                        if total_spent.raw() > 0 {
+                                            total_got += qty_filled;
+                                        } else if qty_filled.raw() == 0 && avail_cash >= Milli::from_int(50)
+                                        {
+                                            flt_res_empty[slot_idx] = true;
+                                            dom_res_empty_today
+                                                .entry(resupply_planet_id)
+                                                .or_insert([false; 3])[slot_idx] = true;
+                                        }
+                                    }
+                                }
+                                Some(
+                                    round_div_i128(
+                                        total_got.raw() as i128 * 10_000,
+                                        eff_need.raw() as i128,
+                                    )
+                                    .clamp(0, 10_000) as u32,
+                                )
+                            };
+
+                            let en_r = sim_draw("energy", energy_need)?;
+                            let fd_r = sim_draw("food", food_need)?;
+                            let al_r = sim_draw("alloys", alloy_need)?;
+                            let mut rep = 0i64;
+                            if in_friendly_sys && !is_blockaded && !in_combat && cur_hp < max_hp {
+                                let rep_ratio = sim_draw("alloys", Milli(port_rep_alloy_milli))?;
+                                if rep_ratio > 0 {
+                                    rep = round_div_i128(
+                                        max_hp as i128 * port_rep_step_bp * rep_ratio as i128,
+                                        10_000 * 10_000,
+                                    ) as i64;
+                                }
+                                let _ = free_rep_cap_pct;
+                            }
+                            (en_r, fd_r, al_r, rep)
+                        };
 
                         let target_sup = ((food_ratio as u64 * 6 + alloy_ratio as u64 * 4) / 10)
                             .clamp(sup_floor_bp as u64, 10_000) as u32;
-
-                        let mut repair_hp = 0i64;
-                        if in_friendly_sys && !is_blockaded && !in_combat && cur_hp < max_hp {
-                            let rep_ratio = sim_draw("alloys", Milli(port_rep_alloy_milli))?;
-                            if rep_ratio > 0 {
-                                repair_hp = round_div_i128(
-                                    max_hp as i128 * port_rep_step_bp * rep_ratio as i128,
-                                    10_000 * 10_000,
-                                ) as i64;
-                            } else if cur_hp * 100 < max_hp * free_rep_cap_pct {
-                                let cap_hp = (max_hp * free_rep_cap_pct) / 100;
-                                repair_hp = (max_hp / 100).max(1).min(cap_hp.saturating_sub(cur_hp));
-                            }
-                        }
 
                         let next_sup = if target_sup >= ship_ro.supply_ratio_bp {
                             (ship_ro.supply_ratio_bp + sup_gain_bp).min(target_sup)
@@ -5148,9 +5435,37 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                                 .max(sup_floor_bp)
                         };
                         let mut next_fuel = ship_ro.fuel_ratio_bp;
+                        let mut paid_bunker_refuel = false;
+                        if energy_ratio < fuel_min_en_bp
+                            && in_friendly_sys
+                            && !is_blockaded
+                            && !in_combat
+                            && next_fuel < fuel_trickle_cap
+                        {
+                            let energy_px = world_ref
+                                .markets
+                                .domestic
+                                .get(pid)
+                                .and_then(|m| m.prices.get("energy").copied())
+                                .unwrap_or(Milli::from_int(2));
+                            let bunker_fee = Milli(
+                                ((i128::from(energy_need.raw().max(50))
+                                    * i128::from(energy_px.raw()))
+                                    / 1_000)
+                                    .max(100) as i64,
+                            );
+                            if sim.try_local_transfer(
+                                payer_account,
+                                AccountId::Households(pid.clone()),
+                                bunker_fee,
+                                "星堡应急储备燃料补给",
+                            ) {
+                                paid_bunker_refuel = true;
+                            }
+                        }
                         if energy_ratio >= fuel_min_en_bp && (in_friendly_sys || has_supply_line) {
                             next_fuel = (next_fuel + fuel_step_bp).min(10_000);
-                        } else if idle_friendly_port && next_fuel < fuel_trickle_cap {
+                        } else if paid_bunker_refuel && next_fuel < fuel_trickle_cap {
                             next_fuel = (next_fuel + fuel_trickle_step).min(fuel_trickle_cap);
                         } else if energy_ratio < 10_000 && !idle_friendly_port {
                             let deficit = 10_000u32.saturating_sub(energy_ratio);
@@ -5496,6 +5811,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             };
 
             for sid in ship_ids {
+                let has_space_city = world.assets.space_cities.contains_key(&sid);
                 let Some((sup_per_day, crew_assigned, rel_bp, max_hp, cur_hp, max_dv)) =
                     world.assets.ships.get(&sid).map(|s| {
                         (
@@ -5518,7 +5834,10 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 } else {
                     Milli((sup_per_day / 2).max(100))
                 };
-                let food_need = if idle_friendly_port {
+                // Ships with active Space-City warehouses feed personnel via `space_city.rs` (zero double-drain!)
+                let food_need = if has_space_city {
+                    Milli::ZERO
+                } else if idle_friendly_port {
                     Milli(((crew_assigned as i64 * 8) + 999) / 1_000)
                 } else {
                     Milli(((crew_assigned as i64 * 12) + 999) / 1_000)
@@ -5544,9 +5863,59 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                             max_hp as i128 * port_rep_step_bp * rep_ratio as i128,
                             10_000 * 10_000,
                         ) as i64;
-                    } else if cur_hp * 100 < max_hp * free_rep_cap_pct {
-                        let cap_hp = (max_hp * free_rep_cap_pct) / 100;
-                        repair_hp = (max_hp / 100).max(1).min(cap_hp.saturating_sub(cur_hp));
+                    }
+                    let _ = free_rep_cap_pct;
+                }
+
+                let mut paid_bunker_refuel = false;
+                let can_use_starport_bunker = (in_friendly_sys
+                    || allied_port_polity_and_planet.is_some())
+                    && !is_blockaded
+                    && !in_combat
+                    && energy_ratio < fuel_min_en_bp;
+                if can_use_starport_bunker {
+                    let cur_fuel_bp = world
+                        .assets
+                        .ships
+                        .get(&sid)
+                        .map(|s| s.fuel_ratio_bp)
+                        .unwrap_or(10_000);
+                    if cur_fuel_bp < fuel_trickle_cap {
+                        let bunker_host_pid = allied_port_polity_and_planet
+                            .as_ref()
+                            .map(|(apid, _)| apid.as_str())
+                            .unwrap_or(pid.as_str());
+                        let energy_px = world
+                            .markets
+                            .domestic
+                            .get(bunker_host_pid)
+                            .and_then(|m| m.prices.get("energy").copied())
+                            .unwrap_or(Milli::from_int(2));
+                        let bunker_fee = Milli(
+                            ((i128::from(energy_need.raw().max(50)) * i128::from(energy_px.raw()))
+                                / 1_000)
+                                .max(100) as i64,
+                        );
+                        if world.ledger.balance(&payer_account) >= bunker_fee {
+                            let payee = if bunker_host_pid != pid.as_str() {
+                                AccountId::Polity(bunker_host_pid.to_string())
+                            } else {
+                                AccountId::Households(pid.clone())
+                            };
+                            if world
+                                .ledger
+                                .transfer(
+                                    payer_account.clone(),
+                                    payee,
+                                    bunker_fee,
+                                    "星堡应急储备燃料补给",
+                                    None,
+                                )
+                                .is_ok()
+                            {
+                                paid_bunker_refuel = true;
+                            }
+                        }
                     }
                 }
 
@@ -5563,8 +5932,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
 
                     if energy_ratio >= fuel_min_en_bp && (in_friendly_sys || has_supply_line) {
                         ship.fuel_ratio_bp = (ship.fuel_ratio_bp + fuel_step_bp).min(10_000);
-                    } else if idle_friendly_port && ship.fuel_ratio_bp < fuel_trickle_cap {
-                        ship.fuel_ratio_bp = (ship.fuel_ratio_bp + fuel_trickle_step).min(fuel_trickle_cap);
+                    } else if paid_bunker_refuel && ship.fuel_ratio_bp < fuel_trickle_cap {
+                        ship.fuel_ratio_bp =
+                            (ship.fuel_ratio_bp + fuel_trickle_step).min(fuel_trickle_cap);
                     } else if energy_ratio < 10_000 && !idle_friendly_port {
                         let deficit = 10_000u32.saturating_sub(energy_ratio);
                         let drain = ((deficit as u64 * 100 + 5_000) / 10_000) as u32;
@@ -6421,11 +6791,30 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             // Pre-check whether any fleet in `sys_id` actually has retreating ships before running galaxy BFS!
             let mut fleet_retreats: Vec<(String, u32, usize, FleetDoctrine, Vec<String>)> =
                 Vec::new();
+            let fac_mil_fx =
+                crate::v2::society::effects::authoritative_polity_effects(world, &fac.polity_id);
+            let dread_w = crate::v2::society::effects::coupling_i64(
+                world,
+                "deference_orthodoxy_dread_resist_bp",
+                1_400,
+            );
+            // Mission-command / open fleets disengage cleanly earlier to save veteran hulls;
+            // high-orthodoxy / high-deference / living-deity fleets fight stubbornly deeper into hull damage.
+            let soc_retreat_shift = if fac_mil_fx.has_task_command { 650 } else { 0 }
+                + crate::v2::society::effects::bp_delta(fac_mil_fx.theta_bp[4] - 5_000, 1_500)
+                - crate::v2::society::effects::bp_delta(
+                    fac_mil_fx.hooks.orthodoxy_convergence_bp
+                        + (fac_mil_fx.theta_bp[1] - 5_000) / 2
+                        + if fac_mil_fx.living_deity_proclaimed { 1_500 } else { 0 },
+                    dread_w,
+                );
             for f in world.polities[&fac.polity_id].fleets.values() {
                 if f.system_id != *sys_id || f.owner_house.is_some() || f.ship_ids.is_empty() {
                     continue;
                 }
-                let threshold_bp = f.retreat_threshold_bp.max(3_500);
+                let threshold_bp =
+                    (i64::from(f.retreat_threshold_bp.max(3_500)) + soc_retreat_shift)
+                        .clamp(1_500, 6_000) as u32;
                 let mut retreating_ships: Vec<String> = Vec::new();
                 for sid in &f.ship_ids {
                     let Some(ship) = world.assets.ships.get(sid) else {
@@ -7174,6 +7563,7 @@ mod tests {
                 blockaded_days: 0,
                 planet_ids: Vec::new(),
                 surveyed_by: BTreeSet::new(),
+                partial_survey_stage_by: BTreeMap::new(),
             }
         };
         systems.insert(

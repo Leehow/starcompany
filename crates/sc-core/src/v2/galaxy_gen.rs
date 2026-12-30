@@ -910,6 +910,7 @@ fn try_generate_once(
                 blockaded_days: 0,
                 planet_ids: Vec::new(),
                 surveyed_by: BTreeSet::new(),
+                partial_survey_stage_by: BTreeMap::new(),
             },
         );
     }

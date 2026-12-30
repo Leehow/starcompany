@@ -306,7 +306,7 @@ function flow(links) {
     const chips = chain.map(l => {
       const name = esc(l.required_method_label_zh);
       const label = l.method_mounted ? '✓ ' + name : '⚠ 缺【' + name + '】';
-      const hint = l.method_mounted ? '卸下' : l.method_unlocked ? '挂载' : '攻关';
+      const hint = l.method_mounted ? ' · 卸下' : l.method_unlocked ? ' · 挂载' : ' · 攻关';
       return pick(['mount', l.required_method_id], label + `<small>${hint} →</small>`,
         l.is_bottleneck ? 'danger' : l.method_mounted ? 'turquoise' : 'royal', null, false, l.failure_label_zh);
     }).join('');
@@ -361,10 +361,15 @@ function blueprint(s, u, p) {
   const e = s.engineering, d = domainFor(e, u.domain), draft = designFor(u, d);
   const running = e.runtimes.filter(r => ['piloting', 'enacted'].includes(r.lifecycle)).map(r => {
     const pilot = r.lifecycle === 'piloting';
-    return `<article ${key(r.runtime_id)} class="ie-active">${badge(pilot ? '试点中' : '已颁布', 'mint')}
+    const rolling = !pilot && Number(r.rollout_days_left || 0) > 0;
+    const doneD = Math.max(0, Number(r.rollout_total_days || 0) - Number(r.rollout_days_left || 0));
+    const totalD = Math.max(1, Number(r.rollout_total_days || 1));
+    return `<article ${key(r.runtime_id)} class="ie-active">${badge(pilot ? '试点中' : rolling ? '跨星推行中' : '已颁布', rolling ? 'gold' : 'mint')}
       <strong>${esc(domainFor(e, r.domain)?.short_zh)}</strong>
-      串联可靠度 ${percent(r.series_reliability_bp)} ${pilot ? '· 第 ' + r.completes_day + ' 日届满' : ''}
-      ${pick([pilot ? 'stop' : 'retire', r.runtime_id], pilot ? '终止试点' : '废止制度', 'danger')}</article>`;
+      串联可靠度 ${percent(r.series_reliability_bp)}
+      ${pilot ? '· 第 ' + r.completes_day + ' 日届满' : ''}
+      ${rolling ? `· 已覆盖 ${r.rollout_planets_done || 1}/${r.rollout_planets_total || 1} 星 · 剩 ${r.rollout_days_left} 日 <progress value="${doneD}" max="${totalD}" style="width:90px;vertical-align:middle"></progress>` : ''}
+      ${pick([pilot ? 'stop' : rolling ? 'cancelRollout' : 'retire', r.runtime_id], pilot ? '终止试点' : rolling ? '中止推行' : '废止制度', 'danger')}</article>`;
   }).join('');
   return `${domains(e, u)}${telemetry(e, d.domain)}
     <div class="ie-workbench" ${key('workbench')}>
@@ -487,6 +492,7 @@ export function engineeringAction([action, a, b], stage, ctx) {
     case 'pilot':
     case 'enact': commitDesign(action, ctx, s); break;
     case 'stop': send({ type: 'cancel_institution_pilot', pilot_id: a }); break;
+    case 'cancelRollout': send({ type: 'cancel_institution_rollout', runtime_id: a }); break;
     case 'retire': send({ type: 'retire_institution', institution_id: a }); break;
     case 'council': ctx.openCouncil(); return true;
     default: return false;

@@ -9,6 +9,7 @@ pub mod cohort;
 pub mod compact;
 pub mod council;
 pub mod ecology;
+pub mod effects;
 pub mod equity_registry;
 pub mod institutions;
 pub mod projection;
@@ -39,19 +40,6 @@ pub fn ensure_society_initialized(world: &mut WorldV2) {
         .cloned()
         .collect();
 
-    let prefs: Vec<String> = world
-        .try_luts()
-        .and_then(|l| l.rule_at("/society_daily/dynasty_preference_cycle"))
-        .or_else(|| world.data().section("/society/practices_and_strata/ecology_rules/dynasty_preference_cycle"))
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| vec!["pragmatic".to_string()]);
     let base_channels = world
         .try_luts()
         .and_then(|l| l.rule_at("/society_daily/autocrat_base_channels"))
@@ -80,7 +68,7 @@ pub fn ensure_society_initialized(world: &mut WorldV2) {
         })
         .unwrap_or_default();
 
-    for (idx, pid) in polity_ids.iter().enumerate() {
+    for pid in &polity_ids {
         let regime_kind = crate::v2::rebellion_regime::polity_regime(world, pid);
         let cap_planet = world
             .polities
@@ -89,9 +77,11 @@ pub fn ensure_society_initialized(world: &mut WorldV2) {
             .unwrap_or_default();
 
         if !world.society.polities.contains_key(pid) {
+            // ZERO round-robin empire-index rigging: every empire starts neutrally ("emergent")
+            // and diverges strictly from its real planetary endowments, geography, and history!
             let mut ps = PolitySocietyState {
                 polity_id: pid.clone(),
-                dynasty_preference: prefs[idx % prefs.len()].clone(),
+                dynasty_preference: "emergent".to_string(),
                 charter: CouncilCharter::from_legacy_regime(regime_kind),
                 ..Default::default()
             };
@@ -150,7 +140,9 @@ pub fn step_society_day(world: &mut WorldV2) -> Vec<String> {
     if !world.society.initialized {
         return Vec::new();
     }
-    academy::step_day_expiry_buckets(world)
+    let mut notes = academy::step_day_expiry_buckets(world);
+    notes.extend(institutions::step_institution_rollouts_day(world));
+    notes
 }
 
 /// Phase S0 (before `planetary::settle_planetary_economy_month`): freeze policy/demand inputs and
@@ -601,6 +593,21 @@ pub fn plan_quarterly_society_ai_cmds(world: &mut WorldV2) -> Vec<(Seat, SeatCom
             })
             .unwrap_or(0);
 
+        let mut sum_min_grade = 0i64;
+        let mut sum_en_grade = 0i64;
+        let mut sum_agri_grade = 0i64;
+        let mut sum_gas_grade = 0i64;
+        let mut end_cnt = 0i64;
+        for pl_id in obs.planets.keys() {
+            if let Some(pl) = world_ref.galaxy.planets.get(pl_id) {
+                sum_min_grade += i64::from(pl.endowment.mineral_grade_bp);
+                sum_en_grade += i64::from(pl.endowment.energy_grade_bp);
+                sum_agri_grade += i64::from(pl.endowment.agri_grade_bp);
+                sum_gas_grade += i64::from(pl.endowment.rare_gas_grade_bp);
+                end_cnt += 1;
+            }
+        }
+        let end_den = end_cnt.max(1);
         let res = eval_data_lua_policy(
             &data_arc,
             "society/strategy_ai.lua",
@@ -609,6 +616,10 @@ pub fn plan_quarterly_society_ai_cmds(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                 "month": month,
                 "avg_hops_milli": obs.avg_hops_milli,
                 "operational_planets": obs.operational_planets,
+                "avg_mineral_grade_bp": sum_min_grade / end_den,
+                "avg_energy_grade_bp": sum_en_grade / end_den,
+                "avg_agri_grade_bp": sum_agri_grade / end_den,
+                "avg_rare_gas_grade_bp": sum_gas_grade / end_den,
                 "skilled_shortage_bp": short_bp,
                 "literate_plus_bp": lit_bp,
                 "orthodoxy_convergence_bp": avg_convergence_bp,
@@ -1449,6 +1460,12 @@ pub fn apply_society_command(
         }
         SeatCommand::RetireInstitution { institution_id } => {
             institutions::apply_retire_institution(world, polity_id, institution_id)
+        }
+        SeatCommand::CancelInstitutionRollout { runtime_id } => {
+            institutions::apply_cancel_institution_rollout(world, polity_id, runtime_id)
+        }
+        SeatCommand::ProclaimAscension { route_id } => {
+            ascension_crisis::apply_proclaim_ascension(world, polity_id, route_id)
         }
         _ => Err(CoreError::InvalidAction("非社会科学指令".into())),
     }

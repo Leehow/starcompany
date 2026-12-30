@@ -1302,6 +1302,7 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                     .saturating_add(bio_gain);
             }
             if surface_stripped
+                && persons_devoured > 0
                 && !world
                     .governance
                     .void_swarm
@@ -2093,7 +2094,22 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         .void_swarm
         .devoured_planet_recovery_month
         .iter()
-        .filter(|(_, &due_m)| now_month >= due_m)
+        .filter(|(pl_id, &due_m)| {
+            if now_month < due_m {
+                return false;
+            }
+            // Do not recover biosphere while Void Swarm still occupies/controls the host system!
+            let sys_still_swarm = world
+                .galaxy
+                .planets
+                .get(*pl_id)
+                .and_then(|pl| world.galaxy.systems.get(&pl.system_id))
+                .is_some_and(|sys| {
+                    sys.occupied_by.as_deref() == Some(VOID_SWARM_POLITY_ID)
+                        || sys.owner_polity.as_deref() == Some(VOID_SWARM_POLITY_ID)
+                });
+            !sys_still_swarm
+        })
         .map(|(pid, _)| pid.clone())
         .collect();
     for pl_id in recovered_pls {

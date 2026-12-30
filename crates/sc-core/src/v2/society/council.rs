@@ -366,6 +366,7 @@ pub fn apply_amend_council_charter(
         .is_some_and(|ps| ps.runtime.silicon_coprocessor_online);
     let emergent_name = new_charter.emergent_title_zh(is_living_deity, has_silicon);
 
+    let open_proc_mandate = new_charter.open_procurement_mandate;
     if let Some(ps) = world.society.polities.get_mut(polity_id) {
         let now_has_chambers = !new_charter.chambers.is_empty();
         ps.charter = new_charter;
@@ -378,6 +379,7 @@ pub fn apply_amend_council_charter(
     }
     if let Some(reg) = world.governance.regime_book.polities.get_mut(polity_id) {
         reg.regime = derived_regime;
+        reg.parliament.open_procurement_mandate = open_proc_mandate;
         if triggers_crisis {
             reg.legitimacy_crisis = true;
         }
@@ -695,7 +697,9 @@ pub fn settle_council_and_wings_month(world: &mut WorldV2) -> Result<Vec<String>
     let notable_skill_base = lut_u64("/society_daily/notable_skill_base_bp", 5_500);
     let notable_skill_span = lut_u64("/society_daily/notable_skill_span_bp", 3_800).max(1);
     let art_buy_cash_div = lut_u64("/society_daily/noble_art_buy_max_cash_div", 10).max(1) as i64;
-    let brain_drain_min_civ = lut_u64("/society_daily/brain_drain_min_remaining_civilians", 10_000) as i64;
+    let brain_drain_min_civ = (lut_u64("/society_daily/brain_drain_min_remaining_pops", 1) as i64)
+        .max(1)
+        .saturating_mul(crate::v2::types::PERSONS_PER_POP);
     let media_base = lut_u64("/society_daily/media_afford_base_bp", 3_500) as i64;
     let media_w = lut_u64("/society_daily/media_afford_share_weight_bp", 8_000) as i64;
     let media_floor = lut_u64("/society_daily/media_floor_afford_bp", 2_500) as i64;
@@ -834,10 +838,26 @@ pub fn settle_council_and_wings_month(world: &mut WorldV2) -> Result<Vec<String>
                     .unwrap_or(0),
                 _ => 0,
             };
+            let pl_sys = world
+                .galaxy
+                .planets
+                .get(pl_id)
+                .map(|p| p.system_id.as_str())
+                .unwrap_or("");
+            let (comm_days, phys_lag_months) = crate::v2::spacetime::planetary_reporting_lag(
+                world,
+                &pid,
+                pl_sys,
+                has_chambers,
+                has_cabinet,
+                silicon_online,
+            );
             planets_payload.push(json!({
                 "planet_id": pl_id,
                 "fatigue_bp": fatigue,
                 "skim_milli": skim,
+                "comm_days": comm_days,
+                "phys_lag_months": phys_lag_months,
             }));
         }
         let lit_plus_bp = if tot_civ > 0 {
@@ -1006,12 +1026,16 @@ pub fn settle_council_and_wings_month(world: &mut WorldV2) -> Result<Vec<String>
         let self_mode = lua_out["self_crown_mode"].as_str().unwrap_or("none").to_string();
         let art_buy_cr = lua_out["noble_art_buy_cr"].as_i64().unwrap_or(0);
         let drain_persons = lua_out["brain_drain_persons"].as_i64().unwrap_or(0);
+        let cult_zeal_bp = lua_out["cult_zeal_bp"].as_u64().unwrap_or(0).min(10_000) as u16;
+        let satire_spark_bp = lua_out["satire_spark_bp"].as_u64().unwrap_or(0).min(10_000) as u16;
         let deity_shock_bp = lua_out["deity_faith_shock_bp"].as_u64().unwrap_or(0).min(10_000) as u16;
 
         if let Some(ps) = world.society.polities.get_mut(&pid) {
             ps.runtime.standing_cases = standing_cases;
             ps.wings.sanctum_unlocked = true;
             ps.wings.laureate_hall_unlocked = laureate_unlocked;
+            ps.wings.last_cult_zeal_bp = cult_zeal_bp;
+            ps.wings.last_satire_spark_bp = satire_spark_bp;
             let mut retired = 0u32;
             ps.wings.notable_pool.retain_mut(|n| {
                 n.age_months = n.age_months.saturating_add(1);

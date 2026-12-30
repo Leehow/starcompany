@@ -351,7 +351,7 @@ function horizon(s) {
           ['持续月数', r.sustained_months],
         ];
         return `<article ${key(r.route_id)}>${art(LORD_ART[r.route_id] || LORD_ART.cartography)}
-        <div class="sc-between"><h3>${esc(r.label_zh)}</h3>${badge(r.eligible ? '就绪' : '孕育中', r.eligible ? 'mint' : '')}</div>
+        <div class="sc-between"><h3>${esc(r.label_zh)}</h3>${badge(r.proclaimed ? '已开启飞升' : r.eligible ? '就绪' : '孕育中', r.proclaimed || r.eligible ? 'mint' : '')}</div>
         ${metrics
           .map(
             ([label, value], i) => `<label>${label}<progress value="${value}" max="${targets?.[i] || 1}"></progress>
@@ -359,8 +359,13 @@ function horizon(s) {
           )
           .join('')}
         <div class="sc-between">${badge('⚠ 反噬 ' + pct(r.blowback_pressure_bp), 'gold')}${badge(`共振 ${r.covered_layers} 层`)}</div>
+        ${r.proclaimed
+          ? `<div class="sc-between">${badge(`✦ 已于第 ${r.proclaimed_month ?? 0} 月跨入飞升纪元`, 'mint')}</div>`
+          : r.eligible
+            ? `<div class="sc-row" style="margin-top:6px">${button(['cmd', { type: 'proclaim_ascension', route_id: r.route_id }], `✨ 正式开启「${esc(r.label_zh)}」`, 'primary')}</div>`
+            : ''}
         ${routeLinks(s.engineering, r.route_id)}
-        ${r.blockers_zh.length ? fold('route-' + r.route_id, '未达条件', r.blockers_zh.map(t => esc(t.replace(/(\d+)\/(\d+) bp/g, (_, a, b) => pct(a) + '/' + pct(b)))).join('<br>')) : ''}
+        ${r.blockers_zh.length && !r.proclaimed ? fold('route-' + r.route_id, '未达条件', r.blockers_zh.map(t => esc(t.replace(/(\d+)\/(\d+) bp/g, (_, a, b) => pct(a) + '/' + pct(b)))).join('<br>')) : ''}
       </article>`;
       })
       .join('')}</div></section>`;

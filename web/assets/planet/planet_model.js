@@ -154,11 +154,11 @@ export function fmtMoney(x) {
 }
 
 /**
- * Format population in persons identically to `lord_ui.js` (`1 POP = 100,000 = 10万` residents):
+ * Format working-age population in persons (`1 POP = 1,000,000 = 100万` working-age residents):
  * >= 1亿 -> `X.XX亿`, >= 1万 -> `X.X万`, >= 1k -> `Xk`, else integer string.
  */
 export function fmtPopPersons(popUnits) {
-  const persons = num(popUnits, 0) * 100_000;
+  const persons = num(popUnits, 0) * 1_000_000;
   const a = Math.abs(persons);
   if (a >= 100_000_000) return `${(persons / 100_000_000).toFixed(2)}亿`;
   if (a >= 10_000) return `${Number((persons / 10_000).toFixed(1))}万`;
@@ -538,7 +538,7 @@ export function extractPlanetContext(view) {
         stage: stageInfo,
         rawStage: p.stage,
         population: popUnits,
-        populationPersons: popUnits * 100_000,
+        populationPersons: popUnits * 1_000_000,
         populationFormatted: fmtPopPersons(popUnits),
         populationUnitsFormatted: fmtPopUnits(popUnits),
         stability_bp: num(p.stability_bp, 0),
@@ -556,6 +556,7 @@ export function extractPlanetContext(view) {
           jobs_total: numOrNull(eco.jobs_total),
           labor_available: numOrNull(eco.labor_available),
           housing_cap: numOrNull(eco.housing_cap),
+          demographics: eco.demographics || null,
         },
         governanceMode: govMode,
         governance_mode: govMode,

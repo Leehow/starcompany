@@ -192,6 +192,35 @@ pub fn reconcile_planet_strata(world: &mut WorldV2, polity_id: &str, planet_id: 
     debug_assert_eq!(entry.total(), target_civ);
 }
 
+/// Apply real generational skill turnover alongside monthly demographic stock-flow:
+/// - Retiring / exiting workers (`exit_persons`) depart proportionally across all 4 strata
+///   (`unskilled`, `literate`, `skilled`, `researcher`).
+/// - Newly maturing youth cohorts (`maturing_persons`) enter as `unskilled`, requiring ongoing
+///   societal/market education to sustain high skill shares rather than locking at 99% forever.
+/// Finally reconciles exactly to `PlanetPopPool.civilian_persons` (0 person drift).
+pub fn apply_demographic_turnover(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    maturing_persons: i64,
+    exit_persons: i64,
+) {
+    if !world.society.strata.planet_civilians.contains_key(planet_id) {
+        reconcile_planet_strata(world, polity_id, planet_id);
+        return;
+    }
+    if let Some(entry) = world.society.strata.planet_civilians.get_mut(planet_id) {
+        if exit_persons > 0 && entry.total() > 0 {
+            let take = exit_persons.min(entry.total());
+            let _ = extract_proportional(entry, take);
+        }
+        if maturing_persons > 0 {
+            entry.unskilled = entry.unskilled.saturating_add(maturing_persons);
+        }
+    }
+    reconcile_planet_strata(world, polity_id, planet_id);
+}
+
 /// Reconcile all operational planets' strata ledgers cleanly.
 pub fn reconcile_all_planet_strata(world: &mut WorldV2) {
     let pairs: Vec<(String, String)> = world
@@ -387,19 +416,20 @@ pub fn settle_monthly_education_with_mach(
             continue;
         }
 
-        let academies = pl
+        let legacy_academies = pl
             .dev
             .buildings
             .iter()
             .filter(|&&b| b == PlanetBuildingKind::ResearchAcademy)
-            .count() as i64
-            + i64::from(
-                pl.dev
-                    .civic_projects
-                    .get(&crate::v2::types::ImperialProjectKind::ImperialAcademy)
-                    .copied()
-                    .unwrap_or(0),
-            );
+            .count() as i64;
+        let civic_academies = i64::from(
+            pl.dev
+                .civic_projects
+                .get(&crate::v2::types::ImperialProjectKind::ImperialAcademy)
+                .copied()
+                .unwrap_or(0),
+        );
+        let academies = legacy_academies.max(civic_academies);
         let cities = i64::from(
             pl.dev
                 .districts
@@ -426,13 +456,11 @@ pub fn settle_monthly_education_with_mach(
         let mut ideology_edu_bonus_bp: i64 = 0;
         let mut ideology_edu_openness_bp: i64 = 0;
         let mut suppress_private_edu_bp: i64 = 0;
-        // Per-domain sole-executor handover (`06_final_design.md` §3.7): when ResearchAndTalent v2
-        // is enacted on this polity, bypass legacy 30-practice education hooks (zero double-stacking!).
-        let rt_v2_sole_executor = world.society.migration_flags.research_and_talent_v2
-            && world.society.polities.get(pol_id).is_some_and(|ps| {
-                ps.enacted_by_domain
-                    .contains_key(&crate::v2::society::institutions::InstitutionDomain::ResearchAndTalent)
-            });
+        // Strictly per-polity sole-executor handover (NEVER world-global!):
+        let rt_v2_sole_executor = world.society.polities.get(pol_id).is_some_and(|ps| {
+            ps.enacted_by_domain
+                .contains_key(&crate::v2::society::institutions::InstitutionDomain::ResearchAndTalent)
+        });
         if !rt_v2_sole_executor {
         if let Some(ps) = world.society.polities.get(pol_id) {
             let practices_sec = data.section("/society/practices_and_strata/practices");
@@ -563,7 +591,9 @@ pub fn settle_monthly_education_with_mach(
         let hh_acc = AccountId::Households(pol_id.clone());
         let pol_cash = world.ledger.balance(&pol_acc).raw().max(0);
         let hh_cash = world.ledger.balance(&hh_acc).raw().max(0);
-        let corp_id = format!("corp_{}", pol_id.trim_start_matches("empire_"));
+        let corp_id = world
+            .host_corp_id_for_polity(&pol_id)
+            .unwrap_or_else(|| world.player_corp_id.clone());
         let supercomp_gen = world
             .contracts
             .patent_ecosystem
@@ -592,6 +622,7 @@ pub fn settle_monthly_education_with_mach(
         edu_tasks.push((
             pol_id,
             json!({
+                "persons_per_pop": crate::v2::types::PERSONS_PER_POP,
                 "polity_cash_mcr": pol_cash,
                 "households_cash_mcr": hh_cash,
                 "supercomp_gen": supercomp_gen,

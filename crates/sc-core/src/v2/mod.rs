@@ -82,7 +82,10 @@ pub mod void_swarm;
 pub mod ai_sovereign_game;
 // --- [lord-social-science] ---
 pub mod society;
+pub mod spacetime;
 pub mod survey;
 pub mod territory_geom;
+pub mod timed_ops;
 pub mod types;
+pub mod vanguard;
 pub mod vic3_economy;

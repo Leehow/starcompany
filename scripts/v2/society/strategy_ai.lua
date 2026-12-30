@@ -39,9 +39,19 @@ function M.plan_quarterly_directive(ctx)
   local laureate_hall_unlocked = ctx.laureate_hall_unlocked == true
   local self_held_titles = ctx.self_held_titles or 0
 
+  local avg_min_bp = ctx.avg_mineral_grade_bp or 10000
+  local avg_en_bp = ctx.avg_energy_grade_bp or 10000
+  local avg_agri_bp = ctx.avg_agri_grade_bp or 10000
+  local avg_gas_bp = ctx.avg_rare_gas_grade_bp or 10000
+  local industrial_endow_delta = ((avg_min_bp - 10000) + (avg_en_bp - 10000)) // 2
+  local agrarian_endow_delta = (avg_agri_bp - 10000)
+  local frontier_gas_delta = (avg_gas_bp - 10000)
+
   local switch_cost = cfg.switch_cost_bp or 450
   local req_wins = cfg.hysteresis_required_wins or 2
 
+  -- ZERO scripted dynasty_preference rigging: every empire scores paths strictly from real
+  -- planetary resource endowments, spatial spread, literacy, machinery, and security pressure!
   local scores = {
     {
       focus = "survival_floor",
@@ -58,7 +68,8 @@ function M.plan_quarterly_directive(ctx)
       score = (sc.mercantilist_base or 2400)
         + math.min(sc.mercantilist_hops_cap or 1400, avg_hops_milli // math.max(1, sc.mercantilist_hops_div or 2))
         + math.min(sc.mercantilist_planet_cap or 1200, operational_planets * (sc.mercantilist_per_planet or 120))
-        + ((dynasty_pref == "centralist") and (sc.mercantilist_pref_bonus or 1600) or 0),
+        + (noble_house_count * 260)
+        + math.max(0, frontier_gas_delta // 2),
       steer_practice = "l3_mercantilist_core",
       secondary_practice = "l4_capital_charter_monopoly",
       tertiary_practice = "l2_courtly_patronage",
@@ -71,9 +82,9 @@ function M.plan_quarterly_directive(ctx)
       score = (sc.enlightenment_base or 2500)
         + math.min(sc.enlightenment_lit_cap or 1800, literate_plus_bp // math.max(1, sc.enlightenment_lit_div or 4))
         + (skilled_shortage_bp // math.max(1, sc.enlightenment_short_div or 3))
+        + (appointed_gov_count * 220)
         - (orthodoxy_convergence_bp // math.max(1, sc.enlightenment_conv_div or 4))
-        - (border_threat_bp // math.max(1, sc.enlightenment_threat_div or 5))
-        + ((dynasty_pref == "enlightened") and (sc.enlightenment_pref_bonus or 1900) or 0),
+        - (border_threat_bp // math.max(1, sc.enlightenment_threat_div or 5)),
       steer_practice = "l2_vernacular_print",
       secondary_practice = "l3_social_contract",
       tertiary_practice = "l1_clockwork_empiricism",
@@ -86,7 +97,7 @@ function M.plan_quarterly_directive(ctx)
       score = (sc.silicon_base or 2600)
         + math.min(sc.silicon_mach_cap or 1500, machinery_intensity_bp // math.max(1, sc.silicon_mach_div or 2))
         + math.min(sc.silicon_short_cap or 1000, skilled_shortage_bp // math.max(1, sc.silicon_short_div or 2))
-        + ((dynasty_pref == "technocrat") and (sc.silicon_pref_bonus or 2000) or 0),
+        + (industrial_endow_delta // 2),
       steer_practice = "l2_cybernetic_pragmatism",
       secondary_practice = "l3_technocratic_directorate",
       tertiary_practice = "l1_silicon_transcendence",
@@ -98,7 +109,7 @@ function M.plan_quarterly_directive(ctx)
       focus = "martial_mobilization",
       score = (sc.martial_base or 2400)
         + ((border_threat_bp * (sc.martial_threat_pct or 90)) // 100)
-        + ((dynasty_pref == "martial") and (sc.martial_pref_bonus or 1200) or 0),
+        + math.max(0, (avg_min_bp - 10000) // 2),
       steer_practice = "l3_martial_meritocracy",
       secondary_practice = "l2_adaptive_eugenics",
       tertiary_practice = "l1_somatic_perfection",
@@ -110,7 +121,8 @@ function M.plan_quarterly_directive(ctx)
       focus = "orthodox_sanctum",
       score = (sc.orthodox_base or 2800)
         + (orthodoxy_convergence_bp // math.max(1, sc.orthodox_conv_div or 2))
-        + ((dynasty_pref == "devout") and (sc.orthodox_pref_bonus or 2400) or 0),
+        + (agrarian_endow_delta // 2)
+        - (machinery_intensity_bp // 6),
       steer_practice = "l1_noospheric_awakening",
       secondary_practice = "l3_theocratic_unity",
       tertiary_practice = "l2_void_meditation",
@@ -194,7 +206,7 @@ function M.plan_quarterly_directive(ctx)
         want_charter_tpl = "constitutional_bicameral"
       end
     elseif chosen_focus == "mercantilist_versailles" then
-      if dynasty_pref == "pragmatic" and operational_planets >= (ce.estates_min_planets or 5) and not current_charter_has_chambers then
+      if noble_house_count >= 2 and operational_planets >= (ce.estates_min_planets or 5) and not current_charter_has_chambers then
         want_charter_tpl = "estates_tripartite"
       elseif not current_charter_has_cabinet and not current_charter_has_chambers then
         want_charter_tpl = "noble_cabinet"
@@ -214,7 +226,7 @@ function M.plan_quarterly_directive(ctx)
     elseif chosen_focus == "orthodox_sanctum" then
       -- 正统神权保持皇权亲政并在礼仪殿加冕活神或大祭司
       want_charter_tpl = ""
-    elseif dynasty_pref == "pragmatic" and operational_planets >= (ce.estates_min_planets or 5) and not current_charter_has_chambers then
+    elseif (noble_house_count + appointed_gov_count) >= 3 and operational_planets >= (ce.estates_min_planets or 5) and not current_charter_has_chambers then
       want_charter_tpl = "estates_tripartite"
     end
   end
@@ -232,13 +244,13 @@ function M.plan_quarterly_directive(ctx)
     and (noble_house_count + appointed_gov_count) > 0
 
   -- 4. 礼仪偏殿（圣殿宗座 / 活体真神 / 桂冠殿名士 / 《大独裁者》自封）
-  -- 严禁议会共和或已立商议院的立宪国加冕活体真神；是否称神取决于思想收束度与集权结构，而非低识字率（高识字神权帝国照样可以称神）！
+  -- 严禁议会共和或已立商议院的立宪国加冕活体真神；是否称神完全由思想收束度与集权结构自然涌现！
   local prelate_mode = "" -- "living_deity" | "notable" | "crown" | ""
   local laureate_mode = "" -- "appoint_notables" | "self_crown_one" | ""
   local deity_min_conv = ce.living_deity_min_convergence_bp or 1800
   local can_proclaim_deity = (not is_republic)
     and (not current_charter_has_chambers)
-    and ((orthodoxy_convergence_bp >= deity_min_conv) or (dynasty_pref == "devout"))
+    and (orthodoxy_convergence_bp >= deity_min_conv)
   if chosen_focus == "orthodox_sanctum" then
     if can_proclaim_deity and (not living_deity) then
       prelate_mode = "living_deity"

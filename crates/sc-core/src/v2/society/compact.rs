@@ -356,11 +356,10 @@ pub fn settle_compacts_month(world: &mut WorldV2) -> Result<Vec<String>, CoreErr
     // 3. Pay `governor_rebate_bp` from `Polity -> GovernorEstate` strictly via Layer-2 Lua formula!
     let mut rebate_items: Vec<serde_json::Value> = Vec::new();
     for (pid, ps) in &world.society.polities {
-        // Sole-executor handover: skip legacy Versailles rebates when ResourceConsortium v2 is enacted!
-        if world.society.migration_flags.resource_consortium_v2
-            && ps
-                .enacted_by_domain
-                .contains_key(&crate::v2::society::institutions::InstitutionDomain::ResourceConsortium)
+        // Strictly per-polity sole-executor handover: skip legacy Versailles rebates when ResourceConsortium is enacted!
+        if ps
+            .enacted_by_domain
+            .contains_key(&crate::v2::society::institutions::InstitutionDomain::ResourceConsortium)
         {
             continue;
         }

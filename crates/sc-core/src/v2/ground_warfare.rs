@@ -1131,6 +1131,15 @@ fn allocate_frontage_open(
     engaged
 }
 
+/// Optional Vanguard 5-Tier Physics, 4-Path / 5-Crisis Gradual Evolution & Deployed Apex/Warriors addon.
+#[derive(Debug, Clone, Default)]
+pub struct VanguardRoundAddon {
+    pub att_evo: crate::v2::vanguard::ResolvedArmyEvolution,
+    pub def_evo: crate::v2::vanguard::ResolvedArmyEvolution,
+    pub att_vanguard: crate::v2::vanguard::DeployedVanguardForce,
+    pub def_vanguard: crate::v2::vanguard::DeployedVanguardForce,
+}
+
 /// Resolve ONE simultaneous pure-integer combat round across finite frontage `W` using compiled Layer-1
 /// `data.ground_units` + Lua-baked `BakedLutBank` (`fort_def_power_lut`, `fort_def_stat_lut`, `DailyLuaCalls == 0`).
 pub fn resolve_front_round_with_data(
@@ -1149,6 +1158,25 @@ pub fn resolve_front_round_with_data_and_luts(
     att_rem: &mut BTreeMap<String, i64>,
     def_rem: &mut BTreeMap<String, i64>,
 ) -> OpenFrontRoundOutcome {
+    resolve_front_round_with_vanguard(
+        data,
+        luts,
+        input,
+        &VanguardRoundAddon::default(),
+        att_rem,
+        def_rem,
+    )
+}
+
+pub fn resolve_front_round_with_vanguard(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    input: &OpenFrontCombatInput,
+    vanguard: &VanguardRoundAddon,
+    att_rem: &mut BTreeMap<String, i64>,
+    def_rem: &mut BTreeMap<String, i64>,
+) -> OpenFrontRoundOutcome {
+    let vcfg = crate::v2::vanguard::VanguardDailyCfg::from_data_and_luts(data, luts);
     let att_eng = allocate_frontage_open(
         data,
         &input.attacker_units,
@@ -1185,7 +1213,7 @@ pub fn resolve_front_round_with_data_and_luts(
 
     let fort_max_lv = gw_data_i64(data, "fort_max_level", 5).clamp(0, 10) as u8;
     let clamped_fort_lv = input.defender_fort_level.min(fort_max_lv) as usize;
-    let def_fort_power_bp: i128 = luts
+    let raw_fort_power_bp: i128 = luts
         .and_then(|l| {
             l.baked_rules
                 .get("ground")
@@ -1196,7 +1224,7 @@ pub fn resolve_front_round_with_data_and_luts(
         .unwrap_or_else(|| {
             10_000 + (clamped_fort_lv as i64) * gw_data_i64(data, "fort_def_power_per_level_bp", 1_200)
         }) as i128;
-    let def_fort_stat_bp: i128 = luts
+    let raw_fort_stat_bp: i128 = luts
         .and_then(|l| {
             l.baked_rules
                 .get("ground")
@@ -1207,6 +1235,36 @@ pub fn resolve_front_round_with_data_and_luts(
         .unwrap_or_else(|| {
             10_000 + (clamped_fort_lv as i64) * gw_data_i64(data, "fort_def_stat_per_level_bp", 1_000)
         }) as i128;
+
+    let att_unit_breach = att_eng
+        .keys()
+        .filter_map(|id| lookup_ground_unit_def(data, id))
+        .map(|d| d.fort_breach_bp)
+        .max()
+        .unwrap_or(0);
+    let att_breach_bp = (att_unit_breach
+        .max(vanguard.att_vanguard.peak_fort_breach_bp)
+        + vanguard.att_evo.fort_breach_add_bp)
+        .clamp(0, vcfg.fort_breach_max_reduction_bp) as i128;
+    let def_fort_power_bp: i128 =
+        10_000 + round_div_i128((raw_fort_power_bp - 10_000).max(0) * (10_000 - att_breach_bp), 10_000);
+    let def_fort_stat_bp: i128 =
+        10_000 + round_div_i128((raw_fort_stat_bp - 10_000).max(0) * (10_000 - att_breach_bp), 10_000);
+
+    let att_peak_shock: i64 = att_eng
+        .keys()
+        .filter_map(|id| lookup_ground_unit_def(data, id))
+        .map(|d| d.shock_pressure + vanguard.att_evo.shock_add)
+        .max()
+        .unwrap_or(0)
+        .max(vanguard.att_vanguard.peak_shock);
+    let def_peak_shock: i64 = def_eng
+        .keys()
+        .filter_map(|id| lookup_ground_unit_def(data, id))
+        .map(|d| d.shock_pressure + vanguard.def_evo.shock_add)
+        .max()
+        .unwrap_or(0)
+        .max(vanguard.def_vanguard.peak_shock);
 
     let paladin_unsupplied_bp = gw_data_i64(data, "paladin_unsupplied_mult_bp", 6_000) as i128;
     let pal_vanguard_bp =
@@ -1225,7 +1283,11 @@ pub fn resolve_front_round_with_data_and_luts(
                       paladin_ok: bool,
                       enemy_dread: bool,
                       extra_bp: i128,
-                      is_defender: bool|
+                      is_defender: bool,
+                      own_evo: &crate::v2::vanguard::ResolvedArmyEvolution,
+                      enemy_evo: &crate::v2::vanguard::ResolvedArmyEvolution,
+                      own_van: &crate::v2::vanguard::DeployedVanguardForce,
+                      enemy_peak_shock: i64|
      -> (i128, i128, BTreeMap<String, i128>) {
         let mut total_pow: i128 = 0;
         let mut total_ctrl: i128 = 0;
@@ -1247,6 +1309,12 @@ pub fn resolve_front_round_with_data_and_luts(
         } else {
             10_000
         };
+        let combined_arms_bp: i128 = if own_evo.combined_arms_bonus_bp > 0 && eng.len() >= 2 {
+            10_000 + i128::from(own_evo.combined_arms_bonus_bp)
+        } else {
+            10_000
+        };
+        let aura_cohesion_bonus = own_van.aura_bp / 5 + own_evo.cohesion_add;
 
         for (uid, &heads) in eng {
             let Some(def) = lookup_ground_unit_def(data, uid) else {
@@ -1286,6 +1354,12 @@ pub fn resolve_front_round_with_data_and_luts(
             } else {
                 10_000
             };
+            let shock_bp = crate::v2::vanguard::compute_shock_morale_mult_bp(
+                enemy_peak_shock,
+                def.cohesion + aura_cohesion_bonus,
+                def.entropy_immune,
+                &vcfg,
+            );
 
             let mut unit_pow: i128 = (heads as i128) * (def.attack_per_100 as i128);
             unit_pow = round_div_i128(unit_pow * adapt_bp, 10_000);
@@ -1294,20 +1368,54 @@ pub fn resolve_front_round_with_data_and_luts(
             unit_pow = round_div_i128(unit_pow * kit_bp, 10_000);
             unit_pow = round_div_i128(unit_pow * paladin_bp, 10_000);
             unit_pow = round_div_i128(unit_pow * dread_bp, 10_000);
+            unit_pow = round_div_i128(unit_pow * shock_bp, 10_000);
+            unit_pow = round_div_i128(unit_pow * combined_arms_bp, 10_000);
             unit_pow = round_div_i128(unit_pow * fort_mult_bp, 10_000);
             unit_pow = round_div_i128(unit_pow * extra_bp.clamp(2_000, 30_000), 10_000);
 
             total_pow = total_pow.saturating_add(unit_pow);
             total_ctrl = total_ctrl.saturating_add((heads as i128) * (def.control_per_100 as i128));
 
+            let u_pen = def.penetration + own_evo.pen_add;
             for (ek, &eh) in enemy_eng {
-                let ef = lookup_ground_unit_def(data, ek)
-                    .map(|d| d.frontage_per_100.max(1))
-                    .unwrap_or(1);
+                let edef = lookup_ground_unit_def(data, ek);
+                let ef = edef.map(|d| d.frontage_per_100.max(1)).unwrap_or(1);
+                let ek_armor = edef.map(|d| d.armor_tier).unwrap_or(120) + enemy_evo.armor_add;
                 let share = (eh as i128) * (ef as i128);
                 let allocated = round_div_i128(unit_pow * share, enemy_weight_sum);
                 let ctr = def.counter_mult_bp(ek, input.theater.as_str());
-                let eff = round_div_i128(allocated * ctr, 10_000);
+                let pen_mult = crate::v2::vanguard::compute_armor_pen_mult_bp(
+                    u_pen,
+                    ek_armor,
+                    own_evo.armor_bypass_bp,
+                    &vcfg,
+                );
+                let eff = round_div_i128(round_div_i128(allocated * ctr, 10_000) * pen_mult, 10_000);
+                *incoming_raw.entry(ek.clone()).or_insert(0) += eff;
+            }
+        }
+
+        // Deployed National Apex Champion (max 1) + individually kitted Space Warriors (up to 10)
+        if own_van.count > 0 && own_van.total_firepower > 0 {
+            let van_pow = round_div_i128(
+                own_van.total_firepower * extra_bp.clamp(5_000, 30_000),
+                10_000,
+            );
+            total_pow = total_pow.saturating_add(van_pow);
+            total_ctrl = total_ctrl.saturating_add((van_pow / 4).max(150));
+            for (ek, &eh) in enemy_eng {
+                let edef = lookup_ground_unit_def(data, ek);
+                let ef = edef.map(|d| d.frontage_per_100.max(1)).unwrap_or(1);
+                let ek_armor = edef.map(|d| d.armor_tier).unwrap_or(120) + enemy_evo.armor_add;
+                let share = (eh as i128) * (ef as i128);
+                let allocated = round_div_i128(van_pow * share, enemy_weight_sum);
+                let pen_mult = crate::v2::vanguard::compute_armor_pen_mult_bp(
+                    own_van.peak_penetration,
+                    ek_armor,
+                    own_evo.armor_bypass_bp,
+                    &vcfg,
+                );
+                let eff = round_div_i128(allocated * pen_mult, 10_000);
                 *incoming_raw.entry(ek.clone()).or_insert(0) += eff;
             }
         }
@@ -1322,6 +1430,10 @@ pub fn resolve_front_round_with_data_and_luts(
         def_has_dread,
         input.attacker_extra_mult_bp,
         false,
+        &vanguard.att_evo,
+        &vanguard.def_evo,
+        &vanguard.att_vanguard,
+        def_peak_shock,
     );
     let (def_pow, def_ctrl, dmg_to_att) = side_power(
         &def_eng,
@@ -1331,14 +1443,20 @@ pub fn resolve_front_round_with_data_and_luts(
         att_has_dread,
         input.defender_extra_mult_bp,
         true,
+        &vanguard.def_evo,
+        &vanguard.att_evo,
+        &vanguard.def_vanguard,
+        att_peak_shock,
     );
 
     let compute_losses = |eng: &BTreeMap<String, i64>,
                           dmg: &BTreeMap<String, i128>,
                           rem_map: &mut BTreeMap<String, i64>,
-                          fort_bonus_bp: i128|
+                          fort_bonus_bp: i128,
+                          own_evo: &crate::v2::vanguard::ResolvedArmyEvolution|
      -> BTreeMap<String, i64> {
         let mut losses = BTreeMap::new();
+        let mit_bp = (10_000 - (own_evo.casualty_mitigation_bp + own_evo.regen_recovery_bp).clamp(0, 6_500)) as i128;
         for (uid, &heads) in eng {
             let raw = dmg.get(uid).copied().unwrap_or(0);
             if raw <= 0 || heads <= 0 {
@@ -1356,7 +1474,8 @@ pub fn resolve_front_round_with_data_and_luts(
                 .copied()
                 .unwrap_or(0)
                 .clamp(0, denom as i64 - 1) as i128;
-            let total = raw + prev_rem;
+            let eff_raw = round_div_i128(raw * mit_bp, 10_000);
+            let total = eff_raw + prev_rem;
             let dead = (total / denom).clamp(0, heads as i128) as i64;
             let next_rem = (total % denom) as i64;
             rem_map.insert(uid.clone(), next_rem);
@@ -1367,8 +1486,8 @@ pub fn resolve_front_round_with_data_and_luts(
         losses
     };
 
-    let defender_losses = compute_losses(&def_eng, &dmg_to_def, def_rem, def_fort_stat_bp);
-    let attacker_losses = compute_losses(&att_eng, &dmg_to_att, att_rem, 10_000);
+    let defender_losses = compute_losses(&def_eng, &dmg_to_def, def_rem, def_fort_stat_bp, &vanguard.def_evo);
+    let attacker_losses = compute_losses(&att_eng, &dmg_to_att, att_rem, 10_000, &vanguard.att_evo);
 
     OpenFrontRoundOutcome {
         attacker_engaged_power: att_pow,
@@ -2056,6 +2175,7 @@ pub fn recruit_ground_regiment(
                 total_days,
             )
         } else {
+            let mil_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
             let rec_policy = crate::v2::policy_host::eval_world_lua_policy(
                 world,
                 "combat/boarding_and_ground.lua",
@@ -2067,6 +2187,10 @@ pub fn recruit_ground_regiment(
                     "person_quantum": MILITARY_PERSON_QUANTUM,
                     "base_recruit_cost_mcr": def.recruit_cost_mcr,
                     "base_train_days": def.train_days,
+                    "mil_org_kpi_bp": mil_fx.mil_org_kpi_bp,
+                    "mil_reserve_persons": mil_fx.mil_reserve_persons,
+                    "has_mil_honor_citation": mil_fx.has_mil_honor_citation,
+                    "asc_bio_proclaimed": mil_fx.asc_bio_proclaimed,
                 }),
             )?;
             let max_concurrent = rec_policy
@@ -2586,9 +2710,14 @@ pub fn launch_planetary_invasion(
         None,
     );
     let embarked_heads: i64 = attacker_slices.iter().map(|s| s.heads).sum();
-    if embarked_heads <= 0 {
+    let embarked_vanguard = crate::v2::vanguard::collect_deployed_vanguard_for_fleet(
+        world,
+        attacker_polity,
+        &unboarded_fleet_ships,
+    );
+    if embarked_heads <= 0 && embarked_vanguard.count == 0 {
         return Err(CoreError::InvalidAction(
-            "该舰队未搭载任何陆战/跳帮部队（请先通过 embark_ground_forces 装兵或搭载陆战营）"
+            "该舰队未搭载任何陆战/跳帮部队或战神/星际战士（请先登舰或装载陆战营）"
                 .into(),
         ));
     }
@@ -3558,6 +3687,15 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     }
 
     // 2. Step active Planetary Ground Campaigns (strictly on detached `camp.attacker_slices`!)
+    // Hoist society effects once per participating polity outside active campaign loop!
+    let mut cached_soc_fx: BTreeMap<String, crate::v2::society::effects::PolitySocietyEffects> =
+        BTreeMap::new();
+    let mut get_soc_fx = |w: &WorldV2, pid: &str| -> crate::v2::society::effects::PolitySocietyEffects {
+        cached_soc_fx
+            .entry(pid.to_string())
+            .or_insert_with(|| crate::v2::society::effects::authoritative_polity_effects(w, pid))
+            .clone()
+    };
     let camp_pids: Vec<PlanetId> = world
         .governance
         .ground_warfare
@@ -3732,13 +3870,90 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             .unwrap_or(0);
         let starve_days = daily_cfg.blockade_starvation_days;
         let starved_mult_bp = daily_cfg.blockade_starved_def_mult_bp;
+        let att_soc_fx = get_soc_fx(world, &camp.attacker_polity);
+        let def_soc_fx = world
+            .galaxy
+            .planets
+            .get(&pl_id)
+            .and_then(|p| p.owner_polity.as_deref())
+            .map(|pid| get_soc_fx(world, pid))
+            .unwrap_or_default();
+        let dread_res_w = crate::v2::society::effects::coupling_i64(
+            world,
+            "deference_orthodoxy_dread_resist_bp",
+            1_400,
+        );
+        let att_mil_extra_bp: i128 = (10_000
+            + crate::v2::society::effects::bp_delta(
+                (att_soc_fx.mil_org_kpi_bp - 10_000)
+                    + att_soc_fx.hooks.orthodoxy_convergence_bp / 2
+                    + (att_soc_fx.theta_bp[1] - 5_000) / 2
+                    + if att_soc_fx.has_task_command { 800 } else { 0 },
+                dread_res_w,
+            ))
+        .clamp(8_500, 12_200) as i128;
+        let def_soc_mult_bp: i128 = (10_000
+            + crate::v2::society::effects::bp_delta(
+                (def_soc_fx.mil_org_kpi_bp - 10_000)
+                    + def_soc_fx.hooks.orthodoxy_convergence_bp / 2
+                    + (def_soc_fx.theta_bp[1] - 5_000) / 2,
+                dread_res_w,
+            ))
+        .clamp(8_500, 12_200) as i128;
         let defender_extra_mult_bp: i128 = if blockade_days >= starve_days {
-            starved_mult_bp
+            (starved_mult_bp * def_soc_mult_bp) / 10_000
         } else {
-            10_000
+            def_soc_mult_bp
         };
 
-        let outcome = resolve_front_round_with_data_and_luts(
+        let att_fleet_sids: Vec<String> = world
+            .polities
+            .get(&camp.attacker_polity)
+            .and_then(|p| p.fleets.get(&camp.attacker_fleet_id))
+            .map(|f| f.ship_ids.clone())
+            .unwrap_or_default();
+        let att_evo = if crate::v2::wild_factions::is_non_civilized_polity(&camp.attacker_polity) {
+            crate::v2::vanguard::resolve_crisis_faction_evolution(world, &camp.attacker_polity)
+        } else {
+            crate::v2::vanguard::resolve_polity_army_evolution(world, &camp.attacker_polity)
+        };
+        let def_evo = if crate::v2::wild_factions::is_non_civilized_polity(&camp.defender_polity) {
+            crate::v2::vanguard::resolve_crisis_faction_evolution(world, &camp.defender_polity)
+        } else {
+            crate::v2::vanguard::resolve_polity_army_evolution(world, &camp.defender_polity)
+        };
+        let att_vanguard = crate::v2::vanguard::collect_deployed_vanguard_for_fleet(
+            world,
+            &camp.attacker_polity,
+            &att_fleet_sids,
+        );
+        let def_vanguard = crate::v2::vanguard::collect_deployed_vanguard_for_planet(
+            world,
+            &camp.defender_polity,
+            &pl_id,
+        );
+        let def_peak_pen = def_units
+            .keys()
+            .filter_map(|id| lookup_ground_unit_def(&data, id))
+            .map(|d| d.penetration + def_evo.pen_add)
+            .max()
+            .unwrap_or(120)
+            .max(def_vanguard.peak_penetration);
+        let att_peak_pen = att_units
+            .keys()
+            .filter_map(|id| lookup_ground_unit_def(&data, id))
+            .map(|d| d.penetration + att_evo.pen_add)
+            .max()
+            .unwrap_or(120)
+            .max(att_vanguard.peak_penetration);
+        let v_addon = VanguardRoundAddon {
+            att_evo: att_evo.clone(),
+            def_evo: def_evo.clone(),
+            att_vanguard: att_vanguard.clone(),
+            def_vanguard: def_vanguard.clone(),
+        };
+
+        let outcome = resolve_front_round_with_vanguard(
             &data,
             world.try_luts(),
             &OpenFrontCombatInput {
@@ -3752,9 +3967,10 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 defender_doctrine: def_doc,
                 attacker_paladin_supplied: att_pal_ok,
                 defender_paladin_supplied: def_pal_ok,
-                attacker_extra_mult_bp: 10_000,
+                attacker_extra_mult_bp: att_mil_extra_bp,
                 defender_extra_mult_bp,
             },
+            &v_addon,
             &mut camp.att_dmg_rem,
             &mut camp.def_dmg_rem,
         );
@@ -3813,14 +4029,46 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         camp.defender_casualties += def_dead;
         camp.days_elapsed += 1;
 
+        if att_vanguard.count > 0 {
+            notes.extend(crate::v2::vanguard::apply_vanguard_battle_round_outcome(
+                world,
+                &camp.attacker_polity,
+                None,
+                &att_fleet_sids,
+                def_peak_pen,
+                def_evo.armor_bypass_bp,
+                outcome.defender_engaged_power,
+                def_dead,
+                false,
+            ));
+        }
+        if def_vanguard.count > 0 {
+            notes.extend(crate::v2::vanguard::apply_vanguard_battle_round_outcome(
+                world,
+                &camp.defender_polity,
+                Some(&pl_id),
+                &[],
+                att_peak_pen,
+                att_evo.armor_bypass_bp,
+                outcome.attacker_engaged_power,
+                att_dead,
+                false,
+            ));
+        }
+
         let att_remaining: i64 = if camp.uses_detached_slices {
             camp.attacker_slices.iter().map(|s| s.heads).sum()
         } else {
             att_total_heads.saturating_sub(att_dead)
         };
+        let att_vanguard_alive = crate::v2::vanguard::collect_deployed_vanguard_for_fleet(
+            world,
+            &camp.attacker_polity,
+            &att_fleet_sids,
+        )
+        .count;
         let def_remaining: i64 = def_units.values().sum::<i64>().saturating_sub(def_dead);
 
-        // Hard `control_power > 0` gate: occupation_progress_bp ONLY advances when `att_remaining > 0 && outcome.attacker_control_power > 0`!
         let unc_div = daily_cfg.uncontested_progress_power_div;
         let unc_min = daily_cfg.uncontested_progress_min_bp;
         let unc_max = daily_cfg.uncontested_progress_max_bp;
@@ -3829,7 +4077,7 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let con_max = daily_cfg.contested_progress_max_bp;
         let timeout_days = daily_cfg.campaign_timeout_days;
 
-        if att_remaining > 0 && outcome.attacker_control_power > 0 {
+        if (att_remaining > 0 || att_vanguard_alive > 0) && outcome.attacker_control_power > 0 {
             if def_remaining <= 0 {
                 let ctrl_step = (outcome.attacker_control_power / unc_div).clamp(unc_min, unc_max) as u32;
                 camp.occupation_progress_bp =
@@ -3846,13 +4094,30 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         }
 
         // Unified single-exit terminal evaluation
-        if att_remaining <= 0 {
+        if att_remaining <= 0 && att_vanguard_alive == 0 {
+            crate::v2::vanguard::record_crisis_battle_xp(world, &camp.attacker_polity, 1);
+            crate::v2::vanguard::record_crisis_battle_xp(world, &camp.defender_polity, 1);
             notes.extend(conclude_ground_campaign(
                 world,
                 camp,
                 GroundCampaignExit::AttackerDefeat,
             )?);
         } else if camp.occupation_progress_bp >= 10_000 {
+            crate::v2::vanguard::record_crisis_battle_xp(world, &camp.attacker_polity, 1);
+            crate::v2::vanguard::record_crisis_battle_xp(world, &camp.defender_polity, 1);
+            if att_vanguard_alive > 0 {
+                let _ = crate::v2::vanguard::apply_vanguard_battle_round_outcome(
+                    world,
+                    &camp.attacker_polity,
+                    None,
+                    &att_fleet_sids,
+                    0,
+                    0,
+                    0,
+                    0,
+                    true,
+                );
+            }
             notes.extend(conclude_ground_campaign(
                 world,
                 camp,
@@ -7476,6 +7741,12 @@ mod tests {
                 inflicts_entropy_dread: false,
                 corridor_deployable: true,
                 batch_bom: custom_bom,
+                force_tier: 3,
+                armor_tier: 380,
+                penetration: 360,
+                fort_breach_bp: 1800,
+                shock_pressure: 220,
+                cohesion: 750,
                 theater_adaptability_bp: custom_adapt,
                 counter_rules: vec![UnitCounterRule {
                     target_id: "ironfang_mob".to_string(),

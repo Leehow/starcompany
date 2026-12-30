@@ -270,6 +270,7 @@ fn select_feasible_rfq_blueprint<'a>(
     tender: &crate::v2::types::RfqTender,
     target_doctrine: super::ai_corp_game::AiShipDoctrine,
     daily_baked: bool,
+    pre_plan_ctx: Option<&super::mobilization::OwnedDomesticPlanCtx>,
 ) -> Option<(&'a BlueprintV2, Milli)> {
     let luts = world.luts();
     let dc_cfg = luts.rule_at("/daily_corp");
@@ -352,6 +353,7 @@ fn select_feasible_rfq_blueprint<'a>(
         .filter(|t2| {
             t2.id != tender.id
                 && t2.status == RfqStatus::CorpQuoted
+                && t2.corp_quote_seller_id.as_deref() == Some(corp.id.as_str())
                 && t2.spec.hull_class.yard_scale() == scale
         })
         .map(|t2| {
@@ -401,10 +403,26 @@ fn select_feasible_rfq_blueprint<'a>(
     }
     candidate_bps.extend(shared_bps);
 
+    let owned_plan_ctx;
+    let plan_ctx_ref = match pre_plan_ctx {
+        Some(ctx) => ctx,
+        None => {
+            owned_plan_ctx = super::mobilization::OwnedDomesticPlanCtx::build(
+                world,
+                &corp.host_polity_id,
+                &corp.hq_system_id,
+            );
+            &owned_plan_ctx
+        }
+    };
+
     candidate_bps
         .into_iter()
         .filter_map(|bp| {
-            let quote = super::corp_industry::quote_with_advance(
+            // Domestic-first sourcing (0 tariff, 0 freighter wait, preserves home tax loop);
+            // seamlessly fall back to met-neighbor imports (`AutoCheapest`) only when domestic
+            // cannot fulfill or stage the hull!
+            let mut quote = super::corp_industry::quote_with_advance_with_ctx(
                 world,
                 &corp.id,
                 &bp.id,
@@ -412,7 +430,26 @@ fn select_feasible_rfq_blueprint<'a>(
                 Some("contract"),
                 super::types::JitProcurementChannel::DomesticOnly,
                 tender.spec.price_cap_per_ship,
+                true,
+                Some(plan_ctx_ref),
             );
+            if !(quote.valid || quote.can_stage) && !plan_ctx_ref.open_partners_with_hops.is_empty()
+            {
+                let intl_q = super::corp_industry::quote_with_advance_with_ctx(
+                    world,
+                    &corp.id,
+                    &bp.id,
+                    None,
+                    Some("contract"),
+                    super::types::JitProcurementChannel::AutoCheapest,
+                    tender.spec.price_cap_per_ship,
+                    true,
+                    Some(plan_ctx_ref),
+                );
+                if intl_q.valid || intl_q.can_stage {
+                    quote = intl_q;
+                }
+            }
             if need_build_qty > 0 && quote.can_stage && has_staged_contract_backlog {
                 return None;
             }
@@ -463,6 +500,7 @@ fn select_feasible_rfq_blueprint<'a>(
 struct DailyAiSharedContext<'a> {
     corp_quotable_tenders: Vec<&'a crate::v2::types::RfqTender>,
     polity_awardable_tenders: BTreeMap<&'a str, Vec<&'a crate::v2::types::RfqTender>>,
+    polity_open_partners: BTreeMap<&'a str, BTreeSet<String>>,
     corp_active_pitches: BTreeMap<&'a str, Vec<&'a crate::v2::ship_pitch::BlueprintPitchProposal>>,
     polity_active_pitches: BTreeMap<&'a str, Vec<&'a crate::v2::ship_pitch::BlueprintPitchProposal>>,
     sorted_gov_cands: Vec<&'a crate::v2::types::GovCandidate>,
@@ -488,7 +526,7 @@ fn react_corp_daily<'a>(
     let luts = world.luts();
     let dc_cfg = luts.rule_at("/daily_corp");
 
-    // 1. Auto-quote on open 72h RFQs using pre-baked `baked_ai.lua` rules (`DailyLuaCalls == 0`).
+    // 1. Auto-quote on open & competitively quotable domestic/met-foreign RFQs (`DailyLuaCalls == 0`).
     let mut prm_daily_cache: Option<super::ai_corp_game::PrmPlusRegretState> = None;
     let mut saved_bp_for_hull: BTreeSet<HullClass> = BTreeSet::new();
     let min_rd_reserve = baked_cfg_i64(
@@ -497,16 +535,52 @@ fn react_corp_daily<'a>(
         world.data().prm_and_pricing.corp_safety_floor.min_rd_reserve_milli,
     );
     let undercut_bp = baked_cfg_i64(dc_cfg, "npc_anchor_undercut_bp", 9_800);
+    let foreign_undercut_bp = baked_cfg_i64(dc_cfg, "foreign_rfq_undercut_step_bp", 9_800);
+    let home_pref_bp = baked_cfg_i64(dc_cfg, "home_corp_rfq_preference_bp", 800).clamp(0, 5_000);
+    let mut open_partners_cache: Option<BTreeSet<String>> = None;
+    let mut corp_plan_ctx_cache: Option<super::mobilization::OwnedDomesticPlanCtx> = None;
 
     let mut handle_tender = |tender: &crate::v2::types::RfqTender| {
-        if tender.status != RfqStatus::Open
-            || (tender.buyer_polity != corp.host_polity_id
-                && !world.ledger.demos.values().any(|d| {
-                    d.home == corp.host_polity_id
-                        && d.hull == tender.spec.hull_class
-                        && d.visible(world, &tender.buyer_polity)
-                }))
-            || world.clock.day > tender.matching_deadline_day
+        if corp.receivership_active
+            || !matches!(tender.status, RfqStatus::Open | RfqStatus::CorpQuoted)
+            || tender.spec.deadline_day <= world.clock.day
+        {
+            return;
+        }
+        if tender.status == RfqStatus::CorpQuoted
+            && tender.corp_quote_seller_id.as_deref() == Some(corp.id.as_str())
+        {
+            return;
+        }
+        let is_foreign = tender.buyer_polity != corp.host_polity_id;
+        if is_foreign {
+            let is_partner = if let Some(ctx) = shared {
+                ctx.polity_open_partners
+                    .get(corp.host_polity_id.as_str())
+                    .is_some_and(|set| set.contains(&tender.buyer_polity))
+            } else {
+                open_partners_cache
+                    .get_or_insert_with(|| {
+                        super::vic3_economy::open_market_partners(world, &corp.host_polity_id)
+                            .into_iter()
+                            .collect()
+                    })
+                    .contains(&tender.buyer_polity)
+            };
+            if !is_partner {
+                return;
+            }
+        }
+        // Fast O(1) guard before expensive JIT quote: skip if we have zero berths for this hull scale
+        // and no ready stock on hand.
+        let req_scale = tender.spec.hull_class.yard_scale();
+        if corp
+            .assembly_yards
+            .get(&req_scale)
+            .map(|y| y.berths)
+            .unwrap_or(0)
+            == 0
+            && world.ledger.offers.is_empty()
         {
             return;
         }
@@ -514,8 +588,21 @@ fn react_corp_daily<'a>(
             super::ai_corp_game::evaluate_corp_prm_plus_from_world_daily(world, corp).1
         });
 
-        let matching_bp =
-            select_feasible_rfq_blueprint(world, corp, tender, prm_daily.chosen_doctrine, true);
+        let plan_ctx = corp_plan_ctx_cache.get_or_insert_with(|| {
+            super::mobilization::OwnedDomesticPlanCtx::build(
+                world,
+                &corp.host_polity_id,
+                &corp.hq_system_id,
+            )
+        });
+        let matching_bp = select_feasible_rfq_blueprint(
+            world,
+            corp,
+            tender,
+            prm_daily.chosen_doctrine,
+            true,
+            Some(plan_ctx),
+        );
 
         if let Some((bp, live_due)) = matching_bp {
             let is_monopoly_hull = !tender.spec.hull_class.is_small_screen();
@@ -525,7 +612,7 @@ fn react_corp_daily<'a>(
                     .any(|d| matches!(d, DiplomaticState::War { .. }))
             });
             let low_cash_floor = weights.corp_rd_full_cash_milli.max(min_rd_reserve);
-            let low_cash = corp_cash.raw() < low_cash_floor;
+            let low_cash = corp.receivership_active || corp_cash.raw() < low_cash_floor;
             let (desired_mult_bp, min_no_loss_mult_bp) = compute_daily_rfq_bid_multipliers_bp(
                 world,
                 weights,
@@ -541,7 +628,31 @@ fn react_corp_daily<'a>(
             let min_no_loss = live_due.mul_bp(i64::from(min_no_loss_mult_bp));
             let competitive = tender.npc_anchor.unit_price.mul_bp(undercut_bp);
             let desired = cost_floor.max(competitive);
-            let unit_price = desired.min(tender.spec.price_cap_per_ship);
+            let mut unit_price = desired.min(tender.spec.price_cap_per_ship);
+            if let Some(prev_price) = tender.corp_quote_unit_price {
+                let prev_is_home = tender
+                    .corp_quote_seller_id
+                    .as_deref()
+                    .and_then(|sid| world.corps.get(sid))
+                    .is_some_and(|c| c.host_polity_id == tender.buyer_polity);
+                let max_winning = if is_foreign && prev_is_home {
+                    let denom = 10_000i128 + home_pref_bp as i128;
+                    let raw = (((prev_price.raw() as i128) * 10_000 - 1) / denom)
+                        .saturating_sub(1_000)
+                        .max(0) as i64;
+                    Milli(raw)
+                } else if !is_foreign && !prev_is_home {
+                    prev_price.mul_bp(10_000 + home_pref_bp)
+                } else {
+                    prev_price
+                        .mul_bp(foreign_undercut_bp)
+                        .min(Milli(prev_price.raw().saturating_sub(1_000)))
+                };
+                if max_winning < min_no_loss || max_winning.raw() <= 0 {
+                    return;
+                }
+                unit_price = unit_price.min(max_winning);
+            }
             if unit_price.raw() > 0 && unit_price >= min_no_loss {
                 cmds.push((
                     seat.clone(),
@@ -552,7 +663,8 @@ fn react_corp_daily<'a>(
                     },
                 ));
             }
-        } else if !saved_bp_for_hull.contains(&tender.spec.hull_class)
+        } else if !is_foreign
+            && !saved_bp_for_hull.contains(&tender.spec.hull_class)
             && !corp
                 .blueprints
                 .values()
@@ -662,6 +774,7 @@ fn react_corp_daily<'a>(
             .ledger
             .balance(&AccountId::SurveyAgency(corp.host_polity_id.clone()));
         if world.clock.day <= offer.expires_day
+            && offer.expires_day.saturating_sub(world.clock.day) % 10 == 0
             && free_berths > 0
             && corp_cash >= survey_min_cash
             && offer.reward_trade > Milli::ZERO
@@ -988,26 +1101,21 @@ fn react_polity_daily_with_routes<'a>(
             0
         };
         let quoting_corp_id = t
-            .corp_quote_blueprint_id
-            .as_ref()
-            .and_then(|bpid| {
-                super::ai_sovereign_game::host_corp_for_polity(world, &polity.id)
-                    .filter(|c| c.blueprints.contains_key(bpid))
-                    .map(|c| c.id.as_str())
-                    .or_else(|| {
-                        world
-                            .corps
-                            .get(&world.player_corp_id)
-                            .filter(|c| c.blueprints.contains_key(bpid))
-                            .map(|c| c.id.as_str())
-                    })
-                    .or_else(|| {
-                        world
-                            .corps
-                            .values()
-                            .find(|c| c.blueprints.contains_key(bpid))
-                            .map(|c| c.id.as_str())
-                    })
+            .corp_quote_seller_id
+            .as_deref()
+            .or_else(|| {
+                t.corp_quote_blueprint_id.as_deref().and_then(|bpid| {
+                    super::ai_sovereign_game::host_corp_for_polity(world, &polity.id)
+                        .filter(|c| c.blueprints.contains_key(bpid))
+                        .map(|c| c.id.as_str())
+                        .or_else(|| {
+                            world
+                                .corps
+                                .values()
+                                .find(|c| c.blueprints.contains_key(bpid))
+                                .map(|c| c.id.as_str())
+                        })
+                })
             })
             .unwrap_or(world.player_corp_id.as_str());
         let ready_hulls: Vec<String> = super::buyers::corp_ready_stock_for_rfq(
@@ -1021,8 +1129,13 @@ fn react_polity_daily_with_routes<'a>(
         .take(t.spec.quantity as usize)
         .collect();
         let build_qty = t.spec.quantity.saturating_sub(ready_hulls.len() as u32);
-        let offer = t
-            .corp_quote_unit_price
+        let quoting_corp_receivership = world
+            .corps
+            .get(quoting_corp_id)
+            .is_some_and(|c| c.receivership_active);
+        let offer = (!quoting_corp_receivership)
+            .then_some(())
+            .and_then(|_| t.corp_quote_unit_price)
             .filter(|&price| affordable(price))
             .zip(
                 t.corp_quote_blueprint_id
@@ -1087,7 +1200,7 @@ fn react_polity_daily_with_routes<'a>(
                 if berth_wait_days >= remaining {
                     return None;
                 }
-                let q = super::corp_industry::quote_with_advance(
+                let mut q = super::corp_industry::quote_with_advance_with_ctx(
                     world,
                     quoting_corp_id,
                     &bp.id,
@@ -1095,7 +1208,25 @@ fn react_polity_daily_with_routes<'a>(
                     Some("contract"),
                     super::types::JitProcurementChannel::DomesticOnly,
                     Milli(price.raw().saturating_mul(t.spec.quantity as i64)),
+                    true,
+                    None,
                 );
+                if !(q.valid || q.can_stage) {
+                    let intl_q = super::corp_industry::quote_with_advance_with_ctx(
+                        world,
+                        quoting_corp_id,
+                        &bp.id,
+                        None,
+                        Some("contract"),
+                        super::types::JitProcurementChannel::AutoCheapest,
+                        Milli(price.raw().saturating_mul(t.spec.quantity as i64)),
+                        true,
+                        None,
+                    );
+                    if intl_q.valid || intl_q.can_stage {
+                        q = intl_q;
+                    }
+                }
                 if !(q.valid || q.can_stage) || q.hq_blockaded {
                     return None;
                 }
@@ -1204,7 +1335,16 @@ fn react_polity_daily_with_routes<'a>(
             });
 
         let strategic = matches!(t.spec.hull_class, HullClass::Cruiser | HullClass::Battleship);
-        let domestic = polity.id == world.player_polity_id;
+        let is_home_corp = world
+            .corps
+            .get(quoting_corp_id)
+            .is_some_and(|c| c.host_polity_id == polity.id);
+        let host_corp_active = super::ai_sovereign_game::host_corp_for_polity(world, &polity.id)
+            .is_some_and(|c| !c.receivership_active);
+        // Give the buyer's own solvent home MegaCorp its full 72h matching window before awarding to a foreign bidder.
+        if !is_home_corp && host_corp_active && world.clock.day <= t.matching_deadline_day {
+            return;
+        }
         let req_scale = t.spec.hull_class.yard_scale();
         let is_regional_competitor = npc.npc_id.starts_with("regional_yard:");
         let eff_alternative = if let Some(yid) = npc.npc_id.strip_prefix("regional_yard:") {
@@ -1219,13 +1359,22 @@ fn react_polity_daily_with_routes<'a>(
         } else {
             alternative
         };
-        let imp_prof = if is_regional_competitor {
+        let imp_prof = if is_regional_competitor && is_home_corp {
             super::regional_shipyards::imperial_corp_proficiency_bp(world, &polity.id, req_scale)
                 as i128
         } else {
             10_000
         };
-        let bonus = if reinf_hops.is_some() {
+        let home_pref_cfg_bp = baked_cfg_i64(
+            world.luts().rule_at("/daily_polity"),
+            "home_corp_rfq_preference_bp",
+            world.data().i64_at(
+                "/economy/finance_contracts_supply/rfq_and_requisition/home_corp_rfq_preference_bp",
+                1_200,
+            ),
+        )
+        .max(0) as i128;
+        let home_bonus = if reinf_hops.is_some() {
             0
         } else if is_regional_competitor {
             i128::from(super::regional_shipyards::polity_imperial_yard_preference_bp(
@@ -1233,12 +1382,13 @@ fn react_polity_daily_with_routes<'a>(
                 &polity.id,
             ))
         } else {
-            i128::from(world.charter.corp_tax_bp)
+            let tax_recapture = i128::from(world.charter.corp_tax_bp)
                 / if strategic {
                     strategic_tax_div
                 } else {
                     non_strategic_tax_div
-                }
+                };
+            home_pref_cfg_bp.max(tax_recapture)
         };
         let par_blocks_overpriced_corp =
             super::rebellion_regime::polity_regime(world, &polity.id)
@@ -1265,13 +1415,19 @@ fn react_polity_daily_with_routes<'a>(
                                 )
                             })
                     });
+        // Every polity naturally favors its own domestic MegaCorp (`is_home_corp`), while foreign
+        // met MegaCorps compete fairly on landed mission value without any player-ID bias!
+        let corp_pref_mult = if is_home_corp {
+            10_000 + home_bonus
+        } else {
+            10_000
+        };
         let (price, to_corp) = match offer {
             Some((price, score))
                 if !par_blocks_overpriced_corp
                     && score > 0
-                    && ((score * imp_prof) / 10_000)
-                        * (10_000 + if domestic { bonus } else { 0 })
-                        >= eff_alternative * (10_000 + if domestic { 0 } else { bonus }) =>
+                    && ((score * imp_prof) / 10_000) * corp_pref_mult
+                        >= eff_alternative * 10_000 =>
             {
                 (price, true)
             }
@@ -1445,6 +1601,35 @@ fn react_polity_daily_with_routes<'a>(
                         })
                     })
                 });
+                // Mirror `assign_ship_crew` physical locality rule: skip ships in foreign/hostile/blockaded
+                // systems with no local owned port, and skip ships currently under active boarding combat.
+                if world.assets.active_boardings.contains_key(&ship.id)
+                    || crate::v2::ship_pitch::is_ship_in_full_drydock_refit(world, &ship.id)
+                {
+                    continue;
+                }
+                if local_pid.is_none() {
+                    let hostile_or_blocked = ship_sys.is_some_and(|sid| {
+                        world.galaxy.systems.get(sid).is_some_and(|sys| {
+                            sys.blockaded_days > 0
+                                || sys
+                                    .occupied_by
+                                    .as_deref()
+                                    .is_some_and(|occ| occ != polity.id.as_str())
+                                || sys
+                                    .orbital_control_by
+                                    .as_deref()
+                                    .is_some_and(|orb| orb != polity.id.as_str())
+                                || sys
+                                    .owner_polity
+                                    .as_deref()
+                                    .is_some_and(|own| own != polity.id.as_str())
+                        })
+                    });
+                    if hostile_or_blocked {
+                        continue;
+                    }
+                }
 
                 let mut candidate_pids: Vec<&str> = Vec::with_capacity(2);
                 if let Some(lp) = local_pid {
@@ -1745,6 +1930,45 @@ fn react_polity_daily_with_routes<'a>(
         })
     });
 
+    // Emergent Strike-Force Consolidation: AI concentrates offensive operations into 1..=3 elite
+    // Expeditionary Strike Armadas rather than spamming scattered 1-ship harassment splinters!
+    let max_strike_fleets = world
+        .data()
+        .i64_at("/combat/vanguard_wargear/tier_physics/max_expeditionary_fleets", 3)
+        .clamp(1, 5) as usize;
+    let mut ranked_sov_fleets: Vec<(i128, String, String)> = polity
+        .fleets
+        .values()
+        .filter(|f| {
+            f.owner_house.is_none()
+                && !f.ship_ids.is_empty()
+                && !f.name.ends_with("·总督辖区防卫舰队")
+                && f.ship_ids.iter().any(|sid| {
+                    world
+                        .assets
+                        .ships
+                        .get(sid)
+                        .is_some_and(|s| is_warship(s.specs.hull_class))
+                })
+        })
+        .map(|f| {
+            let pwr: i128 = f
+                .ship_ids
+                .iter()
+                .filter_map(|sid| world.assets.ships.get(sid))
+                .map(|s| i128::from(s.specs.firepower_milli.max(1)))
+                .sum();
+            (pwr, f.id.clone(), f.system_id.clone())
+        })
+        .collect();
+    ranked_sov_fleets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let strike_armada_ids: BTreeSet<String> = ranked_sov_fleets
+        .iter()
+        .take(max_strike_fleets)
+        .map(|(_, fid, _)| fid.clone())
+        .collect();
+    let primary_rally_sys: Option<String> = ranked_sov_fleets.first().map(|(_, _, sys)| sys.clone());
+
     for fleet in polity.fleets.values() {
         if fleet.owner_house.is_some()
             || fleet.ship_ids.is_empty()
@@ -1755,6 +1979,29 @@ fn react_polity_daily_with_routes<'a>(
                 &fleet.id,
             )
         {
+            continue;
+        }
+        // Small detached 4th+ sovereign splinter fleets rally to the #1 Armada to merge instead of whack-a-mole raiding!
+        if !swarm_invasion_active
+            && !fleet.name.ends_with("·总督辖区防卫舰队")
+            && !strike_armada_ids.is_empty()
+            && !strike_armada_ids.contains(&fleet.id)
+        {
+            if let Some(ref rally_sys) = primary_rally_sys {
+                if fleet.route.is_empty()
+                    && fleet.travel_days_left == 0
+                    && &fleet.system_id != rally_sys
+                    && is_friendly_port(rally_sys)
+                {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::MoveFleet {
+                            fleet_id: fleet.id.clone(),
+                            destination: rally_sys.clone(),
+                        },
+                    ));
+                }
+            }
             continue;
         }
         if !swarm_invasion_active && fleet.name.ends_with("·总督辖区防卫舰队") {
@@ -1779,6 +2026,7 @@ fn react_polity_daily_with_routes<'a>(
         }
 
         let mut ready_ship_count = 0usize;
+        let mut limpable_undercrewed_count = 0usize;
         let mut any_zero_fuel = false;
         let mut low_fuel_or_hp = false;
         let mut critical_hp = false;
@@ -1790,6 +2038,11 @@ fn react_polity_daily_with_routes<'a>(
                 continue;
             };
             if is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min {
+                if (ship.crew_assigned > 0 || ship.specs.automation_bp >= 1_000)
+                    && !crate::v2::regional_combat::is_ship_immobilized_fast(world, sid)
+                {
+                    limpable_undercrewed_count += 1;
+                }
                 continue;
             }
             ready_ship_count += 1;
@@ -1809,6 +2062,37 @@ fn react_polity_daily_with_routes<'a>(
             }
         }
         if ready_ship_count == 0 {
+            if limpable_undercrewed_count > 0 && !is_friendly_port(&fleet.system_id) {
+                let already_heading_home = fleet
+                    .route
+                    .last()
+                    .is_some_and(|dest| is_friendly_port(dest));
+                if !already_heading_home {
+                    let recall_dest = world
+                        .galaxy
+                        .systems
+                        .values()
+                        .filter(|s| is_friendly_port(&s.id))
+                        .filter_map(|s| {
+                            routes.hops(&fleet.system_id, &s.id).map(|h| (h + 1, s.id.clone()))
+                        })
+                        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                        .map(|(_, id)| id)
+                        .unwrap_or_else(|| polity.capital_system_id.clone());
+                    if recall_dest != fleet.system_id
+                        && is_friendly_port(&recall_dest)
+                        && fleet.route.last() != Some(&recall_dest)
+                    {
+                        cmds.push((
+                            seat.clone(),
+                            SeatCommand::MoveFleet {
+                                fleet_id: fleet.id.clone(),
+                                destination: recall_dest,
+                            },
+                        ));
+                    }
+                }
+            }
             continue;
         }
         if min_rem_dv == i64::MAX {
@@ -2159,7 +2443,10 @@ fn react_daily_plan(
         for t in world.contracts.tenders.values() {
             match t.status {
                 RfqStatus::Open => {
-                    if need_corps && today <= t.matching_deadline_day {
+                    if need_corps
+                        && t.spec.deadline_day > today
+                        && today <= t.matching_deadline_day.saturating_add(max_award_grace)
+                    {
                         corp_quotable_tenders.push(t);
                     }
                     if need_polities
@@ -2174,6 +2461,14 @@ fn react_daily_plan(
                     }
                 }
                 RfqStatus::CorpQuoted => {
+                    if need_corps
+                        && t.spec.deadline_day > today
+                        && today <= t.matching_deadline_day.saturating_add(max_award_grace)
+                        && (today <= t.created_day.saturating_add(2)
+                            || (today.saturating_sub(t.created_day)) % 5 == 0)
+                    {
+                        corp_quotable_tenders.push(t);
+                    }
                     if need_polities
                         && t.spec.deadline_day > today
                         && today <= t.matching_deadline_day.saturating_add(max_award_grace)
@@ -2410,9 +2705,23 @@ fn react_daily_plan(
         BTreeSet::new()
     };
 
+    let mut polity_open_partners: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    if need_corps && !corp_quotable_tenders.is_empty() {
+        for c in &corps_by_weight {
+            polity_open_partners
+                .entry(c.host_polity_id.as_str())
+                .or_insert_with(|| {
+                    super::vic3_economy::open_market_partners(world, &c.host_polity_id)
+                        .into_iter()
+                        .collect()
+                });
+        }
+    }
+
     let shared = DailyAiSharedContext {
         corp_quotable_tenders,
         polity_awardable_tenders,
+        polity_open_partners,
         corp_active_pitches,
         polity_active_pitches,
         sorted_gov_cands,
@@ -3141,7 +3450,18 @@ fn plan_corp_ops_and_rfq_split(
             ));
         }
         overhaul_candidates.sort();
-        for (_, _, _, _, sid) in overhaul_candidates.into_iter().take(overhaul_max) {
+        for (_, _, _, _, sid) in overhaul_candidates
+            .into_iter()
+            .filter(|(_, _, _, _, s)| {
+                !world
+                    .governance
+                    .timed_ops
+                    .naval_overhauls
+                    .iter()
+                    .any(|j| j.ship_id == *s)
+            })
+            .take(overhaul_max)
+        {
             cmds.push((seat.clone(), SeatCommand::ServiceNavalOverhaul { ship_id: sid }));
         }
     }
@@ -3233,19 +3553,46 @@ fn plan_corp_ops_and_rfq_split(
     }
 
     // 4. Monthly RFQ quoting via live Layer-2 Lua (`sovereign_and_corp_ai.lua::evaluate_rfq_bid_margin`)
-    //    for any eligible still-Open tenders at month boundary!
+    //    for any eligible domestic or met-foreign Open / CorpQuoted tenders!
     let mut prm_monthly_cache: Option<super::ai_corp_game::PrmPlusRegretState> = None;
     let min_rd_reserve = world.data().prm_and_pricing.corp_safety_floor.min_rd_reserve_milli;
     let undercut_bp = world.data().i64_at("/ai/weights/rfq_npc_anchor_undercut_bp", 9_800);
+    let foreign_undercut_bp = world.data().i64_at(
+        "/economy/finance_contracts_supply/rfq_and_requisition/foreign_rfq_undercut_step_bp",
+        9_800,
+    );
+    let home_pref_bp = world
+        .data()
+        .i64_at(
+            "/economy/finance_contracts_supply/rfq_and_requisition/home_corp_rfq_preference_bp",
+            800,
+        )
+        .clamp(0, 5_000);
+    let mut monthly_plan_ctx_cache: Option<super::mobilization::OwnedDomesticPlanCtx> = None;
+    let open_partners_set: BTreeSet<String> =
+        super::vic3_economy::open_market_partners(world, &corp.host_polity_id)
+            .into_iter()
+            .collect();
     for tender in world.contracts.tenders.values() {
-        if tender.status != RfqStatus::Open
+        if corp.receivership_active
+            || !matches!(tender.status, RfqStatus::Open | RfqStatus::CorpQuoted)
+            || tender.spec.deadline_day <= world.clock.day
+            || (tender.status == RfqStatus::CorpQuoted
+                && (tender.corp_quote_seller_id.as_deref() == Some(corp.id.as_str())
+                    || world.clock.day > tender.created_day.saturating_add(3)))
             || (tender.buyer_polity != corp.host_polity_id
-                && !world.ledger.demos.values().any(|d| {
-                    d.home == corp.host_polity_id
-                        && d.hull == tender.spec.hull_class
-                        && d.visible(world, &tender.buyer_polity)
-                }))
-            || world.clock.day > tender.matching_deadline_day
+                && !open_partners_set.contains(&tender.buyer_polity))
+        {
+            continue;
+        }
+        let req_scale = tender.spec.hull_class.yard_scale();
+        if corp
+            .assembly_yards
+            .get(&req_scale)
+            .map(|y| y.berths)
+            .unwrap_or(0)
+            == 0
+            && world.ledger.offers.is_empty()
         {
             continue;
         }
@@ -3258,16 +3605,29 @@ fn plan_corp_ops_and_rfq_split(
                 })
                 .chosen_doctrine
         };
-        if let Some((bp, live_due)) =
-            select_feasible_rfq_blueprint(world, corp, tender, chosen_doctrine, false)
-        {
+        let m_plan_ctx = monthly_plan_ctx_cache.get_or_insert_with(|| {
+            super::mobilization::OwnedDomesticPlanCtx::build(
+                world,
+                &corp.host_polity_id,
+                &corp.hq_system_id,
+            )
+        });
+        if let Some((bp, live_due)) = select_feasible_rfq_blueprint(
+            world,
+            corp,
+            tender,
+            chosen_doctrine,
+            false,
+            Some(m_plan_ctx),
+        ) {
             let is_monopoly_hull = !tender.spec.hull_class.is_small_screen();
             let buyer_at_war = world.polities.get(&tender.buyer_polity).is_some_and(|p| {
                 p.diplomacy
                     .values()
                     .any(|d| matches!(d, DiplomaticState::War { .. }))
             });
-            let low_cash = corp_cash.raw() < weights.corp_rd_full_cash_milli.max(min_rd_reserve);
+            let low_cash = corp.receivership_active
+                || corp_cash.raw() < weights.corp_rd_full_cash_milli.max(min_rd_reserve);
             let rfq_ctx = serde_json::json!({
                 "corp_rfq_markup_bp": weights.corp_rfq_markup_bp,
                 "is_monopoly_hull": is_monopoly_hull,
@@ -3304,7 +3664,32 @@ fn plan_corp_ops_and_rfq_split(
                 .mul_bp(i64::from(desired_mult_bp));
             let min_no_loss = live_due.mul_bp(i64::from(min_no_loss_mult_bp));
             let competitive = tender.npc_anchor.unit_price.mul_bp(undercut_bp);
-            let unit_price = cost_floor.max(competitive).min(tender.spec.price_cap_per_ship);
+            let mut unit_price = cost_floor.max(competitive).min(tender.spec.price_cap_per_ship);
+            if let Some(prev_price) = tender.corp_quote_unit_price {
+                let is_foreign = tender.buyer_polity != corp.host_polity_id;
+                let prev_is_home = tender
+                    .corp_quote_seller_id
+                    .as_deref()
+                    .and_then(|sid| world.corps.get(sid))
+                    .is_some_and(|c| c.host_polity_id == tender.buyer_polity);
+                let max_winning = if is_foreign && prev_is_home {
+                    let denom = 10_000i128 + home_pref_bp as i128;
+                    let raw = (((prev_price.raw() as i128) * 10_000 - 1) / denom)
+                        .saturating_sub(1_000)
+                        .max(0) as i64;
+                    Milli(raw)
+                } else if !is_foreign && !prev_is_home {
+                    prev_price.mul_bp(10_000 + home_pref_bp)
+                } else {
+                    prev_price
+                        .mul_bp(foreign_undercut_bp)
+                        .min(Milli(prev_price.raw().saturating_sub(1_000)))
+                };
+                if max_winning < min_no_loss || max_winning.raw() <= 0 {
+                    continue;
+                }
+                unit_price = unit_price.min(max_winning);
+            }
             if unit_price.raw() > 0 && unit_price >= min_no_loss {
                 cmds.push((
                     seat.clone(),
@@ -4087,11 +4472,16 @@ fn plan_polity_fiscal_and_gov_split(
                 corp_id: c.id.clone(),
             };
             let arrears = super::banking::view(world, &seat_c).map_or(Milli::ZERO, |v| v.overdue);
+            let corp_cash = world.ledger.balance(&AccountId::Corp(c.id.clone()));
+            let recovery_floor = super::planetary::estimate_corp_recovery_cash_floor(world, c);
             serde_json::json!({
                 "receivership_active": c.receivership_active,
                 "distress_months": c.distress_months,
                 "wages_payable_milli": c.wages_payable.raw(),
                 "arrears_milli": arrears.raw(),
+                "cash_milli": corp_cash.raw(),
+                "recovery_cash_floor_milli": recovery_floor.raw(),
+                "active_jobs": c.shipyard_jobs.len(),
             })
         });
 
@@ -4542,7 +4932,15 @@ fn plan_polity_fiscal_and_gov_split(
         if let Some(sid) = sov_plan
             .get("best_claim_sys_id")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                !s.is_empty()
+                    && !world
+                        .governance
+                        .timed_ops
+                        .system_claims
+                        .iter()
+                        .any(|c| c.polity_id == polity.id && c.system_id == *s)
+            })
         {
             spendable = spendable.saturating_sub(claim_cost);
             let s = sid.to_string();
@@ -5355,7 +5753,15 @@ fn apply_sovereign_lua_strategy(
                     }
                 }
                 if let Some((_, sid)) = best_claim {
-                    cmds.push((seat.clone(), SeatCommand::ClaimSystem { system_id: sid }));
+                    if !world
+                        .governance
+                        .timed_ops
+                        .system_claims
+                        .iter()
+                        .any(|c| c.polity_id == polity.id && c.system_id == sid)
+                    {
+                        cmds.push((seat.clone(), SeatCommand::ClaimSystem { system_id: sid }));
+                    }
                 }
             }
         }
@@ -6200,6 +6606,7 @@ mod tests {
                 blockaded_days: 0,
                 planet_ids: vec!["pl_0".into()],
                 surveyed_by: BTreeSet::new(),
+                partial_survey_stage_by: BTreeMap::new(),
             },
         );
         systems.insert(
@@ -6222,6 +6629,7 @@ mod tests {
                 blockaded_days: 0,
                 planet_ids: vec!["pl_1".into()],
                 surveyed_by: BTreeSet::from(["emp_0".to_string()]),
+                partial_survey_stage_by: BTreeMap::new(),
             },
         );
         planets.insert(
@@ -6781,6 +7189,7 @@ mod tests {
                     blockaded_days: 0,
                     planet_ids: if i == 11 { vec!["pl_11".into()] } else { Vec::new() },
                     surveyed_by: BTreeSet::new(),
+                    partial_survey_stage_by: BTreeMap::new(),
                 },
             );
         }
@@ -6892,6 +7301,7 @@ mod tests {
                 blockaded_days: 0,
                 planet_ids: vec!["pl_1".into()],
                 surveyed_by: BTreeSet::from(["emp_0".to_string()]),
+                partial_survey_stage_by: BTreeMap::new(),
             },
         );
         w.galaxy.systems.get_mut("sys_1").unwrap().planet_ids.clear();

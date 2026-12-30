@@ -127,14 +127,15 @@ fn duane_bounds_from_data(
     (target_lo, target_hi, init_lo, init_hi, teething_sub)
 }
 
-/// Fixed topological order of the 6 canonical future physics domains (`data/v2/physics/domains.json`).
-pub const CANONICAL_COSMIC_DOMAINS: [&str; 6] = [
+/// Fixed topological order of the 7 canonical future physics domains (`data/v2/physics/domains.json`).
+pub const CANONICAL_COSMIC_DOMAINS: [&str; 7] = [
     "keel_gravity_materials",
     "thermal_superconductors",
     "magnetic_torch_propulsion",
     "fire_control_supercomputing",
     "heavy_naval_ordnance",
     "closed_loop_biosphere",
+    "spacetime_fold_and_comms",
 ];
 
 pub fn cosmic_domain_index(domain_id: &str) -> Option<usize> {
@@ -151,6 +152,7 @@ pub fn cosmic_domain_label_zh(domain_id: &str) -> &'static str {
         "fire_control_supercomputing" => "分布式抗扰火控超算",
         "heavy_naval_ordnance" => "脊柱电磁重炮与近防阵列",
         "closed_loop_biosphere" => "百万人口闭环生态穹顶",
+        "spacetime_fold_and_comms" => "空间折越与亚空间通讯",
         _ => "未知物理域",
     }
 }
@@ -174,6 +176,7 @@ pub fn cosmic_domain_for_frontier(f: TechFrontier) -> &'static str {
         TechFrontier::FireControlSupercomputing => "fire_control_supercomputing",
         TechFrontier::HeavyNavalOrdnance => "heavy_naval_ordnance",
         TechFrontier::ClosedLoopBiosphere => "closed_loop_biosphere",
+        TechFrontier::SpaceFoldAndComms => "spacetime_fold_and_comms",
     }
 }
 
@@ -185,6 +188,7 @@ pub fn frontier_for_cosmic_domain(domain_id: &str) -> Option<TechFrontier> {
         "fire_control_supercomputing" => Some(TechFrontier::FireControlSupercomputing),
         "heavy_naval_ordnance" => Some(TechFrontier::HeavyNavalOrdnance),
         "closed_loop_biosphere" => Some(TechFrontier::ClosedLoopBiosphere),
+        "spacetime_fold_and_comms" => Some(TechFrontier::SpaceFoldAndComms),
         _ => None,
     }
 }
@@ -194,7 +198,7 @@ pub fn physics_domain_for_cosmic_domain(domain_id: &str) -> PhysicsDomain {
         "keel_gravity_materials" => PhysicsDomain::FusionEnergetics,
         "thermal_superconductors" | "closed_loop_biosphere" => PhysicsDomain::RadiativeThermo,
         "magnetic_torch_propulsion" | "heavy_naval_ordnance" => PhysicsDomain::Magnetoplasma,
-        "fire_control_supercomputing" => PhysicsDomain::Electrodynamics,
+        "fire_control_supercomputing" | "spacetime_fold_and_comms" => PhysicsDomain::Electrodynamics,
         _ => PhysicsDomain::Magnetoplasma,
     }
 }
@@ -569,6 +573,7 @@ pub fn init_corp_science_with_data(rng_secret: &str, data: &CompiledV2Data) -> C
         wreckage_domain_weight_bp: BTreeMap::new(),
         staged_bench_outcomes: BTreeMap::new(),
         pending_daily_observations: Vec::new(),
+        active_probes: Vec::new(),
     };
 
     for def in data.gen0_components.components.values() {
@@ -3224,13 +3229,10 @@ pub fn iterate_component_prototype(
     ))
 }
 
-/// Pure-Rust daily tick advancing active component bench-test campaigns.
-/// On ordinary days with zero completing bench tests, executes 0 Lua calls and 0 allocations.
-/// When one or more paid bench tests complete, instantiates ONE transient isolated `TruthHost`
-/// batch (`eval.lua`) to sample sanitized `ObservationOutcome`s, refits the `Q30 LDLᵀ` model,
-/// and produces strictly empirical diagnostics (ZERO hidden-truth hints!).
+/// Pure-Rust daily tick advancing active 3-stage iterative physical science probes AND component bench-test campaigns.
+/// Executes `DailyLuaCalls == 0` for all active probes by committing pre-sampled sealed checkpoints!
 pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
-    let mut notes = Vec::new();
+    let mut notes = step_active_science_probes_day(world);
     let now_day = world.clock.day;
     let world_law_epoch = world.law_epoch;
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
@@ -3792,30 +3794,36 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
             certified,
         ));
 
-        if certified {
-            notes.push(format!(
-                "原型机定型成功！「{}」(Rev.{}) 台架试车达标（创新指数 {}.{:02}x · 可靠度 {}.{}%），可批量投产、装舰与申请专利！",
-                snapshot.name,
-                snapshot.revision,
-                measured.innovation_score_bp / 10_000,
-                (measured.innovation_score_bp % 10_000) / 100,
-                measured.reliability_bp / 100,
-                (measured.reliability_bp % 100) / 10
-            ));
-        } else if let Some(err) = failure_mode {
-            notes.push(format!(
-                "台架试车反馈「{}」(Rev.{}): {}（定律拟合 +{} bp）",
-                snapshot.name, snapshot.revision, err, law_fit_gain
-            ));
+        if cid == world.player_corp_id {
+            if certified {
+                notes.push(format!(
+                    "[CORP_ONLY] 原型机定型成功！「{}」(Rev.{}) 台架试车达标（创新指数 {}.{:02}x · 可靠度 {}.{}%），可批量投产、装舰与申请专利！",
+                    snapshot.name,
+                    snapshot.revision,
+                    measured.innovation_score_bp / 10_000,
+                    (measured.innovation_score_bp % 10_000) / 100,
+                    measured.reliability_bp / 100,
+                    (measured.reliability_bp % 100) / 10
+                ));
+            } else if let Some(err) = failure_mode {
+                notes.push(format!(
+                    "[CORP_ONLY] 台架试车反馈「{}」(Rev.{}): {}（定律拟合 +{} bp）",
+                    snapshot.name, snapshot.revision, err, law_fit_gain
+                ));
+            }
         }
     }
 
+    let player_cid = world.player_corp_id.clone();
     for (cid, category, subtype, measured, certified) in bench_feedback {
-        notes.extend(
-            crate::v2::patent_ecosystem::on_component_bench_test_measured(
-                world, &cid, category, &subtype, &measured, certified,
-            ),
+        let pe_notes = crate::v2::patent_ecosystem::on_component_bench_test_measured(
+            world, &cid, category, &subtype, &measured, certified,
         );
+        if cid == player_cid {
+            for n in pe_notes {
+                notes.push(format!("[CORP_ONLY] {n}"));
+            }
+        }
     }
 
     notes
@@ -4265,9 +4273,12 @@ pub fn register_patent(
         },
     );
 
+    let policy_zh = match policy {
+        PatentPolicy::OpenLicense => "开放授权",
+        PatentPolicy::ProprietaryMonopoly => "独家垄断",
+    };
     Ok(format!(
-        "帝国专利授权证 ({pat_id})：「{title}」已获批（策略：{:?}，预计月版税 {}）",
-        policy,
+        "帝国专利授权证：「{title}」已获批（策略：{policy_zh}，预计月版税 {}）",
         fmt_milli(est_roy_doc)
     ))
 }
@@ -4638,9 +4649,10 @@ pub fn record_whole_ship_sea_trial_feedback_world(
     total_gain
 }
 
-/// Authoritative handler for `SeatCommand::ScheduleScienceProbe` (single paid empirical probe).
-/// Enforces atomic idempotency, real SFC cash transfer (`Corp -> Households`), transient `TruthHost`
-/// sanitized sampling, 112-slot raw pool insertion, `Q30 LDLᵀ` refit, and unified frontier sync.
+/// Authoritative handler for `SeatCommand::ScheduleScienceProbe` (timed 3-stage iterative empirical probe).
+/// Pre-samples 3 sealed `ObservationOutcome` checkpoints at submission via transient `TruthHost`,
+/// holds real SFC escrow via `work_orders::hold` (`Corp -> Households`), and returns immediately with
+/// live countdown progress so daily ticks commit checkpoints 1/2/3 with `DailyLuaCalls == 0`!
 pub fn schedule_science_probe(
     world: &mut WorldV2,
     corp_id: &str,
@@ -4661,7 +4673,29 @@ pub fn schedule_science_probe(
     let scale = scale_bp.clamp(2_000, 35_000);
     let clean_key = idempotency_key.trim();
 
-    let (host_polity, sample_seq) = {
+    let max_concurrent = world
+        .data()
+        .u32_at(
+            "/world/timed_operations/iterative_science_probe/max_concurrent_probes_per_corp",
+            4,
+        )
+        .max(1) as usize;
+    let base_days = world
+        .data()
+        .u32_at(
+            "/world/timed_operations/iterative_science_probe/base_days",
+            18,
+        )
+        .max(3);
+    let skunk_days = world
+        .data()
+        .u32_at(
+            "/world/timed_operations/iterative_science_probe/skunkworks_days",
+            14,
+        )
+        .max(3);
+
+    let (host_polity, sample_seq, total_days) = {
         let corp = world
             .corps
             .get_mut(corp_id)
@@ -4672,9 +4706,19 @@ pub fn schedule_science_probe(
                 "科研探针幂等键 `{clean_key}` 已执行，已拦截重复扣费"
             )));
         }
+        if corp.science.active_probes.len() >= max_concurrent {
+            return Err(CoreError::InvalidAction(format!(
+                "实验台并行槽位已满（最多同时运行 {max_concurrent} 组物理探针，请等待完成或取消其中一组）"
+            )));
+        }
         let ds = corp.science.domain_states.get_mut(domain_id).unwrap();
         let next_seq = ds.sample_seq.saturating_add(1);
-        (corp.host_polity_id.clone(), next_seq)
+        let dur = if corp.doctrine == crate::v2::types::CorpDoctrine::SkunkWorks {
+            skunk_days
+        } else {
+            base_days
+        };
+        (corp.host_polity_id.clone(), next_seq, dur)
     };
 
     let cost = Milli::from_int(world.data().i64_at(
@@ -4692,56 +4736,340 @@ pub fn schedule_science_probe(
     }
 
     let truth = ensure_world_cosmic_truth(world)?;
-    let data = world.data();
+    let data = world.data_arc();
+    let bench_obs_w = data.u32_at(
+        "/physics/subtypes_and_fitting/fees_and_gates/bench_obs_weight_bp",
+        10_000,
+    );
     let (truth_u1, truth_u2) = truth_coupling_inputs_for_eval(world, &truth, corp_id, domain_id);
     let (pub_u1, pub_u2) = public_upstream_slice_coords(world, corp_id, domain_id);
-    let mut rng = DetRng::from_parts(
-        &world.rng_secret,
-        "v2_sci_sample",
-        hash_sample_seed(corp_id, domain_id, sample_seq),
-    );
-    let noise_roll_bp = rng.range_i64(-10_000, 10_000);
 
-    let req = CosmosSampleRequest {
-        domain_id: domain_id.to_string(),
-        x1_bp: inten as i64,
-        x2_bp: tune as i64,
-        scale_bp: scale as i64,
-        material_id: material_slug(material_family).to_string(),
-        u1_bp: truth_u1,
-        u2_bp: truth_u2,
-        noise_roll_bp,
-        noise_tier: 1,
-    };
-    let outcome = policy_host::sample_cosmic_observation_transient(&data, &truth, &req)?;
+    // Pre-sample 3 progressive sealed checkpoints via transient `TruthHost` at submission time:
+    // Stage 1 (coarse warm-up, noise_tier=3), Stage 2 (mid-run sweep, noise_tier=2),
+    // Stage 3 (full-precision target reading, noise_tier=1) so daily commits require ZERO Lua!
+    let mut sealed_checkpoints = Vec::with_capacity(3);
+    for (stage_idx, noise_tier, weight_bp, seed_salt) in [
+        (1u8, 3u8, 2_500u32, 0x101u64),
+        (2u8, 2u8, 3_500u32, 0x202u64),
+        (3u8, 1u8, bench_obs_w, 0u64),
+    ] {
+        let mut rng = DetRng::from_parts(
+            &world.rng_secret,
+            "v2_sci_sample",
+            hash_sample_seed(corp_id, domain_id, sample_seq) ^ seed_salt,
+        );
+        let noise_roll_bp = rng.range_i64(-10_000, 10_000);
+        let req = CosmosSampleRequest {
+            domain_id: domain_id.to_string(),
+            x1_bp: inten as i64,
+            x2_bp: tune as i64,
+            scale_bp: scale as i64,
+            material_id: material_slug(material_family).to_string(),
+            u1_bp: truth_u1,
+            u2_bp: truth_u2,
+            noise_roll_bp,
+            noise_tier,
+        };
+        let outcome = policy_host::sample_cosmic_observation_transient(&data, &truth, &req)?;
+        sealed_checkpoints.push(crate::v2::types::ProbeCheckpointSample {
+            stage_idx,
+            noise_tier,
+            weight_bp,
+            outcome,
+        });
+    }
 
-    // Commit atomic ledger transfer strictly AFTER sampling succeeds (zero partial state on error).
-    world.ledger.transfer(
+    let probe_id = world.ids.alloc("prb");
+    super::work_orders::hold(
+        world,
+        &probe_id,
         corp_acc,
         AccountId::Households(host_polity),
         cost,
-        format!("科研实证探针 {domain_id} ({inten}/{tune}bp)"),
-        None,
+        u64::from(total_days),
+        format!("分阶段物理科研探针 {domain_id} ({inten}/{tune}bp)"),
     )?;
 
-    let summary = apply_science_probe_outcome(
-        world,
-        corp_id,
-        domain_id,
-        inten,
-        tune,
-        material_family,
-        scale,
-        sample_seq,
-        pub_u1,
-        pub_u2,
-        cost,
-        clean_key,
-        &outcome,
-    );
-    Ok(summary)
+    let idem_cap = data
+        .u32_at(
+            "/physics/subtypes_and_fitting/fees_and_gates/probe_idempotency_ring_cap",
+            512,
+        )
+        .max(16) as usize;
+    if let Some(corp) = world.corps.get_mut(corp_id) {
+        corp.tutorial.science_configured = true;
+        if let Some(ds) = corp.science.domain_states.get_mut(domain_id) {
+            ds.sample_seq = ds.sample_seq.max(sample_seq);
+        }
+        if !clean_key.is_empty() {
+            if corp.science.probe_idempotency_keys.len() >= idem_cap {
+                if let Some(first) = corp.science.probe_idempotency_keys.iter().next().cloned() {
+                    corp.science.probe_idempotency_keys.remove(&first);
+                }
+            }
+            corp.science
+                .probe_idempotency_keys
+                .insert(clean_key.to_string());
+        }
+        corp.science.active_probes.push(crate::v2::types::ActiveScienceProbe {
+            probe_id: probe_id.clone(),
+            domain_id: domain_id.to_string(),
+            intensity_bp: inten,
+            tuning_bp: tune,
+            material_family,
+            scale_bp: scale,
+            sample_seq,
+            pub_u1,
+            pub_u2,
+            cost_escrowed: cost,
+            idempotency_key: clean_key.to_string(),
+            total_days,
+            days_left: total_days,
+            stage_completed: 0,
+            sealed_checkpoints,
+        });
+    }
+
+    Ok(format!(
+        "🔬 已启动分阶段物理探针「{}」({probe_id} · {inten}/{tune}bp · {} · 工期 {total_days} 日，分 3 阶段回传实测数据，托管 {} Cr，可随时中止并保留已回传阶段数据)",
+        cosmic_domain_label_zh(domain_id),
+        material_family.label_zh(),
+        fmt_milli(cost)
+    ))
 }
 
+/// Fair regret cancellation for an active iterative science probe: retains all already-logged
+/// interim checkpoints and refunds pro-rata unspent escrow (`0` SFC drift).
+pub fn cancel_science_probe(
+    world: &mut WorldV2,
+    corp_id: &str,
+    probe_id: &str,
+) -> Result<String, CoreError> {
+    let pr = {
+        let corp = world
+            .corps
+            .get_mut(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        let idx = corp
+            .science
+            .active_probes
+            .iter()
+            .position(|p| p.probe_id == probe_id)
+            .ok_or_else(|| CoreError::InvalidAction("未找到对应运行中的物理探针工单".into()))?;
+        corp.science.active_probes.remove(idx)
+    };
+    let refund =
+        super::work_orders::settle(&mut world.ledger, &pr.probe_id, u64::from(pr.days_left))?;
+    Ok(format!(
+        "已中止物理探针 `{}`（已保留阶段 {}/3 实测数据），退回未耗经费 {} Cr",
+        pr.probe_id,
+        pr.stage_completed,
+        fmt_milli(refund)
+    ))
+}
+
+/// Pure-Rust daily progression of timed 3-stage iterative physical science probes (`DailyLuaCalls == 0`).
+fn step_active_science_probes_day(world: &mut WorldV2) -> Vec<String> {
+    let mut notes = Vec::new();
+    let now_day = world.clock.day;
+    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    let has_any = corp_ids.iter().any(|cid| {
+        world
+            .corps
+            .get(cid)
+            .is_some_and(|c| !c.science.active_probes.is_empty())
+    });
+    if !has_any {
+        return notes;
+    }
+
+    let data = world.data_arc();
+    let fit_cfg = fitting_cfg_for_world(world);
+    let landmark_min_y = data.i64_at(
+        "/physics/subtypes_and_fitting/fees_and_gates/landmark_min_yield_bp",
+        13_200,
+    );
+    let landmark_min_scale = data.u32_at(
+        "/physics/subtypes_and_fitting/fees_and_gates/landmark_min_scale_bp",
+        18_000,
+    );
+    let sample_cap = data
+        .u32_at(
+            "/physics/subtypes_and_fitting/fees_and_gates/legacy_sample_history_cap",
+            24,
+        )
+        .max(4) as usize;
+    let player_cid = world.player_corp_id.clone();
+
+    let mut post_obs_hooks: Vec<(String, String, i64, i64, i64, u8)> = Vec::new();
+
+    for cid in corp_ids {
+        let mut completed_ids: Vec<String> = Vec::new();
+        {
+            let Some(corp) = world.corps.get_mut(&cid) else {
+                continue;
+            };
+            ensure_corp_domain_states(&mut corp.science);
+            let mut active = std::mem::take(&mut corp.science.active_probes);
+            let mut remaining = Vec::with_capacity(active.len());
+
+            for mut pr in active.drain(..) {
+                pr.days_left = pr.days_left.saturating_sub(1);
+                let total_d = pr.total_days.max(1);
+                let elapsed = total_d.saturating_sub(pr.days_left);
+                let pct_bp = ((u64::from(elapsed) * 10_000) / u64::from(total_d)) as u32;
+                let target_stage = if pr.days_left == 0 {
+                    3u8
+                } else if pct_bp >= 6_666 {
+                    2u8
+                } else if pct_bp >= 3_333 {
+                    1u8
+                } else {
+                    0u8
+                };
+
+                while pr.stage_completed < target_stage {
+                    let next_s = pr.stage_completed + 1;
+                    pr.stage_completed = next_s;
+                    if let Some(cp) = pr
+                        .sealed_checkpoints
+                        .iter()
+                        .find(|c| c.stage_idx == next_s)
+                        .cloned()
+                    {
+                        let pdom = physics_domain_for_cosmic_domain(&pr.domain_id);
+                        let (tier_str, n_ok) = if let Some(ds) =
+                            corp.science.domain_states.get_mut(&pr.domain_id)
+                        {
+                            ds.sample_seq = ds.sample_seq.max(pr.sample_seq);
+                            let obs = Observation {
+                                x1_bp: pr.intensity_bp as i64,
+                                x2_bp: pr.tuning_bp as i64,
+                                scale_bp: pr.scale_bp as i64,
+                                material_idx: pr.material_family.index() as u8,
+                                u1_bp: pr.pub_u1,
+                                u2_bp: pr.pub_u2,
+                                y_bp: cp.outcome.measured_y_bp,
+                                heat_bp: cp.outcome.measured_heat_bp,
+                                instability_bp: cp.outcome.measured_instability_bp,
+                                failure_code: cp.outcome.failure_code,
+                                noise_tier: cp.noise_tier,
+                                weight_bp: cp.weight_bp,
+                                source_kind: SOURCE_BENCH,
+                                day: now_day,
+                            };
+                            let is_lm = next_s == 3
+                                && (cp.outcome.failure_code != FAILURE_OK
+                                    || pr.scale_bp >= landmark_min_scale
+                                    || cp.outcome.measured_y_bp >= landmark_min_y);
+                            ds.pool.insert_with_cfg(obs, is_lm, &fit_cfg);
+                            ds.fitted = refit_domain_model_with_cfg(
+                                &ds.pool,
+                                Some(&ds.fitted),
+                                &fit_cfg,
+                            );
+                            ds.last_slice_x2_bp = pr.tuning_bp;
+                            ds.last_slice_material = pr.material_family;
+                            ds.last_slice_scale_bp = pr.scale_bp;
+                            if next_s == 3 && cp.outcome.failure_code != FAILURE_OK {
+                                ds.monthly_failures = ds.monthly_failures.saturating_add(1);
+                            }
+                            (
+                                format!("{:?}", ds.fitted.dominant.tier),
+                                ds.fitted.n_ok_observations,
+                            )
+                        } else {
+                            ("Init".to_string(), 0)
+                        };
+
+                        if next_s == 3 {
+                            corp.monthly_rd_acc += pr.cost_escrowed;
+                            if let Some(law) = corp.science.physics_laws.get_mut(&pdom) {
+                                law.fit_precision_bp =
+                                    (law.fit_precision_bp + 240).min(9_800);
+                                law.empirical_test_count =
+                                    law.empirical_test_count.saturating_add(1);
+                                law.samples.push(EmpiricalSamplePoint {
+                                    intensity_bp: pr.intensity_bp,
+                                    tuning_bp: pr.tuning_bp,
+                                    measured_yield_bp: cp.outcome.measured_y_bp,
+                                    day: now_day,
+                                });
+                                if law.samples.len() > sample_cap {
+                                    law.samples.remove(0);
+                                }
+                            }
+                            if let Some(mat) = corp.science.materials.get_mut(&pr.material_family) {
+                                mat.characterization_bp =
+                                    (mat.characterization_bp + 260).min(9_800);
+                                mat.empirical_test_count =
+                                    mat.empirical_test_count.saturating_add(1);
+                                mat.grade_unlocked =
+                                    (1 + (mat.characterization_bp / 2_400)).clamp(1, 5) as u8;
+                            }
+                            sync_science_unlocked_tags_with_data(&data, corp);
+                            post_obs_hooks.push((
+                                cid.clone(),
+                                pr.domain_id.clone(),
+                                cp.outcome.measured_y_bp,
+                                cp.outcome.measured_heat_bp,
+                                cp.outcome.measured_instability_bp,
+                                cp.outcome.failure_code,
+                            ));
+                            if cid == player_cid {
+                                notes.push(format!(
+                                    "[CORP_ONLY] 🔬 物理探针结项「{}」({}/{}bp · {})：终测产出 {} bp · 热负荷 {} bp · 失稳 {} bp · 状态 {}（拟合 {} · 有效点 {}）",
+                                    cosmic_domain_label_zh(&pr.domain_id),
+                                    pr.intensity_bp,
+                                    pr.tuning_bp,
+                                    pr.material_family.label_zh(),
+                                    cp.outcome.measured_y_bp,
+                                    cp.outcome.measured_heat_bp,
+                                    cp.outcome.measured_instability_bp,
+                                    failure_code_label_zh(cp.outcome.failure_code),
+                                    tier_str,
+                                    n_ok
+                                ));
+                            }
+                        } else if cid == player_cid {
+                            notes.push(format!(
+                                "[CORP_ONLY] 📡 探针阶段 {next_s}/3 回传「{}」({}/{}bp)：初测产出 {} bp · 热 {} bp · 失稳 {} bp",
+                                cosmic_domain_label_zh(&pr.domain_id),
+                                pr.intensity_bp,
+                                pr.tuning_bp,
+                                cp.outcome.measured_y_bp,
+                                cp.outcome.measured_heat_bp,
+                                cp.outcome.measured_instability_bp
+                            ));
+                        }
+                    }
+                }
+
+                if pr.days_left == 0 {
+                    completed_ids.push(pr.probe_id);
+                } else {
+                    remaining.push(pr);
+                }
+            }
+            corp.science.active_probes = remaining;
+        }
+        for pid_done in completed_ids {
+            if world.ledger.work_funds.contains_key(&pid_done) {
+                let _ = super::work_orders::settle(&mut world.ledger, &pid_done, 0);
+            }
+        }
+    }
+
+    for (cid, dom_id, y, h, inst, fc) in post_obs_hooks {
+        let _ = crate::v2::patent_ecosystem::on_science_probe_observed(
+            world, &cid, &dom_id, y, h, inst, fc,
+        );
+    }
+
+    notes
+}
+
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn apply_science_probe_outcome(
     world: &mut WorldV2,
@@ -5152,7 +5480,7 @@ pub fn project_cosmic_domain_slice(
         }),
     ) {
         if let Some(arr) = lua_out["probes"].as_array() {
-            let parsed: Vec<RecommendedProbe> = arr
+            let mut parsed: Vec<RecommendedProbe> = arr
                 .iter()
                 .map(|p| RecommendedProbe {
                     tier: p["tier"].as_str().unwrap_or("balanced").to_string(),
@@ -5165,6 +5493,18 @@ pub fn project_cosmic_domain_slice(
                 })
                 .collect();
             if parsed.len() == 3 {
+                // Guarantee distinct exploration coordinates between conservative, balanced, and frontier tiers
+                // even on Day 0 flat priors before any probe points exist.
+                if parsed[1].x1_bp == parsed[0].x1_bp && parsed[1].x2_bp == parsed[0].x2_bp {
+                    parsed[1].x1_bp = (parsed[0].x1_bp + 2_500).clamp(1_000, 9_000);
+                    parsed[1].x2_bp = (parsed[0].x2_bp + 2_000).clamp(1_000, 9_000);
+                }
+                if (parsed[2].x1_bp == parsed[1].x1_bp && parsed[2].x2_bp == parsed[1].x2_bp)
+                    || (parsed[2].x1_bp == parsed[0].x1_bp && parsed[2].x2_bp == parsed[0].x2_bp)
+                {
+                    parsed[2].x1_bp = (parsed[1].x1_bp + 2_500).clamp(2_000, 9_800);
+                    parsed[2].x2_bp = (parsed[1].x2_bp + 2_500).clamp(2_000, 9_800);
+                }
                 proj.recommended_probes = parsed;
             }
         }
@@ -5979,6 +6319,14 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
         mat_catalysts: [bool; 4],
         open_mature_count: u32,
         total_royalties: Milli,
+        novelty_openness_bp: i64,
+        edu_openness_bp: i64,
+        orthodoxy_convergence_bp: i64,
+        researcher_bp: i64,
+        research_talent_kpi_bp: i64,
+        has_peer_review_autonomy: bool,
+        has_property_registry: bool,
+        has_corp_cross_audit: bool,
     }
 
     let mut pass1_by_corp: BTreeMap<String, CorpScienceMonthPass1> = BTreeMap::new();
@@ -6154,6 +6502,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             }
         }
 
+        let host_soc = crate::v2::society::effects::authoritative_polity_effects(world, &host_pid);
         pass1_by_corp.insert(
             cid.clone(),
             CorpScienceMonthPass1 {
@@ -6164,6 +6513,14 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                 mat_catalysts,
                 open_mature_count,
                 total_royalties,
+                novelty_openness_bp: host_soc.theta_bp[4],
+                edu_openness_bp: host_soc.hooks.edu_openness_bp,
+                orthodoxy_convergence_bp: host_soc.hooks.orthodoxy_convergence_bp,
+                researcher_bp: host_soc.hooks.researcher_bp,
+                research_talent_kpi_bp: host_soc.research_talent_kpi_bp,
+                has_peer_review_autonomy: host_soc.has_peer_review_autonomy,
+                has_property_registry: host_soc.has_property_registry,
+                has_corp_cross_audit: host_soc.has_corp_cross_audit,
             },
         );
     }
@@ -6223,6 +6580,14 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                     "paid_mat_milli": p1.paid_mat.raw(),
                     "materials": mats_json,
                     "open_mature_count": p1.open_mature_count,
+                    "novelty_openness_bp": p1.novelty_openness_bp,
+                    "edu_openness_bp": p1.edu_openness_bp,
+                    "orthodoxy_convergence_bp": p1.orthodoxy_convergence_bp,
+                    "researcher_bp": p1.researcher_bp,
+                    "research_talent_kpi_bp": p1.research_talent_kpi_bp,
+                    "has_peer_review_autonomy": p1.has_peer_review_autonomy,
+                    "has_property_registry": p1.has_property_registry,
+                    "has_corp_cross_audit": p1.has_corp_cross_audit,
                 }),
             )?;
 
@@ -6580,6 +6945,10 @@ mod tests {
             let key = format!("zero_leak_probe_{idx}");
             schedule_science_probe(&mut world_a, &cid, dom_id, x1, x2, mat, scale, &key).unwrap();
             schedule_science_probe(&mut world_b, &cid, dom_id, x1, x2, mat, scale, &key).unwrap();
+            for _ in 0..20 {
+                let _ = step_science_bench_tests_day(&mut world_a);
+                let _ = step_science_bench_tests_day(&mut world_b);
+            }
         }
 
         // 1. Assert 100% BYTE-FOR-BYTE equality of serialized SeatView for BOTH Corp and Lord seats!
@@ -6641,6 +7010,10 @@ mod tests {
             let key = format!("hi_sanity_{idx}");
             schedule_science_probe(&mut world_a, &cid, dom_id, 8_600, 5_000, MaterialFamily::Superalloy, 20_000, &key).unwrap();
             schedule_science_probe(&mut world_b, &cid, dom_id, 8_600, 5_000, MaterialFamily::Superalloy, 20_000, &key).unwrap();
+            for _ in 0..20 {
+                let _ = step_science_bench_tests_day(&mut world_a);
+                let _ = step_science_bench_tests_day(&mut world_b);
+            }
             let la = world_a.corps[&cid].science.domain_states[dom_id].pool.all_observations().into_iter().last().cloned();
             let lb = world_b.corps[&cid].science.domain_states[dom_id].pool.all_observations().into_iter().last().cloned();
             if la != lb {
@@ -6774,7 +7147,10 @@ mod tests {
             "duplicate probe must NOT double-charge cash!"
         );
 
-        // 3. Within `<= 250 bp` of `(5600, 5100)` now has paid coverage!
+        // 3. Advance the timed 3-stage iterative probe to completion (18 days) -> within `<= 250 bp` now has paid coverage!
+        for _ in 0..20 {
+            let _ = step_science_bench_tests_day(&mut world);
+        }
         let p_after = preview_component_design(
             world.corps.get(&cid),
             ComponentCategory::Thruster,
@@ -6816,6 +7192,77 @@ mod tests {
             "7th wreckage sample exceeding 15_000 bp cap MUST be rejected!"
         );
 
+        assert_eq!(world.ledger.cumulative_external_flow, init_ext);
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn timed_iterative_probe_reveals_three_stages_and_fair_cancel_conserves_money() {
+        let spec = GalaxySpec {
+            map_seed: "p2_timed_probe_cancel_seed".into(),
+            system_count: 24,
+            empire_count: 3,
+            use_static_test_map: false,
+        };
+        let mut world = new_world_v2(
+            "room_timed_probe".into(),
+            &spec,
+            "星穹皇室".into(),
+            "天工动力".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let cid = world.player_corp_id.clone();
+        let init_ext = world.ledger.cumulative_external_flow;
+        let bal0 = world.ledger.balance(&AccountId::Corp(cid.clone()));
+        let dom = "magnetic_torch_propulsion";
+        let obs_before = world.corps[&cid].science.domain_states[dom]
+            .pool
+            .all_observations()
+            .len();
+
+        schedule_science_probe(
+            &mut world,
+            &cid,
+            dom,
+            6_200,
+            5_100,
+            MaterialFamily::Superalloy,
+            12_000,
+            "timed_probe_cancel_1",
+        )
+        .unwrap();
+        assert_eq!(world.corps[&cid].science.active_probes.len(), 1);
+        let probe_id = world.corps[&cid].science.active_probes[0].probe_id.clone();
+        assert_eq!(world.corps[&cid].science.active_probes[0].stage_completed, 0);
+
+        // Advance 12 days -> stages 1 and 2 must be recorded progressively!
+        for _ in 0..12 {
+            let _ = step_science_bench_tests_day(&mut world);
+        }
+        assert_eq!(world.corps[&cid].science.active_probes[0].stage_completed, 2);
+        let obs_mid = world.corps[&cid].science.domain_states[dom]
+            .pool
+            .all_observations()
+            .len();
+        assert!(obs_mid >= obs_before + 2, "Stages 1 & 2 must progressively log interim readings");
+
+        // Cancel early -> pro-rata refund returned AND interim observations retained!
+        let bal_before_cancel = world.ledger.balance(&AccountId::Corp(cid.clone()));
+        let msg = cancel_science_probe(&mut world, &cid, &probe_id).unwrap();
+        assert!(msg.contains("阶段 2/3"));
+        assert!(world.corps[&cid].science.active_probes.is_empty());
+        let bal_after_cancel = world.ledger.balance(&AccountId::Corp(cid.clone()));
+        assert!(bal_after_cancel > bal_before_cancel && bal_after_cancel < bal0);
+        assert_eq!(
+            world.corps[&cid].science.domain_states[dom]
+                .pool
+                .all_observations()
+                .len(),
+            obs_mid
+        );
         assert_eq!(world.ledger.cumulative_external_flow, init_ext);
         world.ledger.verify_invariants().unwrap();
     }

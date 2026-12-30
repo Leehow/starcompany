@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "unbuilt_refund_bp": 8500,
+  "iterative_survey": {
+    "stage1_reveal_bp": 2500,
+    "stage2_reveal_bp": 6000,
+    "stage3_complete_bp": 10000
+  },
+  "iterative_science_probe": {
+    "base_days": 18,
+    "skunkworks_days": 14,
+    "checkpoints": 3,
+    "checkpoint_progress_bp": [3333, 6666, 10000],
+    "early_cancel_refund_bp": 8500,
+    "max_concurrent_probes_per_corp": 4
+  },
+  "naval_overhaul": {
+    "base_dock_days": 10,
+    "days_per_command_size": 4,
+    "days_per_replaced_part": 2,
+    "min_days": 6,
+    "max_days": 90
+  },
+  "ship_interior_refit": {
+    "base_refit_days": 8,
+    "days_per_changed_block": 5,
+    "min_days": 5,
+    "max_days": 75
+  },
+  "frontier_expansion": {
+    "outpost_build_days": 30,
+    "colony_setup_days_per_month": 30,
+    "colony_min_transit_days": 6,
+    "colony_conserved_migrants_pops": 200,
+    "colony_min_source_remaining_pops": 300
+  },
+  "troop_and_crew_transfer": {
+    "elite_vanguard_embark_days": 1,
+    "demobilize_cancel_refund_bp": 10000
+  },
+  "imperial_dispatches": {
+    "audit_on_site_days": 12,
+    "appoint_governor_on_site_days": 6,
+    "dismiss_governor_on_site_days": 5,
+    "purge_governor_on_site_days": 10,
+    "enfeoff_noble_on_site_days": 14,
+    "revoke_house_on_site_days": 12,
+    "appease_house_on_site_days": 6,
+    "invest_planet_work_days": 15,
+    "subsidize_firm_work_days": 10,
+    "subsidize_corp_work_days": 10,
+    "infiltrate_intel_on_site_days": 18,
+    "reverse_engineer_base_days": 24,
+    "purge_rift_work_days": 20
+  },
+  "institution_rollout": {
+    "base_days": 18,
+    "min_planet_step_days": 4,
+    "cancel_refund_bp": 8000
+  },
+  "procurement_cancel": {
+    "unstarted_lot_refund_bp": 9000,
+    "in_progress_hull_forfeit_bp": 3500
+  }
+}

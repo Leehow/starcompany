@@ -18,6 +18,7 @@ use crate::v2::policy_host::eval_data_lua_policy;
 use crate::v2::society::state::{
     AscensionCrisisStage, AscensionRouteState, CrisisIntent, PhaseTransitionHook,
 };
+use crate::CoreError;
 use crate::v2::types::{ColonizationStage, OwnerId, WorldV2};
 
 fn parse_stage(s: &str) -> AscensionCrisisStage {
@@ -441,4 +442,108 @@ pub fn evaluate_ascension_signals_and_intents_with_mach(
     }
 
     notes
+}
+
+/// Authoritative Lord command to formally proclaim an eligible Civilization Ascension route.
+/// Applies real emergent phase-transition state (proclaimed flag + blowback impulse toward the
+/// corresponding wild crisis + route-specific institutional/demographic/productive shifts read
+/// from Layer-1 JSON `compact_and_ascension.json -> ascension_rules`).
+pub fn apply_proclaim_ascension(
+    world: &mut WorldV2,
+    polity_id: &str,
+    route_id: &str,
+) -> Result<String, CoreError> {
+    let data = world.data_arc();
+    let route_def = data
+        .section(&format!("/society/compact_and_ascension/ascension_routes/{route_id}"))
+        .ok_or_else(|| CoreError::InvalidAction(format!("未知飞升星途：{route_id}")))?;
+    let label_zh = route_def["label_zh"]
+        .as_str()
+        .unwrap_or(route_id)
+        .to_string();
+    let wild_faction = route_def["wild_faction"].as_str().unwrap_or("").to_string();
+    let impulse_bp = data
+        .i64_at(
+            "/society/compact_and_ascension/ascension_rules/proclamation_blowback_impulse_bp",
+            1_800,
+        )
+        .clamp(0, 5_000) as u16;
+    let trigger_bp = route_def["blowback_trigger_bp"].as_u64().unwrap_or(7_500) as u16;
+    let month = world.clock.month_index();
+    let pol_name = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| polity_id.to_string());
+    let cap_sys = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_system_id.clone())
+        .unwrap_or_default();
+
+    let (new_blowback, trigger_crisis) = {
+        let ps = world
+            .society
+            .polities
+            .get_mut(polity_id)
+            .ok_or_else(|| CoreError::InvalidAction("政权社会状态未初始化".into()))?;
+        let Some(st) = ps.ascension_routes.get_mut(route_id) else {
+            return Err(CoreError::InvalidAction(format!(
+                "「{label_zh}」尚未生成月度相变评估，请先推进至少 1 个月。"
+            )));
+        };
+        if st.proclaimed {
+            return Err(CoreError::InvalidAction(format!(
+                "本国已正式开启「{label_zh}」文明飞升，无需重复宣告。"
+            )));
+        }
+        if !st.eligible {
+            let reason = if st.blockers_zh.is_empty() {
+                "尚未满足跨层共振、物质承载与持续月数条件".to_string()
+            } else {
+                st.blockers_zh.join("；")
+            };
+            return Err(CoreError::InvalidAction(format!(
+                "「{label_zh}」尚未就绪：{reason}"
+            )));
+        }
+        st.proclaimed = true;
+        st.proclaimed_month = Some(month);
+        st.blowback_pressure_bp = st.blowback_pressure_bp.saturating_add(impulse_bp).min(10_000);
+        if route_id == "silicon_forge" {
+            ps.runtime.silicon_coprocessor_online = true;
+        }
+        let trig = !wild_faction.is_empty() && st.blowback_pressure_bp >= trigger_bp;
+        if trig {
+            st.crisis_stage = AscensionCrisisStage::OutbreakIntentQueued;
+            st.last_crisis_month = Some(month);
+        }
+        (st.blowback_pressure_bp, trig)
+    };
+
+    if trigger_crisis && !wild_faction.is_empty() {
+        world.society.pending_crisis_intents.push(CrisisIntent {
+            intent_id: format!("asc_proclaim_{polity_id}_{route_id}_{month}"),
+            route_id: route_id.to_string(),
+            wild_faction_id: wild_faction,
+            source_polity_id: polity_id.to_string(),
+            target_system_id: cap_sys,
+            pressure_bp: new_blowback,
+            created_month: month,
+            consumed: false,
+        });
+    }
+
+    let summary_zh = format!(
+        "【文明飞升宣告】{pol_name} 正式跨入「{label_zh}」文明相变纪元（当前反噬压 {}.{}%）！",
+        new_blowback / 100,
+        (new_blowback % 100) / 10
+    );
+    world.society.phase_transition_hooks.push(PhaseTransitionHook {
+        polity_id: polity_id.to_string(),
+        route_id: route_id.to_string(),
+        triggered_month: month,
+        summary_zh: summary_zh.clone(),
+    });
+    Ok(summary_zh)
 }

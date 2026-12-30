@@ -221,6 +221,76 @@ fn render_orders(out: &mut String, view: &Value, role: &str) {
                 s(j, "/survey_id")
             ));
         }
+        for j in rows(view, "/military/vanguard/recruit_queue") {
+            out.push_str(&format!(
+                "试炼 {} {}/{}天 可退 {:.1} Cr | cancel_vanguard_recruit job_id={}\n",
+                s(j, "/custom_name"),
+                i(j, "/completed_days"),
+                i(j, "/total_days"),
+                f(j, "/refundable"),
+                s(j, "/job_id")
+            ));
+        }
+        for j in rows(view, "/military/vanguard/forge_queue") {
+            out.push_str(&format!(
+                "单兵研造 {} {}/{}天 可退 {:.1} Cr | cancel_wargear_job job_id={}\n",
+                s(j, "/label_zh"),
+                i(j, "/completed_days"),
+                i(j, "/total_days"),
+                f(j, "/refundable"),
+                s(j, "/job_id")
+            ));
+        }
+        for j in rows(view, "/military/vanguard/refit_queue") {
+            out.push_str(&format!(
+                "战甲换装 {} {}/{}天 | cancel_vanguard_refit job_id={}\n",
+                s(j, "/warrior_name"),
+                i(j, "/completed_days"),
+                i(j, "/total_days"),
+                s(j, "/job_id")
+            ));
+        }
+        for j in rows(view, "/military/vanguard/revival_queue") {
+            out.push_str(&format!(
+                "英雄复活 {} 成功率{} {}/{}天 可退 {:.1} Cr | cancel_vanguard_revival job_id={}\n",
+                s(j, "/warrior_name"),
+                fmt_bp(i(j, "/success_chance_bp")),
+                i(j, "/completed_days"),
+                i(j, "/total_days"),
+                f(j, "/refundable"),
+                s(j, "/job_id")
+            ));
+        }
+    }
+    if role == "corp" {
+        for j in rows(view, "/corp/vanguard_workshop/forge_queue") {
+            out.push_str(&format!(
+                "巨企单兵研造 {} {}/{}天 可退 {:.1} Cr | cancel_wargear_job job_id={}\n",
+                s(j, "/label_zh"),
+                i(j, "/completed_days"),
+                i(j, "/total_days"),
+                f(j, "/refundable"),
+                s(j, "/job_id")
+            ));
+        }
+    }
+    for j in rows(view, "/timed_ops") {
+        let cmd = s(j, "/cancel_command");
+        let arg = match cmd {
+            "cancel_system_claim" => format!("system_id={}", s(j, "/target_id")),
+            "cancel_colonization" => format!("planet_id={}", s(j, "/target_id")),
+            "cancel_science_probe" => format!("probe_id={}", s(j, "/job_id")),
+            "cancel_imperial_dispatch" => format!("dispatch_id={}", s(j, "/job_id")),
+            "cancel_institution_rollout" => format!("runtime_id={}", s(j, "/job_id")),
+            _ => format!("job_id={}", s(j, "/job_id")),
+        };
+        out.push_str(&format!(
+            "在途工单 {} {}/{}天 可退 {:.1} Cr | {cmd} {arg}\n",
+            s(j, "/label_zh"),
+            i(j, "/completed_days"),
+            i(j, "/total_days"),
+            f(j, "/refundable")
+        ));
     }
     for t in rows(view, "/contracts/tenders")
         .filter(|t| matches!(s(t, "/status"), "open" | "corp_quoted"))
@@ -471,7 +541,7 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
             over_flag,
             i(pol, "/owned_system_count"),
             i(pol, "/operational_planet_count"),
-            fmt_pop(i(pol, "/total_population") * 100_000),
+            fmt_pop(i(pol, "/total_population") * 1_000_000),
             fmt_pop(i(pol, "/total_military_persons")),
             i(pol, "/warship_count"),
             f(view, "/fiscal/last_city_consumption_tax"),
@@ -607,10 +677,14 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
 
 fn render_map(out: &mut String, view: &Value) {
     out.push_str(&format!(
-        "[GALAXY MAP] surveyed={}/{} arms={} costs: survey={:.0} claim={:.0} colonize={:.0}\n",
+        "[GALAXY MAP] surveyed={}/{} arms={} fold=G{} ({:.1}c cruise, {:.1}c direct_comm, {:.1}c relay) costs: survey={:.0} claim={:.0} colonize={:.0}\n",
         i(view, "/galaxy/surveyed_count"),
         i(view, "/galaxy/system_count"),
         i(view, "/galaxy/spiral_arms"),
+        i(view, "/galaxy/fold_gen").max(1),
+        (i(view, "/galaxy/fold_cruise_milli_c") as f64) / 1000.0,
+        (i(view, "/galaxy/direct_comm_milli_c") as f64) / 1000.0,
+        (i(view, "/galaxy/relay_comm_milli_c") as f64) / 1000.0,
         f(view, "/galaxy/survey_cost"),
         f(view, "/galaxy/claim_cost"),
         f(view, "/galaxy/colonize_cost"),
@@ -852,12 +926,44 @@ fn render_planets(out: &mut String, view: &Value) {
             f(p, "/economy/city_consumption_tax"),
             f(p, "/economy/corporate_tax_total"),
             f(p, "/economy/monthly_gdp"),
-            fmt_pop(i(p, "/population") * 100_000),
+            fmt_pop(i(p, "/population") * 1_000_000),
             fmt_bp(i(p, "/stability_bp")),
             civic_str.join(", "),
             p.get("civic_queue").and_then(Value::as_array).map_or(0, Vec::len),
             s(p, "/last_ai_note"),
         ));
+        if let Some(d) = p.pointer("/economy/demographics").and_then(Value::as_object) {
+            let ann_pct = d.get("annualized_natural_bp").and_then(Value::as_i64).unwrap_or(0) as f64 / 100.0;
+            let ppm_to_ann = |k: &str| -> f64 {
+                d.get(k).and_then(Value::as_i64).unwrap_or(0) as f64 * 12.0 / 10_000.0
+            };
+            let mat = d.get("last_maturing_persons").and_then(Value::as_i64).unwrap_or(0);
+            let exits = d.get("last_exits_persons").and_then(Value::as_i64).unwrap_or(0);
+            let mig = d.get("last_migration_persons").and_then(Value::as_i64).unwrap_or(0);
+            let net = d.get("net_change_persons").and_then(Value::as_i64).unwrap_or(0);
+            out.push_str(&format!(
+                "    demographics: working_age_ann={:+.2}%/yr [base={:+.2}% rearing(skill={})={:+.2}% housing(occ={})={:+.2}% food={:+.2}% happy={:+.2}% tax={:+.2}% war(fat={})={:+.2}% | retire({}m)=-{:.2}% mort=-{:.2}% | lag={}m mat=+{} exit=-{} mig={:+} net={:+}]\n",
+                ann_pct,
+                ppm_to_ann("base_entry_ppm"),
+                fmt_bp(d.get("weighted_skill_bp").and_then(Value::as_i64).unwrap_or(0)),
+                -ppm_to_ann("rearing_drag_ppm"),
+                fmt_bp(d.get("housing_occupancy_bp").and_then(Value::as_i64).unwrap_or(0)),
+                ppm_to_ann("housing_effect_ppm"),
+                ppm_to_ann("food_effect_ppm"),
+                ppm_to_ann("happiness_effect_ppm"),
+                ppm_to_ann("city_tax_effect_ppm"),
+                fmt_bp(d.get("war_fatigue_bp").and_then(Value::as_i64).unwrap_or(0)),
+                -ppm_to_ann("war_fatigue_drag_ppm"),
+                d.get("working_career_months").and_then(Value::as_i64).unwrap_or(480),
+                ppm_to_ann("retirement_outflow_ppm"),
+                ppm_to_ann("excess_mortality_ppm"),
+                d.get("lag_months").and_then(Value::as_i64).unwrap_or(24),
+                fmt_pop(mat),
+                fmt_pop(exits),
+                mig,
+                net,
+            ));
+        }
         if let Some(surf) = p.get("surface").and_then(Value::as_object) {
             let temp_c = surf.get("mean_temp_deci_c").and_then(Value::as_i64).unwrap_or(0) as f64 / 10.0;
             out.push_str(&format!(
@@ -1259,7 +1365,14 @@ fn render_markets(out: &mut String, view: &Value) {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .map(|p| format!("{}({})", s(p, "/polity_name"), s(p, "/polity_id")))
+                .map(|p| {
+                    let tag = if b(p, "/is_trade_pact") {
+                        "通商条约"
+                    } else {
+                        "相遇通商"
+                    };
+                    format!("{}({}/{})", s(p, "/polity_name"), s(p, "/polity_id"), tag)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1267,7 +1380,7 @@ fn render_markets(out: &mut String, view: &Value) {
         "[DOMESTIC & INTERSTELLAR MARKETS] city_tax={} rd_subsidy={:.1}/m | interstellar={} partners=[{}]\n",
         fmt_bp(i(view, "/fiscal/city_consumption_tax_bp")),
         f(view, "/fiscal/rd_monthly_subsidy"),
-        if intl_open { "OPEN" } else { "CLOSED (sign open_market treaty first)" },
+        if intl_open { "OPEN" } else { "CLOSED (make first contact with another polity)" },
         if partners.is_empty() { "none".to_string() } else { partners.join(", ") },
     ));
     let tariffs = view.pointer("/fiscal/tariffs").and_then(Value::as_array);
@@ -1522,6 +1635,46 @@ fn render_fleets(out: &mut String, view: &Value) {
                 s(ci, "/recommended_counter_zh"),
             ));
         }
+    }
+    if let Some(vg) = view.pointer("/military/vanguard").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "\n--- VANGUARD ELITE & 6-SLOT WARGEAR ({} | Lv.{} {}) ---\n",
+            s(vg, "/doctrine_label_zh"),
+            i(vg, "/evolution/level"),
+            s(vg, "/evolution/stage_label_zh")
+        ));
+        if let Some(apex) = vg.get("apex").filter(|v| v.is_object()) {
+            out.push_str(&format!(
+                "  [APEX] id={} 「{}」{} ({}) status={} armor={} pen={} fp={} hp={}\n",
+                s(apex, "/id"),
+                s(apex, "/honorific_title"),
+                s(apex, "/name"),
+                s(apex, "/title_zh"),
+                s(apex, "/status_kind"),
+                i(apex, "/stats/armor_tier"),
+                i(apex, "/stats/penetration"),
+                i(apex, "/stats/firepower"),
+                fmt_bp(i(apex, "/hp_bp")),
+            ));
+        }
+        if let Some(ws) = vg.get("warriors").and_then(Value::as_array) {
+            for w in ws {
+                out.push_str(&format!(
+                    "  [WARRIOR] id={} 「{}」{} status={} loc={} armor={} pen={} fp={} hp={} kills={}\n",
+                    s(w, "/id"),
+                    s(w, "/honorific_title"),
+                    s(w, "/name"),
+                    s(w, "/status_kind"),
+                    s(w, "/location_id"),
+                    i(w, "/stats/armor_tier"),
+                    i(w, "/stats/penetration"),
+                    i(w, "/stats/firepower"),
+                    fmt_bp(i(w, "/hp_bp")),
+                    i(w, "/kills_total"),
+                ));
+            }
+        }
+        out.push_str("  cmds: consolidate_strike_fleets | set_force_doctrine | start_vanguard_recruit | customize_vanguard_warrior | start_wargear_forge_or_rd | start_vanguard_equip_refit | embark_vanguard_warrior | start_vanguard_revival\n");
     }
     if let Some(gw) = view.pointer("/military/ground_warfare").filter(|v| v.is_object()) {
         out.push_str(&format!(
@@ -1988,21 +2141,76 @@ fn render_contracts(out: &mut String, view: &Value) {
         b(view, "/charter/audit_right"),
         b(view, "/charter/arms_export"),
     ));
+    if let Some(corp) = view.get("corp") {
+        let cname = s(corp, "/name");
+        if !cname.is_empty() {
+            let cash_str = corp
+                .get("cash")
+                .and_then(Value::as_f64)
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "hidden".into());
+            let wages_due = f(corp, "/wages_payable");
+            let overdue = f(corp, "/bank_overdue");
+            let floor = f(corp, "/recovery_cash_floor");
+            let distress_m = i(corp, "/distress_months");
+            let recv = b(corp, "/receivership_active");
+            out.push_str(&format!(
+                "  [HOST MEGACORP] {} ({}) cash={} wages_due={:.1} overdue={:.1} recovery_floor={:.1} distress={}m receivership={}",
+                cname,
+                s(corp, "/id"),
+                cash_str,
+                wages_due,
+                overdue,
+                floor,
+                distress_m,
+                recv,
+            ));
+            if recv || distress_m > 0 || wages_due > 0.0 {
+                out.push_str(" | rescue: subsidize_player_corp amount=600");
+                if recv {
+                    out.push_str(" OR resolve_receivership branch=1|2|3");
+                }
+            }
+            out.push('\n');
+        }
+    }
     if let Some(rfqs) = view.pointer("/contracts/tenders").and_then(Value::as_array) {
         out.push_str(&format!("  Tenders/RFQs ({}) · 授标或征用时支付全款\n", rfqs.len()));
         for r in rfqs {
+            let buyer_lbl = if !s(r, "/buyer_polity_name").is_empty() {
+                format!("{}({})", s(r, "/buyer_polity_name"), s(r, "/buyer_polity"))
+            } else {
+                s(r, "/buyer_polity").to_string()
+            };
+            let seller_lbl = if !s(r, "/corp_quote_seller_name").is_empty() {
+                let sp = s(r, "/corp_quote_seller_polity_name");
+                let tag = if s(r, "/corp_quote_seller_polity_id") == s(r, "/buyer_polity") {
+                    "本国巨企"
+                } else {
+                    "跨国巨企"
+                };
+                format!("{}[{tag}·{sp}]", s(r, "/corp_quote_seller_name"))
+            } else {
+                "巨企报价".to_string()
+            };
             out.push_str(&format!(
-                "    {} ({}) hull={} qty={} status={} deadline=d{}\n",
+                "    {} ({}) buyer={} hull={} qty={} status={} deadline=d{}\n",
                 s(r, "/id"),
                 s(r, "/title"),
+                buyer_lbl,
                 s(r, "/hull_class"),
                 i(r, "/quantity"),
                 s(r, "/status"),
                 i(r, "/deadline_day"),
             ));
-            out.push_str(&format!("    本国报价={} · {} 报价={} 可选={}\n",
-                r["corp_quote_unit_price"],s(r,"/npc_anchor_name"),
-                r["npc_anchor_unit_price"],r["partner_available"]));
+            out.push_str(&format!(
+                "    {}={} · {} 报价={} 可选={}\n",
+                seller_lbl,
+                r["corp_quote_unit_price"],
+                s(r, "/npc_anchor_name"),
+                r["npc_anchor_unit_price"],
+                r["partner_available"]
+            ));
         }
     }
     if let Some(contracts) = view.pointer("/contracts/procurements").and_then(Value::as_array) {
@@ -2337,7 +2545,7 @@ fn render_contracts(out: &mut String, view: &Value) {
                     ));
                 }
                 if unredeemed > 0 {
-                    out.push_str("    cmd: redeem_blind_box_sample_for_rd sample_id=<id> target_frontier=<KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere>\n");
+                    out.push_str("    cmd: redeem_blind_box_sample_for_rd sample_id=<id> target_frontier=<KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere|SpaceFoldAndComms>\n");
                 }
             }
             if let Some(rarr) = reps {
@@ -3620,13 +3828,14 @@ fn render_society(out: &mut String, view: &Value) {
             out.push_str("  [ASCENSION SIGNALS]\n");
             for (rid, r) in asc {
                 out.push_str(&format!(
-                    "    {rid} ({}) layers={} tag_bp={} mat={} sustain={}m eligible={} blowback={} stage={}\n",
+                    "    {rid} ({}) layers={} tag_bp={} mat={} sustain={}m eligible={} proclaimed={} blowback={} stage={}\n",
                     s(r, "/label_zh"),
                     i(r, "/covered_layers"),
                     i(r, "/tag_coverage_bp"),
                     fmt_bp(i(r, "/material_coverage_bp")),
                     i(r, "/sustained_months"),
                     b(r, "/eligible"),
+                    b(r, "/proclaimed"),
                     fmt_bp(i(r, "/blowback_pressure_bp")),
                     s(r, "/crisis_stage"),
                 ));

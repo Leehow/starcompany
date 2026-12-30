@@ -57,6 +57,8 @@ import { renderCorpRegionalCompetitorsHtml } from './regional_shipyards_ui.js';
 import { renderCorpRegimeBannerHtml } from './parliament_rebellion_ui.js';
 // --- [lord-social-science] ---
 import { renderCorpSovereignTitleBannerHtml } from './lord_society_ui.js';
+// --- [vanguard-elite-wargear] ---
+import { handleVanguardUiClick, renderCorpWargearWorkshopHtml } from './vanguard_wargear_ui.js';
 // --- [p5a-swarm-multicorp] ---
 import {
   handleVoidSwarmUiClick,
@@ -584,15 +586,15 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const items = [];
     const pe = ctx.raw?.patent_ecosystem || {};
     const activeFronts = Array.isArray(pe.active_frontiers) ? pe.active_frontiers.length : 0;
-    const openRfqs = ctx.tenders.filter((t) => (t.status === 'open' || t.status === 'corp_quoted') && (!ctx.hostPolityId || t.buyer_polity === ctx.hostPolityId)).length;
+    const unbidRfqs = ctx.tenders.filter((t) => t.status === 'open').length;
     const totalBerths = Object.values(ctx.assemblyYards || {}).reduce((s, y) => s + num(y?.berths, 0), 0);
     const busyJobs = (ctx.shipyardJobs || []).filter((j) => !j.layup_mooring).length;
 
     if (activeFronts === 0 && activeTab !== 'rd_design') {
-      items.push({ tab: 'rd_design', step: 'science_budget', text: '🔬 尚未选定主力研发方向 · 点此勾选六大工程 →' });
+      items.push({ tab: 'rd_design', step: 'science_budget', text: '🔬 尚未选定主力研发方向 · 点此勾选七大工程 →' });
     }
-    if (openRfqs > 0 && activeTab !== 'orders') {
-      items.push({ tab: 'orders', step: '', text: `🎯 有 ${openRfqs} 份领主军购招标待报价 →` });
+    if (unbidRfqs > 0 && activeTab !== 'orders') {
+      items.push({ tab: 'orders', step: '', text: `🎯 有 ${unbidRfqs} 份领主军购招标待报价 →` });
     }
     if (busyJobs === 0 && totalBerths > 0 && activeTab !== 'shipyard') {
       items.push({ tab: 'shipyard', step: 'drydock_launch', text: `🏗 船坞有 ${totalBerths} 个空闲泊位 · 去排产首艘星舰 →` });
@@ -650,7 +652,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   const sectionsEl = rootEl.querySelector('[data-corp-sections]');
   const sections = {
     starmap: [['routes', '🗺 星区商路图'], ['mines', '⛏ 矿权拍卖与矿区']],
-    rd_design: [['patents_vendors', '🏛 研发与专利'], ['laws_bench', '🔬 探针与试车'], ['blueprints', '📐 舰船蓝图设计']],
+    rd_design: [['patents_vendors', '🏛 研发与专利'], ['laws_bench', '🔬 探针与试车'], ['blueprints', '📐 舰船蓝图设计'], ['wargear_lab', '🛡 单兵战甲研造']],
     finance: [['filings', '📑 损益财报与资本'], ['prices', '📈 全产业链物价']],
   };
   const mapMountEl = rootEl.querySelector('[data-corp-map-mount]');
@@ -670,7 +672,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     requestRender: () => {
       if (activeTab === 'rd_design' && subTabs.rd_design === 'blueprints' && !isUserEditing()) renderCurrentTab(true);
     },
-    onSaveAndPitch: ({ name, layout, askPrototypePrice }) => {
+    onSaveAndPitch: ({ name, layout, askPrototypePrice, askPrice, alreadySubmitted }) => {
       const snapCtx = normalizeCorpView(lastView || getView?.());
       const knownBpIds = new Set(snapCtx.blueprints.map((b) => b.id));
       const cleanName = String(name || '').trim() || '积木定制巨轮';
@@ -678,16 +680,18 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         knownBpIds,
         expectedName: cleanName.slice(0, 36),
         targetPolityId: snapCtx.hostPolityId || 'empire_0',
-        askPrototypePrice: Math.max(100, Math.round(num(askPrototypePrice, 1500))),
+        askPrototypePrice: Math.max(100, Math.round(num(askPrototypePrice ?? askPrice, 1500))),
         pitchKind: 'new_hull_program',
         createdAtMs: Date.now(),
       };
-      sendCmd?.({
-        type: 'design_macro_block_blueprint',
-        name: cleanName,
-        layout,
-        blueprint_id: null,
-      });
+      if (!alreadySubmitted && layout) {
+        sendCmd?.({
+          type: 'design_macro_block_blueprint',
+          name: cleanName,
+          layout,
+          blueprint_id: null,
+        });
+      }
       setTab('orders');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
@@ -894,8 +898,39 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     `).join(''));
   }
 
+  function renderCorpTimedOpsStripHtml(rawView) {
+    const ops = toList(rawView?.timed_ops);
+    if (!ops.length) return '';
+    return `
+      <details class="v2-fold" open style="margin-bottom:10px;border:1px solid rgba(56,189,248,0.28);background:rgba(15,23,42,0.55);border-radius:8px;padding:6px 10px">
+        <summary style="cursor:pointer;font-size:12px;color:#7dd3fc">
+          ⏳ 在途实验室探针与船坞工单（${ops.length} 项 · 实时进度 / 可随时中止退费）
+        </summary>
+        <div class="v2-col" style="gap:6px;margin-top:7px">
+          ${ops.map((op) => {
+            const pct = Math.max(0, Math.min(100, Math.round((num(op.completed_days, 0) / Math.max(1, num(op.total_days, 1))) * 100)));
+            const refCr = num(op.refundable, 0);
+            return `
+              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;background:rgba(0,0,0,0.3);border:1px solid rgba(148,163,184,0.18);font-size:11.5px">
+                <span style="min-width:170px;font-weight:600;color:#e2e8f0">${escapeHtml(op.label_zh)}</span>
+                <progress value="${num(op.completed_days, 0)}" max="${Math.max(1, num(op.total_days, 1))}" style="flex:1;height:10px"></progress>
+                <span class="v2-mono v2-cyan" style="min-width:86px;text-align:right">${pct}% · 剩${num(op.days_left, 0)}日</span>
+                ${refCr > 0 ? `<span class="v2-mono" style="color:#fde68a;font-size:11px">退~${fmt(refCr, 0)}Cr</span>` : ''}
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-danger"
+                  data-cancel-timed-op="${escapeHtml(op.cancel_command)}"
+                  data-job-id="${escapeHtml(op.job_id)}"
+                  data-target-id="${escapeHtml(op.target_id)}">✕ 取消</button>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </details>
+    `;
+  }
+
   function paintBody(html) {
-    morphHtml(bodyMountEl, html);
+    const strip = html ? renderCorpTimedOpsStripHtml(lastView || getView?.()) : '';
+    morphHtml(bodyMountEl, strip + html);
   }
 
   // ==================== TAB 1: SECTOR TRADE ROUTE & ORE STAR MAP ====================
@@ -1000,7 +1035,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                   <strong>🌍 ${escapeHtml(pl.name)}</strong>
                   <span class="v2-pill">${escapeHtml(GOV_MODE_ZH[pl.governance_mode] || pl.governance_mode || '未建制')}</span>
                 </div>
-                <div class="v2-muted" style="font-size:11px">人口 ${fmtPop(num(pl.population) * 100_000)} · 稳定度 ${fmtBp(pl.stability_bp)} · 基建 ${fmtBp(pl.infra_score_bp)}</div>
+                <div class="v2-muted" style="font-size:11px">可工作人口 ${fmtPop(num(pl.population) * 1_000_000)} · 稳定度 ${fmtBp(pl.stability_bp)} · 基建 ${fmtBp(pl.infra_score_bp)}</div>
                 ${(pl.deposits || []).map((d) => {
                   const st = getResourceSpec(d.resource_id);
                   return `
@@ -1414,7 +1449,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                 const maxSkus = num(ws.level, 1) * 2;
                 const catComps = ctx.certifiedComponents.filter((c) => c.category === wm.category);
                 const modeMeta = LINE_MODE_META.find((m) => m.id === ws.line_mode) || LINE_MODE_META[1];
-                const upgCost = ws.level === 1 ? 450 : ws.level === 2 ? 800 : 1250;
+                const upgCost = ws.next_upgrade_cost_cr ?? (ws.level === 1 ? 480 : ws.level === 2 ? 820 : 1250);
 
                 return `
                   <div class="v2-ws-card ${myTasks.length > 0 ? 'is-busy' : ''}">
@@ -1579,7 +1614,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               <div class="v2-card" data-morph-key="sci-cosmic-domains-panel" style="padding:12px 14px;border:1px solid rgba(56,189,248,0.28)">
                 <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
                   <div class="v2-card-title" style="margin:0">
-                    <span>🌌 六大工程物理实证探针（付费做实测，点亮未知性能甜点区 · ${probeCost} Cr/次）</span>
+                    <span>🌌 七大工程物理实证探针（付费做实测，逐步揭露未知性能甜点区 · ${probeCost} Cr/次）</span>
                   </div>
                   <span class="v2-muted" style="font-size:11px">稳健采样风险低 · 前沿突破收益高但可能触发过载故障</span>
                 </div>
@@ -2128,20 +2163,20 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   // ==================== TAB 5: STATE RFQs, TRUE HOUSE SHIPYARD DEALS & JIT NAVAL OVERHAULS ====================
   function renderOrdersTab(ctx) {
     const openRfqs = ctx.tenders.filter(
-      (t) => (t.status === 'open' || t.status === 'corp_quoted') && (!ctx.hostPolityId || t.buyer_polity === ctx.hostPolityId || t.corp_quote_seller_id === ctx.corp.id),
+      (t) => t.status === 'open' || t.status === 'corp_quoted',
     );
     const activeProcs = ctx.procurements.filter((p) => p.seller_is_player_corp);
     const armsAllowed = Boolean(ctx.charter?.arms_export);
 
     const pitchProposals = toList(ctx.raw?.contracts?.pitch_book?.proposals);
-    const voyCommissions = toList(ctx.raw?.voyager_book?.open_commissions);
+    const voyCommissions = toList(ctx.raw?.governance?.voyager_book?.open_commissions || ctx.raw?.voyager_book?.open_commissions);
 
     paintBody(`
       ${renderCorpGuidanceStripHtml(ctx)}
       <div class="v2-section-banner">
         <div>
-          <h2>📋 国家军购投标、贵族造船单与舰队大修</h2>
-          <p>军购、贵族与勘探订单均在签约时收齐货款，船厂自动按单订料排产，交付时不重复收款。</p>
+          <h2>📋 本国与跨国军购投标、贵族造船单与舰队大修</h2>
+          <p>已相遇且未交战的各国军购招标均可参与跨国竞价；签约收齐货款，船厂自动按单订料排产。</p>
         </div>
         <span class="v2-pill ${armsAllowed ? 'v2-pill-good' : 'v2-pill-danger'}">宪章贵族军售：${armsAllowed ? '合法允许' : '严禁（私售将触发海关审计重罚）'}</span>
       </div>
@@ -2151,42 +2186,49 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       ${renderCorpSovereignTitleBannerHtml(ctx.raw)}
       ${renderCorpRegimeBannerHtml(ctx.raw)}
 
-      <!-- Open 72h RFQs (Primary Actionable Card on Top!) -->
+      <!-- Open RFQs (Domestic + Met Foreign Civilizations!) -->
       <div class="v2-card">
-        <div class="v2-card-title"><span>🎯 领主公开军购招标 (${openRfqs.length} 项)</span></div>
-        ${openRfqs.length === 0 ? '<div class="v2-empty">领主当前尚未发布待报价的军购招标。你可先在「船厂产线」建造采矿船或商船积累现金，或在「研发蓝图 · 研发与专利」推进研发。</div>' : `
+        <div class="v2-card-title"><span>🎯 公开军购招标 (${openRfqs.length} 项 · 含本国与已建交星际帝国)</span></div>
+        ${openRfqs.length === 0 ? '<div class="v2-empty">当前暂无可竞标的本国或跨国军购招标。你可先在「船厂产线」建造采矿船或商船积累现金，或在「研发蓝图 · 研发与专利」推进研发。</div>' : `
           <div class="v2-col">
             ${openRfqs.map((t) => {
               const hullClass = t.hull_class;
+              const isForeignTender = Boolean(ctx.hostPolityId && t.buyer_polity && t.buyer_polity !== ctx.hostPolityId);
               const npcPrice = num(t.npc_anchor_unit_price, 2000);
               const matchingBps = ctx.blueprints
                 .filter((b) => b.hull_class === hullClass)
                 .map((b) => ({ bp: b, ok: bpMeetsTender(b, t) }))
                 .sort((a, b) => Number(b.ok) - Number(a.ok));
               const selectedBpId = t.corp_quote_blueprint_id || matchingBps.find((x) => x.ok)?.bp.id || matchingBps[0]?.bp.id || '';
-              const defaultBid = Math.round(Math.min(num(t.price_cap_per_ship, npcPrice), npcPrice * 0.96));
+              const curLead = t.corp_quote_unit_price != null ? num(t.corp_quote_unit_price) : null;
+              const isMyLead = t.corp_quote_seller_id === ctx.corp.id;
+              const defaultBid = curLead != null && !isMyLead
+                ? Math.max(50, Math.floor(curLead * 0.97))
+                : Math.round(Math.min(num(t.price_cap_per_ship, npcPrice), npcPrice * 0.96));
               const matchLeft = Math.max(0, num(t.matching_deadline_day) - ctx.day);
               return `
                 <form class="v2-bay-card" data-form-quote="${escapeHtml(t.id)}">
                   <div class="v2-between">
                     <div>
+                      <span class="v2-pill ${isForeignTender ? 'v2-pill-cyan' : 'v2-pill-gold'}" style="margin-right:6px">${isForeignTender ? `🌐 跨国 · ${escapeHtml(t.buyer_polity_name || t.buyer_polity)}` : '🏛 本国招标'}</span>
                       <strong style="font-size:14.5px;color:#7dd3fc">${escapeHtml(t.title)}</strong>
                       <span class="v2-pill v2-pill-cyan" style="margin-left:6px">${escapeHtml(hullLabel(hullClass))} × ${t.quantity}</span>
                       <span class="v2-pill" style="margin-left:4px">限价 ${fmt(t.price_cap_per_ship)}/艘</span>
                     </div>
-                    <span class="v2-pill ${matchLeft > 0 ? 'v2-pill-warn' : 'v2-pill-danger'}">匹配窗口剩 ${matchLeft} 日</span>
+                    <span class="v2-pill ${matchLeft > 0 ? 'v2-pill-warn' : 'v2-pill-good'}">${matchLeft > 0 ? `优先窗口剩 ${matchLeft} 日` : '公开竞价中'}</span>
                   </div>
-                  <div class="v2-row v2-mono" style="font-size:11.5px;color:#cbd5e1">
+                  <div class="v2-row v2-mono" style="font-size:11.5px;color:#cbd5e1;flex-wrap:wrap;gap:8px">
                     <span>指标：装甲≥${fmt(num(t.min_armor_milli) / 1000, 1)} · 火力≥${fmt(num(t.min_firepower_milli) / 1000, 1)} · Δv≥${t.min_delta_v_milli} · 舰员≤${t.max_crew_nominal || '不限'}</span>
-                    <span style="color:#fbbf24">NPC 竞争基准 (${escapeHtml(t.npc_anchor_name)})：${fmt(npcPrice, 1)}/艘</span>
+                    <span style="color:#fbbf24">基准 (${escapeHtml(t.npc_anchor_name)})：${fmt(npcPrice, 1)}/艘</span>
+                    ${curLead != null ? `<span style="color:${isMyLead ? '#4ade80' : '#f97316'}">当前领跑：${isMyLead ? '本厂' : escapeHtml(t.corp_quote_seller_name || t.corp_quote_seller_id || '他厂')} ${fmt(curLead, 1)}/艘</span>` : ''}
                   </div>
                   <div class="v2-row" style="margin-top:4px">
                     <select class="v2-select" name="blueprint_id" style="flex:1" ${matchingBps.length === 0 ? 'disabled' : ''}>
                       ${matchingBps.length === 0 ? `<option value="">暂无 ${escapeHtml(hullLabel(hullClass))} 蓝图 — 请先去蓝图设计院定型</option>` : matchingBps.map(({ bp, ok }) => `<option value="${escapeHtml(bp.id)}" ${bp.id === selectedBpId ? 'selected' : ''}>${ok ? '✓ ' : '[不达标] '}${escapeHtml(bp.name)} (Block ${num(bp.block_number, 1)} · 成本~${fmt(bp.estimated_cost, 0)})</option>`).join('')}
                     </select>
-                    <input class="v2-input v2-mono" name="unit_price" type="number" min="50" step="any" value="${t.corp_quote_unit_price ?? defaultBid}" style="width:110px">
-                    <button type="submit" class="v2-btn v2-btn-primary" ${matchingBps.length === 0 ? 'disabled' : ''}>${t.corp_quote_unit_price != null ? '更新报价' : '提交报价'}</button>
-                    ${t.status === 'corp_quoted' && t.corp_quote_seller_id === ctx.corp.id ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-withdraw-quote="${escapeHtml(t.id)}">✕ 撤回报价</button>` : ''}
+                    <input class="v2-input v2-mono" name="unit_price" type="number" min="50" step="any" value="${isMyLead && curLead != null ? curLead : defaultBid}" style="width:110px">
+                    <button type="submit" class="v2-btn v2-btn-primary" ${matchingBps.length === 0 ? 'disabled' : ''}>${isMyLead ? '更新报价' : curLead != null ? '压价竞标' : '提交报价'}</button>
+                    ${t.status === 'corp_quoted' && isMyLead ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-withdraw-quote="${escapeHtml(t.id)}">✕ 撤回报价</button>` : ''}
                   </div>
                 </form>
               `;
@@ -2471,16 +2513,19 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                         <span class="v2-pill v2-pill-cyan" style="margin-left:5px">${escapeHtml(HULL_META[sh.hull_class]?.short || sh.hull_class)}</span>
                         ${sh.origin?.hull_serial ? `<span class="v2-pill v2-pill-purple v2-mono" style="margin-left:4px;font-size:10px">${escapeHtml(sh.origin.hull_serial)} · ${escapeHtml(sh.origin.block_label)}</span>` : ''}
                         <div class="v2-mono v2-muted" style="font-size:11px;margin-top:2px">
-                          位置：${escapeHtml(sh.location_label)}${sh.in_convoy ? ' · <b class="v2-cyan">航运执行中</b>' : ''}
+                          位置：${escapeHtml(ctx.systemsMap.get(String(sh.location_label || '').replace(/^system:/, ''))?.name || String(sh.location_label || '').replace(/^system:/, ''))}${sh.in_convoy ? ' · <b class="v2-cyan">航运执行中</b>' : ''}
                           ${sh.hull_class === 'mining' ? ` · 采掘加成 +${fmtBp(Math.max(2000, num(sh.mining_yield_bp)))}` : ''}
                         </div>
                       </div>
-                      ${sh.hull_class === 'mining' ? `
-                        <select class="v2-select" data-assign-miner="${escapeHtml(sh.id)}" style="width:160px">
-                          <option value="">停泊总部待命</option>
-                          ${activeConcs.map((c) => `<option value="${escapeHtml(c.id)}" ${sh.assigned_concession_id === c.id ? 'selected' : ''}>派驻 ${escapeHtml(ctx.planetsMap.get(c.planet_id)?.name || c.id)} (${escapeHtml(resLabel(c.resource_id))})</option>`).join('')}
-                        </select>
-                      ` : ''}
+                      <div class="v2-row" style="gap:5px;flex-wrap:wrap">
+                        ${sh.hull_class === 'mining' ? `
+                          <select class="v2-select" data-assign-miner="${escapeHtml(sh.id)}" style="width:155px">
+                            <option value="">停泊总部待命</option>
+                            ${activeConcs.map((c) => `<option value="${escapeHtml(c.id)}" ${sh.assigned_concession_id === c.id ? 'selected' : ''}>派驻 ${escapeHtml(ctx.planetsMap.get(c.planet_id)?.name || c.id)} (${escapeHtml(resLabel(c.resource_id))})</option>`).join('')}
+                          </select>
+                        ` : ''}
+                        ${!sh.in_convoy ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-sell-corp-ship="${escapeHtml(sh.id)}" title="在二手船市出售该自营船以回笼现金">💰 出售变现</button>` : ''}
+                      </div>
                     </div>
                   `).join('')}
                 </div>
@@ -2497,7 +2542,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                       <div style="padding:6px 9px;border-radius:6px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28)">
                         <div class="v2-between" style="font-size:11.5px;margin-bottom:3px">
                           <span>🚚 <b>${escapeHtml(resLabel(cv.item?.item_id))} × ${fmt(cv.quantity, 1)}</b> (${escapeHtml(ctx.systemsMap.get(cv.from_system_id)?.name || cv.from_system_id)} → ${escapeHtml(ctx.systemsMap.get(cv.to_system_id)?.name || cv.to_system_id)})</span>
-                          <span class="v2-mono v2-cyan">剩 ${cv.days_left} 日</span>
+                          <div class="v2-row" style="gap:6px">
+                            <span class="v2-mono v2-cyan">剩 ${cv.days_left} 日</span>
+                            <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" style="padding:1px 6px;font-size:10.5px" data-cancel-convoy="${escapeHtml(cv.id)}">✕ 召回</button>
+                          </div>
                         </div>
                         <div class="v2-bar"><div class="v2-bar-fill" style="width:${pct}%"></div></div>
                       </div>
@@ -2571,7 +2619,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                     const buyIntlCheaper = !impEmbargo && intlBuy > 0 && intlBuy < pDom;
                     const sellIntlBetter = !expEmbargo && intlSell > pDom;
                     const hqHave = ctx.hqRawTotals.get(c.id) || 0;
-                    const q = sellQtys.get(c.id) ?? Math.max(1, Math.min(40, Math.floor(hqHave) || 10));
+                    const maxSell = Math.max(1, Math.floor(hqHave));
+                    const savedQ = sellQtys.get(c.id);
+                    const q = Math.max(1, Math.min(maxSell, savedQ != null ? savedQ : Math.min(40, maxSell)));
                     return `
                       <tr>
                         <td style="padding:5px 8px"><strong>${c.name}</strong> <small class="v2-muted">${c.kind}</small></td>
@@ -2658,6 +2708,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                           ${myStake < 10000 ? `<input type="number" class="v2-input v2-mono" data-invest-stake-pct="${escapeHtml(fm.firm_id)}" value="25" min="10" max="${Math.max(10, Math.round((10000 - myStake) / 100))}" step="5" style="width:52px" title="自定义参股/增持百分比 (%)"><button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-firm="${escapeHtml(fm.firm_id)}" data-stake="2500" data-lift="false">📈 增持</button>` : ''}
                           ${myStake <= 5000 ? `<button type="button" class="v2-btn v2-btn-sm ${shielded ? 'v2-btn-amber' : ''}" data-invest-firm="${escapeHtml(fm.firm_id)}" data-stake="${Math.max(2500, 5100 - myStake)}" data-lift="${shielded ? 'true' : 'false'}" data-fixed-stake="true">${shielded ? '⚖ 溢价和解控股' : '👑 控股 51%'}</button>` : ''}
                           ${myStake >= 2500 ? `<button type="button" class="v2-btn v2-btn-sm ${directOn ? 'v2-btn-good' : 'v2-btn-ghost'}" data-toggle-supply="${escapeHtml(fm.firm_id)}" data-enabled="${directOn ? 'false' : 'true'}">${directOn ? '✓ 40%直供中' : '🔗 开启40%直供'}</button>` : ''}
+                          ${myStake > 0 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-divest-firm="${escapeHtml(fm.firm_id)}" data-sell-stake="${Math.min(2500, myStake)}" title="按市场流动性折价减持回笼现金">📉 减持${Math.round(Math.min(2500, myStake) / 100)}%</button>` : ''}
+                          ${myStake > 2500 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-divest-firm="${escapeHtml(fm.firm_id)}" data-sell-stake="${myStake}" title="清仓全部持股迅速回笼现金">💸 清仓</button>` : ''}
                         </div>
                       </div>
                     </div>
@@ -2950,6 +3002,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     pendingRender = false;
 
     if (activeTab === 'shipyard') renderShipyardTab(ctx);
+    else if (activeTab === 'rd_design' && subTabs.rd_design === 'wargear_lab') paintBody(renderCorpWargearWorkshopHtml(ctx.raw));
     else if (activeTab === 'rd_design' && subTabs.rd_design !== 'blueprints') renderScienceTab(ctx);
     else if (activeTab === 'rd_design' && subTabs.rd_design === 'blueprints') renderBlueprintsTab(ctx);
     else if (activeTab === 'orders') renderOrdersTab(ctx);
@@ -3378,6 +3431,21 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       });
       return;
     }
+    if (btn.dataset.divestFirm) {
+      sendCmd?.({
+        type: 'divest_domestic_firm_equity',
+        firm_id: btn.dataset.divestFirm,
+        sell_stake_bp: Math.max(500, Math.min(10000, Math.round(num(btn.dataset.sellStake, 2500)))),
+      });
+      return;
+    }
+    if (btn.dataset.sellCorpShip) {
+      sendCmd?.({
+        type: 'sell_corp_ship',
+        ship_id: btn.dataset.sellCorpShip,
+      });
+      return;
+    }
     if (btn.dataset.sellRes) {
       const resId = btn.dataset.sellRes;
       const inp = stageEl.querySelector(`[data-sell-qty="${CSS.escape(resId)}"]`);
@@ -3416,6 +3484,17 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       sendCmd?.({ type: 'lobby_noble_house', house_id: btn.dataset.lobbyHouse, gift: 150 });
       return;
     }
+    if (btn.dataset.cancelTimedOp) {
+      const cmd = btn.dataset.cancelTimedOp;
+      const jobId = btn.dataset.jobId || '';
+      if (cmd === 'cancel_science_probe') return sendCmd?.({ type: cmd, probe_id: jobId });
+      if (cmd === 'cancel_imperial_dispatch') return sendCmd?.({ type: cmd, dispatch_id: jobId });
+      return sendCmd?.({ type: cmd, job_id: jobId });
+    }
+    if (btn.dataset.cancelConvoy) {
+      sendCmd?.({ type: 'cancel_logistics_convoy', convoy_id: btn.dataset.cancelConvoy });
+      return;
+    }
     if (btn.dataset.scheduleProbe) {
       const domId = btn.dataset.scheduleProbe;
       const x1 = Math.max(1000, Math.min(10000, Math.round(num(btn.dataset.probeX1, 5000))));
@@ -3448,6 +3527,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [p3-boarding-cutaway] ---
     if (handleShipCutawayUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
+      return;
+    }
+    // --- [vanguard-elite-wargear] ---
+    if (handleVanguardUiClick(ev.target, stageEl, sendCmd, () => renderCurrentTab(true))) {
       return;
     }
     // --- [phase2-patent-ecosystem] ---
@@ -3528,6 +3611,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [p3-boarding-cutaway] ---
     if (handleShipCutawayUiSubmit(form, sendCmd)) {
+      return;
+    }
+    // --- [vanguard-elite-wargear] ---
+    if (handleVanguardUiClick(ev.target, stageEl, sendCmd, () => renderCurrentTab(true))) {
       return;
     }
     // --- [phase2-patent-ecosystem] ---

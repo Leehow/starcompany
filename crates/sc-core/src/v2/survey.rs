@@ -243,8 +243,11 @@ pub(super) fn cancel_expedition(
         .position(|o| o.system_id == sys)
         .ok_or_else(|| CoreError::InvalidAction("未找到勘探任务".into()))?;
     let o = &agency.orders[i];
-    let refund =
-        super::work_orders::settle(&mut w.ledger, &o.id, 10_000 - u64::from(o.progress_bp))?;
+    let total_units = 10_000u64 + u64::from(o.transit_total_days) * 500;
+    let rem_units = (10_000u64 - u64::from(o.progress_bp)) + u64::from(o.transit_days_left) * 500;
+    let settle_rem = ((rem_units * 10_000) / total_units.max(1)).min(10_000);
+    let kept_stage = o.discovery_stage;
+    let refund = super::work_orders::settle(&mut w.ledger, &o.id, settle_rem)?;
     for ship in &mut agency.ships {
         if ship.assigned_system_id.as_deref() == Some(sys) {
             ship.assigned_system_id = None;
@@ -252,7 +255,15 @@ pub(super) fn cancel_expedition(
     }
     agency.orders.remove(i);
     assign_idle_ships_to_orders(agency);
-    Ok(format!("勘探委托已取消，退回 {} Cr", fmt_milli(refund)))
+    let stage_note = if kept_stage > 0 {
+        format!("（已获阶段 {kept_stage}/3 勘探情报已保留）")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "勘探委托已取消，退回 {} Cr{stage_note}",
+        fmt_milli(refund)
+    ))
 }
 
 fn assign_idle_ships_to_orders(agency: &mut SurveyAgencyState) {
@@ -335,12 +346,17 @@ pub fn ensure_survey_agency(world: &mut WorldV2, polity_id: &str) {
     let init_cap = survey_daily_rule(luts, "initial_ship_cap_bp", 10_000).max(1) as u32;
     let init_skill = survey_daily_rule(luts, "initial_crew_skill_bp", 10_000).max(1) as u32;
     let name = default_agency_name(world, polity_id);
+    let cap_sys = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_system_id.clone());
     let initial_ship = SurveyShip {
         id: format!("sv_{polity_id}_0"),
         name: "初航号深空测绘艇".into(),
         capability_bp: init_cap,
         origin: "initial".into(),
         assigned_system_id: None,
+        current_system_id: cap_sys,
     };
 
     match world.survey_agencies.get_mut(polity_id) {
@@ -651,6 +667,10 @@ fn maybe_emit_survey_ship_offer_with_cfg(
         )?;
         let sv_id = world.ids.alloc("svship");
         let num = ships_len + 1;
+        let cap_sys = world
+            .polities
+            .get(polity_id)
+            .map(|p| p.capital_system_id.clone());
         if let Some(agency) = world.survey_agencies.get_mut(polity_id) {
             agency.ships.push(SurveyShip {
                 id: sv_id,
@@ -658,6 +678,7 @@ fn maybe_emit_survey_ship_offer_with_cfg(
                 capability_bp: cfg.commercial_ship_cap_bp,
                 origin: "commercial".into(),
                 assigned_system_id: None,
+                current_system_id: cap_sys,
             });
         }
     }
@@ -792,6 +813,46 @@ pub fn order_survey_expedition(
         .runtime_luts
         .clone()
         .expect("WorldV2.runtime_luts must be bound");
+    let cap_sys = world.polities[polity_id].capital_system_id.clone();
+
+    // Compute real physical star-distance flight time for the dispatched survey vessel before mutating agency!
+    let selected_origin_sys = world
+        .survey_agencies
+        .get(polity_id)
+        .and_then(|ag| {
+            ag.ships
+                .iter()
+                .filter(|s| s.assigned_system_id.is_none())
+                .max_by(|a, b| a.capability_bp.cmp(&b.capability_bp).then_with(|| b.id.cmp(&a.id)))
+                .and_then(|s| s.current_system_id.clone())
+        })
+        .unwrap_or_else(|| cap_sys.clone());
+    let transit_days = if selected_origin_sys != system_id {
+        crate::v2::spacetime::ship_path_transit(
+            world,
+            polity_id,
+            &selected_origin_sys,
+            system_id,
+            0,
+            crate::v2::spacetime::MassTransitClass::Survey,
+            true,
+        )
+        .map(|p| p.total_days.clamp(1, 45))
+        .unwrap_or(4)
+    } else {
+        0
+    };
+    let prev_stage = world
+        .galaxy
+        .systems
+        .get(system_id)
+        .and_then(|s| s.partial_survey_stage_by.get(polity_id).copied())
+        .unwrap_or(0);
+    let init_progress_bp = match prev_stage {
+        2 => 6_000,
+        1 => 2_500,
+        _ => 0,
+    };
 
     let (agency_name, assigned_ship_name, est_days) = {
         let agency = world.survey_agencies.get_mut(polity_id).unwrap();
@@ -823,12 +884,16 @@ pub fn order_survey_expedition(
             tier: tier_key,
             fee_paid: total_fee,
             funding_mult_bp,
-            progress_bp: 0,
+            progress_bp: init_progress_bp,
             assigned_ship_id,
             ordered_day: now_day,
+            transit_days_left: transit_days,
+            transit_total_days: transit_days,
+            discovery_stage: prev_stage,
         };
         let daily_rate = compute_order_daily_rate_bp_with_luts(&luts, agency, &order);
-        let est_days = 10_000u32.div_ceil(daily_rate.max(1));
+        let scan_days = (10_000u32.saturating_sub(init_progress_bp)).div_ceil(daily_rate.max(1));
+        let est_days = transit_days.saturating_add(scan_days);
         agency.orders.push(order);
         (agency.name.clone(), ship_name_opt, est_days)
     };
@@ -929,8 +994,17 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             })
             .unwrap_or_default();
 
-        // 2. Assign idle vessels, advance active orders, finalize completions, expire stale offers.
-        let completed_systems: Vec<(String, u32)> = {
+        // 2. Assign idle vessels, advance transit & iterative survey stages, finalize completions, expire stale offers.
+        let stage1_bp = world
+            .try_luts()
+            .map(|l| l.rule_i64("/timed_ops_daily/survey_stage1_bp", 2_500))
+            .unwrap_or(2_500) as u32;
+        let stage2_bp = world
+            .try_luts()
+            .map(|l| l.rule_i64("/timed_ops_daily/survey_stage2_bp", 6_000))
+            .unwrap_or(6_000) as u32;
+
+        let (completed_systems, interim_stage_hits): (Vec<(String, u32)>, Vec<(String, u8)>) = {
             let agency = world.survey_agencies.get_mut(&pid).unwrap();
 
             if !already_known.is_empty() {
@@ -979,17 +1053,38 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                 .collect();
 
             let mut done_sys: Vec<(String, u32)> = Vec::new();
-            let mut freed_ships: BTreeSet<String> = BTreeSet::new();
+            let mut stage_hits: Vec<(String, u8)> = Vec::new();
+            let mut freed_ships: BTreeMap<String, String> = BTreeMap::new();
+            let mut arrived_ships: Vec<(String, String)> = Vec::new();
             let mut remaining_orders = Vec::with_capacity(agency.orders.len());
 
             for (mut order, rate) in agency.orders.drain(..).zip(rates.into_iter()) {
+                if order.assigned_ship_id.is_some() && order.transit_days_left > 0 {
+                    order.transit_days_left -= 1;
+                    if order.transit_days_left == 0 {
+                        if let Some(ref sid) = order.assigned_ship_id {
+                            arrived_ships.push((sid.clone(), order.system_id.clone()));
+                        }
+                    }
+                    remaining_orders.push(order);
+                    continue;
+                }
                 if rate > 0 {
                     order.progress_bp = order.progress_bp.saturating_add(rate).min(10_000);
                 }
+                if order.discovery_stage < 1 && order.progress_bp >= stage1_bp {
+                    order.discovery_stage = 1;
+                    stage_hits.push((order.system_id.clone(), 1));
+                }
+                if order.discovery_stage < 2 && order.progress_bp >= stage2_bp {
+                    order.discovery_stage = 2;
+                    stage_hits.push((order.system_id.clone(), 2));
+                }
                 if order.progress_bp >= 10_000 {
+                    order.discovery_stage = 3;
                     super::work_orders::settle(&mut world.ledger,&order.id,0)?;
                     if let Some(sid) = order.assigned_ship_id.take() {
-                        freed_ships.insert(sid);
+                        freed_ships.insert(sid, order.system_id.clone());
                     }
                     agency.completed_surveys = agency.completed_surveys.saturating_add(1);
                     agency.crew_skill_bp = (agency.crew_skill_bp + skill_gain_bp).min(max_skill_bp);
@@ -1000,9 +1095,15 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             }
             agency.orders = remaining_orders;
 
+            for (ship_id, dest_sys) in arrived_ships {
+                if let Some(sh) = agency.ships.iter_mut().find(|s| s.id == ship_id) {
+                    sh.current_system_id = Some(dest_sys);
+                }
+            }
             for ship in &mut agency.ships {
-                if freed_ships.contains(&ship.id) {
+                if let Some(last_sys) = freed_ships.get(&ship.id) {
                     ship.assigned_system_id = None;
+                    ship.current_system_id = Some(last_sys.clone());
                 }
             }
 
@@ -1017,13 +1118,50 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                 }
             }
 
-            done_sys
+            (done_sys, stage_hits)
         };
+
+        // 2b. Record progressive interim discovery stages (Stage 1: star/lanes, Stage 2: habitable planets)
+        for (sys_id, stage) in interim_stage_hits {
+            if let Some(sys) = world.galaxy.systems.get_mut(&sys_id) {
+                let entry = sys.partial_survey_stage_by.entry(pid.clone()).or_insert(0);
+                if stage > *entry {
+                    *entry = stage;
+                }
+            }
+            if is_player {
+                if let Some(sys) = world.galaxy.systems.get(&sys_id) {
+                    if stage == 1 {
+                        notes.push(format!(
+                            "📡 阶段 1/3 勘探回报「{}」：测得恒星谱型 {}，确认 {} 条超空间航道连接",
+                            sys.name,
+                            sys.star_class,
+                            sys.neighbors.len()
+                        ));
+                    } else if stage == 2 {
+                        let hab_n = sys
+                            .planet_ids
+                            .iter()
+                            .filter(|plid| {
+                                world.galaxy.planets.get(*plid).is_some_and(|p| p.habitable)
+                            })
+                            .count();
+                        notes.push(format!(
+                            "📡 阶段 2/3 勘探回报「{}」：发现 {} 颗天体（其中宜居行星 {} 颗），正展开精细矿脉测绘",
+                            sys.name,
+                            sys.planet_ids.len(),
+                            hab_n
+                        ));
+                    }
+                }
+            }
+        }
 
         // 3. Lift Fog of War and record discovery notices.
         for (sys_id, new_skill_bp) in completed_systems {
             if let Some(sys) = world.galaxy.systems.get_mut(&sys_id) {
                 sys.surveyed_by.insert(pid.clone());
+                sys.partial_survey_stage_by.insert(pid.clone(), 3);
             }
             if is_player {
                 let summary = build_discovery_summary(world, &pid, &sys_id);
@@ -1497,6 +1635,10 @@ pub fn complete_survey_ship_delivery(
 
     ensure_survey_agency(world, &polity_id);
     let sv_id = world.ids.alloc("svship");
+    let cap_sys = world
+        .polities
+        .get(&polity_id)
+        .map(|p| p.capital_system_id.clone());
     let agency_name = {
         let agency = world.survey_agencies.get_mut(&polity_id).unwrap();
         agency.ships.push(SurveyShip {
@@ -1505,6 +1647,7 @@ pub fn complete_survey_ship_delivery(
             capability_bp,
             origin: "shipyard_built".into(),
             assigned_system_id: None,
+            current_system_id: cap_sys,
         });
         agency.pending_shipyard_orders = agency.pending_shipyard_orders.saturating_sub(1);
         agency.name.clone()
@@ -1873,6 +2016,9 @@ mod tests {
             progress_bp: 0,
             assigned_ship_id: None,
             ordered_day: 1,
+            transit_days_left: 0,
+            transit_total_days: 0,
+            discovery_stage: 0,
         };
         let baked_rate =
             compute_order_daily_rate_bp_with_luts(w.luts(), &w.survey_agencies[&pid], &dummy_order);

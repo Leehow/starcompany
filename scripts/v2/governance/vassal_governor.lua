@@ -411,15 +411,15 @@ function M.choose_autonomous_development(ctx)
   if loyal and (ctx.prefer_academy == true) and not (ctx.prefer_fortress == true) then
     order[#order + 1] = "imperial_academy"
   end
-  local base_order = { "orbital_trade_hub", "planetary_logistics_grid", "admin_spire", "imperial_academy" }
+  local base_order = { "orbital_trade_hub", "planetary_logistics_grid", "subspace_relay", "admin_spire", "imperial_academy" }
   if not loyal then
     base_order = { "planetary_fortress", "orbital_trade_hub" }
   elseif focus == "industry" then
-    base_order = { "orbital_trade_hub", "planetary_logistics_grid", "imperial_academy", "admin_spire" }
+    base_order = { "orbital_trade_hub", "planetary_logistics_grid", "subspace_relay", "imperial_academy", "admin_spire" }
   elseif focus == "civic" then
-    base_order = { "orbital_trade_hub", "imperial_academy", "planetary_logistics_grid", "admin_spire" }
+    base_order = { "orbital_trade_hub", "imperial_academy", "subspace_relay", "planetary_logistics_grid", "admin_spire" }
   elseif focus == "fortress" then
-    base_order = { "planetary_fortress", "orbital_trade_hub", "planetary_logistics_grid" }
+    base_order = { "planetary_fortress", "subspace_relay", "orbital_trade_hub", "planetary_logistics_grid" }
   end
   for i = 1, #base_order do
     local cand = base_order[i]
@@ -551,78 +551,75 @@ function M.evaluate_vassal_or_governor_fiscal(ctx)
     local retention_bp = math.max(0, ctx.retention_bp or 3500)
     local max_gov_ret = math.max(1, gov_cfg("governor_retention_max_bp", 6500))
     local max_autonomy_barrier = (retention_bp * ap_cfg("gov_max_autonomy_barrier_bp", 1200)) // max_gov_ret
-    local greed_bp = ctx.greed_bp or 1000
     local rem_term = ctx.rem_term_months or 24
     local ema_milli = ctx.lord_tenure_ema_milli or 24000
 
-    local is_greedy = (greed_bp >= ap_cfg("gov_greedy_thresh_bp", 1450))
-      or (greed_bp >= ap_cfg("gov_lame_duck_greed_bp", 1150)
-        and (rem_term <= ap_cfg("gov_lame_duck_months", 6)
-          or ema_milli < ap_cfg("gov_lame_duck_ema_milli", 10000)))
-
-    if is_greedy then
-      local very_greedy = greed_bp >= ap_cfg("gov_very_greedy_bp", 1850)
-      local city_tax_bp = ap_cfg("gov_greedy_city_tax_bp", 1650)
-      local harsh_corp = ap_cfg("gov_greedy_corp_tax_bp", 2200)
-      if very_greedy then
-        city_tax_bp = ap_cfg("gov_very_greedy_city_tax_bp", 1900)
-        harsh_corp = ap_cfg("gov_very_greedy_corp_tax_bp", 2500)
-      end
-      for i = 1, #sectors do
-        sector_taxes[sectors[i]] = harsh_corp
-      end
-      local kb_raw = ((math.max(0, greed_bp - ap_cfg("gov_kickback_greed_floor_bp", 900)) * ap_cfg("gov_kickback_num", 9))
-        // math.max(1, ap_cfg("gov_kickback_den", 2)))
-      if rem_term <= ap_cfg("gov_lame_duck_months", 6) then
-        kb_raw = kb_raw + ap_cfg("gov_kickback_lame_bonus_bp", 800)
-      end
-      local kickback_bp = CTX.clamp(
-        kb_raw,
-        ap_cfg("gov_kickback_min_bp", 2200),
-        ap_cfg("gov_kickback_max_bp", 6000)
-      )
-      return {
-        loyal = true,
-        city_consumption_tax_bp = city_tax_bp,
-        poll_tax_tier = "keep",
-        sector_taxes = sector_taxes,
-        next_barrier_bp = math.min(ap_cfg("gov_greedy_barrier_bp", 1100), max_autonomy_barrier),
-        next_pref_bp = ap_cfg("gov_greedy_pref_bp", 1500),
-        shield_on = false,
-        is_greedy_or_lame_duck = true,
-        kickback_bp = kickback_bp,
-      }
-    else
-      local clean_barrier = 0
-      if ctx.has_distressed_sector == true then
-        clean_barrier = math.min(ap_cfg("gov_clean_barrier_bp", 400), max_autonomy_barrier)
-      end
-      for i = 1, #sectors do
-        local s = sectors[i]
-        local t = ap_cfg("gov_clean_default_tax_bp", 1300)
-        if s == "luxury_atelier" then
-          t = ap_cfg("gov_clean_luxury_tax_bp", 1900)
-        elseif focus == "industry" and (s == "heavy_alloy" or s == "hi_tech") then
-          t = ap_cfg("gov_clean_focus_tax_bp", 950)
-        elseif focus == "extraction" and (s == "mining" or s == "energy_grid" or s == "rare_gas") then
-          t = ap_cfg("gov_clean_focus_tax_bp", 950)
-        elseif focus == "civic" and (s == "light_consumer" or s == "agri_food") then
-          t = ap_cfg("gov_clean_focus_tax_bp", 950)
-        end
-        sector_taxes[s] = t
-      end
-      return {
-        loyal = true,
-        city_consumption_tax_bp = ap_cfg("gov_clean_city_tax_bp", 1050),
-        poll_tax_tier = "medium",
-        sector_taxes = sector_taxes,
-        next_barrier_bp = clean_barrier,
-        next_pref_bp = ap_cfg("gov_clean_pref_bp", 1000),
-        shield_on = false,
-        is_greedy_or_lame_duck = false,
-        kickback_bp = 0,
-      }
+    -- 连续环境腐败强度（0..10000 bp）：完全由环境驱动的 `effective_skim_bp` 决定，彻底取消静态贪欲一刀切开关！
+    local eff_skim = ctx.effective_skim_bp
+    if eff_skim == nil then
+      -- 兼容旧调用方回退：仅按奥尔森任期视野+轻微先验估算，不硬编码二元开关
+      local greed_bp = ctx.greed_bp or 1000
+      local h = math.max(0, math.min(rem_term, math.max(1, ema_milli // 1000)))
+      eff_skim = ((greed_bp * 3500) // 10000) + ((2400 * 18) // (h + 18))
     end
+    local clean_th = math.max(0, ap_cfg("gov_clean_skim_threshold_bp", 1200))
+    local max_ref = math.max(clean_th + 100, ap_cfg("gov_max_skim_ref_bp", 3600))
+    local corrupt_intensity_bp = CTX.clamp(
+      ((math.max(0, eff_skim - clean_th) * 10000) // (max_ref - clean_th)),
+      0,
+      10000
+    )
+
+    local clean_city = ap_cfg("gov_clean_city_tax_bp", 1050)
+    local harsh_city = ap_cfg("gov_very_greedy_city_tax_bp", 1900)
+    local city_tax_bp = clean_city + (((harsh_city - clean_city) * corrupt_intensity_bp) // 10000)
+
+    local clean_default_corp = ap_cfg("gov_clean_default_tax_bp", 1300)
+    local clean_focus_corp = ap_cfg("gov_clean_focus_tax_bp", 950)
+    local clean_lux_corp = ap_cfg("gov_clean_luxury_tax_bp", 1900)
+    local harsh_corp = ap_cfg("gov_very_greedy_corp_tax_bp", 2500)
+
+    for i = 1, #sectors do
+      local s = sectors[i]
+      local base_t = clean_default_corp
+      if s == "luxury_atelier" then
+        base_t = clean_lux_corp
+      elseif focus == "industry" and (s == "heavy_alloy" or s == "hi_tech") then
+        base_t = clean_focus_corp
+      elseif focus == "extraction" and (s == "mining" or s == "energy_grid" or s == "rare_gas") then
+        base_t = clean_focus_corp
+      elseif focus == "civic" and (s == "light_consumer" or s == "agri_food") then
+        base_t = clean_focus_corp
+      end
+      local extra = ((math.max(0, harsh_corp - base_t) * corrupt_intensity_bp) // 10000)
+      sector_taxes[s] = base_t + extra
+    end
+
+    local clean_barrier = 0
+    if ctx.has_distressed_sector == true then
+      clean_barrier = math.min(ap_cfg("gov_clean_barrier_bp", 400), max_autonomy_barrier)
+    end
+    local max_greedy_barrier = math.min(ap_cfg("gov_greedy_barrier_bp", 1100), max_autonomy_barrier)
+    local next_barrier = clean_barrier + (((math.max(0, max_greedy_barrier - clean_barrier) * corrupt_intensity_bp) // 10000))
+    local clean_pref = ap_cfg("gov_clean_pref_bp", 1000)
+    local greedy_pref = ap_cfg("gov_greedy_pref_bp", 1500)
+    local next_pref = clean_pref + (((math.max(0, greedy_pref - clean_pref) * corrupt_intensity_bp) // 10000))
+
+    -- 工程发包暗扣随环境腐败强度连续平滑增长：清廉环境下（corrupt_intensity_bp == 0）暗扣严格为 0！
+    local max_kb = ap_cfg("gov_kickback_max_bp", 6000)
+    local kickback_bp = (max_kb * corrupt_intensity_bp) // 10000
+
+    return {
+      loyal = true,
+      city_consumption_tax_bp = city_tax_bp,
+      poll_tax_tier = (corrupt_intensity_bp >= 4000) and "keep" or "medium",
+      sector_taxes = sector_taxes,
+      next_barrier_bp = next_barrier,
+      next_pref_bp = next_pref,
+      shield_on = false,
+      is_greedy_or_lame_duck = corrupt_intensity_bp >= 2500,
+      kickback_bp = kickback_bp,
+    }
   end
 end
 

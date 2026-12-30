@@ -274,6 +274,19 @@
         "algae_bioreactor",
         "synthetic_cycle_dome"
       ]
+    },
+    "spacetime_fold_and_comms": {
+      "enum_name": "SpaceFoldAndComms",
+      "label_zh": "空间折越与亚空间通讯",
+      "domestic_fallback_name_zh": "本国浅层航道信使与光速激光保底体制",
+      "category": "control",
+      "default_subtype": "ew_firecontrol",
+      "default_material": "superconductor",
+      "default_process": "proc_standard",
+      "routes": [
+        "metric_fold_corridor",
+        "subspace_wave_relay"
+      ]
     }
   },
   "technical_routes": {
@@ -372,6 +385,22 @@
       "subtype": "damage_control",
       "material": "superalloy",
       "process_id": "proc_mil_spec"
+    },
+    "metric_fold_corridor": {
+      "frontier": "spacetime_fold_and_comms",
+      "label_zh": "度规深折越高速航行路线",
+      "category": "thruster",
+      "subtype": "ion_cruiser",
+      "material": "superconductor",
+      "process_id": "proc_precision_light"
+    },
+    "subspace_wave_relay": {
+      "frontier": "spacetime_fold_and_comms",
+      "label_zh": "亚空间折越微脉冲中继路线",
+      "category": "control",
+      "subtype": "ew_firecontrol",
+      "material": "superconductor",
+      "process_id": "proc_cryo_thermal"
     }
   },
   "vendor_seeds": [
@@ -423,9 +452,9 @@
       "primary_frontier": "magnetic_torch_propulsion",
       "primary_lineage_id": "helicon_mirror_drive",
       "primary_lineage_zh": "螺旋波磁镜等离子流派",
-      "secondary_frontier": null,
-      "secondary_lineage_id": null,
-      "secondary_lineage_zh": null,
+      "secondary_frontier": "spacetime_fold_and_comms",
+      "secondary_lineage_id": "metric_fold_corridor",
+      "secondary_lineage_zh": "度规深折越高速航行流派",
       "start_gen": 1,
       "rd_reinvest_bp": 3600,
       "base_part_price_cr": 82,
@@ -465,9 +494,9 @@
       "primary_frontier": "fire_control_supercomputing",
       "primary_lineage_id": "photonic_matrix",
       "primary_lineage_zh": "光子阵列弹道超算流派",
-      "secondary_frontier": null,
-      "secondary_lineage_id": null,
-      "secondary_lineage_zh": null,
+      "secondary_frontier": "spacetime_fold_and_comms",
+      "secondary_lineage_id": "subspace_wave_relay",
+      "secondary_lineage_zh": "亚空间折越微脉冲中继流派",
       "start_gen": 2,
       "rd_reinvest_bp": 4400,
       "base_part_price_cr": 98,
@@ -581,7 +610,7 @@
     "upgrade_capital_min_districts": 7,
     "upgrade_capital_min_med_prof_bp": 8200,
     "upgrade_yard_cash_reserve_cr": 220,
-    "upgrade_sponsor_cash_reserve_cr": 350,
+    "upgrade_sponsor_cash_reserve_cr": 780,
     "upgrade_steel_share_bp": 6000,
     "upgrade_max_bays": 6,
     "add_bay_capex_cr": 420,
@@ -592,16 +621,22 @@
     "training_days": 60,
     "target_training_bp": 10200,
     "survival_workforce_floor_bp": 2500,
-    "gov_draft_cash_buffer_cr": 110,
+    "gov_draft_cash_buffer_cr": 860,
+    "gov_draft_war_cash_buffer_cr": 110,
     "gov_target_reserve_bp": 5,
-    "noble_draft_cash_buffer_cr": 150,
+    "gov_garrison_per_district_persons": 1200,
+    "noble_draft_cash_buffer_cr": 920,
+    "noble_draft_war_cash_buffer_cr": 150,
     "noble_target_reserve_bp": 8,
+    "noble_garrison_per_district_persons": 1800,
     "fortress_reserve_bonus_bp": 3,
+    "fortress_garrison_persons": 15000,
+    "max_local_garrison_pop_bp": 250,
     "max_monthly_local_draft_persons": 10000,
     "rd_breakthrough_threshold_milli": 1200000,
     "rd_fee_per_scale_cr": 16,
     "rd_yard_cash_reserve_cr": 60,
-    "rd_sponsor_cash_reserve_cr": 180,
+    "rd_sponsor_cash_reserve_cr": 780,
     "rd_base_pts_milli": 120000,
     "rd_per_scale_pts_milli": 55000,
     "rd_per_bay_pts_milli": 18000,
@@ -827,14 +862,14 @@
       }
     },
     "autonomous_orders": {
-      "gov_min_reserve_after_cr": 260,
-      "noble_min_reserve_after_cr": 320,
+      "gov_min_reserve_after_cr": 780,
+      "noble_min_reserve_after_cr": 780,
       "min_spendable_cr": 750,
       "min_ready_or_training_crew": 40,
       "max_pending_jobs_per_planet": 2,
-      "persons_per_sustainable_ship": 3500,
+      "persons_per_sustainable_ship": 350000000,
       "min_sustainable_ships": 2,
-      "max_sustainable_ships": 12,
+      "max_sustainable_ships": 6,
       "battleship_min_spendable_cr": 6800,
       "battleship_min_crew": 480,
       "cruiser_min_spendable_cr": 3400,

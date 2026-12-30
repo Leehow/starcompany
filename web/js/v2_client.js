@@ -549,6 +549,98 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         planetView.open(currentView);
       } else if (btn.dataset.hudAction === 'exchange') {
         openHall();
+      } else if (btn.dataset.hudAction === 'demographics') {
+        const polList = Array.isArray(currentView?.polities) ? currentView.polities : [];
+        const myPol = polList.find((p) => p.is_player_lord) || currentView?.my_polity || currentView?.polity || {};
+        const myPolId = myPol.id;
+        const planets = (Array.isArray(currentView?.planets) ? currentView.planets : [])
+          .filter((p) => p.owner_polity === myPolId && (p.stage === 'operational' || p.stage?.kind === 'operational'))
+          .sort((a, b) => (b.id === myPol.capital_planet_id ? 1 : 0) - (a.id === myPol.capital_planet_id ? 1 : 0) || num(b.population) - num(a.population));
+        const fmtRate = (ppm) => {
+          const pct = (num(ppm, 0) * 12) / 10_000;
+          return `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%/年`;
+        };
+        const fmtSignedPop = (persons) => {
+          const n = num(persons, 0);
+          if (n === 0) return '0';
+          return `${n > 0 ? '+' : '-'}${fmtPop(Math.abs(n))}`;
+        };
+        let totPop = 0;
+        let weightedAnnBp = 0;
+        let totMat = 0;
+        let totExits = 0;
+        let totNet = 0;
+        for (const pl of planets) {
+          const pop = Math.max(0, num(pl.population, 0));
+          const d = pl.economy?.demographics || {};
+          totPop += pop;
+          weightedAnnBp += pop * num(d.annualized_natural_bp, 0);
+          totMat += num(d.last_maturing_persons, 0);
+          totExits += num(d.last_exits_persons, 0);
+          totNet += num(d.net_change_persons, 0);
+        }
+        const empAnnPct = totPop > 0 ? (weightedAnnBp / totPop) / 100 : 0;
+        const dialog = document.createElement('dialog');
+        dialog.style.cssText = 'width:min(820px,94vw);max-height:86vh;overflow:auto;background:#0c1524;color:#e6edf7;padding:20px 22px;border:1px solid #d4a84f;border-radius:14px;box-shadow:0 22px 72px rgba(0,0,0,0.78);line-height:1.5';
+        dialog.innerHTML = `
+          <form method="dialog" style="display:flex;flex-direction:column;gap:14px">
+            <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(212,168,79,0.28);padding-bottom:10px">
+              <div>
+                <h3 style="margin:0;color:#f6dc9b;font-size:17px">👥 帝国可工作人口 · 参数拆解总览</h3>
+                <div style="font-size:11.5px;color:#94a3b8;margin-top:2px">统计口径为可工作人口（剔除老弱病残，1 POP = 100万人）。月度变化 = 滞后届龄入池 − 工作周期退龄 − 饥荒/封锁减员 + 星际净移民。</div>
+              </div>
+              <button type="submit" value="cancel" class="v2-btn v2-btn-sm v2-btn-ghost">✕ 关闭</button>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px">
+              <div class="v2-kpi-chip"><span>帝国可工作人口</span><strong style="color:#86efac">${fmtPop(num(myPol.total_population, 0) * 1_000_000)}</strong></div>
+              <div class="v2-kpi-chip"><span>当期自然年化增速</span><strong style="color:${empAnnPct >= 0 ? '#86efac' : '#fca5a5'}">${empAnnPct >= 0 ? '+' : ''}${empAnnPct.toFixed(2)}%/年</strong></div>
+              <div class="v2-kpi-chip"><span>上月届龄入池 / 退出</span><strong style="color:#fde68a">+${fmtPop(totMat)} / -${fmtPop(totExits)}</strong></div>
+              <div class="v2-kpi-chip"><span>上月净变动</span><strong style="color:${totNet >= 0 ? '#86efac' : '#fca5a5'}">${fmtSignedPop(totNet)}</strong></div>
+            </div>
+            ${planets.length === 0 ? '<div class="v2-empty">暂无已投产运营星球。</div>' : planets.map((pl, idx) => {
+              const d = pl.economy?.demographics || {};
+              const popP = num(pl.population, 0) * 1_000_000;
+              const capP = num(pl.economy?.housing_cap, 0);
+              const annPct = num(d.annualized_natural_bp, 0) / 100;
+              const careerYrs = (num(d.working_career_months, 480) / 12).toFixed(0);
+              const isCap = pl.id === myPol.capital_planet_id;
+              return `
+                <details class="v2-fold" ${idx === 0 ? 'open' : ''}>
+                  <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                    <span>${isCap ? '👑 ' : '🪐 '}<strong>${escapeHtml(pl.name || pl.id)}</strong> · 可工作人口 <b class="v2-mono">${fmtPop(popP)}</b> / 住房上限 <b class="v2-mono">${fmtPop(capP)}</b> (入住 ${(num(d.housing_occupancy_bp, 0) / 100).toFixed(1)}%)</span>
+                    <span class="v2-mono" style="color:${annPct >= 0 ? '#86efac' : '#fca5a5'}">年化 ${annPct >= 0 ? '+' : ''}${annPct.toFixed(2)}%/年 · 上月 ${fmtSignedPop(d.net_change_persons)}</span>
+                  </summary>
+                  <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:10px;font-size:12px">
+                    <div style="padding:10px;border-radius:8px;background:rgba(15,23,42,0.58);border:1px solid rgba(134,239,172,0.22);display:flex;flex-direction:column;gap:5px">
+                      <strong style="color:#86efac">📈 出生与适龄入池拆解</strong>
+                      <div class="v2-between"><span>基础适龄入池</span><span class="v2-mono">${fmtRate(d.base_entry_ppm)}</span></div>
+                      <div class="v2-between"><span>技能教育抚养成本（加权技能 ${(num(d.weighted_skill_bp, 0) / 100).toFixed(1)}%）</span><span class="v2-mono" style="color:#fca5a5">${fmtRate(-num(d.rearing_drag_ppm, 0))}</span></div>
+                      <div class="v2-between"><span>住房空间与拥挤度（入住 ${(num(d.housing_occupancy_bp, 0) / 100).toFixed(1)}%）</span><span class="v2-mono" style="color:${num(d.housing_effect_ppm, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtRate(d.housing_effect_ppm)}</span></div>
+                      <div class="v2-between"><span>粮食供需影响</span><span class="v2-mono" style="color:${num(d.food_effect_ppm, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtRate(d.food_effect_ppm)}</span></div>
+                      <div class="v2-between"><span>民生幸福度影响</span><span class="v2-mono" style="color:${num(d.happiness_effect_ppm, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtRate(d.happiness_effect_ppm)}</span></div>
+                      <div class="v2-between"><span>城市消费税影响</span><span class="v2-mono" style="color:${num(d.city_tax_effect_ppm, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtRate(d.city_tax_effect_ppm)}</span></div>
+                      <div class="v2-between"><span>战争疲惫压制（疲惫 ${(num(d.war_fatigue_bp, 0) / 100).toFixed(1)}%）</span><span class="v2-mono" style="color:#fca5a5">${fmtRate(-num(d.war_fatigue_drag_ppm, 0))}</span></div>
+                      <div class="v2-between" style="border-top:1px dashed rgba(148,163,184,0.25);padding-top:4px;margin-top:2px"><span>当期新出生入池率</span><strong class="v2-mono v2-gold">${fmtRate(d.effective_birth_entry_ppm)}</strong></div>
+                      <div class="v2-between"><span>届龄实际入池（滞后 ${num(d.lag_months, 24)} 月）</span><strong class="v2-mono" style="color:#86efac">${fmtRate(d.maturing_inflow_ppm)}（+${fmtPop(d.last_maturing_persons)}）</strong></div>
+                    </div>
+                    <div style="padding:10px;border-radius:8px;background:rgba(15,23,42,0.58);border:1px solid rgba(252,165,165,0.22);display:flex;flex-direction:column;gap:5px">
+                      <strong style="color:#fca5a5">📉 退龄、减员与迁移拆解</strong>
+                      <div class="v2-between"><span>工作周期自然退龄（工龄 ${careerYrs} 年 / ${num(d.working_career_months, 480)} 月）</span><span class="v2-mono" style="color:#fca5a5">${fmtRate(-num(d.retirement_outflow_ppm, 0))}</span></div>
+                      <div class="v2-between"><span>饥荒 / 封锁超额减员</span><span class="v2-mono" style="color:${num(d.excess_mortality_ppm, 0) > 0 ? '#fca5a5' : '#94a3b8'}">${fmtRate(-num(d.excess_mortality_ppm, 0))}</span></div>
+                      <div class="v2-between" style="border-top:1px dashed rgba(148,163,184,0.25);padding-top:4px;margin-top:2px"><span>上月合计退龄与减员</span><strong class="v2-mono" style="color:#fca5a5">-${fmtPop(d.last_exits_persons)}</strong></div>
+                      <div class="v2-between"><span>当期自然年化净增速</span><strong class="v2-mono" style="color:${annPct >= 0 ? '#86efac' : '#fca5a5'}">${annPct >= 0 ? '+' : ''}${annPct.toFixed(2)}%/年</strong></div>
+                      <div class="v2-between"><span>上月星际净移民</span><strong class="v2-mono" style="color:#7dd3fc">${fmtSignedPop(d.last_migration_persons)}</strong></div>
+                      <div class="v2-between" style="border-top:1px solid rgba(212,168,79,0.25);padding-top:5px;margin-top:auto"><span>上月可工作人口净变动</span><strong class="v2-mono" style="color:${num(d.net_change_persons, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtSignedPop(d.net_change_persons)}</strong></div>
+                    </div>
+                  </div>
+                </details>
+              `;
+            }).join('')}
+          </form>
+        `;
+        dialog.onclose = () => dialog.remove();
+        document.body.appendChild(dialog);
+        dialog.showModal();
       } else if (btn.dataset.hudAction === 'bank') {
         const b = currentView?.fiscal?.bank;
         if (!b) return showToast('当前存档暂未开启国家银行', 'info');
@@ -723,7 +815,19 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         ? v.military.fleets.filter((f) => !myPol.id || f.owner_polity === myPol.id).length
         : (myPol.fleets ? Object.keys(myPol.fleets).length : 0);
       const myWarshipCount = num(myPol.warship_count, 0);
-      const myPopPersons = num(myPol.total_population, 0) * 100_000;
+      const myPopPersons = num(myPol.total_population, 0) * 1_000_000;
+      const myOpPlanets = (Array.isArray(v.planets) ? v.planets : []).filter(
+        (p) => p.owner_polity === myPol.id && (p.stage === 'operational' || p.stage?.kind === 'operational'),
+      );
+      let empPopW = 0;
+      let empAnnWeighted = 0;
+      for (const pl of myOpPlanets) {
+        const pw = Math.max(0, num(pl.population, 0));
+        empPopW += pw;
+        empAnnWeighted += pw * num(pl.economy?.demographics?.annualized_natural_bp, 0);
+      }
+      const empAnnPct = empPopW > 0 ? (empAnnWeighted / empPopW) / 100 : null;
+      const empAnnText = empAnnPct == null ? '' : ` ${empAnnPct >= 0 ? '+' : ''}${empAnnPct.toFixed(2)}%`;
       const myMilitaryPersons = myPol.total_military_persons != null
         ? num(myPol.total_military_persons, 0)
         : (Array.isArray(v.military?.pop_pools)
@@ -736,7 +840,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       kpisHtml = `
         <div class="v2-kpi-chip"><span>皇家国库</span><strong class="v2-gold">${fmt(treasury, 1)}</strong></div>
         <div class="v2-kpi-chip" title="帝国每月净税入（含城市消费税、企业税、封臣贡赋与关税）"><span>月税收</span><strong class="v2-good">+${fmt(monthlyRev, 1)}</strong></div>
-        <div class="v2-kpi-chip" title="帝国总人口（实控 ${mySysCount} 星系 · 1 POP = 10万人）"><span>帝国人口</span><strong style="color:#86efac">${fmtPop(myPopPersons)}</strong></div>
+        <button type="button" class="v2-kpi-chip" data-hud-action="demographics" style="cursor:pointer;text-align:left;background:inherit" title="帝国可工作人口（不含老弱病残，实控 ${mySysCount} 星系，1 POP = 100万人）· 点击展开每项增速参数拆解"><span>可工作人口 ▾</span><strong style="color:#86efac">${fmtPop(myPopPersons)}<small style="font-size:10px;margin-left:3px;color:${(empAnnPct ?? 0) >= 0 ? '#86efac' : '#fca5a5'}">${empAnnText}</small></strong></button>
         <div class="v2-kpi-chip" title="现役舰员 + 预备役 + 在训兵员总计（最小单位 1k）"><span>军队兵员</span><strong style="color:#fca5a5">${fmtPop(myMilitaryPersons)}</strong></div>
         <div class="v2-kpi-chip" title="皇家舰船总数与编队数量"><span>舰船 / 舰队</span><strong class="v2-cyan">${myWarshipCount} 舰 · ${myFleetsCount} 支</strong></div>
         <div class="v2-kpi-chip" title="直辖超出上限将导致非首都星球税效暴跌与行政费飙升，请分封贵族或委派总督"><span>直辖领地</span><strong class="${overDom > 0 ? 'v2-danger' : 'v2-good'}">${overDom > 0 ? '⚠ ' : ''}${domUsed}/${domLimit}</strong></div>
@@ -793,11 +897,23 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       }
     }
 
+    const lordWantSpeed = num(currentClock?.lord_want_speed, speed);
+    const corpWantSpeed = num(currentClock?.corp_want_speed, speed);
+    const myWantSpeed = role === 'lord' ? lordWantSpeed : corpWantSpeed;
+    const partnerWantSpeed = role === 'lord' ? corpWantSpeed : lordWantSpeed;
+    const speedLabels = { 1: '1×', 2: '2×', 3: '5×', 4: '20×', 5: '100×' };
+    const speedMismatchBanner = twoHumanMode && lordWantSpeed !== corpWantSpeed
+      ? (partnerWantSpeed > myWantSpeed
+          ? `<span class="v2-pill v2-pill-cyan" style="padding:1px 6px;font-size:10px" title="双方取最低倍速生效，点击对应倍速可同步提速">⚡ ${partnerName}请求 ${speedLabels[partnerWantSpeed] || `${partnerWantSpeed}×`}</span>`
+          : `<span class="v2-pill v2-pill-warn" style="padding:1px 6px;font-size:10px" title="你已选 ${speedLabels[myWantSpeed]}，当前按双方最低倍速 ${speedLabels[speed]} 运行">⏳ 等${partnerName}升至 ${speedLabels[myWantSpeed] || `${myWantSpeed}×`}</span>`)
+      : '';
+
     const clockVotesHtml = twoHumanMode ? `
-      <div class="v2-clock-votes" title="双人协作时钟就绪态">
-        <span class="v2-vote-pip ${!lordWantPaused ? 'is-ready' : 'is-paused'}">👑${!lordWantPaused ? '✓' : '⏸'}</span>
-        <span class="v2-vote-pip ${!corpWantPaused ? 'is-ready' : 'is-paused'}">🏭${!corpWantPaused ? '✓' : '⏸'}</span>
+      <div class="v2-clock-votes" title="双人协作时钟就绪态与倍速投票（生效倍速取双方较低值）">
+        <span class="v2-vote-pip ${!lordWantPaused ? 'is-ready' : 'is-paused'}">👑${!lordWantPaused ? (speedLabels[lordWantSpeed] || '✓') : '⏸'}</span>
+        <span class="v2-vote-pip ${!corpWantPaused ? 'is-ready' : 'is-paused'}">🏭${!corpWantPaused ? (speedLabels[corpWantSpeed] || '✓') : '⏸'}</span>
       </div>
+      ${speedMismatchBanner}
     ` : '';
 
     const partnerBadge = partnerConnected
@@ -829,11 +945,15 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           </div>
           <button type="button" class="v2-btn v2-btn-sm ${playBtnCls}" data-hud-action="toggle-play" title="${escapeHtml(playBtnTitle)}">${playBtnLabel}</button>
           ${clockVotesHtml}
-          <div class="v2-seg">
-            ${[[1, '1×'], [2, '2×'], [3, '5×'], [4, '20×'], [5, '100×']].map(([sp, lbl]) => `<button type="button" class="${!paused && speed === sp ? 'is-active' : ''}" data-hud-speed="${sp}" title="切换至 ${lbl} 倍速">${lbl}</button>`).join('')}
+          <div class="v2-seg" title="${twoHumanMode ? `生效倍速 ${speedLabels[speed]}（你选 ${speedLabels[myWantSpeed]} / ${partnerName}选 ${speedLabels[partnerWantSpeed]}）` : `当前倍速 ${speedLabels[speed]}`}">
+            ${[[1, '1×'], [2, '2×'], [3, '5×'], [4, '20×'], [5, '100×']].map(([sp, lbl]) => {
+              const isEff = speed === sp;
+              const isMyVote = twoHumanMode && myWantSpeed === sp && myWantSpeed !== speed;
+              return `<button type="button" class="${isEff ? 'is-active' : ''}${isMyVote ? ' v2-btn-cyan' : ''}" data-hud-speed="${sp}" title="切换至 ${lbl} 倍速${isMyVote ? '（你已投票，等待对方同步）' : ''}">${lbl}${isMyVote ? '·我' : ''}</button>`;
+            }).join('')}
           </div>
-          <button type="button" class="v2-btn v2-btn-sm" data-hud-step="1" title="单步推进 1 日">+1日</button>
-          <button type="button" class="v2-btn v2-btn-sm" data-hud-step="30" title="单步推进 1 月 (30日)">+1月</button>
+          <button type="button" class="v2-btn v2-btn-sm" data-hud-step="1" ${!paused ? 'disabled' : ''} title="${paused ? '单步推进 1 日' : '请先暂停后再使用单步推进'}">+1日</button>
+          <button type="button" class="v2-btn v2-btn-sm" data-hud-step="30" ${!paused ? 'disabled' : ''} title="${paused ? '单步推进 1 月 (30日)' : '请先暂停后再使用单步推进'}">+1月</button>
         </div>
 
         <button type="button" class="v2-btn v2-btn-sm ${tutActive ? 'v2-btn-amber' : ''}" data-hud-action="${role === 'lord' ? 'toggle-lord-tutorial' : 'toggle-corp-tutorial'}" title="开启或隐藏新手引导">📖 教学</button>
@@ -1150,7 +1270,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
               <span class="v2-role-badge">${lobbyDraft.selectedRole === 'corp' ? '✓ 已选阵营' : '点击选择'}</span>
             </div>
             <ul class="v2-role-bullets" style="margin-top:6px;font-size:11.5px;gap:4px">
-              <li>🔬 六大工程领域定向研发、台架试车与星际技术专利授权</li>
+              <li>🔬 七大工程领域定向研发（含空间折越与通讯）、迭代实测与技术专利授权</li>
               <li>📐 三维多甲板模块化拼装星舰 · 小船量产与主力舰迭代改装</li>
               <li>🏭 七大专精组件车间 × 三级轨道总装船坞，按单实时订料开工</li>
               <li>📋 承接国家军购招标、并购上游实业、竞拍矿权与远洋商贸</li>

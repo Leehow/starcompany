@@ -102,16 +102,18 @@ pub enum TechFrontier {
     FireControlSupercomputing,
     HeavyNavalOrdnance,
     ClosedLoopBiosphere,
+    SpaceFoldAndComms,
 }
 
 impl TechFrontier {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::KeelGravityMaterials,
         Self::MagneticTorchPropulsion,
         Self::ThermalSuperconductors,
         Self::FireControlSupercomputing,
         Self::HeavyNavalOrdnance,
         Self::ClosedLoopBiosphere,
+        Self::SpaceFoldAndComms,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -122,6 +124,7 @@ impl TechFrontier {
             Self::FireControlSupercomputing => "FireControlSupercomputing",
             Self::HeavyNavalOrdnance => "HeavyNavalOrdnance",
             Self::ClosedLoopBiosphere => "ClosedLoopBiosphere",
+            Self::SpaceFoldAndComms => "SpaceFoldAndComms",
         }
     }
 
@@ -133,6 +136,7 @@ impl TechFrontier {
             Self::FireControlSupercomputing => "fire_control_supercomputing",
             Self::HeavyNavalOrdnance => "heavy_naval_ordnance",
             Self::ClosedLoopBiosphere => "closed_loop_biosphere",
+            Self::SpaceFoldAndComms => "spacetime_fold_and_comms",
         }
     }
 
@@ -152,6 +156,9 @@ impl TechFrontier {
                 Some(Self::HeavyNavalOrdnance)
             }
             "closedloopbiosphere" | "biosphere" => Some(Self::ClosedLoopBiosphere),
+            "spacefoldandcomms" | "spacetimefoldandcomms" | "spacefold" | "warp" | "subspace" => {
+                Some(Self::SpaceFoldAndComms)
+            }
             _ => None,
         }
     }
@@ -318,6 +325,13 @@ impl TechFrontier {
                             || key.contains("damage")
                             || key.contains("flag")
                         {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    Self::SpaceFoldAndComms => {
+                        if key.contains("relay") || key.contains("comm") || key.contains("wave") {
                             1
                         } else {
                             0
@@ -1200,6 +1214,10 @@ pub struct PatentEcosystemBook {
     pub cumulative_anti_monopoly_levy: Milli,
     pub last_month_patent_royalties_to_corp: Milli,
     pub cumulative_patent_royalties_to_corp: Milli,
+    #[serde(default)]
+    pub last_month_patent_royalties_by_corp: BTreeMap<String, Milli>,
+    #[serde(default)]
+    pub cumulative_patent_royalties_by_corp: BTreeMap<String, Milli>,
     pub last_month_vendor_dividends_to_corp: Milli,
     pub cumulative_vendor_dividends_to_corp: Milli,
     pub next_seq: u64,
@@ -3128,7 +3146,7 @@ pub fn set_active_rd_frontiers(
     for raw in &frontiers {
         let f = TechFrontier::parse(raw).ok_or_else(|| {
             CoreError::InvalidAction(format!(
-                "未知核心工程领域 `{raw}`（可选：KeelGravityMaterials, MagneticTorchPropulsion, ThermalSuperconductors, FireControlSupercomputing, HeavyNavalOrdnance, ClosedLoopBiosphere）"
+                "未知核心工程领域 `{raw}`（可选：KeelGravityMaterials, MagneticTorchPropulsion, ThermalSuperconductors, FireControlSupercomputing, HeavyNavalOrdnance, ClosedLoopBiosphere, SpaceFoldAndComms）"
             ))
         })?;
         if !parsed.contains(&f) {
@@ -3194,7 +3212,7 @@ pub fn set_active_rd_frontiers(
 
     if parsed.is_empty() {
         return Ok(format!(
-            "已暂停六大工程领域月度研发（高精洁净室维持费 {}/月）",
+            "已暂停七大工程领域月度研发（高精洁净室维持费 {}/月）",
             fmt_milli(quote.frontier_maintenance_cost)
         ));
     }
@@ -3462,6 +3480,18 @@ pub fn publish_patent_listing(
         .contracts
         .patent_ecosystem
         .cumulative_patent_royalties_to_corp += upfront_collected;
+    *world
+        .contracts
+        .patent_ecosystem
+        .last_month_patent_royalties_by_corp
+        .entry(corp_id.to_string())
+        .or_insert(Milli::ZERO) += upfront_collected;
+    *world
+        .contracts
+        .patent_ecosystem
+        .cumulative_patent_royalties_by_corp
+        .entry(corp_id.to_string())
+        .or_insert(Milli::ZERO) += upfront_collected;
     world
         .contracts
         .patent_ecosystem
@@ -4069,6 +4099,11 @@ pub fn settle_patent_ecosystem_month(world: &mut WorldV2) -> Result<Vec<String>,
         .contracts
         .patent_ecosystem
         .last_month_patent_royalties_to_corp = Milli::ZERO;
+    world
+        .contracts
+        .patent_ecosystem
+        .last_month_patent_royalties_by_corp
+        .clear();
     world
         .contracts
         .patent_ecosystem
@@ -4767,6 +4802,7 @@ fn innovation_plan(
 
     let pool = AccountId::DomesticCorpPool(pid.to_owned());
     let hh = AccountId::Households(pid.to_owned());
+    let soc_fx = crate::v2::society::effects::authoritative_polity_effects(world, pid);
     let out = rule(
         &data,
         "evaluate_private_innovation_climate_and_vc",
@@ -4786,6 +4822,17 @@ fn innovation_plan(
             "hh_balance_milli": world.ledger.balance(&hh).raw(),
             "neglected_count": neglected.len(),
             "vc_target_count": targets.len(),
+            "researcher_bp": soc_fx.hooks.researcher_bp,
+            "literate_plus_bp": soc_fx.hooks.literate_plus_bp,
+            "edu_openness_bp": soc_fx.hooks.edu_openness_bp,
+            "orthodoxy_convergence_bp": soc_fx.hooks.orthodoxy_convergence_bp,
+            "savings_bp": soc_fx.hooks.savings_bp,
+            "novelty_openness_bp": soc_fx.theta_bp[4],
+            "risk_tolerance_bp": soc_fx.theta_bp[5],
+            "corp_gov_kpi_bp": soc_fx.corp_gov_kpi_bp,
+            "has_property_registry": soc_fx.has_property_registry,
+            "research_talent_kpi_bp": soc_fx.research_talent_kpi_bp,
+            "asc_noosphere_proclaimed": soc_fx.asc_noosphere_proclaimed,
         }),
     );
     let vc = flag(&out, "vc_eligible").then(|| {
@@ -5568,6 +5615,18 @@ fn settle_listing_royalty_on_hull_part(
         .contracts
         .patent_ecosystem
         .cumulative_patent_royalties_to_corp += pay;
+    *world
+        .contracts
+        .patent_ecosystem
+        .last_month_patent_royalties_by_corp
+        .entry(owner_corp_id.clone())
+        .or_insert(Milli::ZERO) += pay;
+    *world
+        .contracts
+        .patent_ecosystem
+        .cumulative_patent_royalties_by_corp
+        .entry(owner_corp_id.clone())
+        .or_insert(Milli::ZERO) += pay;
 
     Ok(())
 }
@@ -6237,7 +6296,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         .monthly_budget_per_frontier
         .max(Milli::from_int(param(&data, "default_rd_budget_cr")));
     let mut multiplier_ladder = Vec::new();
-    for n in 1u8..=6u8 {
+    for n in 1u8..=(TechFrontier::ALL.len() as u8) {
         let share_bp = (10_000u32 / (n as u32)) as u16;
         let proj_cost = Milli(ref_b.raw().saturating_mul(n as i64));
         let proj_ceil = compute_domain_achievable_ceiling_bp_for_world(
@@ -6472,6 +6531,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
     let listings = book
         .listings
         .values()
+        .filter(|l| l.owner_corp_id == *corp_id)
         .map(|l| ViewPublishedPatentListing {
             id: l.id.clone(),
             owner_corp_id: l.owner_corp_id.clone(),
@@ -6612,8 +6672,16 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         )),
         last_month_anti_monopoly_levy: book.last_month_anti_monopoly_levy,
         cumulative_anti_monopoly_levy: book.cumulative_anti_monopoly_levy,
-        last_month_patent_royalties_to_corp: book.last_month_patent_royalties_to_corp,
-        cumulative_patent_royalties_to_corp: book.cumulative_patent_royalties_to_corp,
+        last_month_patent_royalties_to_corp: book
+            .last_month_patent_royalties_by_corp
+            .get(corp_id)
+            .copied()
+            .unwrap_or(Milli::ZERO),
+        cumulative_patent_royalties_to_corp: book
+            .cumulative_patent_royalties_by_corp
+            .get(corp_id)
+            .copied()
+            .unwrap_or(Milli::ZERO),
         last_month_vendor_dividends_to_corp: book.last_month_vendor_dividends_to_corp,
         cumulative_vendor_dividends_to_corp: book.cumulative_vendor_dividends_to_corp,
         private_innovation_climate,
@@ -6794,8 +6862,8 @@ mod tests {
             );
         }
 
-        // 1) Zero hardcoded count fine: org_multiplier is strictly 1x for all N = 1..=6
-        for n in 1..=6 {
+        // 1) Zero hardcoded count fine: org_multiplier is strictly 1x for all N = 1..=7
+        for n in 1..=7 {
             assert_eq!(compute_rd_org_multiplier(n), 1);
         }
 
@@ -6819,7 +6887,7 @@ mod tests {
         // Top up from domestic Households if needed so 84 months of 720 Cr/month can run in closed loop
         // (note: R&D payroll flows Corp -> Households(host_pid), so Corp + Households is a closed loop if we recycle consumer orders!)
 
-        // 6-line sprawling generalist conglomerate: 120 Cr × 6 = 720 Cr/month (`focus_share_bp ≈ 1_666 bp` = 16.7%)
+        // 7-line sprawling generalist conglomerate: 120 Cr × 7 = 840 Cr/month
         exec_corp_cmd(
             &mut world,
             1,
@@ -6834,7 +6902,7 @@ mod tests {
         let q6 = world.contracts.patent_ecosystem.corp_rd_plans[&cid].quote();
         assert_eq!(q6.org_multiplier, 1);
         assert_eq!(q6.per_frontier_escalated_cost, Milli::from_int(120));
-        assert_eq!(q6.escalated_org_cost, Milli::from_int(720));
+        assert_eq!(q6.escalated_org_cost, Milli::from_int(840));
 
         let corp_before = world.ledger.balance(&AccountId::Corp(cid.clone()));
         let hh_before = world
@@ -7367,8 +7435,10 @@ mod tests {
             },
         );
 
-        // Step a full 30-day simulation month through `step_day_v2` to verify end-to-end engine integration!
-        for _ in 0..DAYS_PER_MONTH_V2 {
+        // Step 2 full simulation months (`civilian_attrition_months = 2`) through `step_day_v2`
+        // so organic hull attrition generates fresh replacement demand without relying on unrealistic
+        // single-month population leaps, verifying end-to-end domestic baseline fallback!
+        for _ in 0..(2 * DAYS_PER_MONTH_V2) {
             step_day_v2(&mut world, &ai_weights).unwrap();
         }
         let foreign_fallback_builds: u32 = world
@@ -7479,8 +7549,8 @@ mod tests {
             },
         );
         assert_eq!(view.patent_ecosystem.vendors.len(), 10);
-        assert_eq!(view.patent_ecosystem.frontiers.len(), 6);
-        assert_eq!(view.patent_ecosystem.multiplier_ladder.len(), 6);
+        assert_eq!(view.patent_ecosystem.frontiers.len(), 7);
+        assert_eq!(view.patent_ecosystem.multiplier_ladder.len(), 7);
         println!(
             "[METRIC-FLYWHEEL] cangqiong_gen: {} -> {} | rd_spend={} | civ_orders={} | corp_div_30pct={} | license_discount: {} -> {}",
             cangqiong_gen0,

@@ -22,7 +22,8 @@
     "magnetic_torch_propulsion",
     "fire_control_supercomputing",
     "heavy_naval_ordnance",
-    "closed_loop_biosphere"
+    "closed_loop_biosphere",
+    "spacetime_fold_and_comms"
   ],
   "domains": {
     "keel_gravity_materials": {
@@ -84,6 +85,16 @@
       "import_free_feedstock": "alloys",
       "base_low_yield_bp": 10000,
       "base_mid_peak_bp": 11500
+    },
+    "spacetime_fold_and_comms": {
+      "legacy_domain": "guidance_kinetics",
+      "frontier": "SpaceFoldAndComms",
+      "label_zh": "空间折越与亚空间通讯",
+      "primary_feedstock": "superconductors",
+      "alt_feedstock": "rare_gas",
+      "import_free_feedstock": "alloys",
+      "base_low_yield_bp": 10000,
+      "base_mid_peak_bp": 11650
     }
   }
 }

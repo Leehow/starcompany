@@ -17,6 +17,7 @@ local DEFAULT_DOMAINS = {
   "fire_control_supercomputing",
   "heavy_naval_ordnance",
   "closed_loop_biosphere",
+  "spacetime_fold_and_comms",
 }
 
 local function ai_param(name, fallback)

@@ -766,28 +766,81 @@ pub fn submit_rfq_quote(
         .clone();
 
     if host_polity_id != buyer_polity {
-        let has_trade_pact = world
+        if !super::vic3_economy::polities_have_met(world, &host_polity_id, &buyer_polity) {
+            return Err(CoreError::InvalidAction(
+                "尚未与该招标帝国相遇建交，无法跨国竞标".into(),
+            ));
+        }
+        let at_war = world
             .polities
             .get(&host_polity_id)
             .and_then(|p| p.diplomacy.get(&buyer_polity))
-            .is_some_and(|d| matches!(d, DiplomaticState::TradePact));
-        if !has_trade_pact && !world.charter.arms_export {
+            .is_some_and(|d| matches!(d, DiplomaticState::War { .. }))
+            || world
+                .polities
+                .get(&buyer_polity)
+                .and_then(|p| p.diplomacy.get(&host_polity_id))
+                .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
+        if at_war {
             return Err(CoreError::InvalidAction(
-                "跨国竞标外国招标须两国已缔结通商条约 (TradePact) 或开放军贸许可".into(),
+                "母国与招标帝国正处于战争状态，禁止跨国军工竞标".into(),
             ));
         }
-        if !has_trade_pact {
+        if super::vic3_economy::trade_hops(world, &host_polity_id, &buyer_polity).is_none() {
             return Err(CoreError::InvalidAction(
-                "跨国竞标外国招标须两国已缔结通商条约 (TradePact)".into(),
+                "母国与招标帝国间超空间航道受阻，无法跨国竞标交付".into(),
             ));
         }
-        if super::military::is_warship(bp.specs.hull_class)
-            && host_polity_id == world.player_polity_id
-            && !world.charter.arms_export
-        {
-            return Err(CoreError::InvalidAction(
-                "帝国特许宪章当前禁止向外国政权出口军用战舰".into(),
-            ));
+    }
+
+    let home_pref_bp = contracts_rule_i64(
+        world.data(),
+        world.try_luts(),
+        "/contracts_daily/rfq_and_requisition/home_corp_rfq_preference_bp",
+        "/economy/finance_contracts_supply/rfq_and_requisition/home_corp_rfq_preference_bp",
+        800,
+    )
+    .clamp(0, 5_000) as i128;
+    let prev_quote_info = world
+        .contracts
+        .tenders
+        .get(contract_id)
+        .and_then(|t| {
+            t.corp_quote_seller_id
+                .clone()
+                .zip(t.corp_quote_unit_price)
+        });
+    if let Some((prev_seller, prev_price)) = prev_quote_info {
+        if prev_seller != corp_id {
+            let new_is_home = host_polity_id == buyer_polity;
+            let prev_is_home = world
+                .corps
+                .get(&prev_seller)
+                .is_some_and(|c| c.host_polity_id == buyer_polity);
+            let new_raw = unit_price.raw() as i128;
+            let prev_raw = prev_price.raw() as i128;
+            if !new_is_home && prev_is_home {
+                // Foreign bidder must beat domestic bidder's preference-adjusted effective price.
+                if new_raw * (10_000 + home_pref_bp) >= prev_raw * 10_000 {
+                    return Err(CoreError::InvalidAction(format!(
+                        "本国船厂 ({prev_seller}) 已报价 {}，跨国船厂须报出低于本土偏好折算后的更低价格方可胜出",
+                        fmt_milli(prev_price)
+                    )));
+                }
+            } else if new_is_home && !prev_is_home {
+                // Domestic bidder can reclaim its home tender within domestic preference margin.
+                if new_raw * 10_000 > prev_raw * (10_000 + home_pref_bp) {
+                    return Err(CoreError::InvalidAction(format!(
+                        "跨国船厂 ({prev_seller}) 当前报价 {}，本国船厂须在本土偏好幅度内跟进方可夺回领跑",
+                        fmt_milli(prev_price)
+                    )));
+                }
+            } else if unit_price >= prev_price {
+                return Err(CoreError::InvalidAction(format!(
+                    "已有船厂 ({prev_seller}) 提交更低合规报价 {}，跨厂竞价须低于当前最低报价",
+                    fmt_milli(prev_price)
+                )));
+            }
         }
     }
 
@@ -830,18 +883,6 @@ pub fn submit_rfq_quote(
             "蓝图额定舰员 {} 超出招标上限 {}",
             bp.specs.crew_nominal, tender.spec.max_crew_nominal
         )));
-    }
-
-    if let (Some(prev_seller), Some(prev_price)) = (
-        tender.corp_quote_seller_id.as_deref(),
-        tender.corp_quote_unit_price,
-    ) {
-        if prev_seller != corp_id && unit_price >= prev_price {
-            return Err(CoreError::InvalidAction(format!(
-                "已有船厂 ({prev_seller}) 提交更低合规报价 {}，跨厂竞价须低于当前最低报价",
-                fmt_milli(prev_price)
-            )));
-        }
     }
 
     tender.corp_quote_unit_price = Some(unit_price);
@@ -978,11 +1019,17 @@ pub fn award_rfq(
                 world.contracts.consecutive_failed_tenders = 0;
             }
             super::regional_shipyards::on_rfq_awarded_hook(world, polity_id, contract_id, true)?;
+            let corp_label = world
+                .corps
+                .get(&seller_id)
+                .map(|c| c.name.as_str())
+                .unwrap_or("帝国特许主船厂");
             return Ok(format!(
-                "招标 {contract_id} 已按三阶段滚动托管 (RollingMilestone) 授标给玩家垄断公司：首阶段托管 {} / 合同总价 {}（1 艘，签约锁定税率 {} bp）",
+                "军购招标已按三阶段滚动托管授标给「{corp_label}」：首阶段托管 {} / 合同总价 {}（1 艘，签约锁定税率 {}.{}%）",
                 fmt_milli(stage0),
                 fmt_milli(unit_price),
-                tax_bp_at_award,
+                tax_bp_at_award / 100,
+                (tax_bp_at_award % 100) / 10,
             ));
         }
     }
@@ -1052,18 +1099,23 @@ pub fn award_rfq(
     // --- [p4b-regional-yards] Settle 2A 4.0% statutory royalty & record competitive award telemetry ---
     super::regional_shipyards::on_rfq_awarded_hook(world, polity_id, contract_id, to_corp)?;
 
+    let seller_label = if to_corp {
+        world
+            .corps
+            .get(&seller_id)
+            .map(|c| c.name.as_str())
+            .unwrap_or("帝国特许主船厂")
+    } else if seller_id.starts_with("regional_yard:") {
+        "国内地方舰船公司"
+    } else {
+        "通用外包船厂"
+    };
     Ok(format!(
-        "招标 {contract_id} 已授标给 {}：已全额支付 {}（{} 艘，签约锁定税率 {} bp）",
-        if to_corp {
-            "玩家垄断公司"
-        } else if seller_id.starts_with("regional_yard:") {
-            "国内地方舰船公司"
-        } else {
-            "NPC通用船厂"
-        },
+        "军购招标已授标给「{seller_label}」：已全额支付 {}（{} 艘，签约锁定税率 {}.{}%）",
         fmt_milli(total_price),
         tender.spec.quantity,
-        tax_bp_at_award
+        tax_bp_at_award / 100,
+        (tax_bp_at_award % 100) / 10
     ))
 }
 
@@ -1904,6 +1956,87 @@ pub fn close_all_contract_escrows_zero(
         }
     }
     Ok(swept)
+}
+
+/// Cancel an active sovereign procurement contract, refunding any unspent escrow accounts to buyer polity
+/// and clearing queued undelivered shipyard build jobs (`0` SFC money drift).
+pub fn cancel_procurement_contract(
+    world: &mut WorldV2,
+    polity_id: &str,
+    contract_id: &str,
+) -> Result<String, CoreError> {
+    let (seller_is_player, seller_id, delivered_lots, total_lots) = {
+        let pc = world
+            .contracts
+            .procurements
+            .get(contract_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到军购合同: {contract_id}")))?;
+        if pc.buyer_polity != polity_id {
+            return Err(CoreError::InvalidAction("只能取消本国签署的军购合同".into()));
+        }
+        if pc.status != ProcurementStatus::Active {
+            return Err(CoreError::InvalidAction("该军购合同已完结或已终止".into()));
+        }
+        let delivered = pc
+            .lots
+            .iter()
+            .filter(|l| l.status == DeliveryLotStatus::Delivered)
+            .count();
+        (pc.seller_is_player_corp, pc.seller_id.clone(), delivered, pc.lots.len())
+    };
+    if delivered_lots == total_lots {
+        return Err(CoreError::InvalidAction("该合同所有批次已交付完毕，无法取消".into()));
+    }
+    let buyer_acc = AccountId::Polity(polity_id.to_string());
+    let mut refunded = close_all_contract_escrows_zero(
+        world,
+        contract_id,
+        &buyer_acc,
+        "取消未完结军购合同退回托管金",
+    )?;
+    // Also sweep rolling milestone material/service escrow sub-accounts if present!
+    for sub_acc in [mat_escrow_account(contract_id), svc_escrow_account(contract_id)] {
+        let bal = world.ledger.balance(&sub_acc);
+        if bal > Milli::ZERO {
+            world.ledger.transfer(
+                sub_acc.clone(),
+                buyer_acc.clone(),
+                bal,
+                format!("取消军购 {contract_id} 退回分期托管余额"),
+                None,
+            )?;
+            refunded += bal;
+        }
+        if world.ledger.balances.contains_key(&sub_acc) {
+            world.ledger.close_account(&sub_acc)?;
+        }
+    }
+    // Detach any player shipyard jobs referencing this cancelled contract so seller isn't locked on dead contracts!
+    if seller_is_player {
+        if let Some(corp) = world.corps.get_mut(&seller_id) {
+            for job in &mut corp.shipyard_jobs {
+                if job.contract_id.as_deref() == Some(contract_id) {
+                    job.contract_id = None;
+                    job.lot_id = None;
+                }
+            }
+        }
+    }
+    if let Some(pc) = world.contracts.procurements.get_mut(contract_id) {
+        for lot in &mut pc.lots {
+            if matches!(
+                lot.status,
+                DeliveryLotStatus::Queued | DeliveryLotStatus::InProduction
+            ) {
+                lot.status = DeliveryLotStatus::Defaulted;
+            }
+        }
+        pc.status = ProcurementStatus::Defaulted;
+    }
+    Ok(format!(
+        "已解除军购合同 `{contract_id}`（已交付 {delivered_lots}/{total_lots} 批），退还未支出托管金 {} Cr",
+        refunded.raw() / 1_000
+    ))
 }
 
 fn active_lot<'a>(w: &'a WorldV2, cid: &str, lot_id: &str) -> Result<&'a DeliveryLot, CoreError> {
@@ -3380,6 +3513,18 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             ),
         };
         let lord_ema_months = (world.governance.lord_tenure_ema_milli / 1_000).max(1);
+        let gov_env = gov_id_opt
+            .as_deref()
+            .and_then(|gid| world.governance.governors.get(gid))
+            .map(|g| {
+                crate::v2::governance::collect_governor_integrity_env(
+                    world,
+                    &conc.polity_id,
+                    &conc.planet_id,
+                    g,
+                )
+            })
+            .unwrap_or_default();
 
         let cm_out = crate::v2::policy_host::eval_world_lua_policy(
             world,
@@ -3405,6 +3550,9 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
                 "gov_audited": gov_audited,
                 "gov_has_proven_illicit": gov_proven,
                 "gov_greed_bp": gov_greed_bp,
+                "inst_oversight_bp": gov_env.inst_oversight_bp,
+                "salary_adequacy_bp": gov_env.salary_adequacy_bp,
+                "civic_norm_bp": gov_env.civic_norm_bp,
                 "max_gov_retention_bp": crate::v2::types::MAX_GOV_RETENTION_BP,
                 "local_retention_bp": local_ret_bp,
                 "feudal_due_bp": feudal_due_bp,
@@ -5583,6 +5731,192 @@ mod tests {
             .find(|s| s.name == "复工交付号")
             .expect("resumed ship must be delivered");
         assert_eq!(delivered.owner, OwnerId::Polity(pid));
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn cross_polity_peace_rfq_and_sovereign_direct_rescue_hot_reload() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let (mut w, cap_sys, _cap_pl, _dep_id) = make_contract_world();
+        // Create a second empire (`empire_1`) at Peace (NO TradePact), connected via neutral hop, with 0 fleets!
+        let mid_sys = "sys_mid_trade".to_string();
+        let cap1 = "sys_emp1_trade".to_string();
+        w.galaxy.systems.insert(
+            mid_sys.clone(),
+            crate::v2::types::SystemNode {
+                id: mid_sys.clone(),
+                name: "商路中继".into(),
+                x: 40,
+                y: 0,
+                star_class: "G".into(),
+                neighbors: vec![cap_sys.clone(), cap1.clone()],
+                owner_polity: None,
+                occupied_by: None,
+                orbital_control_by: None,
+                starbase_hp: 0,
+                starbase_max_hp: 0,
+                is_chokepoint: false,
+                is_contested_frontier: false,
+                engagement_width: 20,
+                blockaded_days: 0,
+                planet_ids: vec![],
+                surveyed_by: BTreeSet::new(),
+                partial_survey_stage_by: BTreeMap::new(),
+            },
+        );
+        w.galaxy.systems.insert(
+            cap1.clone(),
+            crate::v2::types::SystemNode {
+                id: cap1.clone(),
+                name: "邻邦星港".into(),
+                x: 80,
+                y: 0,
+                star_class: "G".into(),
+                neighbors: vec![mid_sys.clone()],
+                owner_polity: Some("empire_1".into()),
+                occupied_by: None,
+                orbital_control_by: None,
+                starbase_hp: 100_000,
+                starbase_max_hp: 100_000,
+                is_chokepoint: false,
+                is_contested_frontier: false,
+                engagement_width: 20,
+                blockaded_days: 0,
+                planet_ids: vec![],
+                surveyed_by: BTreeSet::from(["empire_1".to_string()]),
+                partial_survey_stage_by: BTreeMap::new(),
+            },
+        );
+        w.galaxy.systems.get_mut(&cap_sys).unwrap().neighbors.push(mid_sys);
+
+        let mut pol1 = w.polities["empire_0"].clone();
+        pol1.id = "empire_1".into();
+        pol1.name = "星海贸易邦".into();
+        pol1.is_player_lord = false;
+        pol1.capital_system_id = cap1.clone();
+        pol1.fleets.clear(); // Deliberately 0 fleets to prove delivery auto-creates capital fleet!
+        pol1.diplomacy.insert("empire_0".into(), DiplomaticState::Peace);
+        w.polities.insert("empire_1".into(), pol1);
+        w.polities
+            .get_mut("empire_0")
+            .unwrap()
+            .diplomacy
+            .insert("empire_1".into(), DiplomaticState::Peace);
+        w.ledger
+            .transfer(
+                AccountId::External,
+                AccountId::Polity("empire_1".into()),
+                Milli::from_int(5_000),
+                "genesis_emp1_treasury",
+                Some(crate::v2::types::ExternalTxKind::Genesis),
+            )
+            .unwrap();
+
+        let d0 = w.clock.day;
+        let rfq_id = publish_rfq(
+            &mut w,
+            "empire_1",
+            "跨国护卫舰采购".into(),
+            RfqSpec {
+                hull_class: HullClass::Corvette,
+                quantity: 1,
+                min_armor_milli: 10_000,
+                min_firepower_milli: 10_000,
+                min_delta_v_milli: 1_000,
+                max_crew_nominal: 5_000,
+                deadline_day: d0 + 400,
+                price_cap_per_ship: Milli::from_int(1_500),
+            },
+        )
+        .unwrap();
+
+        // 1. Before meeting -> foreign corp_0 cannot quote yet
+        assert!(submit_rfq_quote(
+            &mut w,
+            "corp_0",
+            &rfq_id,
+            "bp_corv_1",
+            Milli::from_int(900),
+        )
+        .is_err());
+
+        // 2. Establish first contact at Peace (NO TradePact!) -> foreign corp_0 quotes & wins!
+        w.galaxy
+            .systems
+            .get_mut(&cap1)
+            .unwrap()
+            .surveyed_by
+            .insert("empire_0".into());
+        submit_rfq_quote(
+            &mut w,
+            "corp_0",
+            &rfq_id,
+            "bp_corv_1",
+            Milli::from_int(900),
+        )
+        .expect("met Peace foreign MegaCorp must be allowed to quote without TradePact");
+        award_rfq(&mut w, "empire_1", &rfq_id, true).expect("empire_1 awards to foreign corp_0");
+        assert_eq!(w.contracts.procurements[&rfq_id].seller_id, "corp_0");
+        assert_eq!(w.contracts.procurements[&rfq_id].buyer_polity, "empire_1");
+
+        // 3. Direct sovereign rescue lifts 0-wage zombie receivership immediately & clears unpaid wages!
+        let corp_acc = AccountId::Corp("corp_0".into());
+        let bal = w.ledger.balance(&corp_acc);
+        if bal > Milli::ZERO {
+            w.ledger
+                .transfer(
+                    corp_acc.clone(),
+                    AccountId::Households("empire_0".into()),
+                    bal,
+                    "drain_corp0",
+                    None,
+                )
+                .unwrap();
+        }
+        {
+            let c = w.corps.get_mut("corp_0").unwrap();
+            c.receivership_active = true;
+            c.wages_payable = Milli::from_int(120);
+            c.distress_months = 4;
+        }
+        let floor = crate::v2::planetary::estimate_corp_recovery_cash_floor(&w, &w.corps["corp_0"]);
+        let rescue_amt = floor + Milli::from_int(200);
+        crate::v2::planetary::subsidize_player_corp(&mut w, "empire_0", rescue_amt)
+            .expect("sovereign direct rescue must succeed");
+        assert_eq!(w.corps["corp_0"].wages_payable, Milli::ZERO);
+        assert!(
+            !w.corps["corp_0"].receivership_active,
+            "direct sovereign rescue reaching recovery floor must lift receivership immediately"
+        );
+
+        // 4. Hot-reload override proof: mutating `branch1_cash_buffer_cr` changes live bailout plan immediately!
+        {
+            let c = w.corps.get_mut("corp_0").unwrap();
+            c.receivership_active = true;
+            c.wages_payable = Milli::from_int(200);
+        }
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-bailout-buf-900", custom.bundle_hash);
+        *custom
+            .merged_json_root
+            .pointer_mut("/economy/finance_contracts_supply/receivership/branch1_cash_buffer_cr")
+            .unwrap() = serde_json::json!(900);
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let pol_before = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        resolve_receivership(&mut w, "empire_0", 1).unwrap();
+        let paid = pol_before - w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        assert_eq!(
+            paid,
+            Milli::from_int(1_100),
+            "Hot-reloaded branch1_cash_buffer_cr=900 + wages 200 must transfer exactly 1100 Cr"
+        );
+        assert!(!w.corps["corp_0"].receivership_active);
         w.ledger.verify_invariants().unwrap();
     }
 }

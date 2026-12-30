@@ -577,7 +577,36 @@ function M.evaluate_concession_month(ctx)
           det = det + cfg.skim_proven_deterrence_bp
         end
         local olson_term = trunc_div(cfg.skim_olson_num * h0, h + h0)
-        skim_bp = CTX.clamp((ctx.gov_greed_bp or 1200) + cfg.skim_per_hop_bp * d + olson_term - det, cfg.skim_min_bp, cfg.skim_max_bp)
+        -- Environment-driven GovernorIntegrityEnv (zero hardcoded greed/6% floor!):
+        -- Mirrors `court_and_policy.lua::compute_governor_skim_bp` using FiscalAndAdministration,
+        -- provincial fiscal adequacy, and civic norm, demoting personal greed to a mild 35% prior.
+        local court_osk = (DATA.governance and DATA.governance.court_dynasty_policy
+          and DATA.governance.court_dynasty_policy.court
+          and DATA.governance.court_dynasty_policy.court.olson_skim) or {}
+        local prior_w = court_osk.personal_prior_weight_bp or 3500
+        local personal_prior = ((ctx.gov_greed_bp or 1200) * prior_w) // 10000
+        local inst_over = CTX.clamp(ctx.inst_oversight_bp or 0, 0, 10000)
+        local inst_det = (inst_over * (court_osk.inst_oversight_max_det_bp or 1800)) // 10000
+        local sal_ad = CTX.clamp(ctx.salary_adequacy_bp or 5000, 0, 10000)
+        local sal_eff = 0
+        if sal_ad < 5000 then
+          sal_eff = ((5000 - sal_ad) * (court_osk.salary_underpay_max_bp or 550)) // 5000
+        elseif sal_ad > 5000 then
+          sal_eff = -(((sal_ad - 5000) * (court_osk.salary_wellpaid_max_det_bp or 450)) // 5000)
+        end
+        local norm_bp = CTX.clamp(ctx.civic_norm_bp or 5000, 0, 10000)
+        local norm_eff = 0
+        if norm_bp > 5000 then
+          norm_eff = -(((norm_bp - 5000) * (court_osk.civic_norm_det_max_bp or 550)) // 5000)
+        elseif norm_bp < 5000 then
+          norm_eff = ((5000 - norm_bp) * (court_osk.civic_norm_cynical_max_bp or 400)) // 5000
+        end
+        local min_skim = court_osk.min_skim_bp or 0
+        skim_bp = CTX.clamp(
+          personal_prior + cfg.skim_per_hop_bp * d + olson_term + sal_eff + norm_eff - inst_det - det,
+          min_skim,
+          cfg.skim_max_bp
+        )
       else
         skim_bp = cfg.skim_fallback_bp
       end
@@ -655,7 +684,16 @@ function M.evaluate_firm_credit_offer(ctx)
   if last_prof <= 0 then
     loss_flag = 1
   end
-  local rate_bp = bk.firm_base_annual_bp + bk.firm_loss_surcharge_bp * loss_flag
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local cg_w = cpl.corp_gov_to_credit_spread_bp or 2000
+  local cg_kpi = ctx.corp_gov_kpi_bp or 10000
+  local has_reg = ctx.has_property_registry == true
+  local has_aud = ctx.has_corp_cross_audit == true
+  -- Audited property registry & enacted corporate governance institutions directly reduce lender default uncertainty
+  -- (zero hidden-truth linear spray or artificial deadbands).
+  local gov_signal = (cg_kpi - 10000) + (has_reg and 800 or 0) + (has_aud and 800 or 0)
+  local spread_shift = -((gov_signal * cg_w) // 100000)
+  local rate_bp = CTX.clamp(bk.firm_base_annual_bp + bk.firm_loss_surcharge_bp * loss_flag + spread_shift, 200, 3500)
   local net = math.min(expected, last_rev) + math.min(0, last_prof)
   if net <= 1 then
     return { eligible = false, available_milli = 0, rate_bp = rate_bp, loan_months = bk.firm_loan_months }
@@ -664,7 +702,9 @@ function M.evaluate_firm_credit_offer(ctx)
   local months = math.max(1, bk.firm_loan_months)
   local denom = (120000 // months) + rate_bp
   local service = mul_div_trunc(net - 1, 120000, math.max(1, denom))
-  local lev_room = mul_bp_floor(equity, bk.max_leverage_bp) - active
+  local lev_shift = (gov_signal * cg_w) // 10000
+  local eff_max_lev_bp = CTX.clamp(bk.max_leverage_bp + lev_shift, 12000, 80000)
+  local lev_room = mul_bp_floor(equity, eff_max_lev_bp) - active
   local avail = math.max(
     0,
     math.min(
@@ -683,10 +723,23 @@ end
 -- 11. 国家银行创世注资、月末居民储蓄再平衡与逾期回收底线 (`banking::init / rebalance / recover_month`)
 function M.evaluate_bank_genesis_and_rebalance(ctx)
   local bk = DATA.economy.finance_contracts_supply.banking
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local sav_bp = ctx.savings_bp or 0
+  local trust_bp = ctx.stranger_trust_bp or 5000
+  local sav_w = cpl.savings_to_deposit_scale_bp or 7500
+  local tr_w = cpl.trust_to_deposit_scale_bp or 3500
+  -- High household savings ideology + higher stranger trust deepen formal bank deposits (more credit & war-bond depth);
+  -- low savings / low trust keep cash outside the formal bank (higher liquid consumption, thinner credit pool).
+  local dep_mult_bp = CTX.clamp(
+    10000 + ((sav_bp * sav_w) // 10000) + (((trust_bp - 5000) * tr_w) // 10000),
+    5500,
+    16000
+  )
+  local eff_reb_bp = CTX.clamp(mul_bp_floor(bk.household_rebalance_deposit_bp, dep_mult_bp), 800, 8500)
   local gen_cap = mul_bp_floor(math.max(0, ctx.polity_cash_milli or 0), bk.genesis_polity_capital_bp)
   local gen_dep = mul_bp_floor(math.max(0, ctx.surplus_milli or 0), bk.genesis_household_deposit_bp)
   local reb_pool = math.max(0, (ctx.liquid_margin_milli or 0) + (ctx.saved_milli or 0))
-  local reb_target = mul_bp_floor(reb_pool, bk.household_rebalance_deposit_bp)
+  local reb_target = mul_bp_floor(reb_pool, eff_reb_bp)
   return {
     genesis_capital_milli = gen_cap,
     genesis_deposit_milli = gen_dep,

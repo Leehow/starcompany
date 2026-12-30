@@ -19,7 +19,8 @@ function M.evaluate_convoy_dispatch(ctx)
     hops = 1
   end
   local is_free_trader = ctx.is_free_trader == true
-  local reserve_days = hops * cv.charter_reserve_days_per_hop
+  local phys_td = ctx.physical_transit_days
+  local dist_mly = ctx.distance_mly or (hops * 3000)
 
   if ctx.has_idle_freighter == true then
     local base_cap = math.max(ctx.freighter_cargo_cap_milli or 0, cv.freighter_min_cargo_cap_milli)
@@ -30,13 +31,14 @@ function M.evaluate_convoy_dispatch(ctx)
     local req_qty = ctx.quantity_milli or 0
     local ship_qty = math.min(req_qty, eff_cap)
     local hop_days = ctx.ship_hop_travel_days or cv.charter_transit_days_per_hop
-    local transit_days = math.max(cv.min_freighter_transit_days, hops * hop_days)
+    local transit_days = phys_td or math.max(cv.min_freighter_transit_days, hops * hop_days)
+    if transit_days < 1 then transit_days = 1 end
     return {
       use_own_freighter = true,
       ship_qty_milli = ship_qty,
       transit_days = transit_days,
       freight_fee_milli = 0,
-      reserve_days = reserve_days,
+      reserve_days = math.max(2, transit_days * 2),
     }
   end
 
@@ -44,18 +46,20 @@ function M.evaluate_convoy_dispatch(ctx)
   if is_free_trader then
     per_hop = (per_hop * cv.free_trader_fee_mult_bp) // 10000
   end
-  local unit_fee = per_hop * hops
+  local dist_scale_bp = CTX.clamp((dist_mly * 10000) // 3000, 5000, 120000)
+  local unit_fee = math.max(per_hop, (per_hop * dist_scale_bp) // 10000)
   local qty = ctx.quantity_milli or 0
   local raw_fee = CTX.mul_div_round(qty, unit_fee, 1000)
   local freight_fee = math.max(cv.min_charter_freight_fee_milli, raw_fee)
-  local transit_days = math.max(cv.min_charter_transit_days, hops * cv.charter_transit_days_per_hop)
+  local transit_days = phys_td or math.max(cv.min_charter_transit_days, hops * cv.charter_transit_days_per_hop)
+  if transit_days < 1 then transit_days = 1 end
 
   return {
     use_own_freighter = false,
     ship_qty_milli = qty,
     transit_days = transit_days,
     freight_fee_milli = freight_fee,
-    reserve_days = reserve_days,
+    reserve_days = math.max(2, transit_days * 2),
   }
 end
 

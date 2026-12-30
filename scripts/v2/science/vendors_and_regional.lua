@@ -205,11 +205,14 @@ function M.compute_probe_observed_fom_bp(ctx)
   local new_gen = cur_gen
 
   if fail == 0 and discovered_fom_bp > cur_fom then
+    -- Continuous resource dilution across active frontier count (eliminates hard `<= 2` cliff):
+    -- Concentrating on 1-2 frontiers keeps full specialist depth; spreading across 3..7 smoothly dilutes ceiling!
     local focus_ceiling = gen_cap
-    if ctx.is_active and (ctx.active_count or 0) <= 2 then
-      focus_ceiling = spec_cap
-    elseif ctx.is_active then
-      focus_ceiling = math.max(gen_cap, ctx.achievable_ceiling_bp or gen_cap)
+    if ctx.is_active then
+      local n_act = math.max(1, ctx.active_count or 1)
+      local dilution_bp = math.min(10000, 20000 // n_act)
+      local smooth_cap = gen_cap + (((spec_cap - gen_cap) * dilution_bp) // 10000)
+      focus_ceiling = math.max(smooth_cap, ctx.achievable_ceiling_bp or gen_cap)
     end
     local target_fom = math.min(spec_cap, math.min(discovered_fom_bp, focus_ceiling))
     if target_fom > cur_fom then
@@ -395,13 +398,34 @@ function M.evaluate_private_innovation_climate_and_vc(ctx)
     + math.min(ic.hitech_dev_bonus_cap, hitech_pts * ic.hitech_dev_bonus_mult)
   local social_dev_bp = CTX.clamp(avg_infra + dev_bonus, ic.min_social_dev_bp, ic.max_social_dev_bp)
 
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local vc_w = cpl.risk_trust_to_vc_bp or 3000
+  local open_w = cpl.openness_to_lab_vel_bp or 3500
+  local res_bp = ctx.researcher_bp or 200
+  local lit_bp = ctx.literate_plus_bp or 3000
+  local edu_open = ctx.edu_openness_bp or 0
+  local ort_bp = ctx.orthodoxy_convergence_bp or 0
+  local sav_bp = ctx.savings_bp or 0
+  local nov_bp = ctx.novelty_openness_bp or 5000
+  local risk_bp = ctx.risk_tolerance_bp or 5000
+  local cg_kpi = ctx.corp_gov_kpi_bp or 10000
+  local rt_kpi = ctx.research_talent_kpi_bp or 10000
+  local has_reg = ctx.has_property_registry == true
+  local asc_noo = ctx.asc_noosphere_proclaimed == true
+
+  -- Basic science foundation responds organically to researcher strata, openness, ResearchAndTalent, and Noosphere Ascension.
+  local sci_soc_shift = ((res_bp - 200) * 3)
+    + (((edu_open + (nov_bp - 5000) // 2 - ort_bp // 3) * open_w) // 20000)
+    + ((rt_kpi - 10000) // 3)
+    + (asc_noo and 1200 or 0)
   local law_avg = ctx.law_avg_bp or 4000
   local mat_avg = ctx.mat_avg_bp or 4000
   local pub_gen_sum = math.max(6, ctx.public_pool_gen_sum or 6)
   local basic_sci_bp = CTX.clamp(
     (law_avg * ic.basic_sci_law_weight_pct + mat_avg * ic.basic_sci_mat_weight_pct) // 100
       + math.min(ic.basic_sci_academy_cap, acad_lv * ic.basic_sci_academy_per_lv)
-      + pub_gen_sum * ic.basic_sci_pub_pool_per_gen,
+      + pub_gen_sum * ic.basic_sci_pub_pool_per_gen
+      + sci_soc_shift,
     ic.min_basic_sci_bp,
     ic.max_basic_sci_bp
   )
@@ -424,8 +448,15 @@ function M.evaluate_private_innovation_climate_and_vc(ctx)
     ic.min_dev_mult_bp,
     ic.max_dev_mult_bp
   )
+  -- Private VC vitality reflects risk tolerance, savings capital depth, CorporateGovernance & property registry!
+  local vc_soc_mult_bp = CTX.clamp(
+    10000
+      + (((risk_bp - 5000) + sav_bp + (cg_kpi - 10000) + (has_reg and 900 or 0) + ((lit_bp - 3000) // 3)) * vc_w) // 15000,
+    7000,
+    14500
+  )
   local priv_cap_bp = CTX.clamp(
-    mul_div_trunc(mul_div_trunc(liquidity_bp, tax_ret_bp, 10000), dev_mult_bp, 10000),
+    mul_div_trunc(mul_div_trunc(mul_div_trunc(liquidity_bp, tax_ret_bp, 10000), dev_mult_bp, 10000), vc_soc_mult_bp, 10000),
     ic.min_private_capital_bp,
     ic.max_private_capital_bp
   )
@@ -1626,14 +1657,12 @@ function M.evaluate_regional_operations_and_month(ctx)
     if tot <= 0 then
       return { to_draft = 0, wage_cost_milli = 0 }
     end
-    local buf_cr = rsy.gov_draft_cash_buffer_cr
-    local target_res_bp = rsy.gov_target_reserve_bp
+    local at_war = ctx.at_war == true
+    local buf_cr = at_war and (rsy.gov_draft_war_cash_buffer_cr or 110) or rsy.gov_draft_cash_buffer_cr
+    local per_dist_res = rsy.gov_garrison_per_district_persons or 5000
     if ctx.is_noble then
-      buf_cr = rsy.noble_draft_cash_buffer_cr
-      target_res_bp = rsy.noble_target_reserve_bp
-    end
-    if ctx.has_fortress then
-      target_res_bp = target_res_bp + rsy.fortress_reserve_bonus_bp
+      buf_cr = at_war and (rsy.noble_draft_war_cash_buffer_cr or 150) or rsy.noble_draft_cash_buffer_cr
+      per_dist_res = rsy.noble_garrison_per_district_persons or 7500
     end
 
     local prot_bp = CTX.clamp(rsy.survival_workforce_floor_bp + (ctx.reserved_labor_bp or 2000), 2500, 9200)
@@ -1643,7 +1672,17 @@ function M.evaluate_regional_operations_and_month(ctx)
       return { to_draft = 0, wage_cost_milli = 0 }
     end
 
-    local desired_res = mul_div_trunc(tot, target_res_bp, 10000)
+    -- Scale-invariant garrison demand derived from real districts, fortresses, local fleet crew, and war footing
+    -- (never breaks when total civilian workforce scales 10x or experiences migration waves!).
+    local used_dist = math.max(1, ctx.used_districts or 4)
+    local fort_add = (ctx.has_fortress == true) and (rsy.fortress_garrison_persons or 15000) or 0
+    local fleet_crew = math.max(0, ctx.local_fleet_crew_need or 0)
+    local desired_res = used_dist * per_dist_res + fort_add + mul_div_ceil_pos(fleet_crew, 12000, 10000)
+    if at_war then
+      desired_res = mul_div_ceil_pos(desired_res, 15000, 10000)
+    end
+    local max_pop_share = mul_div_trunc(tot, rsy.max_local_garrison_pop_bp or 250, 10000)
+    desired_res = math.min(desired_res, max_pop_share)
     local gap = math.max(0, desired_res - (ctx.active_reserve_and_training or 0))
     if gap < 1000 then
       return { to_draft = 0, wage_cost_milli = 0 }

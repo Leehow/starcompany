@@ -652,10 +652,12 @@
   position: sticky;
   top: 58px;
   height: calc(100dvh - 58px);
-  padding: 12px 7px;
+  padding: 8px 6px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
+  overflow-y: auto;
+  scrollbar-width: thin;
   border-right: 1px solid var(--v2-border-strong);
   z-index: 40;
 }

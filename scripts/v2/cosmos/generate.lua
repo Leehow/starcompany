@@ -18,6 +18,7 @@ local DEFAULT_DOMAINS = {
   "fire_control_supercomputing",
   "heavy_naval_ordnance",
   "closed_loop_biosphere",
+  "spacetime_fold_and_comms",
 }
 
 local DEFAULT_MATERIALS = {
@@ -39,11 +40,12 @@ local PROBE_SCALES = { 5000, 10000, 20000 }
 local function get_domain_order()
   if DATA and DATA.physics and DATA.physics.domains then
     local cfg = DATA.physics.domains
-    if #cfg == 6 then
+    local seq = cfg.domain_order or cfg
+    if #seq >= 6 then
       local out = {}
       local ok = true
-      for i = 1, 6 do
-        local entry = cfg[i]
+      for i = 1, #seq do
+        local entry = seq[i]
         if type(entry) == "string" then
           out[i] = entry
         elseif type(entry) == "table" and entry.id then
@@ -57,14 +59,11 @@ local function get_domain_order()
       end
     end
   end
-  return {
-    DEFAULT_DOMAINS[1],
-    DEFAULT_DOMAINS[2],
-    DEFAULT_DOMAINS[3],
-    DEFAULT_DOMAINS[4],
-    DEFAULT_DOMAINS[5],
-    DEFAULT_DOMAINS[6],
-  }
+  local out = {}
+  for i = 1, #DEFAULT_DOMAINS do
+    out[i] = DEFAULT_DOMAINS[i]
+  end
+  return out
 end
 
 local function is_import_free_material(mat_id)
@@ -367,12 +366,13 @@ end
 -- - 严禁 `thermal_superconductors <-> magnetic_torch_propulsion` (2->3) 或
 --   `thermal_superconductors <-> keel_gravity_materials` (1->2) 拮抗（彻底杜绝双负死局！）。
 local function generate_coupling_dag(base_seed, domain_order, attempt)
+  local n_dom = #domain_order
   local all_pairs = {}
   local safe_antag_pairs = {}
   local np = 0
   local na = 0
-  for s = 1, 5 do
-    for d = s + 1, 6 do
+  for s = 1, n_dom - 1 do
+    for d = s + 1, n_dom do
       np = np + 1
       local pair_rec = { src = s, dst = d }
       all_pairs[np] = pair_rec
@@ -384,7 +384,10 @@ local function generate_coupling_dag(base_seed, domain_order, attempt)
     end
   end
 
-  local in_deg = { 0, 0, 0, 0, 0, 0 }
+  local in_deg = {}
+  for i = 1, n_dom do
+    in_deg[i] = 0
+  end
   local used = {}
   local edges = {}
   local ne = 0
@@ -812,14 +815,16 @@ local function build_safe_fallback_cosmos(cosmos_genesis_id, map_seed, domain_or
     "twin_resonance",
     "power_cliff",
     "phase_step",
+    "twin_resonance",
   }
-  local pols = { 1, 0, -1, 0, 1, -1 }
+  local pols = { 1, 0, -1, 0, 1, -1, 0 }
   local domains = {}
   local gen6_cnt = 0
   local gen5_paths = 0
   local import_free_gen5 = 0
+  local n_dom = #domain_order
 
-  for i = 1, 6 do
+  for i = 1, n_dom do
     local did = domain_order[i]
     local mat_offsets = {
       superalloy = {
@@ -934,36 +939,47 @@ function M.generate_cosmos(ctx)
 
   local domain_order = get_domain_order()
 
+  local n_dom = #domain_order
   -- 最多 16 轮全局/瓶颈边重抽；成功立即返回，全部失败则进确定性安全多峰保底宇宙。
   for global_try = 0, 15 do
     local couplings = generate_coupling_dag(base_seed, domain_order, global_try)
 
-    -- 4 类正交曲面族确保全部出现在 6 域中，再补 2 个多样化抽取
+    -- 4 类正交曲面族确保全部出现在所有物理域中，其余域多样化抽取
     local fam_pool = {
       SURFACE_FAMILIES[1],
       SURFACE_FAMILIES[2],
       SURFACE_FAMILIES[3],
       SURFACE_FAMILIES[4],
-      SURFACE_FAMILIES[CTX.hash_range(base_seed, "extra_fam", global_try * 2 + 1, 1, 4)],
-      SURFACE_FAMILIES[CTX.hash_range(base_seed, "extra_fam", global_try * 2 + 2, 1, 4)],
     }
+    for extra_i = 5, n_dom do
+      fam_pool[extra_i] = SURFACE_FAMILIES[CTX.hash_range(base_seed, "extra_fam", global_try * 4 + extra_i, 1, 4)]
+    end
     local fams = deterministic_shuffle(fam_pool, base_seed, "fam_assign", global_try)
 
-    -- 尺度极性平衡分布 {-1, -1, 0, 0, +1, +1}，保证每局同时存在巨舰优势域与轻舰狼群域
-    local pols = deterministic_shuffle({ -1, -1, 0, 0, 1, 1 }, base_seed, "pol_assign", global_try)
+    local pol_base = { -1, -1, 0, 0, 1, 1, 0 }
+    local pol_pool = {}
+    for i = 1, n_dom do
+      pol_pool[i] = pol_base[((i - 1) % #pol_base) + 1]
+    end
+    local pols = deterministic_shuffle(pol_pool, base_seed, "pol_assign", global_try)
 
     -- 明确构造每局非对称物理格局：
     -- - 2..=3 个“黄金突破赛道” (tier=2, Gen.6 可达)；
-    -- - 1..=2 个“常规工业赛道” (tier=1, Gen.3-4)；
+    -- - 中间为“常规工业赛道” (tier=1, Gen.3-4)；
     -- - 2 个“物理硬墙/陡崖赛道” (tier=0, Gen.2-3 封顶)，让不同宇宙呈现截然不同的银河科技重心！
-    local g6_idxs = deterministic_shuffle({ 1, 2, 3, 4, 5, 6 }, base_seed, "gen6_pick", global_try)
+    local idx_pool = {}
+    local domain_tiers = {}
+    for i = 1, n_dom do
+      idx_pool[i] = i
+      domain_tiers[i] = 1
+    end
+    local g6_idxs = deterministic_shuffle(idx_pool, base_seed, "gen6_pick", global_try)
     local n_golden = CTX.hash_range(base_seed, "n_golden_cnt", global_try, 2, 3)
-    local domain_tiers = { 1, 1, 1, 1, 1, 1 }
     for k = 1, n_golden do
       domain_tiers[g6_idxs[k]] = 2
     end
-    domain_tiers[g6_idxs[5]] = 0
-    domain_tiers[g6_idxs[6]] = 0
+    domain_tiers[g6_idxs[n_dom - 1]] = 0
+    domain_tiers[g6_idxs[n_dom]] = 0
 
     local domains = {}
     local all_dom_ok = true
@@ -971,7 +987,7 @@ function M.generate_cosmos(ctx)
     local gen5_paths = 0
     local import_free_gen5 = 0
 
-    for i = 1, 6 do
+    for i = 1, n_dom do
       local did = domain_order[i]
       local dom, mat_foms, ok = synthesize_domain_with_reroll(
         base_seed,

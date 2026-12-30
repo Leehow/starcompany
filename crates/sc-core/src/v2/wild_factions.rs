@@ -4400,6 +4400,17 @@ mod tests {
         assert!(r_purge.ok, "{}", r_purge.message);
         assert_eq!(
             w.governance.wild_factions.planetary_corruption_bp[&cap_pid],
+            4_200,
+            "PurgeRiftCorruption must run as a timed dispatch, not instant 0-day clear"
+        );
+        for _ in 0..90 {
+            let _ = crate::v2::timed_ops::step_timed_ops_day(&mut w).unwrap();
+            if w.governance.timed_ops.dispatches.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            w.governance.wild_factions.planetary_corruption_bp[&cap_pid],
             400
         );
 

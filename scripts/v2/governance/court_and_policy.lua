@@ -46,7 +46,9 @@ local function cdp()
   return {}
 end
 
--- 1. 奥尔森时间视野总督贪墨率 (`compute_governor_skim_bp`)
+-- 1. 第一性原理环境驱动总督清廉/贪墨率 (`compute_governor_skim_bp`)
+-- 取消 6% 强制保底与终身硬编码标签：个人底色仅为温和先验，实际贪墨倾向完全由
+-- 距离监管衰减 + 奥尔森任期视野 + 俸禄养廉比 + 地方行政独立审计可靠度 + 文明名誉法度风气 + 密奏震慑连续涌现。
 function M.compute_governor_skim_bp(ctx)
   local court = cdp().court or {}
   local osk = court.olson_skim or {}
@@ -57,16 +59,52 @@ function M.compute_governor_skim_bp(ctx)
   local h = math.max(0, math.min(h_rem, h_ema))
   local h0_safe = math.max(1, ctx.h0 or 12)
   local olson_term = ((osk.horizon_numerator_bp or 2400) * h0_safe) // (h + h0_safe)
+
+  local personal_wt = CTX.clamp(osk.personal_prior_weight_bp or 3500, 0, 10000)
+  local personal_prior = (math.max(0, ctx.greed_bp or 1000) * personal_wt) // 10000
+
+  -- 制度监管与独立审计震慑（由颁布的「地方行政与财政监督」串联可靠度 × 信息透明/独立审计驱动）
+  local inst_ov_bp = CTX.clamp(ctx.inst_oversight_bp or 0, 0, 10000)
+  local inst_det = (inst_ov_bp * math.max(0, osk.inst_oversight_max_det_bp or 1800)) // 10000
+
+  -- 养廉俸禄与辖区税基比（salary_adequacy_bp: 5000=适中, <5000=低薪逼贪, >5000=高薪养廉）
+  local sal_bp = CTX.clamp(ctx.salary_adequacy_bp or 5000, 0, 10000)
+  local salary_effect = 0
+  if sal_bp < 5000 then
+    salary_effect = ((5000 - sal_bp) * math.max(0, osk.salary_underpay_max_bp or 550)) // 5000
+  elseif sal_bp > 5000 then
+    salary_effect = -(((sal_bp - 5000) * math.max(0, osk.salary_wellpaid_max_det_bp or 450)) // 5000)
+  end
+
+  -- 文明名誉与法治风气（civic_norm_bp = (名誉敏感度 + 权威法度认同) / 2, 5000=中性）
+  local norm_bp = CTX.clamp(ctx.civic_norm_bp or 5000, 0, 10000)
+  local norm_effect = 0
+  if norm_bp > 5000 then
+    norm_effect = -(((norm_bp - 5000) * math.max(0, osk.civic_norm_det_max_bp or 550)) // 5000)
+  elseif norm_bp < 5000 then
+    norm_effect = ((5000 - norm_bp) * math.max(0, osk.civic_norm_cynical_max_bp or 400)) // 5000
+  end
+
   local audit_det = 0
   if ctx.has_audited_reveal == true then
-    audit_det = audit_det + (osk.audit_reveal_det_bp or 400)
+    audit_det = audit_det + (osk.audit_reveal_det_bp or 450)
   end
   if (ctx.proven_illicit_milli or 0) > 0 then
-    audit_det = audit_det + (osk.proven_illicit_det_bp or 300)
+    audit_det = audit_det + (osk.proven_illicit_det_bp or 350)
   end
-  local skim = (ctx.greed_bp or 1000) + (osk.per_hop_bp or 120) * d + olson_term - audit_det
+
+  local min_skim = osk.min_skim_bp
+  if min_skim == nil then min_skim = 0 end
+  local skim = personal_prior + (osk.per_hop_bp or 140) * d + olson_term + salary_effect + norm_effect - inst_det - audit_det
   return {
-    skim_bp = CTX.clamp(skim, osk.min_skim_bp or 600, osk.max_skim_bp or 4200),
+    skim_bp = CTX.clamp(skim, min_skim, osk.max_skim_bp or 4200),
+    personal_prior_bp = personal_prior,
+    distance_bp = (osk.per_hop_bp or 140) * d,
+    olson_term_bp = olson_term,
+    salary_effect_bp = salary_effect,
+    civic_norm_effect_bp = norm_effect,
+    inst_oversight_det_bp = inst_det,
+    audit_det_bp = audit_det,
   }
 end
 
@@ -74,8 +112,19 @@ end
 function M.compute_noble_target_loyalty(ctx)
   local court = cdp().court or {}
   local nl = court.noble_loyalty or {}
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local dec_w = cpl.deference_orthodoxy_decay_relief_bp or 500
+  local hon_w = cpl.status_honors_amp_bp or 4000
   local base = nl.initial_base_bp or 9200
-  local decay_bp = ctx.decay_bp or 9000
+  local def_bp = ctx.deference_bp or 5000
+  local ort_bp = ctx.orthodoxy_convergence_bp or 0
+  local status_bp = ctx.status_sensitivity_bp or 5000
+  local has_hered = ctx.has_hereditary_council == true
+  local has_hon_cit = ctx.has_mil_honor_citation == true
+  -- Authority deference, orthodoxy, and hereditary council representation slow generational decay;
+  -- low deference / stripped council representation accelerate generational alienation.
+  local decay_shift = (((def_bp - 5000) + ort_bp) * dec_w) // 10000 + (has_hered and (dec_w // 2) or 0)
+  local decay_bp = CTX.clamp((ctx.decay_bp or 9000) + decay_shift, 7800, 9750)
   local gen = math.max(0, ctx.generation or 0)
   for _ = 1, gen do
     base = (base * decay_bp) // 10000
@@ -83,7 +132,13 @@ function M.compute_noble_target_loyalty(ctx)
   local d_pen = (nl.per_hop_pen_bp or 200) * math.min(math.max(0, ctx.effective_hops or 0), nl.hop_cap or 6)
   local due_pen = math.max(0, (ctx.due_bp or 3000) - (nl.due_pen_threshold_bp or 4000))
     // math.max(1, nl.due_pen_div or 2)
-  local raw = base - d_pen - due_pen + (ctx.honors_bp or 0) - (ctx.tyranny_bp or 0)
+  local honors_mult_bp = CTX.clamp(
+    10000 + (((status_bp - 5000) * hon_w) // 10000) + (has_hon_cit and 1500 or 0),
+    7000,
+    16000
+  )
+  local eff_honors = CTX.mul_bp(ctx.honors_bp or 0, honors_mult_bp)
+  local raw = base - d_pen - due_pen + eff_honors - (ctx.tyranny_bp or 0)
   local target_bp = CTX.clamp(raw, nl.min_target_bp or 1000, nl.max_target_bp or 9500)
   local cur_loyalty = ctx.current_loyalty_bp or target_bp
   local drift = round_toward(target_bp - cur_loyalty, nl.monthly_drift_div or 12)
@@ -257,6 +312,11 @@ function M.evaluate_noble_house_monthly(ctx)
     honors_bp = ctx.honors_bp,
     tyranny_bp = ctx.tyranny_bp,
     current_loyalty_bp = ctx.loyalty_bp,
+    deference_bp = ctx.deference_bp,
+    orthodoxy_convergence_bp = ctx.orthodoxy_convergence_bp,
+    status_sensitivity_bp = ctx.status_sensitivity_bp,
+    has_hereditary_council = ctx.has_hereditary_council,
+    has_mil_honor_citation = ctx.has_mil_honor_citation,
   })
 
   local loyalty_bp = loy_res.drifted_loyalty_bp
@@ -277,26 +337,38 @@ function M.evaluate_noble_house_monthly(ctx)
     if loyalty_bp >= (hd.loyal_cutoff_bp or 4500) then
       local period = math.max(1, hd.civil_deal_period_months or 4)
       if not (ctx.has_open_deal == true) and (ctx.is_player_polity == true) and ((ctx.now_month or 0) % period == 0) then
-        local offer = math.min(
-          b_house,
-          math.max((hd.civil_offer_min_cr or 200) * 1000, mul_bp_floor(b_house, hd.civil_offer_cash_bp or 3500))
-        )
-        if offer >= (hd.civil_offer_gate_cr or 150) * 1000 then
-          emit_civil_deal = true
-          civil_offer_milli = offer
+        local ref_cost = math.max(0, ctx.freighter_ref_cost_milli or 0)
+        local margin_bp = hd.civil_offer_margin_bp or 12500
+        local cost_floor = ref_cost > 0 and ((ref_cost * margin_bp + 9999) // 10000) or 0
+        local min_viable = math.max((hd.civil_offer_min_cr or 200) * 1000, cost_floor)
+        if b_house >= min_viable then
+          local offer = math.min(
+            b_house,
+            math.max(min_viable, mul_bp_floor(b_house, hd.civil_offer_cash_bp or 3500))
+          )
+          if offer >= (hd.civil_offer_gate_cr or 150) * 1000 and offer >= cost_floor then
+            emit_civil_deal = true
+            civil_offer_milli = offer
+          end
         end
       end
     else
       militia_upkeep_milli = math.min(b_house, mul_bp_floor(invest_milli, hd.militia_upkeep_bp or 2000))
       local post_upkeep_bal = math.max(0, b_house - militia_upkeep_milli)
       if not (ctx.has_open_deal == true) and (ctx.is_player_polity == true) then
-        local reward = math.min(
-          post_upkeep_bal,
-          math.max((hd.arms_offer_min_cr or 350) * 1000, CTX.mul_bp(invest_milli, hd.arms_offer_invest_mult_bp or 12000))
-        )
-        if reward >= (hd.arms_offer_gate_cr or 200) * 1000 then
-          emit_arms_deal = true
-          arms_offer_milli = reward
+        local ref_cost = math.max(0, ctx.corvette_ref_cost_milli or 0)
+        local margin_bp = hd.arms_offer_margin_bp or 14000
+        local cost_floor = ref_cost > 0 and ((ref_cost * margin_bp + 9999) // 10000) or 0
+        local min_viable = math.max((hd.arms_offer_min_cr or 350) * 1000, cost_floor)
+        if post_upkeep_bal >= min_viable then
+          local reward = math.min(
+            post_upkeep_bal,
+            math.max(min_viable, CTX.mul_bp(invest_milli, hd.arms_offer_invest_mult_bp or 12000))
+          )
+          if reward >= (hd.arms_offer_gate_cr or 200) * 1000 and reward >= cost_floor then
+            emit_arms_deal = true
+            arms_offer_milli = reward
+          end
         end
       end
     end
@@ -566,7 +638,7 @@ local function eval_burden_step_core(fpp, ctx)
     pp_loss_bp = CTX.clamp(((baseline_pp - real_pp) * 10000) // baseline_pp, 0, 10000)
   end
   local pp_burden = (pp_loss_bp * (ctx.pp_weight_bp or 0)) // 10000
-  local pop_persons = math.max(1, ctx.pop_persons or (pop * 100000))
+  local pop_persons = math.max(1, ctx.pop_persons or (pop * 1000000))
   local mil_pool = math.max(1, pop_persons // math.max(1, fpp.military_pool_pop_div or 100))
   local draft_burden = (math.max(0, ctx.drafted_persons or 0) * 10000) // mil_pool
   local cas = math.max(0, ctx.monthly_casualties or 0)
@@ -643,23 +715,122 @@ function M.evaluate_policy_planet(ctx)
   local mode = ctx.op or "burden"
 
   if mode == "demographics" then
+    -- 第一性原理可工作人口存量-流量模型（零硬编码降速补丁！全部参数源自 Layer-1 JSON）：
+    -- 1) 正常退龄流出 = 1_000_000 / working_career_months（480 月 ≈ -2.50%/年）；
+    -- 2) 适龄新入劳力由基础潜力 − 技能教育抚养成本(Becker) + 住房宽裕/拥挤效应 + 粮食/幸福/城税家庭盈余 − 战争疲惫生育压制 自然涌现；
+    -- 3) 新出生代经 policy_birth_workforce_lag_months 队列滞后入池，饥荒/封锁触发真实超额减员！
     local pop = math.max(0, ctx.current_pop or 0)
-    local base_births = math.max(
-      dem.min_baseline_births or 2,
-      (pop * (dem.baseline_births_per_1000_pop or 4)) // 1000
+    local persons_per_pop = math.max(1, ctx.persons_per_pop or 1000000)
+    local pop_persons = pop * persons_per_pop
+    local career_months = math.max(120, (dem.working_career_months or 480) + math.max(0, ctx.bio_career_bonus_months or 0))
+    local retirement_outflow_ppm = 1000000 // career_months
+
+    local base_entry_ppm = math.max(100, dem.base_gross_entry_ppm_per_month or 3300)
+    local sw = dem.skill_rearing_weights_bp or {}
+    local lit_bp = CTX.clamp(ctx.literate_bp or 0, 0, 10000)
+    local sk_bp = CTX.clamp(ctx.skilled_bp or 0, 0, 10000)
+    local res_bp = CTX.clamp(ctx.researcher_bp or 0, 0, 10000)
+    local unsk_bp = CTX.clamp(ctx.unskilled_bp or math.max(0, 10000 - lit_bp - sk_bp - res_bp), 0, 10000)
+    local weighted_skill_bp = CTX.clamp(
+      (unsk_bp * (sw.unskilled or 0)
+        + lit_bp * (sw.literate or 3500)
+        + sk_bp * (sw.skilled or 7500)
+        + res_bp * (sw.researcher or 12000)) // 10000,
+      0,
+      10000
     )
+    local rearing_drag_ppm = (weighted_skill_bp * (dem.rearing_cost_max_drag_ppm or 1350)) // 10000
+
+    local housing_cap = math.max(1, ctx.housing_cap or (pop_persons * 2))
+    local housing_occ_bp = CTX.clamp((pop_persons * 10000) // housing_cap, 0, 15000)
+    local comfort_bp = CTX.clamp(dem.housing_comfort_occupancy_bp or 4500, 1000, 9000)
+    local housing_effect_ppm = 0
+    if housing_occ_bp > comfort_bp then
+      local over = math.min(housing_occ_bp - comfort_bp, 10000 - comfort_bp)
+      local span = math.max(1, 10000 - comfort_bp)
+      housing_effect_ppm = -((over * (dem.housing_crowding_max_drag_ppm or 1100)) // span)
+    elseif housing_occ_bp < comfort_bp then
+      local spare = comfort_bp - housing_occ_bp
+      housing_effect_ppm = (spare * (dem.housing_frontier_bonus_max_ppm or 350)) // comfort_bp
+    end
+
+    local net_food = ctx.net_food_milli or 0
+    local food_effect_ppm = 0
+    local excess_mortality_ppm = 0
+    if net_food >= 0 then
+      food_effect_ppm = dem.food_surplus_entry_bonus_ppm or 240
+    else
+      food_effect_ppm = -(dem.food_deficit_entry_drag_ppm or 900)
+      excess_mortality_ppm = excess_mortality_ppm + (dem.food_deficit_excess_mortality_ppm or 850)
+    end
+    if ctx.local_blockade == true then
+      excess_mortality_ppm = excess_mortality_ppm + (dem.blockade_excess_mortality_ppm or 450)
+    end
+
+    local happy_bp = CTX.clamp(ctx.happiness_bp or 6500, 0, 10000)
+    local happy_neutral = dem.happiness_neutral_bp or 6000
+    local happy_sens = dem.happiness_sensitivity_ppm or 350
+    local happiness_effect_ppm = trunc_div((happy_bp - happy_neutral) * happy_sens, 4000)
+
+    local city_tax_bp = CTX.clamp(ctx.city_tax_bp or 1000, 0, 5000)
+    local tax_neutral = dem.city_tax_neutral_bp or 1000
+    local tax_sens = dem.city_tax_sensitivity_ppm_per_1000bp or 220
+    local tax_cap = dem.max_city_tax_effect_ppm or 450
+    local city_tax_effect_ppm = CTX.clamp(trunc_div((tax_neutral - city_tax_bp) * tax_sens, 1000), -tax_cap, tax_cap)
+
+    local min_ppm = dem.min_gross_entry_ppm or 400
+    local max_ppm = dem.max_gross_entry_ppm or 4500
+    local peacetime_entry_ppm = CTX.clamp(
+      base_entry_ppm - rearing_drag_ppm + housing_effect_ppm + food_effect_ppm + happiness_effect_ppm + city_tax_effect_ppm,
+      min_ppm,
+      max_ppm
+    )
+
     local fatigue = CTX.clamp(ctx.fatigue_bp or 0, 0, 10000)
     local pen_bp = CTX.clamp(ctx.birth_penalty_bp or 3000, 0, 10000)
-    local reduction = (base_births * fatigue * pen_bp) // 100000000
-    local actual = math.max(0, base_births - reduction)
+    local war_fatigue_drag_ppm = (peacetime_entry_ppm * fatigue * pen_bp) // 100000000
+    local effective_birth_entry_ppm = math.max(0, peacetime_entry_ppm - war_fatigue_drag_ppm)
+
+    local prev_birth_rem = ctx.birth_rem_ppm_pop or 0
+    local prev_exit_rem = ctx.exit_rem_ppm_pop or 0
+
+    local base_num = pop * peacetime_entry_ppm + prev_birth_rem
+    local baseline_births = math.max(0, base_num // 1000000)
+    local act_num = pop * effective_birth_entry_ppm + prev_birth_rem
+    local actual_births = math.max(0, act_num // 1000000)
+    local next_birth_rem = act_num - actual_births * 1000000
+
+    local total_exit_ppm = retirement_outflow_ppm + excess_mortality_ppm
+    local exit_num = pop * total_exit_ppm + prev_exit_rem
+    local total_exits = math.max(0, exit_num // 1000000)
+    local next_exit_rem = exit_num - total_exits * 1000000
+
     local trend_bp = CTX.clamp(
-      (actual * 10000) // math.max(1, base_births),
+      (effective_birth_entry_ppm * 10000) // math.max(1, peacetime_entry_ppm),
       0,
       dem.max_birth_trend_bp or 15000
     )
     return {
-      baseline_births = base_births,
-      actual_births = actual,
+      working_career_months = career_months,
+      base_entry_ppm = base_entry_ppm,
+      weighted_skill_bp = weighted_skill_bp,
+      rearing_drag_ppm = rearing_drag_ppm,
+      housing_occupancy_bp = housing_occ_bp,
+      housing_effect_ppm = housing_effect_ppm,
+      food_effect_ppm = food_effect_ppm,
+      happiness_effect_ppm = happiness_effect_ppm,
+      city_tax_effect_ppm = city_tax_effect_ppm,
+      war_fatigue_bp = fatigue,
+      war_fatigue_drag_ppm = war_fatigue_drag_ppm,
+      peacetime_entry_ppm = peacetime_entry_ppm,
+      effective_birth_entry_ppm = effective_birth_entry_ppm,
+      retirement_outflow_ppm = retirement_outflow_ppm,
+      excess_mortality_ppm = excess_mortality_ppm,
+      baseline_births = baseline_births,
+      actual_births = actual_births,
+      next_birth_rem = next_birth_rem,
+      total_exits = total_exits,
+      next_exit_rem = next_exit_rem,
       birth_trend_bp = trend_bp,
     }
   elseif mode == "preview_indices" then

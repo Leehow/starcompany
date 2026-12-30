@@ -698,7 +698,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
             <div class="v2-bar-fill" style="width:${pct}%;background:${queued ? 'linear-gradient(90deg,#d97706,#fbbf24)' : 'linear-gradient(90deg,#38bdf8,#f4d382)'}"></div>
           </div>
           <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
-            <div>勘探进度：<strong class="v2-mono" style="color:${queued ? '#fcd34d' : '#7dd3fc'}">${pct}%</strong> · 档位：<strong>${escapeHtml(surveyTierLabel(so.tier))}</strong></div>
+            <div>勘探进度：<strong class="v2-mono" style="color:${queued ? '#fcd34d' : '#7dd3fc'}">${pct}%</strong> · 阶段 <strong>${Number(so.discovery_stage || 0)}/3</strong>${Number(so.transit_days_left || 0) > 0 ? ` · 航渡剩 <strong class="v2-mono">${so.transit_days_left} 日</strong>` : ''} · 档位：<strong>${escapeHtml(surveyTierLabel(so.tier))}</strong></div>
             <div>执勤船只：<strong>${escapeHtml(so.assigned_ship_name || (queued ? '等待空闲探测船' : '星海探测艇'))}</strong></div>
             <div>预计剩余：<strong class="v2-mono" style="color:#fde68a">${queued ? '排队调度中' : so.eta_days != null ? `${so.eta_days} 日` : '测算中'}</strong></div>
             <div>恒星光谱：${escapeHtml(starClassLabel(sys.star_class))}${sys.capital_hops != null ? ` · 距首都 <strong>${sys.capital_hops} 跳</strong>` : ''}</div>
@@ -751,6 +751,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       }
       if (sys.is_chokepoint) tags.push('<span class="v2-pill v2-pill-gold">◆ 战略咽喉</span>');
       if (sys.is_contested_frontier) tags.push('<span class="v2-pill v2-pill-purple">✦ 富矿争夺带</span>');
+      if (sys.has_subspace_relay) tags.push('<span class="v2-pill v2-pill-cyan">📡 折越中继</span>');
       if (sys.blockaded_days > 0) tags.push(`<span class="v2-pill v2-pill-danger">⛔ 封锁 ${sys.blockaded_days}日</span>`);
 
       const resHtml = resList.length
@@ -789,7 +790,8 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         </div>
         <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
           <div>归属：<strong>${escapeHtml(owner?.name || (sys.owner_polity ? sys.owner_polity : '中立无主'))}</strong>${occ ? ` <span class="v2-danger">(🚩 被 ${escapeHtml(occ.name || sys.occupied_by)} 占领)</span>` : orb ? ` <span style="color:#fbbf24">(🛰 ${escapeHtml(orb.name || sys.orbital_control_by)} 制空·待登星)</span>` : ''}</div>
-          ${hop != null ? `<div>距首都：<strong>${hop} 跳</strong>${effPct != null ? ` · 直辖效率 ${effPct}%` : ''}</div>` : ''}
+          ${hop != null ? `<div>距首都：<strong>${sys.distance_from_capital_mly != null ? `${(Number(sys.distance_from_capital_mly) / 1000).toFixed(1)} 光年` : `${hop} 跳`}</strong> (${hop} 跳${effPct != null ? ` · 直辖效率 ${effPct}%` : ''})</div>` : ''}
+          ${sys.comm_delay_days != null ? `<div>星际通讯：<strong>${sys.comm_delay_days} 日</strong>（${escapeHtml(sys.comm_channel_zh || '信使')} · 真空光速 ${sys.light_speed_days ?? 0} 日）${sys.fold_transit_days != null ? ` · 舰队折越约 <strong>${sys.fold_transit_days} 日</strong>` : ''}</div>` : ''}
           ${govModes.length ? `<div>治理：<strong>${govModes.map(govModeLabel).join(' / ')}</strong></div>` : ''}
           <div>行星：${planets.length} 颗 (宜居 ${sys.habitable_planet_count ?? 0} 颗)${sys.owner_polity ? ` · 星堡 <span class="v2-mono">${Math.round((sys.starbase_hp ?? 0) / 1000)}/${Math.round((sys.starbase_max_hp ?? 0) / 1000)}</span>` : ''}</div>
           ${sysFleets.length ? `<div>在场舰队：<strong>${sysFleets.length} 支</strong> (${shipCnt} 艘)</div>` : ''}
@@ -1814,7 +1816,9 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         }
       } else if (overlay === 'distance' && sys.capital_hops != null) {
         const effPct = sys.direct_rule_eff_bp != null ? Math.round(sys.direct_rule_eff_bp / 100) : 100;
-        subBadge = `d${sys.capital_hops} · ${effPct}%`;
+        const lyTxt = sys.distance_from_capital_mly != null ? `${(Number(sys.distance_from_capital_mly) / 1000).toFixed(1)}ly` : `d${sys.capital_hops}`;
+        const commTxt = sys.comm_delay_days != null ? `·讯${sys.comm_delay_days}日` : '';
+        subBadge = `${lyTxt}${commTxt} · ${effPct}%`;
         subColor = HOP_COLORS[Math.min(sys.capital_hops, HOP_COLORS.length - 1)];
       } else if (overlay === 'governance' && isExplored(sys)) {
         const modes = getSystemGovModes(sys);

@@ -205,6 +205,7 @@ fn frontier_from_slug(s: &str) -> Option<TechFrontier> {
         "fire_control_supercomputing" => Some(TechFrontier::FireControlSupercomputing),
         "heavy_naval_ordnance" => Some(TechFrontier::HeavyNavalOrdnance),
         "closed_loop_biosphere" => Some(TechFrontier::ClosedLoopBiosphere),
+        "spacetime_fold_and_comms" => Some(TechFrontier::SpaceFoldAndComms),
         _ => None,
     }
 }
@@ -3425,7 +3426,13 @@ fn select_in_port_counter_fitout_refit(
             }
         }
         let trial_eval = crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(&world.data_arc(), Some(corp), &trial);
-        if trial_eval.synthesized_specs.valid && trial_eval.structural.launch_safe {
+        let already_refitting = world
+            .governance
+            .timed_ops
+            .ship_refits
+            .iter()
+            .any(|j| j.ship_id == sh.id);
+        if !already_refitting && trial_eval.synthesized_specs.valid && trial_eval.structural.launch_safe {
             return Some(SeatCommand::RefitShipInteriorFitOut {
                 ship_id: sh.id.clone(),
                 cell_fitouts: overrides,
@@ -4325,7 +4332,9 @@ fn build_frontier_scoring_ctx_json(
                 TechFrontier::KeelGravityMaterials | TechFrontier::HeavyNavalOrdnance
             ) | (
                 CorpDoctrine::SkunkWorks,
-                TechFrontier::FireControlSupercomputing | TechFrontier::ThermalSuperconductors
+                TechFrontier::FireControlSupercomputing
+                    | TechFrontier::ThermalSuperconductors
+                    | TechFrontier::SpaceFoldAndComms
             ) | (
                 CorpDoctrine::DefensePrime,
                 TechFrontier::HeavyNavalOrdnance | TechFrontier::FireControlSupercomputing
@@ -4334,7 +4343,9 @@ fn build_frontier_scoring_ctx_json(
                 TechFrontier::ThermalSuperconductors | TechFrontier::FireControlSupercomputing
             ) | (
                 CorpDoctrine::FreeTrader,
-                TechFrontier::MagneticTorchPropulsion | TechFrontier::ClosedLoopBiosphere
+                TechFrontier::MagneticTorchPropulsion
+                    | TechFrontier::ClosedLoopBiosphere
+                    | TechFrontier::SpaceFoldAndComms
             )
         );
 
@@ -4409,8 +4420,33 @@ fn build_frontier_scoring_ctx_json(
         );
     }
 
+    let cap_sys = world
+        .polities
+        .get(&corp.host_polity_id)
+        .map(|p| p.capital_system_id.as_str())
+        .unwrap_or("");
+    let mut owned_sys_cnt = 0i64;
+    let mut span_sum_mly = 0u64;
+    for sys in world.galaxy.systems.values() {
+        if sys.owner_polity.as_deref() == Some(corp.host_polity_id.as_str()) {
+            owned_sys_cnt += 1;
+            if !cap_sys.is_empty() && sys.id != cap_sys {
+                span_sum_mly = span_sum_mly.saturating_add(
+                    crate::v2::spacetime::direct_distance_mly(world, cap_sys, &sys.id),
+                );
+            }
+        }
+    }
+    let avg_span_mly = if owned_sys_cnt > 1 {
+        (span_sum_mly / ((owned_sys_cnt - 1) as u64)) as i64
+    } else {
+        0
+    };
+
     serde_json::json!({
         "owned_planets_count": (owned_planets_json.len() as i64).max(1),
+        "owned_systems_count": owned_sys_cnt.max(1),
+        "empire_avg_span_mly": avg_span_mly,
         "owned_planets": owned_planets_json,
         "market_prices": market_prices_map,
         "frontiers": frontiers_map,
@@ -4454,7 +4490,7 @@ pub(crate) fn score_corp_comparative_advantage_frontiers_with_prm(
                     out.push((f, sc));
                 }
             }
-            if out.len() == 6 {
+            if out.len() == TechFrontier::ALL.len() {
                 return out;
             }
         }
@@ -6629,6 +6665,7 @@ mod tests {
                   {{ frontier = \"fire_control_supercomputing\", order_idx = 4, score = 900 }},\n\
                   {{ frontier = \"heavy_naval_ordnance\", order_idx = 5, score = 800 }},\n\
                   {{ frontier = \"keel_gravity_materials\", order_idx = 1, score = 700 }},\n\
+                  {{ frontier = \"spacetime_fold_and_comms\", order_idx = 7, score = 600 }},\n\
                 }}\n\
               }}\n\
             end\nreturn M\n"

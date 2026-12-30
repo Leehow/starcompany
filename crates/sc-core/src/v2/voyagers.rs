@@ -64,6 +64,36 @@ fn travel_days(world: &WorldV2, hops: u32) -> u32 {
     hops.saturating_mul(per_hop).max(min)
 }
 
+/// Real physical Euclidean light-year transit time for massive Voyager Arks & Nomad Guilds
+/// (replaces the old flat 1-day/hop giant-ark teleport!).
+fn voyager_physical_transit_days(
+    world: &WorldV2,
+    polity_id: &str,
+    from_sys: &str,
+    to_sys: &str,
+    fallback_hops: u32,
+) -> u32 {
+    if from_sys == to_sys {
+        return travel_days(world, 1);
+    }
+    let base = crate::v2::spacetime::ship_path_transit(
+        world,
+        polity_id,
+        from_sys,
+        to_sys,
+        0,
+        crate::v2::spacetime::MassTransitClass::VoyagerArk,
+        true,
+    )
+    .map(|p| p.total_days)
+    .unwrap_or_else(|| travel_days(world, fallback_hops.max(1)));
+    let hot_per_hop = world
+        .luts()
+        .rule_i64("/voyager_daily/travel_days_per_hop", 1)
+        .max(1) as u32;
+    base.max(fallback_hops.saturating_mul(hot_per_hop)).max(1)
+}
+
 pub const MIN_VOYAGE_DUE_BP: u16 = 1_500;
 pub const MAX_VOYAGE_DUE_BP: u16 = 5_500;
 pub const DEFAULT_VOYAGE_DUE_BP: u16 = 2_500;
@@ -2655,7 +2685,8 @@ fn choose_arbitrage_destination_with_routes(
     }
 
     if let Some((_, dest_id, hops)) = best {
-        (dest_id.to_string(), travel_days(world, hops))
+        let days = voyager_physical_transit_days(world, &world.player_polity_id, current_sys, dest_id, hops);
+        (dest_id.to_string(), days)
     } else {
         (current_sys.to_string(), travel_days(world, 1))
     }
@@ -2823,9 +2854,26 @@ pub fn complete_voyager_embarkation(
         None => "首都候补氏族席位已满".to_string(),
     };
 
-    let empty_lots = BTreeMap::new();
+    // Load outbound domestic specialty cargo at the home port before casting off across light-years!
+    let mut initial_lots = BTreeMap::new();
+    let embark_reserve = Milli::from_int(
+        world
+            .luts()
+            .rule_i64("/voyager_daily/voyager_port_reserve_cr", 0),
+    );
+    let _ = execute_port_arbitrage_trades(
+        world,
+        &AccountId::NobleHouse(house_id.to_string()),
+        &OwnerId::NobleHouse(house_id.to_string()),
+        Some(&polity_id),
+        &cap_sys,
+        &mut initial_lots,
+        embark_reserve,
+        false,
+        &format!("远洋世家「{}」首航配货", rec_snap.house_name),
+    );
     let (dest_sys, travel_days) =
-        choose_arbitrage_destination(world, &cap_sys, Some(&polity_id), &empty_lots);
+        choose_arbitrage_destination(world, &cap_sys, Some(&polity_id), &initial_lots);
     let total_embarked = total_shipboard_persons(world, &flagship_id);
 
     if let Some(rec) = world.governance.voyager_book.charters.get_mut(house_id) {
@@ -2836,7 +2884,7 @@ pub fn complete_voyager_embarkation(
             flagship_id: flagship_id.clone(),
             current_system_id: cap_sys.clone(),
             dest_system_id: dest_sys.clone(),
-            cargo_lots_avg_cost: empty_lots,
+            cargo_lots_avg_cost: initial_lots,
             loss_carry: Milli::ZERO,
             cumulative_profit: Milli::ZERO,
             cumulative_tribute_paid: Milli::ZERO,
@@ -8890,6 +8938,12 @@ mod tests {
             },
         );
         assert!(ok_refit.ok, "Lord interior refit failed: {}", ok_refit.message);
+        for _ in 0..90 {
+            let _ = crate::v2::timed_ops::step_timed_ops_day(&mut w).unwrap();
+            if w.governance.timed_ops.ship_refits.is_empty() {
+                break;
+            }
+        }
         let caps_hauler = resolve_ship_capabilities(&w, &w.assets.ships[&ship_id]);
         assert!(caps_hauler.can_haul, "Refitted big-belly warship must unlock can_haul");
         assert!(w.assets.ships[&ship_id].specs.cargo_cap_milli > 0);
@@ -8899,11 +8953,13 @@ mod tests {
         // 3. Charter an unlanded Noble House and have the Lord SELL that exact docked big-belly hull
         //    to auto-refit its interior into a Chartered Voyager Flagship (same immutable skeleton!)
         let house_id = w.ledger.exchange.families.keys().next().unwrap().clone();
+        let hh_avail = w.ledger.balance(&AccountId::Households(pid.clone()));
+        let noble_seed = hh_avail.min(Milli::from_int(14_000));
         w.ledger
             .transfer(
                 AccountId::Households(pid.clone()),
                 AccountId::NobleHouse(house_id.clone()),
-                Milli::from_int(14_000),
+                noble_seed,
                 "test_noble_voyager_fund",
                 None,
             )

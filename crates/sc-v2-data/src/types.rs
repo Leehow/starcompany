@@ -350,8 +350,28 @@ pub struct GroundUnitDef {
     pub theater_adaptability_bp: BTreeMap<String, i64>,
     #[serde(default)]
     pub counter_rules: Vec<UnitCounterRule>,
+    /// Orthogonal physical tiering attributes (`force_tier`: 1..5, `armor_tier` / `penetration`: 50..1400,
+    /// `fort_breach_bp`: 0..9500, `shock_pressure`: 0..1500, `cohesion`: 100..1200).
+    #[serde(default = "default_unit_force_tier")]
+    pub force_tier: u8,
+    #[serde(default = "default_unit_armor_tier")]
+    pub armor_tier: i64,
+    #[serde(default = "default_unit_penetration")]
+    pub penetration: i64,
+    #[serde(default)]
+    pub fort_breach_bp: i64,
+    #[serde(default = "default_unit_shock")]
+    pub shock_pressure: i64,
+    #[serde(default = "default_unit_cohesion")]
+    pub cohesion: i64,
     pub role_summary_zh: String,
 }
+
+fn default_unit_force_tier() -> u8 { 1 }
+fn default_unit_armor_tier() -> i64 { 150 }
+fn default_unit_penetration() -> i64 { 150 }
+fn default_unit_shock() -> i64 { 40 }
+fn default_unit_cohesion() -> i64 { 450 }
 
 impl GroundUnitDef {
     pub fn adaptability_bp(&self, theater_key: &str) -> i128 {
@@ -668,12 +688,12 @@ impl PhysicsDomainsData {
                 message: "surface_families contains duplicates".to_string(),
             });
         }
-        if self.domain_order.len() != 6 || self.domains.len() != 6 {
+        if self.domain_order.len() < 6 || self.domain_order.len() != self.domains.len() {
             return Err(DataCompileError::Validation {
                 file: file.to_string(),
                 pointer: "/physics/domains/domain_order".to_string(),
                 message: format!(
-                    "expected 6 physics domains in domain_order ({}) and domains ({})",
+                    "expected >= 6 matching physics domains in domain_order ({}) and domains ({})",
                     self.domain_order.len(),
                     self.domains.len()
                 ),
@@ -2605,8 +2625,8 @@ mod tests {
         assert_eq!(a.maintenance_and_reliability.convex_rationing.step_bp, 500);
         assert_eq!(a.shipbuilding_formulas.targeted_revisions.len(), 4);
         assert_eq!(a.prm_and_pricing.prm_payoff_matrix.len(), 5);
-        assert_eq!(a.physics_domains.domains.len(), 6);
-        assert_eq!(a.physics_domains.domain_order.len(), 6);
+        assert_eq!(a.physics_domains.domains.len(), 7);
+        assert_eq!(a.physics_domains.domain_order.len(), 7);
         assert_eq!(a.physics_materials.families.len(), 4);
         assert_eq!(a.gen0_components.components.len(), 28);
         for (id, comp) in &a.gen0_components.components {

@@ -633,6 +633,129 @@
           "is_high_order": 0
         }
       ]
+    },
+    "corporate_governance_trust": {
+      "label_zh": "降低民间企业扩产摩擦与内部利益输送",
+      "domain": "corporate_governance",
+      "estimand_kind": "market_descriptive",
+      "default_months": 24,
+      "min_budget_cr": 80,
+      "default_budget_cr": 180,
+      "max_budget_cr": 1200,
+      "quantity_label_zh": "新设企业活跃度提升",
+      "quality_label_zh": "信贷与资本配置效率",
+      "schools": [
+        {
+          "school_id": "corp_a_family_guild",
+          "label_zh": "学派A · 家族行会与声望连坐约束",
+          "hypothesis_zh": "依靠熟人社会与家族声望约束经营者，减少外部审计开销",
+          "cost_tier_zh": "低",
+          "fiscal_cost_mult_bp": 7500,
+          "recommended_axes": { "ownership": "family_held", "liability": "personal_liability", "information_flow": "tiered_report" },
+          "recommended_methods": ["honor_citation"],
+          "material_payoff_bp": 1200,
+          "trait_exposures_bp": [1600, 1400, -1400, 2800, -400, -800],
+          "curiosity_filter_bp": 600,
+          "autonomy_effect_bp": 400,
+          "is_high_order": 0
+        },
+        {
+          "school_id": "corp_b_audited_llc",
+          "label_zh": "学派B · 产权登记与独立交叉审计股份制",
+          "hypothesis_zh": "以公开产权登记和独立审计支撑有限责任融资，降低陌生人交易成本",
+          "cost_tier_zh": "高",
+          "fiscal_cost_mult_bp": 13500,
+          "recommended_axes": { "ownership": "private_owned", "liability": "limited_liability", "information_flow": "independent_audit", "distribution": "equity_dividend" },
+          "recommended_methods": ["property_registry", "cross_audit"],
+          "material_payoff_bp": 2900,
+          "trait_exposures_bp": [-400, -800, 3400, 800, 2200, 2600],
+          "curiosity_filter_bp": 2600,
+          "autonomy_effect_bp": 2000,
+          "is_high_order": 1
+        }
+      ]
+    },
+    "military_doctrine_cohesion": {
+      "label_zh": "优化帝国舰队征募成本、战备纪律与跳帮主动性",
+      "domain": "military_organization",
+      "estimand_kind": "within_planet_stratified",
+      "default_months": 24,
+      "min_budget_cr": 80,
+      "default_budget_cr": 180,
+      "max_budget_cr": 1200,
+      "quantity_label_zh": "合格预备兵员转化",
+      "quality_label_zh": "战场纪律与战术弹性",
+      "schools": [
+        {
+          "school_id": "mil_a_strict_drill",
+          "label_zh": "学派A · 中央统辖与严格队列纪律",
+          "hypothesis_zh": "通过高度集权与权威服从压低大规模征召成本并稳住防线",
+          "cost_tier_zh": "低",
+          "fiscal_cost_mult_bp": 8000,
+          "recommended_axes": { "org_structure": "centralized", "decision_making": "autocratic", "incentives": "authority" },
+          "recommended_methods": ["verify_delivery"],
+          "material_payoff_bp": 1400,
+          "trait_exposures_bp": [800, 3400, -600, 1400, -1200, 600],
+          "curiosity_filter_bp": 400,
+          "autonomy_effect_bp": -600,
+          "is_high_order": 0
+        },
+        {
+          "school_id": "mil_b_mission_command",
+          "label_zh": "学派B · 任务指挥授权与荣誉功勋职业军",
+          "hypothesis_zh": "赋予舰长与跳帮小队临机决断权，以职业荣誉提升高技术兵员战斗力",
+          "cost_tier_zh": "高",
+          "fiscal_cost_mult_bp": 13000,
+          "recommended_axes": { "org_structure": "decentralized", "talent_selection": "merit_track", "incentives": "honor" },
+          "recommended_methods": ["task_command_delegation", "honor_citation"],
+          "material_payoff_bp": 2400,
+          "trait_exposures_bp": [-400, -1200, 1800, 2200, 2800, 2400],
+          "curiosity_filter_bp": 2800,
+          "autonomy_effect_bp": 3200,
+          "is_high_order": 1
+        }
+      ]
+    },
+    "fiscal_audit_compliance": {
+      "label_zh": "提升边疆直辖行政半径并遏制走私与税款截留",
+      "domain": "fiscal_and_administration",
+      "estimand_kind": "market_descriptive",
+      "default_months": 24,
+      "min_budget_cr": 80,
+      "default_budget_cr": 180,
+      "max_budget_cr": 1200,
+      "quantity_label_zh": "边疆税效与征管半径",
+      "quality_label_zh": "廉洁度与走私稽查率",
+      "schools": [
+        {
+          "school_id": "fis_a_tiered_bureaucracy",
+          "label_zh": "学派A · 分级奏报与科举流官巡察",
+          "hypothesis_zh": "以层级考绩与权威巡察压缩行政开支，依靠官员荣誉感维持基本征管",
+          "cost_tier_zh": "低",
+          "fiscal_cost_mult_bp": 8000,
+          "recommended_axes": { "talent_selection": "merit_track", "information_flow": "tiered_report", "org_structure": "centralized" },
+          "recommended_methods": ["blind_merit_screen"],
+          "material_payoff_bp": 1400,
+          "trait_exposures_bp": [1000, 2600, 600, 2000, -400, -600],
+          "curiosity_filter_bp": 1000,
+          "autonomy_effect_bp": 200,
+          "is_high_order": 0
+        },
+        {
+          "school_id": "fis_b_open_audit_escrow",
+          "label_zh": "学派B · 公开账册、独立交叉审计与里程碑托管",
+          "hypothesis_zh": "用制度化账册公开与交叉审计消除报喜不报忧和隐性税漏",
+          "cost_tier_zh": "高",
+          "fiscal_cost_mult_bp": 14000,
+          "recommended_axes": { "information_flow": "independent_audit", "risk_bearing": "enterprise", "org_structure": "decentralized" },
+          "recommended_methods": ["cross_audit", "escrow_milestone"],
+          "material_payoff_bp": 2600,
+          "trait_exposures_bp": [-200, -600, 3000, 1200, 1600, 1000],
+          "curiosity_filter_bp": 2200,
+          "autonomy_effect_bp": 1800,
+          "is_high_order": 1
+        }
+      ]
     }
   }
 }

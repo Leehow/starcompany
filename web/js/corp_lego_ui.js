@@ -908,7 +908,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
                 </div>
                 <div class="v2-stat-box">
                   <span>单跳耗时 / 满仓航程</span>
-                  <strong class="v2-cyan">${num(ev.single_hop_days)}日/跳 · ${num(ev.max_full_load_hops)}跳 (Δv ${num(ev.delta_v_milli)})</strong>
+                  <strong class="v2-cyan">${num(ev.single_hop_days)}日/跳 · ${num(ev.max_full_load_hops)}跳 (Δv ${fmt(num(ev.delta_v_milli) / 1000, 0)})</strong>
                 </div>
                 <div class="v2-stat-box">
                   <span>巡航指标 / 角敏捷</span>

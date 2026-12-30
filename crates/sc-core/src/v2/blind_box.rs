@@ -2732,7 +2732,7 @@ pub fn redeem_blind_box_sample_for_rd(
 ) -> Result<String, CoreError> {
     let target_frontier = TechFrontier::parse(target_frontier_raw).ok_or_else(|| {
         CoreError::InvalidAction(format!(
-            "未知的专精科研战线 `{target_frontier_raw}`（可选: KeelGravityMaterials | MagneticTorchPropulsion | ThermalSuperconductors | FireControlSupercomputing | HeavyNavalOrdnance | ClosedLoopBiosphere）"
+            "未知的专精科研战线 `{target_frontier_raw}`（可选: KeelGravityMaterials | MagneticTorchPropulsion | ThermalSuperconductors | FireControlSupercomputing | HeavyNavalOrdnance | ClosedLoopBiosphere | SpaceFoldAndComms）"
         ))
     })?;
 

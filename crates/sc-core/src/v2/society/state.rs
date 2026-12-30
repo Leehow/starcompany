@@ -926,6 +926,10 @@ pub struct CeremonialWings {
     pub archived_notables_count: u32,
     pub last_self_crown_mode: String,
     pub cumulative_brain_drain_persons: i64,
+    #[serde(default)]
+    pub last_cult_zeal_bp: u16,
+    #[serde(default)]
+    pub last_satire_spark_bp: u16,
 }
 
 impl CeremonialWings {
@@ -1104,6 +1108,8 @@ pub struct AscensionRouteState {
     pub material_coverage_bp: u16,
     pub sustained_months: u16,
     pub eligible: bool,
+    pub proclaimed: bool,
+    pub proclaimed_month: Option<u32>,
     pub blowback_pressure_bp: u16,
     pub crisis_stage: AscensionCrisisStage,
     pub last_crisis_month: Option<u32>,

@@ -972,6 +972,153 @@ fn fmt_milli(m: Milli) -> String {
     format!("{sign}{whole}.{frac:02}")
 }
 
+/// Environmental & institutional integrity context driving governor honesty/corruption
+/// from first principles (zero hardcoded lifelong corruption label, zero 6% mandatory floor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GovernorIntegrityEnv {
+    /// Institutional oversight strength (`0..=10_000 bp`) from enacted `FiscalAndAdministration`
+    /// series reliability + orthogonal `independent_audit` / `open_public` transparency axes.
+    pub inst_oversight_bp: i64,
+    /// Provincial fiscal & stipend adequacy (`0..=10_000 bp`, `5_000` = neutral, `<5_000` = starved,
+    /// `>5_000` = well-resourced provincial administration reducing temptation to skim).
+    pub salary_adequacy_bp: i64,
+    /// Civilization honor & rule-of-law norm (`0..=10_000 bp`, `5_000` = neutral) synthesized from
+    /// emergent cultural traits (`authority_deference`, `status_sensitivity`) and orthogonal
+    /// civic/orthodoxy ideology intensity.
+    pub civic_norm_bp: i64,
+}
+
+impl Default for GovernorIntegrityEnv {
+    fn default() -> Self {
+        Self {
+            inst_oversight_bp: 0,
+            salary_adequacy_bp: 5_000,
+            civic_norm_bp: 5_000,
+        }
+    }
+}
+
+/// Gather live environmental, institutional, fiscal, and ideological honesty drivers for a governor.
+/// Strictly internal authoritative simulation input (NEVER projected to `SeatObservation` or `SeatView`).
+pub fn collect_governor_integrity_env(
+    world: &WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    gov: &Governor,
+) -> GovernorIntegrityEnv {
+    let _ = gov;
+    // 1. Enacted `FiscalAndAdministration` institutional oversight + orthogonal transparency/audit axes
+    let (inst_oversight_bp, civic_norm_bp) = world
+        .society
+        .polities
+        .get(polity_id)
+        .map(|ps| {
+            let inst_bp = ps
+                .enacted_by_domain
+                .get(&crate::v2::society::institutions::InstitutionDomain::FiscalAndAdministration)
+                .and_then(|rt_id| ps.institution_runtimes.get(rt_id))
+                .and_then(|rt| {
+                    let bp = ps.institution_blueprints.get(&rt.version_id)?;
+                    let rel = i64::from(rt.series_reliability_bp);
+                    let info_mult_bp: i64 = match bp.axes.information_flow.primary.as_str() {
+                        "independent_audit" => 10_000,
+                        "open_public" => 9_000,
+                        "tiered_report" => 6_000,
+                        _ => 4_000,
+                    };
+                    let audit_method_bonus: i64 = if bp.method_dag.has_method("cross_audit")
+                        || bp.method_dag.has_method("escrow_milestone")
+                    {
+                        1_500
+                    } else {
+                        0
+                    };
+                    let merit_bonus: i64 = match bp.axes.talent_selection.primary.as_str() {
+                        "open_exam" | "merit_track" => 800,
+                        _ => 0,
+                    };
+                    let combined_mult = (info_mult_bp + audit_method_bonus + merit_bonus).min(12_000);
+                    Some(((rel * combined_mult) / 10_000).clamp(0, 10_000))
+                })
+                .unwrap_or(0);
+
+            // 2. Civilization honor & rule-of-law norm from emergent 6-axis traits
+            // (`authority_deference` = theta_bp[1], `status_sensitivity` = theta_bp[3])
+            // plus orthogonal ideology orthodoxy/civic-order intensity (zero hardcoded practice IDs!).
+            let (auth_bp, status_bp) = world
+                .society
+                .hidden_truth
+                .get(polity_id)
+                .map(|ht| (i64::from(ht.theta_bp[1]), i64::from(ht.theta_bp[3])))
+                .unwrap_or((5_000, 5_000));
+            let base_norm = (auth_bp + status_bp) / 2;
+
+            // Blend subtle orthogonal ideology contribution from local planet adoption if present
+            let ideo_shift = ps
+                .planet_adoptions
+                .get(planet_id)
+                .map(|adopts| {
+                    let catalog = world
+                        .data()
+                        .merged_json_root
+                        .pointer("/society/practices_and_strata/practices")
+                        .and_then(|v| v.as_object());
+                    let Some(practices) = catalog else {
+                        return 0i64;
+                    };
+                    let mut weighted_ortho = 0i64;
+                    for (vid, st) in adopts {
+                        if st.x_bp == 0 {
+                            continue;
+                        }
+                        let base_id = ps
+                            .practice_versions
+                            .get(vid)
+                            .map(|v| v.base_practice_id.as_str())
+                            .unwrap_or(vid.as_str());
+                        let Some(pr) = practices.get(base_id) else {
+                            continue;
+                        };
+                        let ortho = pr
+                            .pointer("/behavioral_hooks/orthodoxy_convergence_bp")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let tol = pr
+                            .pointer("/behavioral_hooks/unrest_tolerance_bp")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        weighted_ortho += ((ortho + tol / 2) * i64::from(st.x_bp)) / 10_000;
+                    }
+                    (weighted_ortho / 3).clamp(-1_500, 1_500)
+                })
+                .unwrap_or(0);
+
+            (inst_bp, (base_norm + ideo_shift).clamp(0, 10_000))
+        })
+        .unwrap_or((0, 5_000));
+
+    // 3. Provincial fiscal adequacy: retention share granted to provincial governance
+    // (`5%` starved -> ~1500 bp underpaid temptation; `30%` -> ~5000 bp neutral; `65%` -> ~8500 bp well-funded).
+    let retention_bp = world
+        .governance
+        .planets
+        .get(planet_id)
+        .and_then(|r| match r.governance {
+            PlanetGovernance::AppointedGov {
+                local_retention_bp, ..
+            } => Some(i64::from(local_retention_bp)),
+            _ => None,
+        })
+        .unwrap_or(3_000);
+    let salary_adequacy_bp = (1_000 + (retention_bp * 12) / 10).clamp(500, 9_500);
+
+    GovernorIntegrityEnv {
+        inst_oversight_bp,
+        salary_adequacy_bp,
+        civic_norm_bp,
+    }
+}
+
 pub fn compute_governor_skim_bp(
     gov: &Governor,
     effective_hops: u32,
@@ -979,13 +1126,14 @@ pub fn compute_governor_skim_bp(
     lord_tenure_ema_milli: i64,
     h0: i64,
 ) -> i64 {
-    compute_governor_skim_bp_with_data(
+    compute_governor_skim_bp_with_env(
         &CompiledV2Data::official_base(),
         gov,
         effective_hops,
         now_month,
         lord_tenure_ema_milli,
         h0,
+        GovernorIntegrityEnv::default(),
     )
 }
 
@@ -997,6 +1145,46 @@ pub fn compute_governor_skim_bp_with_data(
     lord_tenure_ema_milli: i64,
     h0: i64,
 ) -> i64 {
+    compute_governor_skim_bp_with_env(
+        data,
+        gov,
+        effective_hops,
+        now_month,
+        lord_tenure_ema_milli,
+        h0,
+        GovernorIntegrityEnv::default(),
+    )
+}
+
+pub fn compute_governor_skim_bp_for_world(
+    world: &WorldV2,
+    gov: &Governor,
+    effective_hops: u32,
+    now_month: u32,
+    lord_tenure_ema_milli: i64,
+    h0: i64,
+) -> i64 {
+    let env = collect_governor_integrity_env(world, &gov.polity_id, &gov.planet_id, gov);
+    compute_governor_skim_bp_with_env(
+        &world.data_arc(),
+        gov,
+        effective_hops,
+        now_month,
+        lord_tenure_ema_milli,
+        h0,
+        env,
+    )
+}
+
+pub fn compute_governor_skim_bp_with_env(
+    data: &Arc<CompiledV2Data>,
+    gov: &Governor,
+    effective_hops: u32,
+    now_month: u32,
+    lord_tenure_ema_milli: i64,
+    h0: i64,
+    env: GovernorIntegrityEnv,
+) -> i64 {
     let out = eval_data_lua_policy(
         data,
         "governance/court_and_policy.lua",
@@ -1007,6 +1195,9 @@ pub fn compute_governor_skim_bp_with_data(
             "lord_tenure_ema_milli": lord_tenure_ema_milli,
             "h0": h0,
             "greed_bp": gov.greed_bp,
+            "inst_oversight_bp": env.inst_oversight_bp,
+            "salary_adequacy_bp": env.salary_adequacy_bp,
+            "civic_norm_bp": env.civic_norm_bp,
             "has_audited_reveal": gov.audited_reveal_month.is_some(),
             "proven_illicit_milli": gov.proven_illicit.raw()
         }),
@@ -3927,8 +4118,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             .governors
                             .get(gov_id)
                             .map(|g| {
-                                compute_governor_skim_bp_with_data(
-                                    &data,
+                                compute_governor_skim_bp_for_world(
+                                    world_ref,
                                     g,
                                     rec_snapshot.effective_hops,
                                     now_month,
@@ -5025,16 +5216,35 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             continue;
         }
 
-        // Emit KickbackDemand on greedy governors hosting active player Corp concessions.
+        // Emit KickbackDemand based on REAL environment-driven effective corruption (`effective_skim_bp`)
+        // instead of static personal `gov.greed_bp`: enacting Local Administration + Independent Audit
+        // genuinely prevents governors from extorting MegaCorp mining concessions!
         let refused_active = world
             .governance
             .planets
             .get(&gov.planet_id)
             .map(|r| r.kickback_refused_months > 0)
             .unwrap_or(false);
-        if gov.greed_bp >= cfg["kickback"]["emit_min_greed_bp"].as_u64().unwrap() as u16
-            && !refused_active
-        {
+        let eff_hops = world
+            .governance
+            .planets
+            .get(&gov.planet_id)
+            .map(|r| r.effective_hops)
+            .unwrap_or(2);
+        let h0 = world.rules_cfg.gov_olson_h0.max(1);
+        let eff_skim_bp = compute_governor_skim_bp_for_world(
+            world,
+            &gov,
+            eff_hops,
+            now_month,
+            world.governance.lord_tenure_ema_milli,
+            h0,
+        );
+        let min_emit_skim = cfg["kickback"]
+            .get("emit_min_skim_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1_500);
+        if eff_skim_bp >= min_emit_skim && !refused_active {
             let hosting_conc = world
                 .contracts
                 .concessions
@@ -5060,18 +5270,24 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     );
                     let roll = rng.range_u64(0, 99);
                     let kb = &cfg["kickback"];
-                    let threshold =
-                        if u64::from(gov.greed_bp) >= kb["emit_high_greed_bp"].as_u64().unwrap() {
-                            kb["emit_high_chance_pct"].as_u64().unwrap()
-                        } else {
-                            kb["emit_low_chance_pct"].as_u64().unwrap()
-                        };
+                    let high_emit_skim = kb
+                        .get("emit_high_skim_bp")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(2_600);
+                    let threshold = if eff_skim_bp >= high_emit_skim {
+                        kb["emit_high_chance_pct"].as_u64().unwrap()
+                    } else {
+                        kb["emit_low_chance_pct"].as_u64().unwrap()
+                    };
                     if roll < threshold {
                         let kb_id = world.ids.alloc("kb");
+                        let bribe_div = kb
+                            .get("bribe_skim_div")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(16)
+                            .max(1);
                         let bribe = Milli::from_int(
-                            kb["bribe_base_cr"].as_i64().unwrap()
-                                + i64::from(gov.greed_bp)
-                                    / kb["bribe_greed_div"].as_i64().unwrap().max(1),
+                            kb["bribe_base_cr"].as_i64().unwrap() + eff_skim_bp / bribe_div,
                         );
                         world.governance.active_kickbacks.push(KickbackDemand {
                             id: kb_id,
@@ -5121,6 +5337,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         plan: Result<Value, CoreError>,
     }
 
+    let polity_soc_map =
+        crate::v2::society::effects::authoritative_polity_effects_all(world);
     let mut precomputed_houses: BTreeMap<String, PrecomputedHouseMonth> = if house_ids.len() >= 2 {
         let world_ref: &WorldV2 = &*world;
         let eval_house = |house_id: &String| -> Option<(String, PrecomputedHouseMonth)> {
@@ -5183,6 +5401,32 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 HouseStance::Ultimatum { deadline_month } => deadline_month,
                 _ => 0,
             };
+            let (freighter_ref_cost, corvette_ref_cost) = world_ref
+                .corps
+                .values()
+                .find(|c| c.host_polity_id == house.polity_id)
+                .map(|c| {
+                    let f_cost = c
+                        .blueprints
+                        .values()
+                        .filter(|b| b.hull_class == HullClass::Freighter && b.specs.valid)
+                        .map(|b| b.specs.estimated_cost.raw())
+                        .min()
+                        .unwrap_or(0);
+                    let c_cost = c
+                        .blueprints
+                        .values()
+                        .filter(|b| b.hull_class == HullClass::Corvette && b.specs.valid)
+                        .map(|b| b.specs.estimated_cost.raw())
+                        .min()
+                        .unwrap_or(0);
+                    (f_cost, c_cost)
+                })
+                .unwrap_or((0, 0));
+            let h_soc_fx = polity_soc_map
+                .get(&house.polity_id)
+                .copied()
+                .unwrap_or_default();
             let mut ctx = json!({
                 "decay_bp": decay_bp,
                 "generation": house.generation,
@@ -5191,10 +5435,17 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 "honors_bp": house.honors_bp,
                 "tyranny_bp": tyranny_bp,
                 "loyalty_bp": house.loyalty_bp,
+                "deference_bp": h_soc_fx.theta_bp[1],
+                "orthodoxy_convergence_bp": h_soc_fx.hooks.orthodoxy_convergence_bp,
+                "status_sensitivity_bp": h_soc_fx.theta_bp[3],
+                "has_hereditary_council": h_soc_fx.has_hereditary_council,
+                "has_mil_honor_citation": h_soc_fx.has_mil_honor_citation,
                 "balance_milli": world_ref.ledger.balance(&house_acc).raw(),
                 "last_monthly_retention_milli": house.last_monthly_retention.raw(),
                 "has_open_deal": world_ref.governance.active_house_deals.iter().any(|d| d.house_id == *house_id),
                 "is_player_polity": house.polity_id == world_ref.player_polity_id,
+                "freighter_ref_cost_milli": freighter_ref_cost,
+                "corvette_ref_cost_milli": corvette_ref_cost,
                 "now_month": now_month,
                 "stance": stance_key(house.stance),
                 "defiant_months": house.defiant_months,
@@ -5244,6 +5495,32 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     HouseStance::Ultimatum { deadline_month } => deadline_month,
                     _ => 0,
                 };
+                let (freighter_ref_cost, corvette_ref_cost) = world
+                    .corps
+                    .values()
+                    .find(|c| c.host_polity_id == pre.house.polity_id)
+                    .map(|c| {
+                        let f_cost = c
+                            .blueprints
+                            .values()
+                            .filter(|b| b.hull_class == HullClass::Freighter && b.specs.valid)
+                            .map(|b| b.specs.estimated_cost.raw())
+                            .min()
+                            .unwrap_or(0);
+                        let c_cost = c
+                            .blueprints
+                            .values()
+                            .filter(|b| b.hull_class == HullClass::Corvette && b.specs.valid)
+                            .map(|b| b.specs.estimated_cost.raw())
+                            .min()
+                            .unwrap_or(0);
+                        (f_cost, c_cost)
+                    })
+                    .unwrap_or((0, 0));
+                let h_soc_fx = polity_soc_map
+                    .get(&pre.house.polity_id)
+                    .copied()
+                    .unwrap_or_default();
                 let mut ctx = json!({
                     "decay_bp": decay_bp,
                     "generation": pre.house.generation,
@@ -5252,10 +5529,17 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     "honors_bp": pre.house.honors_bp,
                     "tyranny_bp": tyranny_bp,
                     "loyalty_bp": pre.house.loyalty_bp,
+                    "deference_bp": h_soc_fx.theta_bp[1],
+                    "orthodoxy_convergence_bp": h_soc_fx.hooks.orthodoxy_convergence_bp,
+                    "status_sensitivity_bp": h_soc_fx.theta_bp[3],
+                    "has_hereditary_council": h_soc_fx.has_hereditary_council,
+                    "has_mil_honor_citation": h_soc_fx.has_mil_honor_citation,
                     "balance_milli": world.ledger.balance(&house_acc).raw(),
                     "last_monthly_retention_milli": pre.house.last_monthly_retention.raw(),
                     "has_open_deal": world.governance.active_house_deals.iter().any(|d| d.house_id == house_id),
                     "is_player_polity": pre.house.polity_id == world.player_polity_id,
+                    "freighter_ref_cost_milli": freighter_ref_cost,
+                    "corvette_ref_cost_milli": corvette_ref_cost,
                     "now_month": now_month,
                     "stance": stance_key(pre.house.stance),
                     "defiant_months": pre.house.defiant_months,
@@ -5335,6 +5619,32 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 HouseStance::Ultimatum { deadline_month } => deadline_month,
                 _ => 0,
             };
+            let (freighter_ref_cost, corvette_ref_cost) = world
+                .corps
+                .values()
+                .find(|c| c.host_polity_id == house.polity_id)
+                .map(|c| {
+                    let f_cost = c
+                        .blueprints
+                        .values()
+                        .filter(|b| b.hull_class == HullClass::Freighter && b.specs.valid)
+                        .map(|b| b.specs.estimated_cost.raw())
+                        .min()
+                        .unwrap_or(0);
+                    let c_cost = c
+                        .blueprints
+                        .values()
+                        .filter(|b| b.hull_class == HullClass::Corvette && b.specs.valid)
+                        .map(|b| b.specs.estimated_cost.raw())
+                        .min()
+                        .unwrap_or(0);
+                    (f_cost, c_cost)
+                })
+                .unwrap_or((0, 0));
+            let h_soc_fx = polity_soc_map
+                .get(&house.polity_id)
+                .copied()
+                .unwrap_or_default();
             let mut ctx = json!({
                 "decay_bp": decay_bp,
                 "generation": house.generation,
@@ -5343,10 +5653,17 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 "honors_bp": house.honors_bp,
                 "tyranny_bp": tyranny_bp,
                 "loyalty_bp": house.loyalty_bp,
+                "deference_bp": h_soc_fx.theta_bp[1],
+                "orthodoxy_convergence_bp": h_soc_fx.hooks.orthodoxy_convergence_bp,
+                "status_sensitivity_bp": h_soc_fx.theta_bp[3],
+                "has_hereditary_council": h_soc_fx.has_hereditary_council,
+                "has_mil_honor_citation": h_soc_fx.has_mil_honor_citation,
                 "balance_milli": world.ledger.balance(&house_acc).raw(),
                 "last_monthly_retention_milli": house.last_monthly_retention.raw(),
                 "has_open_deal": world.governance.active_house_deals.iter().any(|d| d.house_id == house_id),
                 "is_player_polity": house.polity_id == world.player_polity_id,
+                "freighter_ref_cost_milli": freighter_ref_cost,
+                "corvette_ref_cost_milli": corvette_ref_cost,
                 "now_month": now_month,
                 "stance": stance_key(house.stance),
                 "defiant_months": house.defiant_months,
@@ -5566,7 +5883,7 @@ mod tests {
             pl.stage = ColonizationStage::Operational;
             pl.population = 3_600;
             pl.dev.districts.insert(crate::v2::types::PlanetDistrictKind::City,3);
-            pl.dev.economy.housing_cap=360_000_000;
+            pl.dev.economy.housing_cap = 3_600 * PERSONS_PER_POP;
             pl.dev.economy.household_wage_income=Milli::from_int(400);
             pl.dev.economy.city_consumption_tax=Milli::from_int(24);
         }
@@ -5792,12 +6109,80 @@ mod tests {
             last_month_skim: Milli::ZERO,
             audited_reveal_month: None,
         };
-        // v2.1 CK 4.2-A3 calibration check: d=5, H=24, H0=18 -> 1200 + 600 + floor(2400*18/42) = 2828 bp (28.3%)
+        // First-principles environmental calibration (neutral env: inst=0, salary=5000, norm=5000):
+        // personal prior = 1200 * 3500 / 10000 = 420; d=5 * 140 = 700;
+        // H=24, H0=18 -> olson = floor(2400*18/42) = 1028 -> total = 2148 bp (21.5%)
         let s_stable = compute_governor_skim_bp(&gov, 5, 0, 24_000, 18);
-        assert_eq!(s_stable, 2_828);
-        // Frequent firing drives EMA -> 3m: 1200 + 600 + floor(2400*18/21) = 3857 bp (38.6%)!
+        assert_eq!(s_stable, 2_148);
+        // Frequent firing drives EMA -> 3m: olson = floor(2400*18/21) = 2057 -> total = 3177 bp (31.8%)!
         let s_churn = compute_governor_skim_bp(&gov, 5, 0, 3_000, 18);
-        assert_eq!(s_churn, 3_857);
+        assert_eq!(s_churn, 3_177);
+    }
+
+    #[test]
+    fn governor_honesty_emerges_from_institutions_salary_tenure_and_culture_not_hardcoded_greed() {
+        let base_data = CompiledV2Data::official_base();
+        let same_person = Governor {
+            id: "g_env".into(),
+            polity_id: "empire_0".into(),
+            name: "张清远".into(),
+            planet_id: "pl_1".into(),
+            appointed_month: 0,
+            term_end_month: 24,
+            death_month: 48,
+            greed_bp: 1_200,
+            ability_bp: 10_000,
+            loyalty_bp: 9_000,
+            proven_illicit: Milli::ZERO,
+            cumulative_skim: Milli::ZERO,
+            last_month_skim: Milli::ZERO,
+            audited_reveal_month: None,
+        };
+
+        // 1. Strong independent audit + well-funded provincial retention + high-honor/law society + stable tenure
+        //    => ZERO artificial 6% floor: same person genuinely reaches 0% corruption!
+        let clean_env = GovernorIntegrityEnv {
+            inst_oversight_bp: 8_500,
+            salary_adequacy_bp: 8_200,
+            civic_norm_bp: 7_800,
+        };
+        let clean_skim = compute_governor_skim_bp_with_env(&base_data, &same_person, 2, 0, 24_000, 18, clean_env);
+        assert_eq!(clean_skim, 0, "Strong institutional audit + fair pay + honor culture must allow true 0% honesty");
+
+        // 2. Same person placed in chaotic frontier (5 hops, arbitrary short tenure, zero audit, starved pay, cynical norm)
+        //    => environment pushes the exact same official into heavy >30% corruption!
+        let corrupt_env = GovernorIntegrityEnv {
+            inst_oversight_bp: 0,
+            salary_adequacy_bp: 1_500,
+            civic_norm_bp: 2_800,
+        };
+        let corrupt_skim = compute_governor_skim_bp_with_env(&base_data, &same_person, 5, 0, 3_000, 18, corrupt_env);
+        assert!(corrupt_skim >= 3_200, "Chaotic un-audited frontier must corrupt the same person: got {corrupt_skim}");
+
+        // 3. Even a high-prior candidate (greed=2200) stays near-clean under strong independent audit,
+        //    while a low-prior candidate (greed=600) turns heavily corrupt in chaotic un-audited frontier!
+        let mut high_prior = same_person.clone();
+        high_prior.greed_bp = 2_200;
+        let mut low_prior = same_person.clone();
+        low_prior.greed_bp = 600;
+        let high_in_clean = compute_governor_skim_bp_with_env(&base_data, &high_prior, 2, 0, 24_000, 18, clean_env);
+        let low_in_corrupt = compute_governor_skim_bp_with_env(&base_data, &low_prior, 5, 0, 3_000, 18, corrupt_env);
+        assert!(
+            high_in_clean < 300 && low_in_corrupt > 3_000,
+            "Environment must dominate personal prior: high_in_clean={high_in_clean} vs low_in_corrupt={low_in_corrupt}"
+        );
+
+        // 4. Hot-reload override proof: mutating `inst_oversight_max_det_bp` in Layer-1 JSON changes honesty live!
+        let mut custom = (*base_data).clone();
+        custom.bundle_hash = "gov_env_hot_reload".into();
+        custom.merged_json_root["governance"]["court_dynasty_policy"]["court"]["olson_skim"]
+            ["inst_oversight_max_det_bp"] = json!(200);
+        let custom_arc = Arc::new(custom);
+        let weakened = compute_governor_skim_bp_with_env(&custom_arc, &same_person, 2, 0, 24_000, 18, clean_env);
+        assert!(
+            weakened > clean_skim + 800,
+            "Weakening institutional audit deterrence in JSON must immediately raise skim: {clean_skim} -> {weakened}"
+        );
     }
 
     #[test]

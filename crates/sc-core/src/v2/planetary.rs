@@ -119,6 +119,7 @@ fn civic_project_idx(kind: ImperialProjectKind) -> usize {
         ImperialProjectKind::AdminSpire => 2,
         ImperialProjectKind::ImperialAcademy => 3,
         ImperialProjectKind::PlanetaryFortress => 4,
+        ImperialProjectKind::SubspaceRelay => 5,
     }
 }
 
@@ -137,8 +138,8 @@ struct PlanetaryCatalogCache {
     districts: [DistrictSpec; 4],
     buildings: [BuildingSpec; 8],
     firm_sectors: [FirmSectorSpec; FirmSector::COUNT],
-    civic_projects: [ImperialProjectSpec; 5],
-    civic_level_cost_steps: [i64; 5],
+    civic_projects: [ImperialProjectSpec; 6],
+    civic_level_cost_steps: [i64; 6],
     empire_wonders: [EmpireWonderSpec; 4],
 }
 
@@ -285,8 +286,9 @@ impl PlanetaryCatalogCache {
         let (c2, s2) = parse_civic(ImperialProjectKind::AdminSpire);
         let (c3, s3) = parse_civic(ImperialProjectKind::ImperialAcademy);
         let (c4, s4) = parse_civic(ImperialProjectKind::PlanetaryFortress);
-        let civic_projects = [c0, c1, c2, c3, c4];
-        let civic_level_cost_steps = [s0, s1, s2, s3, s4];
+        let (c5, s5) = parse_civic(ImperialProjectKind::SubspaceRelay);
+        let civic_projects = [c0, c1, c2, c3, c4, c5];
+        let civic_level_cost_steps = [s0, s1, s2, s3, s4, s5];
 
         let wonders_obj = catalogs.and_then(|c| c.get("empire_wonders"));
         let parse_wonder = |kind: EmpireWonderKind| -> EmpireWonderSpec {
@@ -430,6 +432,7 @@ fn civic_project_key(kind: ImperialProjectKind) -> &'static str {
         ImperialProjectKind::AdminSpire => "admin_spire",
         ImperialProjectKind::ImperialAcademy => "imperial_academy",
         ImperialProjectKind::PlanetaryFortress => "planetary_fortress",
+        ImperialProjectKind::SubspaceRelay => "subspace_relay",
     }
 }
 
@@ -440,6 +443,7 @@ fn civic_project_from_key(key: &str) -> Option<ImperialProjectKind> {
         "admin_spire" => Some(ImperialProjectKind::AdminSpire),
         "imperial_academy" => Some(ImperialProjectKind::ImperialAcademy),
         "planetary_fortress" => Some(ImperialProjectKind::PlanetaryFortress),
+        "subspace_relay" => Some(ImperialProjectKind::SubspaceRelay),
         _ => None,
     }
 }
@@ -831,7 +835,16 @@ pub fn compute_polity_domain_stats(world: &WorldV2, polity_id: &str) -> PolityDo
         .get(cap_pid)
         .map(|p| civic_project_level(&p.dev, ImperialProjectKind::AdminSpire) > 0)
         .unwrap_or(false);
-    let direct_limit = base_limit + if cap_has_spire { 1 } else { 0 };
+    // Emergent bureaucratic capacity: additional real Council execution channels, Silicon Coprocessor,
+    // and mature enacted FiscalAndAdministration organically expand sustainable direct-rule reach.
+    let soc_fx = crate::v2::society::effects::polity_structural_effects(world, polity_id);
+    let ch_div = crate::v2::society::effects::coupling_i64(world, "channel_per_extra_domain", 4)
+        .max(1);
+    let extra_ch_bonus = ((soc_fx.total_exec_channels - 2).max(0) / ch_div).min(2) as u16;
+    let silicon_bonus = if soc_fx.silicon_coprocessor_online { 1 } else { 0 };
+    let fiscal_bonus = if soc_fx.fiscal_admin_kpi_bp >= 11_000 { 1 } else { 0 };
+    let direct_limit =
+        base_limit + if cap_has_spire { 1 } else { 0 } + extra_ch_bonus + silicon_bonus + fiscal_bonus;
 
     let mut direct_used = 0u16;
     for planet in world.galaxy.planets.values() {
@@ -1424,12 +1437,20 @@ fn queue_build_internal(
             let data_arc = world.data_arc();
             let f_cost = cost_milli
                 .mul_bp_floor(direct_rule_build_freight_bp_with_data(&data_arc, hops));
-            let lag = direct_rule_remote_approval_lag_months_with_data(
-                &data_arc,
-                hops,
+            let pl_sys = world
+                .galaxy
+                .planets
+                .get(planet_id)
+                .map(|p| p.system_id.as_str())
+                .unwrap_or("");
+            let lag = crate::v2::spacetime::direct_rule_approval_lag_months(
+                world,
+                polity_id,
+                pl_sys,
                 dom.over_domain as u32,
                 dom.direct_limit as u32,
-            );
+            )
+            .min(u32::from(u8::MAX)) as u8;
             (f_cost, lag, hops)
         } else {
             (Milli::ZERO, 0, 0)
@@ -1944,7 +1965,66 @@ fn subsidize_firm_from(
     ))
 }
 
-/// Sovereign Credit subsidy directly into Player B's chartered monopoly corporation.
+/// Estimate the pure-integer working-capital recovery cash floor needed for `corp` to exit
+/// receivership cleanly, derived from Layer-1 JSON (`corp_monthly_filing` + `yard_scale_specs`).
+pub(in crate::v2) fn estimate_corp_recovery_cash_floor(
+    world: &WorldV2,
+    corp: &crate::v2::types::CorpState,
+) -> Milli {
+    let data = world.data();
+    let fallback_bay_cr = data
+        .i64_at("/economy/macro_and_sectors/corp_monthly_filing/fallback_bay_opex_cr", 110)
+        .max(1);
+    let rd_opex_cr = data
+        .i64_at("/economy/macro_and_sectors/corp_monthly_filing/rd_team_monthly_opex_cr", 60)
+        .max(0);
+    let hq_opex_cr = data
+        .i64_at("/economy/macro_and_sectors/corp_monthly_filing/hq_base_opex_cr", 35)
+        .max(0);
+    let mult = data
+        .i64_at(
+            "/economy/macro_and_sectors/corp_monthly_filing/receivership_recovery_opex_mult",
+            2,
+        )
+        .max(1);
+    let fallback_opex_milli = data
+        .i64_at(
+            "/economy/macro_and_sectors/corp_monthly_filing/post_recovery_fallback_opex_milli",
+            250_000,
+        )
+        .max(50_000);
+
+    let bay_opex_cr: i64 = if corp.assembly_yards.is_empty() {
+        i64::from(corp.shipyard_bays.max(1)) * fallback_bay_cr
+    } else {
+        corp.assembly_yards
+            .iter()
+            .map(|(scale, yard)| {
+                let key = match scale {
+                    crate::v2::types::YardScale::Small => "small",
+                    crate::v2::types::YardScale::Medium => "medium",
+                    crate::v2::types::YardScale::Capital => "capital",
+                };
+                let per_berth = data
+                    .i64_at(
+                        &format!("/shipbuilding/workshops_and_yards/yard_scale_specs/{key}/monthly_opex_per_berth_cr"),
+                        fallback_bay_cr,
+                    )
+                    .max(1);
+                i64::from(yard.berths) * per_berth
+            })
+            .sum::<i64>()
+            .max(fallback_bay_cr)
+    };
+    let est_monthly_milli = (bay_opex_cr + i64::from(corp.rd_team_capacity) * rd_opex_cr + hq_opex_cr)
+        .saturating_mul(1_000)
+        .max(fallback_opex_milli);
+    Milli(est_monthly_milli.saturating_mul(mult))
+}
+
+/// Sovereign Credit subsidy / rescue injection directly into the polity's chartered MegaCorp.
+/// Immediately pays down overdue wages & bank arrears from the injected working capital and lifts
+/// receivership once arrears are zero and cash meets the working-capital recovery floor.
 pub fn subsidize_player_corp(
     world: &mut WorldV2,
     polity_id: &str,
@@ -1962,6 +2042,7 @@ pub fn subsidize_player_corp(
         .ok_or_else(|| CoreError::InvalidAction("本国尚未设立国家垄断公司".into()))?;
     let corp_name = world.corps[&corp_id].name.clone();
     let pol_acc = AccountId::Polity(polity_id.to_string());
+    let corp_acc = AccountId::Corp(corp_id.clone());
     if world.ledger.balance(&pol_acc).raw() < amount.raw() {
         return Err(CoreError::InvalidAction(format!(
             "国库信用币不足：需要 {}，当前仅有 {}",
@@ -1971,16 +2052,76 @@ pub fn subsidize_player_corp(
     }
     world.ledger.transfer(
         pol_acc,
-        AccountId::Corp(corp_id),
+        corp_acc.clone(),
         amount,
-        format!("皇室产业竞争力资助 ({corp_name})"),
+        format!("皇室产业竞争力与纾困注资 ({corp_name})"),
         None,
     )?;
     if let Some(p) = world.polities.get_mut(polity_id) {
         p.last_monthly_expense += amount;
     }
+
+    // Immediately settle unpaid wages and overdue bank debt out of corporate cash (100% SFC-conserved).
+    let wages_due = world.corps[&corp_id].wages_payable;
+    let mut wages_paid = Milli::ZERO;
+    if wages_due.raw() > 0 {
+        let pay = wages_due.min(world.ledger.balance(&corp_acc));
+        if pay.raw() > 0 {
+            world.ledger.transfer(
+                corp_acc.clone(),
+                AccountId::Households(polity_id.to_string()),
+                pay,
+                format!("皇室纾困注资清偿历史欠薪 ({corp_name})"),
+                None,
+            )?;
+            wages_paid = pay;
+            if let Some(c) = world.corps.get_mut(&corp_id) {
+                c.wages_payable = (c.wages_payable - pay).max(Milli::ZERO);
+            }
+        }
+    }
+
+    let corp_seat = crate::v2::types::Seat::Corp {
+        corp_id: corp_id.clone(),
+    };
+    let overdue_before =
+        super::banking::view(world, &corp_seat).map_or(Milli::ZERO, |v| v.overdue);
+    if overdue_before.raw() > 0 && world.ledger.balance(&corp_acc).raw() > 0 {
+        let _ = super::banking::operate(world, &corp_seat, "repay", Milli::ZERO, 0);
+    }
+    let overdue_after =
+        super::banking::view(world, &corp_seat).map_or(Milli::ZERO, |v| v.overdue);
+
+    let recovery_floor = estimate_corp_recovery_cash_floor(world, &world.corps[&corp_id]);
+    let cash_after = world.ledger.balance(&corp_acc);
+    let mut lifted_receivership = false;
+    if let Some(c) = world.corps.get_mut(&corp_id) {
+        if c.wages_payable == Milli::ZERO {
+            c.distress_months = 0;
+        }
+        if c.receivership_active
+            && c.wages_payable == Milli::ZERO
+            && overdue_after == Milli::ZERO
+            && cash_after >= recovery_floor
+        {
+            c.receivership_active = false;
+            c.distress_months = 0;
+            lifted_receivership = true;
+        }
+    }
+
+    let mut suffix = String::new();
+    if wages_paid.raw() > 0 {
+        suffix.push_str(&format!(
+            "，即时清偿欠薪 {} 信用币",
+            wages_paid.raw() / 1000
+        ));
+    }
+    if lifted_receivership {
+        suffix.push_str("，已全额清欠并达复工安全垫，即时解除破产托管！");
+    }
     Ok(format!(
-        "已向国家垄断公司「{corp_name}」拨付 {} 信用币产业竞争资助，提升其船坞与供应链实力",
+        "已向国家垄断公司「{corp_name}」拨付 {} 信用币纾困与产业资助{suffix}",
         amount.raw() / 1000
     ))
 }
@@ -2041,12 +2182,20 @@ fn queue_civic_project_internal(
             let data_arc = world.data_arc();
             let f_cost = cost_milli
                 .mul_bp_floor(direct_rule_build_freight_bp_with_data(&data_arc, hops));
-            let lag = direct_rule_remote_approval_lag_months_with_data(
-                &data_arc,
-                hops,
+            let pl_sys = world
+                .galaxy
+                .planets
+                .get(planet_id)
+                .map(|p| p.system_id.as_str())
+                .unwrap_or("");
+            let lag = crate::v2::spacetime::direct_rule_approval_lag_months(
+                world,
+                polity_id,
+                pl_sys,
                 dom.over_domain as u32,
                 dom.direct_limit as u32,
-            );
+            )
+            .min(u32::from(u8::MAX)) as u8;
             (f_cost, lag, hops)
         } else {
             (Milli::ZERO, 0, 0)
@@ -2336,6 +2485,7 @@ fn build_local_dev_policy_hint_ctx(
         0
     };
 
+    let soc_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
     serde_json::json!({
         "is_feudal": is_feudal,
         "retention_bp": retention_bp.clamp(0, 10_000),
@@ -2347,6 +2497,8 @@ fn build_local_dev_policy_hint_ctx(
         "has_unrest": has_unrest,
         "mineral_shortage_bp": mineral_shortage_bp,
         "food_shortage_bp": food_shortage_bp,
+        "savings_bp": soc_fx.hooks.savings_bp,
+        "risk_tolerance_bp": soc_fx.theta_bp[5],
     })
 }
 
@@ -3910,6 +4062,21 @@ fn run_vassal_and_governor_planet_ai_inner(
                         .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
                         .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
                         .map(|f| f.sector);
+                    let eff_hops = world_ref
+                        .governance
+                        .planets
+                        .get(&gov.planet_id)
+                        .map(|r| r.effective_hops)
+                        .unwrap_or(2);
+                    let h0 = world_ref.rules_cfg.gov_olson_h0.max(1);
+                    let eff_skim_bp = crate::v2::governance::compute_governor_skim_bp_for_world(
+                        world_ref,
+                        gov,
+                        eff_hops,
+                        now_month,
+                        world_ref.governance.lord_tenure_ema_milli,
+                        h0,
+                    );
                     let fiscal = eval_data_lua_policy(
                         &data_arc,
                         "governance/vassal_governor.lua",
@@ -3918,6 +4085,7 @@ fn run_vassal_and_governor_planet_ai_inner(
                             "is_feudal": false,
                             "retention_bp": retention_bp,
                             "greed_bp": gov.greed_bp,
+                            "effective_skim_bp": eff_skim_bp,
                             "rem_term_months": rem_term,
                             "lord_tenure_ema_milli": world_ref.governance.lord_tenure_ema_milli,
                             "focus": focus_key(eff_focus),
@@ -4029,6 +4197,21 @@ fn run_vassal_and_governor_planet_ai_inner(
                     .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
                     .map(|f| f.sector);
 
+                let eff_hops = world
+                    .governance
+                    .planets
+                    .get(&gov.planet_id)
+                    .map(|r| r.effective_hops)
+                    .unwrap_or(2);
+                let h0 = world.rules_cfg.gov_olson_h0.max(1);
+                let eff_skim_bp = crate::v2::governance::compute_governor_skim_bp_for_world(
+                    world,
+                    &gov,
+                    eff_hops,
+                    now_month,
+                    world.governance.lord_tenure_ema_milli,
+                    h0,
+                );
                 let fiscal = eval_data_lua_policy(
                     &data_arc,
                     "governance/vassal_governor.lua",
@@ -4037,6 +4220,7 @@ fn run_vassal_and_governor_planet_ai_inner(
                         "is_feudal": false,
                         "retention_bp": retention_bp,
                         "greed_bp": gov.greed_bp,
+                        "effective_skim_bp": eff_skim_bp,
                         "rem_term_months": rem_term,
                         "lord_tenure_ema_milli": world.governance.lord_tenure_ema_milli,
                         "focus": focus_key(eff_focus),
@@ -4499,11 +4683,16 @@ mod tests {
         assert_eq!(world.ledger.balance(&carrier_acc),carrier_mid);
         let d_job = &world.galaxy.planets[&far_pid].dev.queue[0];
         let c_job = &world.galaxy.planets[&far_pid].dev.civic_queue[0];
-        assert_eq!(d_job.total_months, 4, "2m base + 2m remote approval lag at 4 hops");
-        assert_eq!(c_job.total_months, 4, "2m base + 2m remote approval lag at 4 hops");
+        let expected_lag = crate::v2::spacetime::direct_rule_approval_lag_months(
+            &world, &pid, &far_sid, 0, 1,
+        ) as u8;
+        let expected_months = 2 + expected_lag;
+        assert!(expected_lag >= 1, "Remote system must incur genuine physical comm approval lag");
+        assert_eq!(d_job.total_months, expected_months, "2m base + physical comm approval lag");
+        assert_eq!(c_job.total_months, expected_months, "2m base + physical comm approval lag");
         assert_eq!(world.ledger.work_funds[&c_job.id].freight, Milli(51_200));
         let (d,c)=(d_job.id.clone(),c_job.id.clone());
-        for _ in 0..4 {
+        for _ in 0..expected_months {
             world.clock.day+=crate::v2::types::DAYS_PER_MONTH_V2;
             crate::v2::corporate_market::settle_competitive_corporate_month(&mut world).unwrap();
         }

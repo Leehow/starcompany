@@ -75,6 +75,8 @@ function M.build_baked_rules()
       min_no_loss_mult_bp = CTX.clamp(10000 + min_m, 10000, 50000),
       rfq_combo_raw_margins_bp = rfq_combo_raw_margins_bp,
       npc_anchor_undercut_bp = w.rfq_npc_anchor_undercut_bp,
+      foreign_rfq_undercut_step_bp = (DATA.economy.finance_contracts_supply.rfq_and_requisition.foreign_rfq_undercut_step_bp or 9800),
+      home_corp_rfq_preference_bp = (DATA.economy.finance_contracts_supply.rfq_and_requisition.home_corp_rfq_preference_bp or 800),
       min_rd_reserve_milli = safety.min_rd_reserve_milli,
       shared_bp_cap = 4,
       per_lot_overhead_days = 16,
@@ -116,6 +118,7 @@ function M.build_baked_rules()
     daily_polity = {
       lord_treasury_floor_milli = w.lord_treasury_floor_milli,
       zombie_tender_grace_days = tac.zombie_tender_grace_days,
+      home_corp_rfq_preference_bp = (DATA.economy.finance_contracts_supply.rfq_and_requisition.home_corp_rfq_preference_bp or 800),
       strategic_tax_div = 1,
       non_strategic_tax_div = 2,
       gov_coverage_months = 12,

@@ -83,6 +83,13 @@ impl WorkFund {
         )
     }
 }
+pub(super) fn refundable(ledger: &Ledger, id: &str, left: u64) -> Milli {
+    ledger
+        .work_funds
+        .get(id)
+        .map(|f| f.refund(left))
+        .unwrap_or(Milli::ZERO)
+}
 pub(super) fn settle(ledger: &mut Ledger, id: &str, left: u64) -> Result<Milli, CoreError> {
     let Some(f) = ledger.work_funds.get(id) else {
         if left == 0 {

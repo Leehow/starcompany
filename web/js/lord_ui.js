@@ -86,6 +86,14 @@ import {
   renderLordSpaceBattlesHtml,
   renderWildFactionsHtml,
 } from './ground_wild_ui.js';
+// --- [vanguard-elite-wargear] ---
+import {
+  bindVanguardDragAndDrop,
+  handleVanguardUiChange,
+  handleVanguardUiClick,
+  handleVanguardUiSubmit,
+  renderLordVanguardStudioHtml,
+} from './vanguard_wargear_ui.js';
 // --- [lord-social-science] ---
 import {
   createSocietyUiState,
@@ -569,6 +577,7 @@ function normalizeLordView(view) {
     civicProjectCatalog: Array.isArray(galaxy.civic_project_catalog) ? galaxy.civic_project_catalog : [],
     wonderCatalog: Array.isArray(galaxy.wonder_catalog) ? galaxy.wonder_catalog : [],
     interstellarMarketOpen: Boolean(markets.interstellar_market_open),
+    signedTradePactCount: num(markets.signed_trade_pact_count, 0),
     openMarketPartners: Array.isArray(markets.open_market_partners) ? markets.open_market_partners : [],
     domesticFirmsAll: Array.isArray(markets.domestic_firms) ? markets.domestic_firms : [],
     markets,
@@ -865,13 +874,15 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     if (so) {
       const pct = Math.max(0, Math.min(100, Math.round(num(so.progress_bp, 0) / 100)));
       const queued = Boolean(so.queued);
+      const transitLeft = num(so.transit_days_left, 0);
+      const stageN = num(so.discovery_stage, 0);
       return `
         <div class="v2-survey-agency-card">
           ${telemetryHtml}
           <div class="v2-survey-active-box">
             <div class="v2-between" style="gap:6px;margin-bottom:5px">
               <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-cancel-survey="${escapeHtml(sys.id)}">✕ 取消勘探</button>
-              <strong style="font-size:12px;color:${queued ? '#fcd34d' : '#e0f2fe'}">${queued ? '⏳ 勘探委托排队中' : '📡 深空勘探作业进行中'}</strong>
+              <strong style="font-size:12px;color:${queued ? '#fcd34d' : '#e0f2fe'}">${queued ? '⏳ 勘探委托排队中' : transitLeft > 0 ? `🚀 测绘艇航渡中（剩 ${transitLeft} 日）` : `📡 阶段 ${stageN}/3 深空测绘中`}</strong>
               <span class="v2-pill ${queued ? 'v2-pill-warn' : 'v2-pill-cyan'} v2-mono">${pct}%</span>
             </div>
             <div class="v2-bar v2-bar-lg" style="margin-bottom:7px">
@@ -880,7 +891,8 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             <div class="v2-row v2-mono" style="gap:6px;font-size:11px;color:#cbd5e1">
               <span>档位 <b class="v2-gold">${escapeHtml(surveyTierLabel(so.tier))}</b></span>
               <span>· 船只 <b class="v2-cyan">${escapeHtml(so.assigned_ship_name || (queued ? '待派空闲船' : '勘探艇'))}</b></span>
-              <span>· 剩余 <b style="color:#fde68a">${queued ? '排队中' : so.eta_days != null ? `${so.eta_days} 天` : '--'}</b></span>
+              <span>· 情报 <b style="color:#86efac">阶段 ${stageN}/3</b></span>
+              <span>· 总余 <b style="color:#fde68a">${queued ? '排队中' : so.eta_days != null ? `${so.eta_days} 天` : '--'}</b></span>
             </div>
           </div>
         </div>
@@ -1112,6 +1124,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     }).length;
     const openTenders = ctx.tenders.filter((t) => t.status === 'open' || t.status === 'corp_quoted').length;
     const receivershipFlag = ctx.corpSummary?.receivership_active || ctx.raw?.corp_receivership_active ? 1 : 0;
+    const distressFlag = !receivershipFlag && num(ctx.corpSummary?.distress_months, 0) > 0 ? 1 : 0;
     const activeBattles = ctx.battles.length;
 
     const badges = {
@@ -1119,7 +1132,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       planets: ctx.overDomain > 0 ? ctx.overDomain : 0,
       council: crisisHouses + (ctx.overDomain > 0 ? ctx.overDomain : 0),
       warroom: activeBattles + openTenders,
-      finance: receivershipFlag + (ctx.charter?.pending_proposal?.proposer?.kind === 'corp' ? 1 : 0),
+      finance: receivershipFlag + distressFlag + (ctx.charter?.pending_proposal?.proposer?.kind === 'corp' ? 1 : 0),
     };
 
     morphHtml(dockEl, LORD_TABS.map((t) => `
@@ -1318,7 +1331,31 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
       : null;
     const resSummary = sortResourcesForDisplay(sys.resource_summary);
 
+    const quickJumpSystems = Array.from(ctx.systemsMap.values())
+      .filter((s) => s.visibility === 'surveyed' || s.visibility === 'sensor')
+      .map((s) => {
+        const sPlanets = mapPlanets(ctx, s);
+        const hasColonizable = sPlanets.some((p) => !p.owner_polity && p.habitable !== false && (p.stage === 'uncolonized' || p.stage?.kind === 'uncolonized'));
+        const isOwned = s.owner_polity === ctx.myPolityId;
+        const prio = hasColonizable ? 0 : s.visibility === 'sensor' ? 1 : isOwned ? 2 : 3;
+        return { sys: s, hasColonizable, isOwned, prio };
+      })
+      .sort((a, b) => a.prio - b.prio || (a.sys.capital_hops ?? 99) - (b.sys.capital_hops ?? 99) || a.sys.id.localeCompare(b.sys.id))
+      .slice(0, 12);
+
     morphHtml(drawerEl, `
+      ${quickJumpSystems.length > 1 ? `
+        <details class="v2-fold" data-fold-key="lord-map-quick-jump" style="margin-bottom:8px">
+          <summary style="font-size:11.5px;padding:6px 10px">🧭 快速跳转已探明 / 可拓荒星系 (${quickJumpSystems.length})</summary>
+          <div style="display:flex;flex-wrap:wrap;gap:5px;padding:6px 8px">
+            ${quickJumpSystems.map(({ sys: qs, hasColonizable, isOwned }) => `
+              <button type="button" class="v2-btn v2-btn-xs ${qs.id === sys.id ? 'v2-btn-primary' : hasColonizable ? 'v2-btn-good' : qs.visibility === 'sensor' ? 'v2-btn-amber' : ''}" data-quick-select-sys="${escapeHtml(qs.id)}" title="${escapeHtml(qs.name || qs.id)}">
+                ${hasColonizable ? '🌱 ' : qs.visibility === 'sensor' ? '🔭 ' : isOwned ? '👑 ' : ''}${escapeHtml(qs.name || qs.id)}
+              </button>
+            `).join('')}
+          </div>
+        </details>
+      ` : ''}
       <div class="v2-card" style="overflow:hidden">
         <div class="v2-dossier-art" style="background-image:url('${LORD_ART.cartography}');background-size:cover;background-position:center">
           <img src="${LORD_ART.cartography}" alt="帝国星图浑天仪" decoding="sync">
@@ -1453,7 +1490,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                   </div>
                   <div class="v2-row v2-muted" style="font-size:11.5px;margin-top:3px">
                     <span>${escapeHtml(planetClassLabel(p.planet_class))}</span>
-                    <span>· 人口 <b class="v2-mono" style="color:var(--v2-ink)">${fmtPop(num(p.population) * 100_000)}</b></span>
+                    <span>· 可工作人口 <b class="v2-mono" style="color:var(--v2-ink)">${fmtPop(num(p.population) * 1_000_000)}</b></span>
                     ${govInfo ? `<span>· ${escapeHtml(govInfo.label)}</span>` : ''}
                   </div>
                 </div>
@@ -1777,6 +1814,60 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             </div>
           </div>
 
+          ${(() => {
+            const d = econ.demographics || {};
+            const popP = num(p.population, 0) * 1_000_000;
+            const capP = num(econ.housing_cap, 0);
+            const occPct = (num(d.housing_occupancy_bp, 0) / 100).toFixed(1);
+            const annPct = num(d.annualized_natural_bp, 0) / 100;
+            const careerYrs = (num(d.working_career_months, 480) / 12).toFixed(0);
+            const fmtDemoRate = (ppm) => {
+              const pct = (num(ppm, 0) * 12) / 10_000;
+              return `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%/年`;
+            };
+            const fmtSignedP = (persons) => {
+              const n = num(persons, 0);
+              if (n === 0) return '0';
+              return `${n > 0 ? '+' : '-'}${fmtPop(Math.abs(n))}`;
+            };
+            return `
+              <details class="v2-fold" data-fold-key="planet-demo-${escapeHtml(p.id)}">
+                <summary class="v2-between" style="flex-wrap:wrap;gap:8px;cursor:pointer">
+                  <span>👥 <strong>可工作人口流量与参数拆解</strong> · 当前 <b class="v2-mono">${fmtPop(popP)}</b> / 住房上限 <b class="v2-mono">${fmtPop(capP)}</b>（入住 ${occPct}%）</span>
+                  <span class="v2-row" style="gap:6px">
+                    <span class="v2-pill ${annPct >= 0 ? 'v2-pill-good' : 'v2-pill-danger'}">年化 ${annPct >= 0 ? '+' : ''}${annPct.toFixed(2)}%/年</span>
+                    <span class="v2-pill">上月净变 ${fmtSignedP(d.net_change_persons)}</span>
+                    <span class="v2-muted" style="font-size:11px">点击查看逐项影响 ▾</span>
+                  </span>
+                </summary>
+                <div class="v2-grid-2" style="margin-top:10px;font-size:12px">
+                  <div class="v2-card" style="padding:10px 12px;margin:0;display:flex;flex-direction:column;gap:5px">
+                    <strong style="color:#86efac">📈 出生与适龄入池因子（决定滞后届龄供给）</strong>
+                    <div class="v2-between"><span>基础适龄入池</span><span class="v2-mono">${fmtDemoRate(d.base_entry_ppm)}</span></div>
+                    <div class="v2-between"><span>技能教育抚养成本（加权技能 ${(num(d.weighted_skill_bp, 0) / 100).toFixed(1)}%）</span><span class="v2-mono" style="color:#fca5a5">${fmtDemoRate(-num(d.rearing_drag_ppm, 0))}</span></div>
+                    <div class="v2-between"><span>住房空间与拥挤度（入住 ${occPct}%）</span><span class="v2-mono" style="color:${num(d.housing_effect_ppm, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtDemoRate(d.housing_effect_ppm)}</span></div>
+                    <div class="v2-between"><span>粮食供需影响（净粮 ${fmt(econ.net_food, 1)}）</span><span class="v2-mono" style="color:${num(d.food_effect_ppm, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtDemoRate(d.food_effect_ppm)}</span></div>
+                    <div class="v2-between"><span>民生幸福度影响（幸福 ${fmtBp(p.happiness_bp)}）</span><span class="v2-mono" style="color:${num(d.happiness_effect_ppm, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtDemoRate(d.happiness_effect_ppm)}</span></div>
+                    <div class="v2-between"><span>城市消费税影响（税率 ${(cityTaxBp / 100).toFixed(0)}%）</span><span class="v2-mono" style="color:${num(d.city_tax_effect_ppm, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtDemoRate(d.city_tax_effect_ppm)}</span></div>
+                    <div class="v2-between"><span>战争疲惫压制（疲惫 ${(num(d.war_fatigue_bp, 0) / 100).toFixed(1)}%）</span><span class="v2-mono" style="color:#fca5a5">${fmtDemoRate(-num(d.war_fatigue_drag_ppm, 0))}</span></div>
+                    <div class="v2-between" style="border-top:1px dashed rgba(212,168,79,0.25);padding-top:5px;margin-top:2px"><span>当期新出生入池率</span><strong class="v2-mono v2-gold">${fmtDemoRate(d.effective_birth_entry_ppm)}</strong></div>
+                    <div class="v2-between"><span>届龄实际入池（滞后 ${num(d.lag_months, 24)} 月）</span><strong class="v2-mono" style="color:#86efac">${fmtDemoRate(d.maturing_inflow_ppm)}（上月 +${fmtPop(d.last_maturing_persons)}）</strong></div>
+                  </div>
+                  <div class="v2-card" style="padding:10px 12px;margin:0;display:flex;flex-direction:column;gap:5px">
+                    <strong style="color:#fca5a5">📉 退龄、减员与星际迁移拆解</strong>
+                    <div class="v2-between"><span>工作周期自然退龄（工龄 ${careerYrs} 年 / ${num(d.working_career_months, 480)} 月）</span><span class="v2-mono" style="color:#fca5a5">${fmtDemoRate(-num(d.retirement_outflow_ppm, 0))}</span></div>
+                    <div class="v2-between"><span>饥荒 / 封锁超额减员</span><span class="v2-mono" style="color:${num(d.excess_mortality_ppm, 0) > 0 ? '#fca5a5' : '#94a3b8'}">${fmtDemoRate(-num(d.excess_mortality_ppm, 0))}</span></div>
+                    <div class="v2-between" style="border-top:1px dashed rgba(212,168,79,0.25);padding-top:5px;margin-top:2px"><span>上月合计退龄与减员</span><strong class="v2-mono" style="color:#fca5a5">-${fmtPop(d.last_exits_persons)}</strong></div>
+                    <div class="v2-between"><span>当期自然年化净增速</span><strong class="v2-mono" style="color:${annPct >= 0 ? '#86efac' : '#fca5a5'}">${annPct >= 0 ? '+' : ''}${annPct.toFixed(2)}%/年</strong></div>
+                    <div class="v2-between"><span>上月星际净移民</span><strong class="v2-mono v2-cyan">${fmtSignedP(d.last_migration_persons)}</strong></div>
+                    <div class="v2-between"><span>上月可工作人口净变动</span><strong class="v2-mono" style="color:${num(d.net_change_persons, 0) >= 0 ? '#86efac' : '#fca5a5'}">${fmtSignedP(d.net_change_persons)}</strong></div>
+                    <div class="v2-muted" style="font-size:11px;margin-top:auto;padding-top:5px;border-top:1px dashed rgba(148,163,184,0.18)">提示：扩建城市居住区、保障粮食、降低城市消费税或维持和平可提升入池；高教育化会自然抬高抚养成本并收窄增速。</div>
+                  </div>
+                </div>
+              </details>
+            `;
+          })()}
+
           <!-- Independent Per-Planet Domestic Sector Companies Ledger (with Quick Health Filter) -->
           <div class="v2-choice-deck">
             <div class="v2-choice-section-title" style="flex-wrap:wrap;gap:8px">
@@ -1815,9 +1906,9 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                 const parentBp = num(own.parent_firm_bp, 0);
                 const isProtected = policy.protected_sector === sec;
                 const ownBadge = corpBp > 5000
-                  ? `<span class="v2-pill v2-pill-cyan">🏭 玩家B控股 ${Math.round(corpBp / 100)}%</span>`
+                  ? `<span class="v2-pill v2-pill-cyan">🏭 特许公司控股 ${Math.round(corpBp / 100)}%</span>`
                   : corpBp > 0
-                    ? `<span class="v2-pill v2-pill-cyan">🏭 玩家B参股 ${Math.round(corpBp / 100)}%</span>`
+                    ? `<span class="v2-pill v2-pill-cyan">🏭 特许公司参股 ${Math.round(corpBp / 100)}%</span>`
                     : parentBp > 0
                       ? `<span class="v2-pill v2-pill-purple">🏢 跨星集团 ${Math.round(parentBp / 100)}%</span>`
                       : '<span class="v2-pill">独立民企</span>';
@@ -1835,7 +1926,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
 
                     <div class="v2-row" style="gap:5px;flex-wrap:wrap;font-size:10.5px">
                       ${ownBadge}
-                      ${own.supply_contract_player_corp ? '<span class="v2-pill v2-pill-warn">🔗 40%直供玩家B</span>' : ''}
+                      ${own.supply_contract_player_corp ? '<span class="v2-pill v2-pill-warn">🔗 40%直供特许公司</span>' : ''}
                       <span class="v2-pill v2-mono">规模 ${fmt(fm.installed_scale, 1)}</span>
                       <span class="v2-pill v2-mono">效率 ${Math.round(num(fm.efficiency_bp, 10000) / 100)}%</span>
                       ${num(fm.learning_bonus_bp, 0) > 0 ? `<span class="v2-pill v2-pill-good v2-mono" title="单一产业干中学专精曲线：累产 ${fmt(fm.cumulative_output, 0)} · 运营 ${num(fm.specialization_months, 0)} 月">🎯 专精 +${(num(fm.learning_bonus_bp, 0) / 100).toFixed(1)}%</span>` : ''}
@@ -1902,10 +1993,10 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             <div class="v2-choice-section-title" style="margin-top:4px;flex-wrap:wrap;gap:6px">
               <span>👑 皇室宫殿、星际奇观与国家垄断公司扶持（纯信用币消费）</span>
               <div class="v2-row" style="gap:6px;flex-wrap:wrap">
-                <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助玩家B 500 Cr</button>
-                <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-corp="1000">🏭 扶持玩家B 1000 Cr</button>
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助特许公司 500 Cr</button>
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-corp="1000">🏭 扶持特许公司 1000 Cr</button>
                 <form class="v2-row" style="gap:4px" data-form-subsidize-corp>
-                  <input class="v2-input v2-mono" name="amount" type="number" min="50" max="10000" step="50" value="300" style="width:68px" title="自定义资助玩家B公司金额">
+                  <input class="v2-input v2-mono" name="amount" type="number" min="50" max="10000" step="50" value="300" style="width:68px" title="自定义资助帝国特许公司金额">
                   <button type="submit" class="v2-btn v2-btn-sm v2-btn-ghost">自定义注资</button>
                 </form>
               </div>
@@ -2413,7 +2504,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           kpisHtml: `
             <span class="v2-pill v2-pill-gold">💰 皇家国库 ${fmt(ctx.treasury, 1)} Cr</span>
             <span class="v2-pill v2-pill-good">月税总入 +${fmt(fiscal.last_monthly_tax_revenue, 1)} Cr</span>
-            <span class="v2-pill ${ctx.interstellarMarketOpen ? 'v2-pill-cyan' : 'v2-pill-warn'}">${ctx.interstellarMarketOpen ? `🌐 已互开市场 (${ctx.openMarketPartners.length}国)` : '🔒 星际市场封闭'}</span>
+            <span class="v2-pill ${ctx.interstellarMarketOpen ? 'v2-pill-cyan' : 'v2-pill-warn'}">${ctx.interstellarMarketOpen ? `🌐 星际通商已通 (${ctx.openMarketPartners.length}国 · 条约 ${ctx.signedTradePactCount})` : ctx.signedTradePactCount > 0 ? `🚧 航道受阻 (已签 ${ctx.signedTradePactCount} 国条约)` : '🔒 尚未接触其他文明'}</span>
           `,
           bottomHtml: `
             <div class="v2-stage-strip">
@@ -2631,7 +2722,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                 <input class="v2-input v2-mono" name="amount" type="number" min="0" step="any" value="${Math.round(num(fiscal.rd_monthly_subsidy, 0))}" style="width:88px">
                 <button type="submit" class="v2-btn v2-btn-sm">调整补贴</button>
               </form>
-              <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助玩家B公司 500 Cr</button>
+              <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助特许公司 500 Cr</button>
             </div>
           </div>
         </details>
@@ -2715,6 +2806,9 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
             </div>
           `,
         })}
+        <!-- 5-Tier Elite Army, 4-Path/5-Crisis Evolution & Apex/10-Warrior 6-Slot Wargear Studio -->
+        ${renderLordVanguardStudioHtml(ctx.raw, ctx.royalFleets, [...ctx.shipsMap.values()], openFoldKeys, ctx.ownedPlanets)}
+
         <!-- Multi-Branch Ground Warfare & Boarding Corps -->
         ${renderLordGroundWarfareHtml(ctx.raw, ctx.royalFleets, [...ctx.shipsMap.values()], openFoldKeys)}
 
@@ -2758,20 +2852,37 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     const selected = selectedLordShipId();
     const listed = new Set(ctx.royalFleets.flatMap(f => f.ship_ids));
     const waiting = [...ctx.shipsMap.values()].filter(sh => !listed.has(sh.id));
+    const vg = ctx.raw?.military?.vanguard || {};
+    const vgAll = [vg.apex, ...(Array.isArray(vg.warriors) ? vg.warriors : [])].filter(Boolean);
     morphHtml(stageEl, sectionsHtml() + `
       <div class="v2-chamber-wrap" data-morph-key="fleet">
+        <div class="v2-stage-glass v2-between" data-morph-key="fleet-strike-summary" style="padding:10px 14px;margin-bottom:10px;flex-wrap:wrap;gap:8px;border:1px solid rgba(250,204,21,0.38)">
+          <div>
+            <strong class="v2-serif" style="font-size:14.5px;color:#fde68a">⚔ 精锐远征主力编队（建议保持 1～3 支核心特遣舰队）</strong>
+            <div class="v2-muted" style="font-size:11px;margin-top:2px">
+              新下水战舰同星系自动合流，地方封臣与总督守备舰队自主守土；在「陆军与登陆」里可逐个拖拽战神与星际战士登舰随主力出击。
+            </div>
+          </div>
+          <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+            <span class="v2-pill v2-pill-gold v2-mono">主力编队 ${ctx.royalFleets.length} 支</span>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-consolidate-strike-fleets="1">⚜ 一键归拢散舰为 1~3 支主力</button>
+          </div>
+        </div>
         <div class="v2-choice-deck fleet-overview">
           ${ctx.royalFleets.length === 0 && !waiting.length ? '<div class="v2-empty">尚未编成皇家舰队。前往「军购招标」采购战舰。</div>' : ctx.royalFleets.map((f) => {
             const ships = (f.ship_ids || []).map((sid) => ctx.shipsMap.get(sid)).filter(Boolean);
+            const shipIdSet = new Set(f.ship_ids || []);
+            const aboardHeroes = vgAll.filter((w) => w.status_kind === 'ship' && shipIdSet.has(w.location_id));
             const needsCrew = ships.some(sh => sh.crew_assigned < sh.crew_nominal);
             const sysName = ctx.systemsMap.get(f.system_id)?.name || f.system_id;
             return `
               <div class="v2-card" style="padding:14px">
                 <div class="v2-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
-                  <div class="v2-row" style="gap:8px">
+                  <div class="v2-row" style="gap:8px;flex-wrap:wrap">
                     <strong class="v2-serif" style="font-size:16.5px;color:#f6e3b4">⚜ ${escapeHtml(f.name)}</strong>
                     <span class="v2-pill">📍 ${escapeHtml(sysName)}${f.travel_days_left > 0 ? ` → ${f.travel_days_left}日` : ''}</span>
                     <span class="v2-pill">🛡 ${escapeHtml(f.screen_status_zh)}</span>
+                    ${aboardHeroes.length ? `<span class="v2-pill v2-pill-gold">👑 随舰英雄：${aboardHeroes.map((h) => escapeHtml(h.honorific_title ? `「${h.honorific_title}」${h.name}` : h.name)).join('、')}</span>` : ''}
                   </div>
                   <div class="v2-row" style="gap:6px">
                       ${needsCrew ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-crew-all-fleet="${escapeHtml(f.id)}">⚡ 一键满编</button>` : ''}
@@ -2965,6 +3076,13 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     const proposal = ch.pending_proposal;
     const isIncomingProposal = proposal && proposal.proposer?.kind === 'corp';
     const receivershipActive = Boolean(ctx.corpSummary?.receivership_active || ctx.raw?.corp_receivership_active);
+    const corpCash = ctx.corpSummary?.cash;
+    const corpWagesDue = num(ctx.corpSummary?.wages_payable, 0);
+    const corpOverdue = num(ctx.corpSummary?.bank_overdue, 0);
+    const corpFloor = num(ctx.corpSummary?.recovery_cash_floor, 0);
+    const corpDistress = num(ctx.corpSummary?.distress_months, 0);
+    const corpStrained = receivershipActive || corpDistress > 0 || corpWagesDue > 0 || corpOverdue > 0 || (corpCash != null && corpFloor > 0 && num(corpCash) < corpFloor);
+    const suggestedRescue = Math.max(300, Math.ceil((corpWagesDue + corpOverdue + Math.max(0, corpFloor - num(corpCash, 0))) / 50) * 50);
     return `<section class="v2-card v2-col">
         <div class="v2-between"><strong>📜 巨企特许宪章</strong>
             ${typeof onOpenOtherRole === 'function' ? '<button type="button" class="v2-btn v2-btn-sm" data-open-other>查看公司视角</button>' : ''}
@@ -2975,17 +3093,35 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
               <div class="v2-stage-glass"><div class="v2-muted" style="font-size:10.5px">船坞豁免工位</div><strong class="v2-mono" style="font-size:17px">${fmtBp(ch.reserved_labor_bp)}</strong></div>
               <div class="v2-stage-glass"><div class="v2-muted" style="font-size:10.5px">审计权 / 军售</div><strong style="font-size:13.5px">${ch.audit_right ? '✓ 透视' : '✗ 保密'} · ${ch.arms_export ? '允外售' : '禁私售'}</strong></div>
             </div>
-        ${receivershipActive ? `
-          <div class="v2-dilemma-card" style="border-color:#ef4444">
-            <div class="v2-between"><strong style="color:#fecaca">🚨 特许公司触发破产托管 · 请御前裁决</strong><span class="v2-wax-seal">紧急</span></div>
-            <p>未付工资 ${fmt(ctx.corpSummary?.wages_payable ?? 0)} · 变现所得优先支付欠薪。仍有欠薪或逾期贷款时继续托管。</p>
-            <div class="v2-grid-3">
+        <div class="v2-dilemma-card" style="border-color:${receivershipActive ? '#ef4444' : corpStrained ? '#f59e0b' : 'rgba(212,175,55,0.28)'}">
+          <div class="v2-between">
+            <strong style="color:${receivershipActive ? '#fecaca' : corpStrained ? '#fde68a' : '#e2e8f0'}">${receivershipActive ? '🚨 特许巨企破产托管 · 请御前裁决或直接注资复工' : corpStrained ? '⚠ 特许巨企现金吃紧 · 建议皇室纾困注资' : '🏦 皇室特许巨企流动性与纾困'}</strong>
+            <span class="v2-pill ${receivershipActive ? 'v2-pill-danger' : corpStrained ? 'v2-pill-warn' : 'v2-pill-good'}">${receivershipActive ? '破产托管中' : corpDistress > 0 ? `欠薪困境 ${corpDistress} 月` : '运营正常'}</span>
+          </div>
+          <div class="v2-row v2-mono" style="font-size:11.5px;flex-wrap:wrap;gap:8px;margin:6px 0">
+            <span>现金：<b>${corpCash != null ? fmt(corpCash, 1) : '未开审计'}</b></span>
+            <span>欠薪：<b>${fmt(corpWagesDue, 1)}</b></span>
+            <span>逾期贷：<b>${fmt(corpOverdue, 1)}</b></span>
+            ${corpFloor > 0 ? `<span>复工安全线：<b>${fmt(corpFloor, 1)}</b></span>` : ''}
+          </div>
+          <div class="v2-row" style="flex-wrap:wrap;gap:6px;align-items:center">
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-corp="${suggestedRescue}">💉 建议纾困 ${suggestedRescue} Cr</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-subsidize-corp="300">+300 Cr</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-subsidize-corp="600">+600 Cr</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-subsidize-corp="1200">+1200 Cr</button>
+            <form class="v2-row" data-form-subsidize-corp style="gap:4px">
+              <input class="v2-input v2-mono" name="amount" type="number" min="50" step="50" value="${suggestedRescue}" style="width:84px">
+              <button type="submit" class="v2-btn v2-btn-sm v2-btn-amber">自定义注资</button>
+            </form>
+          </div>
+          ${receivershipActive ? `
+            <div class="v2-grid-3" style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(239,68,68,0.28)">
               <button type="button" class="v2-btn v2-btn-primary" data-receivership="1">① 国库注资 · 分成提高 8 个百分点（上限 45%）</button>
               <button type="button" class="v2-btn v2-btn-amber" data-receivership="2">② 变卖库存 · 暂停优先匹配</button>
               <button type="button" class="v2-btn v2-btn-danger" data-receivership="3">③ 清算库存 · 必要时出售泊位</button>
             </div>
-          </div>
-        ` : ''}
+          ` : ''}
+        </div>
 
         ${isIncomingProposal ? `
           <div class="v2-dilemma-card">
@@ -3108,6 +3244,12 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                 const hullClass = t.hull_class || t.spec?.hull_class;
                 const qty = t.quantity ?? t.spec?.quantity;
                 const matchLeft = Math.max(0, num(t.matching_deadline_day) - ctx.day);
+                const isForeignQuote = Boolean(t.corp_quote_seller_polity_id && t.corp_quote_seller_polity_id !== ctx.myPolityId);
+                const sellerDisplay = t.corp_quote_seller_name
+                  ? (isForeignQuote
+                    ? `🌐 跨国巨企 · ${escapeHtml(t.corp_quote_seller_name)} (${escapeHtml(t.corp_quote_seller_polity_name || t.corp_quote_seller_polity_id)})`
+                    : `🏭 本国特许巨企 · ${escapeHtml(t.corp_quote_seller_name)} · 本地就业及税收`)
+                  : '🏭 巨企竞标（本国优先 · 亦支持已建交跨国船厂）';
                 return `
                   <div class="v2-card" style="padding:12px 14px">
                     <div class="v2-between" style="margin-bottom:8px">
@@ -3116,13 +3258,14 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                         <div>
                           <strong class="v2-gold">${escapeHtml(t.title)}</strong>
                           <span class="v2-pill" style="margin-left:6px">${escapeHtml(HULL_META[hullClass]?.label.split(' ')[0] || hullClass)} × ${qty}</span>
+                          ${isForeignQuote ? '<span class="v2-pill v2-pill-cyan" style="margin-left:4px">跨国竞标</span>' : ''}
                         </div>
                       </div>
-                      <span class="v2-pill ${matchLeft > 0 ? 'v2-pill-warn' : 'v2-pill-good'}">${matchLeft > 0 ? `匹配剩 ${matchLeft}日` : '可授标'}</span>
+                      <span class="v2-pill ${matchLeft > 0 ? 'v2-pill-warn' : 'v2-pill-good'}">${matchLeft > 0 ? `本国优先窗口剩 ${matchLeft}日` : '可授标'}</span>
                     </div>
                     <div class="v2-grid-2" style="margin-bottom:8px">
                       <div class="v2-stage-glass">
-                        <div class="v2-muted" style="font-size:11px">🏭 本国船厂 · 本地就业及税收</div>
+                        <div class="v2-muted" style="font-size:11px">${sellerDisplay}</div>
                         <strong class="v2-mono" style="font-size:15px">${corpPrice != null ? `${fmt(corpPrice, 1)}/艘` : '待报价'}</strong>
                         ${auditedCost != null ? `<div style="font-size:11px;color:#edcb83">🔍 审计成本 ~${fmt(auditedCost, 1)}</div>` : ''}
                       </div>
@@ -3134,7 +3277,7 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
                     <div class="v2-between">
                       <div class="v2-row">
                         <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-cancel-rfq="${escapeHtml(t.id)}">✕ 撤回招标</button>
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-award="${escapeHtml(t.id)}" data-to-corp="true" ${corpPrice == null ? 'disabled' : ''}>授标公司并付全款</button>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-award="${escapeHtml(t.id)}" data-to-corp="true" ${corpPrice == null ? 'disabled' : ''}>${isForeignQuote ? '授标跨国巨企并付全款' : '授标本国巨企并付全款'}</button>
                         <button type="button" class="v2-btn v2-btn-sm" data-award="${escapeHtml(t.id)}" data-to-corp="false" ${t.partner_available ? '' : 'disabled'}>授标合作船厂并付全款</button>
                       </div>
                       <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-requisition="${escapeHtml(t.id)}">⚔ 征用并付全款</button>
@@ -3153,12 +3296,20 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
               <span class="v2-fold-chevron"></span>
             </summary>
             <div class="v2-fold-body">
-              ${ctx.procurements.map((c) => `
-                <div class="v2-between" style="font-size:12px">
-                  <span><b>${escapeHtml(HULL_META[c.hull_class]?.label.split(' ')[0] || c.hull_class)} × ${c.lots?.length || 0}</b> · ${c.seller_is_player_corp ? '特许公司' : 'NPC'}</span>
-                  <span class="v2-mono">${c.lots?.length && c.lots.every((l) => l.advance_released && l.progress_released && l.retention_released) ? '已付全款' : '总额'} ${num(c.total_price).toFixed(3)} · 交付 ${(c.lots || []).filter((l) => l.status === 'delivered').length}/${c.lots?.length || 0}</span>
-                </div>
-              `).join('')}
+              ${ctx.procurements.map((c) => {
+                const deliv = (c.lots || []).filter((l) => l.status === 'delivered').length;
+                const tot = c.lots?.length || 0;
+                const canCancel = c.status === 'active' && deliv < tot;
+                return `
+                  <div class="v2-between" style="font-size:12px;margin-bottom:4px">
+                    <span><b>${escapeHtml(HULL_META[c.hull_class]?.label.split(' ')[0] || c.hull_class)} × ${tot}</b> · ${c.seller_is_player_corp ? '特许公司' : 'NPC'}</span>
+                    <div class="v2-row" style="gap:6px">
+                      <span class="v2-mono">${tot && c.lots.every((l) => l.advance_released && l.progress_released && l.retention_released) ? '已付全款' : '总额'} ${num(c.total_price).toFixed(3)} · 交付 ${deliv}/${tot}</span>
+                      ${canCancel ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-cancel-timed-op="cancel_procurement_contract" data-job-id="${escapeHtml(c.id)}">✕ 解除合同</button>` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
             </div>
           </details>
         ` : '<div class="v2-card">军购合同与交付进度 · 暂无在履行合同</div>'}
@@ -3170,7 +3321,9 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
 
   // ==================== TAB 6: DIPLOMATIC COUNCIL GALLERY (VISUAL-FIRST) ====================
   function renderDiplomacyTab(ctx) {
-    const others = toList(ctx.politiesMap).filter((p) => p.id !== ctx.myPolityId);
+    const others = toList(ctx.politiesMap).filter(
+      (p) => p.id !== ctx.myPolityId && !String(p.id || '').startsWith('wild_') && p.id !== 'void_swarm' && !p.is_wild_faction,
+    );
     const capOcc = num(ctx.myPolity?.capital_occupied_months, 0);
     const insolv = num(ctx.myPolity?.insolvent_months, 0);
     const contactedCount = others.filter((p) => p.is_contacted !== false).length;
@@ -3302,6 +3455,36 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     };
   }
 
+  function renderLordTimedOpsBarHtml(rawView) {
+    const ops = toList(rawView?.timed_ops);
+    if (!ops.length) return '';
+    return `
+      <details class="v2-fold" data-fold-key="lord_timed_ops_bar" open style="margin-bottom:10px;border:1px solid rgba(56,189,248,0.28);background:rgba(15,23,42,0.55);border-radius:8px;padding:6px 10px">
+        <summary style="cursor:pointer;font-size:12px;color:#bae6fd;display:flex;justify-content:space-between;align-items:center">
+          <span>⏳ 帝国在途星际工单与派遣（${ops.length} 项 · 均支持进度追踪与撤回退款）</span>
+        </summary>
+        <div class="v2-col" style="gap:6px;margin-top:8px">
+          ${ops.map((op) => {
+            const pct = Math.max(0, Math.min(100, Math.round((num(op.completed_days, 0) / Math.max(1, num(op.total_days, 1))) * 100)));
+            const refCr = num(op.refundable, 0);
+            return `
+              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;background:rgba(0,0,0,0.28);border:1px solid rgba(148,163,184,0.18);font-size:11.5px">
+                <span style="min-width:165px;font-weight:600;color:#e2e8f0">${escapeHtml(op.label_zh)}</span>
+                <progress value="${num(op.completed_days, 0)}" max="${Math.max(1, num(op.total_days, 1))}" style="flex:1;height:10px"></progress>
+                <span class="v2-mono v2-cyan" style="min-width:86px;text-align:right">${pct}% · 剩${num(op.days_left, 0)}日</span>
+                ${refCr > 0 ? `<span class="v2-mono" style="color:#fde68a;font-size:11px">退~${fmt(refCr, 0)}Cr</span>` : ''}
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-danger"
+                  data-cancel-timed-op="${escapeHtml(op.cancel_command)}"
+                  data-job-id="${escapeHtml(op.job_id)}"
+                  data-target-id="${escapeHtml(op.target_id)}">✕ 取消</button>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </details>
+    `;
+  }
+
   function renderCurrentTab(force = false) {
     if (destroyed) return;
     const view = lastView || getView?.();
@@ -3325,15 +3508,15 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     }
     pendingRender = false;
     if (activeTab === 'planets') renderPlanetsTab(ctx);
-    else if (activeTab === 'ideology') morphHtml(stageEl, renderLordIdeologyTabHtml(ctx.raw, societyUiState, societyActions()));
+    else if (activeTab === 'ideology') morphHtml(stageEl, renderLordTimedOpsBarHtml(ctx.raw) + renderLordIdeologyTabHtml(ctx.raw, societyUiState, societyActions()));
     else if (activeTab === 'council') {
       if (subTabs.council === 'outer') renderCourtTab(ctx);
       else {
         syncCouncilPreview(ctx.raw, societyActions());
-        morphHtml(stageEl, sectionsHtml() + renderLordCouncilTabHtml(ctx.raw, societyUiState));
+        morphHtml(stageEl, renderLordTimedOpsBarHtml(ctx.raw) + sectionsHtml() + renderLordCouncilTabHtml(ctx.raw, societyUiState));
       }
     } else if (activeTab === 'finance') {
-      if (subTabs.finance === 'prices') morphHtml(stageEl, sectionsHtml() + renderMarketPricesHtml({
+      if (subTabs.finance === 'prices') morphHtml(stageEl, renderLordTimedOpsBarHtml(ctx.raw) + sectionsHtml() + renderMarketPricesHtml({
         role: 'lord', markets: ctx.markets, catFilter: pricesCategoryFilter,
       }));
       else renderTreasuryTab(ctx);
@@ -3549,6 +3732,10 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
   }, true);
 
   stageEl.addEventListener('click', (ev) => {
+    // --- [vanguard-elite-wargear] handles SVG hardpoint <g>, hero card <div>, and buttons ---
+    if (handleVanguardUiClick(ev.target, stageEl, sendCmd, () => renderCurrentTab(true), getRoomAuth)) {
+      return;
+    }
     const btn = ev.target.closest('button, [data-studio] [data-deck-cell]');
     if (btn?.dataset.lordSubtab) return setTab(activeTab, '', btn.dataset.lordSubtab);
     if (btn?.dataset.crewPreset) {
@@ -3737,6 +3924,17 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     if (btn.dataset.cancelConstruction) return sendCmd?.({ type: 'cancel_planet_construction', planet_id: btn.dataset.planet, job_id: btn.dataset.cancelConstruction });
     if (btn.dataset.cancelWonder) return sendCmd?.({ type: 'cancel_empire_wonder', wonder: btn.dataset.cancelWonder });
     if (btn.dataset.cancelSurvey) return sendCmd?.({ type: 'cancel_survey_expedition', system_id: btn.dataset.cancelSurvey });
+    if (btn.dataset.cancelTimedOp) {
+      const cmd = btn.dataset.cancelTimedOp;
+      const jobId = btn.dataset.jobId || '';
+      const targetId = btn.dataset.targetId || '';
+      if (cmd === 'cancel_system_claim') return sendCmd?.({ type: cmd, system_id: targetId });
+      if (cmd === 'cancel_colonization') return sendCmd?.({ type: cmd, planet_id: targetId });
+      if (cmd === 'cancel_imperial_dispatch') return sendCmd?.({ type: cmd, dispatch_id: jobId });
+      if (cmd === 'cancel_institution_rollout') return sendCmd?.({ type: cmd, runtime_id: jobId });
+      if (cmd === 'cancel_procurement_contract') return sendCmd?.({ type: cmd, contract_id: jobId });
+      return sendCmd?.({ type: cmd, job_id: jobId });
+    }
     if (btn.dataset.cancelTraining) return sendCmd?.({ type: 'cancel_ground_training', planet_id: btn.dataset.planet, job_id: btn.dataset.cancelTraining });
     if (btn.dataset.cancelRfq) return sendCmd?.({ type: 'cancel_rfq', contract_id: btn.dataset.cancelRfq });
     if (btn.dataset.buildCivic) {
@@ -4090,6 +4288,14 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     if (handleRegionalShipyardsUiClick(btn, stageEl, sendCmd)) {
       return;
     }
+    if (btn.dataset.quickSelectSys) {
+      selectedSystemId = btn.dataset.quickSelectSys;
+      if (lastView) {
+        mapCtrl?.setSelected(selectedSystemId);
+        renderMapDrawer(normalizeLordView(lastView));
+      }
+      return;
+    }
     // --- [p4c-rebellion-parliament] ---
     if (handleParliamentRebellionUiClick(btn, stageEl, sendCmd)) {
       return;
@@ -4121,15 +4327,32 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
     form.querySelectorAll('[name="rates"]').forEach((input,i) => {input.value = values[i];});
   });
 
+  stageEl.addEventListener('change', (ev) => {
+    if (handleVanguardUiChange(ev.target, () => renderCurrentTab(true), getRoomAuth)) return;
+  });
+  bindVanguardDragAndDrop(stageEl, sendCmd);
+
   stageEl.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const form = ev.target;
+    // --- [vanguard-elite-wargear] ---
+    if (handleVanguardUiSubmit(form, ev.submitter, sendCmd)) {
+      return;
+    }
     // --- [phase2-space-city] ---
     if (handleSpaceCityUiSubmit(form, sendCmd)) {
       return;
     }
     // --- [p3-boarding-cutaway] ---
     if (handleShipCutawayUiSubmit(form, sendCmd)) {
+      return;
+    }
+    if (btn.dataset.quickSelectSys) {
+      selectedSystemId = btn.dataset.quickSelectSys;
+      if (lastView) {
+        mapCtrl?.setSelected(selectedSystemId);
+        renderMapDrawer(normalizeLordView(lastView));
+      }
       return;
     }
     // --- [p4c-rebellion-parliament] ---

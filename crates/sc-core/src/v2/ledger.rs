@@ -201,9 +201,20 @@ impl Ledger {
         // Enforce I3: non-External source must have sufficient balance (single lookup per leg).
         let from_cur = self.balance(&from);
         if !matches!(from, AccountId::External) && from_cur.raw() < amount.raw() {
+            let acc_label = match &from {
+                AccountId::Polity(_) => "皇家国库",
+                AccountId::Corp(_) => "公司账户",
+                AccountId::Households(_) => "民间居民资金池",
+                AccountId::NobleHouse(_) => "贵族家族金库",
+                AccountId::DomesticFirm(_) | AccountId::DomesticCorpPool(_) => "国内企业账户",
+                AccountId::LocalAdmin(_) | AccountId::GovernorEstate(_) => "地方行政金库",
+                AccountId::Bank(_) => "星区国家银行",
+                AccountId::Escrow { .. } => "托管账户",
+                AccountId::External => "外部账户",
+                _ => "相关账户",
+            };
             return Err(CoreError::InvalidAction(format!(
-                "账户余额不足: {:?} 仅有 {}，需 {}",
-                from,
+                "{acc_label}余额不足：当前仅有 {}，需 {}",
                 fmt_amount(from_cur, 2),
                 fmt_amount(amount, 2)
             )));
@@ -401,9 +412,20 @@ impl Ledger {
                 .copied()
                 .unwrap_or_else(|| self.balance(&p.from).raw());
             if !matches!(p.from, AccountId::External) && from_have < p.amount.raw() {
+                let acc_label = match &p.from {
+                    AccountId::Polity(_) => "皇家国库",
+                    AccountId::Corp(_) => "公司账户",
+                    AccountId::Households(_) => "民间居民资金池",
+                    AccountId::NobleHouse(_) => "贵族家族金库",
+                    AccountId::DomesticFirm(_) | AccountId::DomesticCorpPool(_) => "国内企业账户",
+                    AccountId::LocalAdmin(_) | AccountId::GovernorEstate(_) => "地方行政金库",
+                    AccountId::Bank(_) => "星区国家银行",
+                    AccountId::Escrow { .. } => "托管账户",
+                    AccountId::External => "外部账户",
+                    _ => "相关账户",
+                };
                 return Err(CoreError::InvalidAction(format!(
-                    "账户余额不足: {:?} 仅有 {}，需 {}",
-                    p.from,
+                    "{acc_label}余额不足：当前仅有 {}，需 {}",
                     fmt_amount(Milli(from_have), 2),
                     fmt_amount(p.amount, 2)
                 )));

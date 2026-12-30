@@ -374,6 +374,15 @@ pub struct InstitutionRuntimeRecord {
     pub bottleneck_link_id: String,
     pub bottleneck_reason_zh: String,
     pub last_failure_diagnosis_zh: Option<String>,
+    /// Real coverage-scaled interstellar rollout duration (`0` = fully deployed / instant legacy).
+    #[serde(default)]
+    pub rollout_total_days: u32,
+    #[serde(default)]
+    pub rollout_days_left: u32,
+    #[serde(default)]
+    pub rollout_planets_done: u32,
+    #[serde(default)]
+    pub rollout_planets_total: u32,
 }
 
 impl Default for InstitutionRuntimeRecord {
@@ -398,6 +407,10 @@ impl Default for InstitutionRuntimeRecord {
             bottleneck_link_id: String::new(),
             bottleneck_reason_zh: String::new(),
             last_failure_diagnosis_zh: None,
+            rollout_total_days: 0,
+            rollout_days_left: 0,
+            rollout_planets_done: 0,
+            rollout_planets_total: 0,
         }
     }
 }
@@ -1052,6 +1065,10 @@ pub fn apply_start_institution_pilot(
         bottleneck_link_id: preview.bottleneck_link_id,
         bottleneck_reason_zh: preview.bottleneck_reason_zh,
         last_failure_diagnosis_zh: None,
+        rollout_total_days: 0,
+        rollout_days_left: 0,
+        rollout_planets_done: 1,
+        rollout_planets_total: 1,
     };
 
     if let Some(ps) = world.society.polities.get_mut(polity_id) {
@@ -1171,6 +1188,70 @@ pub fn apply_submit_institution_for_enactment(
         })
         .collect();
 
+    let cap_sys = world
+        .polities
+        .get(polity_id)
+        .map(|p| p.capital_system_id.clone())
+        .unwrap_or_default();
+    let scoped_planet_sys: Vec<String> = match &scope {
+        PolicyScope::Planet { planet_id } => world
+            .galaxy
+            .planets
+            .get(planet_id)
+            .map(|p| vec![p.system_id.clone()])
+            .unwrap_or_default(),
+        PolicyScope::CapitalCore => vec![cap_sys.clone()],
+        PolicyScope::PeripheryFiefs => world
+            .galaxy
+            .planets
+            .values()
+            .filter(|p| {
+                p.stage == ColonizationStage::Operational
+                    && p.owner_polity.as_deref() == Some(polity_id)
+                    && p.system_id != cap_sys
+            })
+            .map(|p| p.system_id.clone())
+            .collect(),
+        PolicyScope::EmpireWide => world
+            .galaxy
+            .planets
+            .values()
+            .filter(|p| {
+                p.stage == ColonizationStage::Operational
+                    && p.owner_polity.as_deref() == Some(polity_id)
+            })
+            .map(|p| p.system_id.clone())
+            .collect(),
+    };
+    let planets_total = (scoped_planet_sys.len() as u32).max(1);
+    let max_comm_days: u32 = scoped_planet_sys
+        .iter()
+        .map(|sid| {
+            if !cap_sys.is_empty() && sid != &cap_sys {
+                crate::v2::spacetime::comm_link_between(world, polity_id, &cap_sys, sid).days
+            } else {
+                0
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let base_rollout = data
+        .u32_at(
+            "/world/timed_operations/institution_rollout/base_days",
+            18,
+        )
+        .max(5);
+    let per_planet_rollout = data
+        .u32_at(
+            "/world/timed_operations/institution_rollout/per_planet_days",
+            10,
+        )
+        .max(2);
+    let rollout_total_days = base_rollout
+        .saturating_add(max_comm_days)
+        .saturating_add(planets_total.saturating_sub(1).saturating_mul(per_planet_rollout))
+        .clamp(6, 240);
+
     let rec = InstitutionRuntimeRecord {
         runtime_id: runtime_id.clone(),
         version_id: bp.version_id.clone(),
@@ -1178,7 +1259,7 @@ pub fn apply_submit_institution_for_enactment(
         lifecycle: InstitutionLifecycle::Enacted,
         scope,
         started_day: world.clock.day,
-        completes_day: 0,
+        completes_day: world.clock.day + u64::from(rollout_total_days),
         months_total: 0,
         rules_rev: world.rules_cfg.lua_revision as u32,
         authorized_exposure_cap_cr: 0,
@@ -1191,6 +1272,10 @@ pub fn apply_submit_institution_for_enactment(
         bottleneck_link_id: preview.bottleneck_link_id,
         bottleneck_reason_zh: preview.bottleneck_reason_zh,
         last_failure_diagnosis_zh: None,
+        rollout_total_days,
+        rollout_days_left: rollout_total_days,
+        rollout_planets_done: 1.min(planets_total),
+        rollout_planets_total: planets_total,
     };
 
     if let Some(ps) = world.society.polities.get_mut(polity_id) {
@@ -1201,6 +1286,7 @@ pub fn apply_submit_institution_for_enactment(
         for old in ps.institution_runtimes.values_mut() {
             if old.domain == bp.domain && old.lifecycle == InstitutionLifecycle::Enacted {
                 old.lifecycle = InstitutionLifecycle::Retired;
+                old.rollout_days_left = 0;
             }
         }
         ps.enacted_by_domain.insert(bp.domain, runtime_id.clone());
@@ -1224,10 +1310,77 @@ pub fn apply_submit_institution_for_enactment(
     }
 
     Ok(format!(
-        "正式颁布制度【{}】（{} · 串联运行可靠度 {}%），旧同域条文已和平废止并接管执行。",
+        "已下诏推行制度【{}】（{} · 覆盖 {} 颗在营星 · 预计推行 {} 日，串联初始可靠度 {}%，推行期间可随时中止撤回）。",
         bp.name_zh,
         bp.domain.label_zh(),
+        planets_total,
+        rollout_total_days,
         preview.series_reliability_bp / 100
+    ))
+}
+
+/// Pure-Rust daily tick advancing active interstellar institution rollouts (`DailyLuaCalls == 0`).
+pub fn step_institution_rollouts_day(world: &mut WorldV2) -> Vec<String> {
+    let mut notes = Vec::new();
+    let player_pid = world.player_polity_id.clone();
+    for (pid, ps) in &mut world.society.polities {
+        for rt in ps.institution_runtimes.values_mut() {
+            if rt.lifecycle == InstitutionLifecycle::Enacted && rt.rollout_days_left > 0 {
+                rt.rollout_days_left = rt.rollout_days_left.saturating_sub(1);
+                let total_d = rt.rollout_total_days.max(1);
+                let done_d = total_d.saturating_sub(rt.rollout_days_left);
+                let total_p = rt.rollout_planets_total.max(1);
+                rt.rollout_planets_done = if rt.rollout_days_left == 0 {
+                    total_p
+                } else {
+                    ((u64::from(done_d) * u64::from(total_p)) / u64::from(total_d))
+                        .clamp(1, u64::from(total_p)) as u32
+                };
+                if rt.rollout_days_left == 0 && pid == &player_pid {
+                    let bp_name = ps
+                        .institution_blueprints
+                        .get(&rt.version_id)
+                        .map(|b| b.name_zh.as_str())
+                        .unwrap_or("制度方案");
+                    notes.push(format!(
+                        "[LORD_ONLY] 📜 制度【{bp_name}】已完成全境 {} 颗星球的行政推行与对接！",
+                        total_p
+                    ));
+                }
+            }
+        }
+    }
+    notes
+}
+
+pub fn apply_cancel_institution_rollout(
+    world: &mut WorldV2,
+    polity_id: &str,
+    runtime_id: &str,
+) -> Result<String, CoreError> {
+    let ps = world
+        .society
+        .polities
+        .get_mut(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction("政权社会状态未初始化".into()))?;
+    let Some(rec) = ps.institution_runtimes.get_mut(runtime_id) else {
+        return Err(CoreError::InvalidAction("找不到指定制度推行记录。".into()));
+    };
+    if rec.lifecycle != InstitutionLifecycle::Enacted || rec.rollout_days_left == 0 {
+        return Err(CoreError::InvalidAction(
+            "该制度已全面落地或未处于推行阶段，无法撤回推行（可使用废止指令）。".into(),
+        ));
+    }
+    let dom = rec.domain;
+    let done = rec.rollout_planets_done;
+    let total = rec.rollout_planets_total.max(1);
+    rec.lifecycle = InstitutionLifecycle::Retired;
+    rec.rollout_days_left = 0;
+    if ps.enacted_by_domain.get(&dom).map(String::as_str) == Some(runtime_id) {
+        ps.enacted_by_domain.remove(&dom);
+    }
+    Ok(format!(
+        "已紧急中止该制度的跨星推行（原已对接 {done}/{total} 星），全境恢复原制度运行。"
     ))
 }
 
@@ -2149,6 +2302,34 @@ pub fn settle_resource_consortium_domain_month(world: &mut WorldV2) -> Result<Ve
 ///   diagnosing governor skim & telemetry sycophancy when lacking `cross_audit` / `escrow_milestone`!
 pub fn settle_remaining_three_domains_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
+    // Sweep ALL expired institutional pilots across all 5 domains (even when an upgraded
+    // blueprint has already been enacted for the same domain) so no expired pilot ever lingers.
+    let today = world.clock.day;
+    let player_pid = world.player_polity_id.clone();
+    for (pid, ps) in &mut world.society.polities {
+        let mut retired_labels: Vec<(String, u16)> = Vec::new();
+        for rt in ps.institution_runtimes.values_mut() {
+            if rt.lifecycle == InstitutionLifecycle::Piloting && today >= rt.completes_day {
+                rt.lifecycle = InstitutionLifecycle::Retired;
+                rt.unsettled_max_liability_cr = 0;
+                let bp_name = ps
+                    .institution_blueprints
+                    .get(&rt.version_id)
+                    .map(|b| b.name_zh.clone())
+                    .unwrap_or_else(|| "制度试点".to_string());
+                retired_labels.push((bp_name, rt.series_reliability_bp));
+            }
+        }
+        if pid == &player_pid {
+            for (bp_name, rel_bp) in retired_labels {
+                notes.push(format!(
+                    "[LORD_ONLY] 制度试点【{bp_name}】期满结项（串联可靠度 {}.{}%）。",
+                    rel_bp / 100,
+                    (rel_bp % 100) / 10
+                ));
+            }
+        }
+    }
     let data = world.data_arc();
     let rules = BakedInstRules::from_world(world);
     let m_floor = rules.m_floor_bp;
@@ -2255,39 +2436,81 @@ pub fn settle_remaining_three_domains_month(world: &mut WorldV2) -> Result<Vec<S
                         ));
                     }
                 }
-                // SFC-conserved tunneling diversion from capital firm cash -> Households rentiers (zero money creation!)
+                // SFC-conserved tunneling diversion across ALL scoped operational planets' domestic firms,
+                // scaled cleanly by rollout coverage (`rollout_planets_done / rollout_planets_total`)!
+                let (rt_scope, cov_bp) = world
+                    .society
+                    .polities
+                    .get(&pid)
+                    .and_then(|ps| ps.institution_runtimes.get(&rt_id))
+                    .map(|rt| {
+                        let cov = if rt.rollout_days_left == 0 || rt.rollout_planets_total == 0 {
+                            10_000i64
+                        } else {
+                            ((i64::from(rt.rollout_planets_done.max(1)) * 10_000)
+                                / i64::from(rt.rollout_planets_total.max(1)))
+                            .clamp(1_000, 10_000)
+                        };
+                        (rt.scope.clone(), cov)
+                    })
+                    .unwrap_or((PolicyScope::EmpireWide, 10_000));
+                let scoped_firms: Vec<String> = world
+                    .galaxy
+                    .planets
+                    .values()
+                    .filter(|pl| {
+                        pl.stage == ColonizationStage::Operational
+                            && pl.owner_polity.as_deref() == Some(pid.as_str())
+                            && match &rt_scope {
+                                PolicyScope::EmpireWide => true,
+                                PolicyScope::Planet { planet_id } => pl.id == *planet_id,
+                                PolicyScope::CapitalCore => pl.id == cap_pl,
+                                PolicyScope::PeripheryFiefs => pl.id != cap_pl,
+                            }
+                    })
+                    .flat_map(|pl| pl.dev.firms.values().map(|f| f.id.clone()))
+                    .collect();
                 if tunnel_share_bp >= 2_500 {
-                    let cap_firm_id = world
-                        .galaxy
-                        .planets
-                        .get(&cap_pl)
-                        .and_then(|pl| pl.dev.firms.values().next())
-                        .map(|f| f.id.clone());
-                    if let Some(fid) = cap_firm_id {
-                        let f_acc = AccountId::DomesticFirm(fid);
+                    let mut total_divert = 0i64;
+                    let firm_cnt = (scoped_firms.len() as i128).max(1);
+                    for fid in &scoped_firms {
+                        let f_acc = AccountId::DomesticFirm(fid.clone());
                         let f_bal = world.ledger.balance(&f_acc).raw().max(0);
-                        let divert = ((i128::from(f_bal) * i128::from(tunnel_share_bp)) / (BP_SCALE * 40)) as i64;
+                        let divert = ((i128::from(f_bal)
+                            * i128::from(tunnel_share_bp)
+                            * i128::from(cov_bp))
+                            / (BP_SCALE * BP_SCALE * 40 * firm_cnt.min(4)))
+                            as i64;
                         if divert >= 1_000 {
-                            let _ = world.ledger.transfer(
-                                f_acc,
-                                AccountId::Households(pid.clone()),
-                                Milli(divert),
-                                "企业治理缺审计-内部利益输送",
-                                None,
-                            );
-                            secondary_raw = divert;
+                            if world
+                                .ledger
+                                .transfer(
+                                    f_acc,
+                                    AccountId::Households(pid.clone()),
+                                    Milli(divert),
+                                    "企业治理缺审计-内部利益输送",
+                                    None,
+                                )
+                                .is_ok()
+                            {
+                                total_divert = total_divert.saturating_add(divert);
+                            }
                         }
                     }
+                    secondary_raw = total_divert;
                     active_fail_id = Some("insider_tunneling".into());
-                    active_fail_zh = Some("内部掏空警报：有限责任缺乏独立交叉审计，高管转移利润导致融资效率下挫。".into());
-                    primary_kpi_bp = (8_800 - tunnel_share_bp / 6).clamp(6_500, 9_500) as u16;
+                    active_fail_zh = Some("内部掏空警报：有限责任缺乏独立交叉审计，多星企业高管转移利润导致融资效率下挫。".into());
+                    let raw_kpi = (8_800 - tunnel_share_bp / 6).clamp(6_500, 9_500);
+                    primary_kpi_bp = (10_000 + ((raw_kpi - 10_000) * cov_bp) / 10_000) as u16;
                 } else if !has_reg {
                     active_fail_id = Some("capital_flight".into());
                     active_fail_zh = Some("产权缺失警报：缺少星际产权登记，民间资本投资意愿低迷。".into());
-                    primary_kpi_bp = 8_600;
+                    primary_kpi_bp = (10_000 + ((8_600 - 10_000) * cov_bp) / 10_000) as u16;
                 } else {
-                    primary_kpi_bp = (10_800 + if has_aud { 1_100 } else { 0 } + agg.autonomy_bp / 12).clamp(9_500, 13_500) as u16;
-                    exp_add = 180;
+                    let full_kpi = (10_800 + if has_aud { 1_100 } else { 0 } + agg.autonomy_bp / 12)
+                        .clamp(9_500, 13_500);
+                    primary_kpi_bp = (10_000 + ((full_kpi - 10_000) * cov_bp) / 10_000) as u16;
+                    exp_add = (120 + (scoped_firms.len() as i64) * 18).min(max_exp_per_mo);
                 }
             }
             InstitutionDomain::MilitaryOrganization => {

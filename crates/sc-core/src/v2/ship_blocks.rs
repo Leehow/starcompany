@@ -6636,6 +6636,88 @@ pub fn refit_ship_interior_fitout(
     ))
 }
 
+/// Pure-Rust daily completion hook for timed `PendingShipInteriorRefit` (`DailyLuaCalls == 0`).
+/// Fees were already escrowed and settled via `work_orders` when the refit order was queued.
+pub fn commit_ship_interior_fitout_no_fee(
+    world: &mut WorldV2,
+    corp_id: &str,
+    ship_id: &str,
+    cell_fitouts: &BTreeMap<u8, FitOutKind>,
+) -> Result<String, CoreError> {
+    if cell_fitouts.is_empty() {
+        return Err(CoreError::InvalidAction("无待改装舱段".into()));
+    }
+    let ship_name = world
+        .assets
+        .ships
+        .get(ship_id)
+        .map(|s| s.name.clone())
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到在港舰船: {ship_id}")))?;
+    let (base_layout, prev_eval) =
+        super::boarding_combat::resolve_or_synthesize_ship_macro_state(world, ship_id)
+            .ok_or_else(|| CoreError::InvalidAction("舰体无积木结构状态".into()))?;
+    let data = world.data_arc();
+    let plan = plan_interior(world, ship_id, corp_id, &base_layout, &prev_eval, cell_fitouts)
+        .map_err(CoreError::InvalidAction)?;
+    if plan.changes.is_empty() {
+        return Ok(format!("「{ship_name}」舱室已是目标装修配置"));
+    }
+    if !plan.evaluation.synthesized_specs.valid {
+        return Err(CoreError::InvalidAction(
+            plan.evaluation.synthesized_specs.validation_errors.join("；"),
+        ));
+    }
+    let ordered_target_fitouts: Vec<_> = plan.changes.values().copied().collect();
+    let (_, keys_to_consume) =
+        plan_shipboard_fitout_refit_consumption(world, ship_id, &ordered_target_fitouts);
+    commit_planned_fitout_stock_consumption(world, ship_id, &keys_to_consume);
+
+    if native_deck(world, ship_id).is_none() {
+        let overrides = world
+            .assets
+            .ship_fitouts
+            .entry(ship_id.to_string())
+            .or_default();
+        overrides.extend(plan.changes.iter().map(|(&cid, &fo)| (cid, fo)));
+    }
+
+    let old_class = prev_eval.dynamic_class_name;
+    let new_class = plan.evaluation.dynamic_class_name.clone();
+    let new_specs = plan.evaluation.synthesized_specs.clone();
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        let hp_ratio_bp =
+            ((i128::from(sh.hp_milli) * 10_000) / i128::from(sh.specs.max_hp_milli.max(1)))
+                .clamp(1_000, 10_000);
+        sh.specs = new_specs;
+        sh.hp_milli = ((i128::from(sh.specs.max_hp_milli) * hp_ratio_bp) / 10_000) as i64;
+        sh.remaining_dv_milli = sh.remaining_dv_milli.min(sh.specs.delta_v_milli);
+    }
+    let luts = world.runtime_luts.clone().expect("bound ship runtime");
+    world
+        .assets
+        .ship_block_layouts
+        .insert(ship_id.to_string(), plan.layout.clone());
+    world
+        .assets
+        .ship_block_evals
+        .insert(ship_id.to_string(), plan.evaluation);
+    sync_ship_deck_runtime_after_interior_refit(
+        &data,
+        &luts,
+        &mut world.assets.ship_deck_states,
+        ship_id,
+        &plan.layout,
+        &plan.changes,
+    );
+    crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
+    crate::v2::ship_intel::on_ship_interior_refitted(world, ship_id);
+
+    Ok(format!(
+        "「{ship_name}」完成 {} 处舱段重装：【{old_class}】→【{new_class}】",
+        plan.changes.len()
+    ))
+}
+
 // ============================= 8. Live Preview Catalog Payload for Web UI =============================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7733,6 +7815,12 @@ mod tests {
             "RefitShipInteriorFitOut failed: {}",
             refit_rec.message
         );
+        for _ in 0..90 {
+            let _ = crate::v2::timed_ops::step_timed_ops_day(&mut world).unwrap();
+            if world.governance.timed_ops.ship_refits.is_empty() {
+                break;
+            }
+        }
         world.ledger.verify_invariants().unwrap();
 
         let cash_spent = cash_before - world.ledger.balance(&AccountId::Corp(cid.clone()));

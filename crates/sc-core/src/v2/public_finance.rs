@@ -658,11 +658,48 @@ pub(super) fn recurring_expense_with_sla(w: &WorldV2, p: &PolityState, sla_upkee
                 .values()
                 .fold(Milli::ZERO, |a, v| a + v.paid)
         });
+    // Include active 5-discipline social academy budget + active social institution upkeep
+    // so Lord's recurring monthly expense forecast truthfully reflects actual monthly burn!
+    let (academy_budget, inst_upkeep) = w
+        .society
+        .polities
+        .get(&p.id)
+        .map(|ps| {
+            let acad_cr: i64 = ps
+                .research_plan
+                .discipline_budgets_cr
+                .values()
+                .copied()
+                .filter(|&v| v > 0)
+                .sum();
+            let mut inst_cr = 0i64;
+            for rt_id in ps.enacted_by_domain.values() {
+                if let Some(rt) = ps.institution_runtimes.get(rt_id) {
+                    if rt.lifecycle
+                        == crate::v2::society::institutions::InstitutionLifecycle::Enacted
+                    {
+                        if let Some(bp) = ps.institution_blueprints.get(&rt.version_id) {
+                            let base_cost = crate::v2::society::institutions::aggregate_axes_from_data(
+                                w.data(),
+                                &bp.axes,
+                            )
+                            .map(|a| (8 + a.cost_bp / 280 + (bp.method_dag.nodes.len() as i64) * 5).max(5))
+                            .unwrap_or(5);
+                            inst_cr += base_cost;
+                        }
+                    }
+                }
+            }
+            (Milli::from_int(acad_cr), Milli::from_int(inst_cr))
+        })
+        .unwrap_or((Milli::ZERO, Milli::ZERO));
     admin
         + monthly_upkeep_with_sla(w, p, sla_upkeep)
         + p.fiscal.rd_monthly_subsidy
         + mobilization::debt_service(w, &p.id)
         + security_paid
+        + academy_budget
+        + inst_upkeep
 }
 
 pub(super) fn recurring_expense(w: &WorldV2, p: &PolityState) -> Milli {

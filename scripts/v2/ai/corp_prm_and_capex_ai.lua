@@ -23,6 +23,7 @@ local FRONTIER_ORDER = {
   "fire_control_supercomputing",
   "heavy_naval_ordnance",
   "closed_loop_biosphere",
+  "spacetime_fold_and_comms",
 }
 
 local NANO_PER_BP = 1000000000
@@ -1094,7 +1095,7 @@ function M.score_comparative_advantage_frontiers(ctx)
   local agri_sum = ctx.agri_score_sum or 0
   local alloy_f = ctx.alloy_firm_score or 0
   local hitech_f = ctx.hitech_firm_score or 0
-  local biomes = ctx.biome_bonus or { 0, 0, 0, 0, 0, 0 }
+  local biomes = ctx.biome_bonus or { 0, 0, 0, 0, 0, 0, 0 }
   local padv = ctx.price_adv or {}
 
   if ctx.owned_planets ~= nil then
@@ -1107,7 +1108,7 @@ function M.score_comparative_advantage_frontiers(ctx)
     agri_sum = 0
     alloy_f = 0
     hitech_f = 0
-    biomes = { 0, 0, 0, 0, 0, 0 }
+    biomes = { 0, 0, 0, 0, 0, 0, 0 }
 
     local min_div = math.max(1, ca.endowment_mineral_div)
     local gas_div = math.max(1, ca.endowment_rare_gas_div)
@@ -1208,8 +1209,11 @@ function M.score_comparative_advantage_frontiers(ctx)
 
   local f_inputs = ctx.frontiers or {}
   local rows = {}
+  local n_frontiers = #FRONTIER_ORDER
+  local span_mly = ctx.empire_avg_span_mly or 0
+  local owned_sys_cnt = ctx.owned_systems_count or 1
 
-  for i = 1, 6 do
+  for i = 1, n_frontiers do
     local slug = FRONTIER_ORDER[i]
     local fi = f_inputs[slug] or {}
     local own_gen = fi.own_gen or 1
@@ -1229,6 +1233,10 @@ function M.score_comparative_advantage_frontiers(ctx)
         comp_adv = comp_adv + trunc_div(min_sc - ca.endowment_baseline, 10) + alloy_f + (padv.armor_plate or 0) + trunc_div(padv.alloys or 0, 2)
       elseif slug == "closed_loop_biosphere" then
         comp_adv = comp_adv + trunc_div(agr_sc - ca.endowment_baseline, 7) + (padv.food or 0) + (padv.consumer_goods or 0)
+      elseif slug == "spacetime_fold_and_comms" then
+        -- Emergent geographic demand: wider interstellar spans (in light-years) & rare-gas/superconductor base naturally prioritize Space-Fold & Subspace Comms.
+        local geo_demand = trunc_div(span_mly, 450) + math.max(0, owned_sys_cnt - 2) * 3
+        comp_adv = comp_adv + geo_demand + trunc_div(gas_sc - ca.endowment_baseline, 10) + hitech_f + (padv.superconductors or 0) + trunc_div(padv.rare_gas or 0, 2)
       end
 
       comp_adv = comp_adv
@@ -1297,8 +1305,8 @@ function M.score_comparative_advantage_frontiers(ctx)
   end
 
   -- Sort descending by score, tie-break by TechFrontier enum order (`order_idx` asc)
-  for a = 1, 5 do
-    for b = a + 1, 6 do
+  for a = 1, n_frontiers - 1 do
+    for b = a + 1, n_frontiers do
       if rows[b].score > rows[a].score or (rows[b].score == rows[a].score and rows[b].order_idx < rows[a].order_idx) then
         local tmp = rows[a]
         rows[a] = rows[b]

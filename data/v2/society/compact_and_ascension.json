@@ -65,8 +65,8 @@
     "laureate_unlock_humanist_bp": 500,
     "noble_art_buy_max_cash_div": 10,
     "brain_drain_rate_denom": 100000,
-    "brain_drain_max_persons_per_month": 2000,
-    "brain_drain_min_remaining_civilians": 10000,
+    "brain_drain_max_share_bp": 25,
+    "brain_drain_min_remaining_pops": 1,
     "living_deity_casualty_shock_threshold": 20000,
     "living_deity_famine_fatigue_threshold_bp": 5500,
     "living_deity_defeat_faith_shock_bp": 1800,
@@ -103,7 +103,12 @@
     "silicon_material_ai_weight_bp": 4000,
     "noosphere_material_lit_weight_bp": 5000,
     "noosphere_material_media_weight_bp": 5000,
-    "trade_pact_tech_lag_gens": 1
+    "trade_pact_tech_lag_gens": 1,
+    "proclamation_blowback_impulse_bp": 1800,
+    "proclamation_silicon_mach_bonus_bp": 1500,
+    "proclamation_bio_career_bonus_months": 120,
+    "proclamation_noosphere_academy_bonus_bp": 2000,
+    "proclamation_cosmopolitan_trade_bonus_bp": 1500
   },
   "ascension_routes": {
     "silicon_forge": {

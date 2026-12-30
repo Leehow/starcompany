@@ -2465,3 +2465,450 @@ fn phase3_seven_empire_ai_diversifies_institutions_without_hidden_truth_leak() {
     w.ledger.verify_invariants().unwrap();
     super::cohort::verify_all_cohort_invariants(&w).unwrap();
 }
+
+#[test]
+fn stage1_ascension_proclamation_divestment_ship_resale_and_inst_pilot_expiry() {
+    use super::{
+        apply_society_command, AscensionCrisisStage, AscensionRouteState, PolicyScope,
+    };
+    let mut w = make_society_test_world("stage1_proclaim_divest_pilot");
+    let pid = w.player_polity_id.clone();
+    let cid = w.player_corp_id.clone();
+    let cap = w.polities[&pid].capital_planet_id.clone();
+
+    // 1. ProclaimAscension activates eligible route, turns silicon coprocessor online, and blocks repeat proclamation
+    if let Some(ps) = w.society.polities.get_mut(&pid) {
+        ps.ascension_routes.insert(
+            "silicon_forge".into(),
+            AscensionRouteState {
+                route_id: "silicon_forge".into(),
+                label_zh: "硅基合成飞升".into(),
+                covered_layers: 3,
+                tag_coverage_bp: 18_000,
+                material_coverage_bp: 6_000,
+                sustained_months: 14,
+                eligible: true,
+                proclaimed: false,
+                proclaimed_month: None,
+                blowback_pressure_bp: 2_000,
+                crisis_stage: AscensionCrisisStage::Dormant,
+                last_crisis_month: None,
+                blockers_zh: Vec::new(),
+            },
+        );
+    }
+    let msg = apply_society_command(
+        &mut w,
+        &pid,
+        &SeatCommand::ProclaimAscension {
+            route_id: "silicon_forge".into(),
+        },
+    )
+    .expect("eligible ascension must proclaim cleanly");
+    assert!(msg.contains("文明飞升宣告"));
+    assert!(w.society.polities[&pid].ascension_routes["silicon_forge"].proclaimed);
+    assert!(w.society.polities[&pid].runtime.silicon_coprocessor_online);
+    assert!(
+        apply_society_command(
+            &mut w,
+            &pid,
+            &SeatCommand::ProclaimAscension {
+                route_id: "silicon_forge".into(),
+            },
+        )
+        .is_err(),
+        "duplicate proclamation must be rejected"
+    );
+
+    // 2. DivestDomesticFirmEquity unlocks cash cleanly with 0 SFC drift
+    let firm_id = w.galaxy.planets[&cap]
+        .dev
+        .firms
+        .values()
+        .next()
+        .expect("capital firm")
+        .id
+        .clone();
+    let _ = crate::v2::corporate_market::invest_in_domestic_firm(&mut w, &cid, &firm_id, 3_000, false)
+        .expect("initial stake purchase");
+    let cash_before = w.ledger.balance(&AccountId::Corp(cid.clone()));
+    let divest_msg =
+        crate::v2::corporate_market::divest_domestic_firm_equity(&mut w, &cid, &firm_id, 2_000)
+            .expect("equity divestment must succeed");
+    assert!(divest_msg.contains("减持"));
+    let cash_after = w.ledger.balance(&AccountId::Corp(cid.clone()));
+    assert!(cash_after > cash_before, "divesting equity must restore Corp cash");
+    let rem_bp = w.galaxy.planets[&cap]
+        .dev
+        .firms
+        .values()
+        .find(|f| f.id == firm_id)
+        .unwrap()
+        .ownership
+        .player_corp_bp;
+    assert_eq!(rem_bp, 1_000);
+
+    // 3. Expired institutional pilot is cleanly retired by step_day_expiry_buckets (zero zombie pilots!)
+    let mut rt = super::institutions::InstitutionRuntimeRecord {
+        runtime_id: "inst_pilot_zombie_test".into(),
+        version_id: "v_test".into(),
+        domain: super::institutions::InstitutionDomain::ResearchAndTalent,
+        lifecycle: super::institutions::InstitutionLifecycle::Piloting,
+        scope: PolicyScope::Planet { planet_id: cap.clone() },
+        started_day: 1,
+        completes_day: w.clock.day,
+        months_total: 6,
+        rules_rev: 0,
+        authorized_exposure_cap_cr: 100,
+        realized_loss_cr: 10,
+        unsettled_max_liability_cr: 90,
+        escrowed_budget_mcr: 100_000,
+        spent_budget_mcr: 10_000,
+        links: Vec::new(),
+        series_reliability_bp: 5_000,
+        bottleneck_link_id: String::new(),
+        bottleneck_reason_zh: String::new(),
+        last_failure_diagnosis_zh: None,
+        ..Default::default()
+    };
+    rt.completes_day = w.clock.day;
+    w.society
+        .polities
+        .get_mut(&pid)
+        .unwrap()
+        .institution_runtimes
+        .insert("inst_pilot_zombie_test".into(), rt);
+    w.society.schedule_expiry(
+        w.clock.day,
+        format!("inst_pilot:{pid}:inst_pilot_zombie_test"),
+    );
+    let expiry_notes = super::academy::step_day_expiry_buckets(&mut w);
+    assert!(
+        expiry_notes.iter().any(|n| n.contains("制度试点届满")),
+        "inst_pilot expiry bucket must notify player and retire pilot: {expiry_notes:?}"
+    );
+    assert_eq!(
+        w.society.polities[&pid].institution_runtimes["inst_pilot_zombie_test"].lifecycle,
+        super::institutions::InstitutionLifecycle::Retired
+    );
+    w.ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn stage2_and_stage3_society_couplings_emerge_and_hot_reload() {
+    use crate::v2::policy_host::eval_data_lua_policy;
+    use serde_json::json;
+
+    let mut w = make_society_test_world("stage2_stage3_couplings_hot_reload");
+    let pid = w.player_polity_id.clone();
+    let cap = w.polities[&pid].capital_planet_id.clone();
+    let data = w.data_arc();
+
+    // P0.1: High savings ideology + trust raises household bank deposit target; hot-reload immediately overrides!
+    let base_dep = eval_data_lua_policy(
+        &data,
+        "economy/finance_and_contracts.lua",
+        "evaluate_bank_genesis_and_rebalance",
+        &json!({
+            "liquid_margin_milli": 1_000_000,
+            "saved_milli": 0,
+            "savings_bp": -1_000,
+            "stranger_trust_bp": 3_000,
+        }),
+    )
+    .unwrap()["rebalance_target_milli"]
+        .as_i64()
+        .unwrap();
+    let high_sav_dep = eval_data_lua_policy(
+        &data,
+        "economy/finance_and_contracts.lua",
+        "evaluate_bank_genesis_and_rebalance",
+        &json!({
+            "liquid_margin_milli": 1_000_000,
+            "saved_milli": 0,
+            "savings_bp": 2_000,
+            "stranger_trust_bp": 8_000,
+        }),
+    )
+    .unwrap()["rebalance_target_milli"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        high_sav_dep > base_dep,
+        "P0.1: savings ideology + stranger trust must deepen bank deposits ({high_sav_dep} vs {base_dep})"
+    );
+
+    // P0.2: Unrest tolerance + deference lift planet stability while satire drags stability
+    let mood_low = eval_data_lua_policy(
+        &data,
+        "economy/macro_and_market.lua",
+        "compute_polity_planets_mood",
+        &json!({
+            "at_war": true,
+            "planets": [{
+                "planet_id": cap, "tier_index": 2, "city_tax_bp": 1500, "ind_tax_bp": 1500,
+                "unrest_tolerance_bp": -1400, "deference_bp": 2500, "edu_openness_bp": 1500, "satire_spark_bp": 1800
+            }]
+        }),
+    )
+    .unwrap()["planets"][0]["stability_bp"]
+        .as_i64()
+        .unwrap();
+    let mood_high = eval_data_lua_policy(
+        &data,
+        "economy/macro_and_market.lua",
+        "compute_polity_planets_mood",
+        &json!({
+            "at_war": true,
+            "planets": [{
+                "planet_id": cap, "tier_index": 2, "city_tax_bp": 1500, "ind_tax_bp": 1500,
+                "unrest_tolerance_bp": 2000, "deference_bp": 8000, "edu_openness_bp": 0, "satire_spark_bp": 0
+            }]
+        }),
+    )
+    .unwrap()["planets"][0]["stability_bp"]
+        .as_i64()
+        .unwrap();
+    assert!(mood_high > mood_low, "P0.2: unrest tolerance & deference must stabilize mood ({mood_high} vs {mood_low})");
+
+    // P0.3: MilitaryOrganization reserve pool & honor citation discount draft fees & shorten training days
+    let draft_plain = eval_data_lua_policy(
+        &data,
+        "combat/combat_rules.lua",
+        "evaluate_draft_and_demob_policy",
+        &json!({
+            "total_persons": 50_000_000, "civilian_persons": 48_000_000, "monthly_drafted_persons": 0,
+            "max_draft_rate_bp": 500, "is_player_polity": true, "charter_reserved_labor_bp": 1000,
+            "requested_persons": 50_000, "mil_reserve_persons": 0, "mil_org_kpi_bp": 9000, "skilled_plus_bp": 1000
+        }),
+    )
+    .unwrap();
+    let draft_org = eval_data_lua_policy(
+        &data,
+        "combat/combat_rules.lua",
+        "evaluate_draft_and_demob_policy",
+        &json!({
+            "total_persons": 50_000_000, "civilian_persons": 48_000_000, "monthly_drafted_persons": 0,
+            "max_draft_rate_bp": 500, "is_player_polity": true, "charter_reserved_labor_bp": 1000,
+            "requested_persons": 50_000, "mil_reserve_persons": 60_000, "mil_org_kpi_bp": 12500,
+            "skilled_plus_bp": 4500, "has_mil_honor_citation": true
+        }),
+    )
+    .unwrap();
+    assert!(
+        draft_org["fee_milli"].as_i64().unwrap() < draft_plain["fee_milli"].as_i64().unwrap(),
+        "P0.3: MilitaryReserve + honor citation must lower draft cost"
+    );
+    assert!(
+        draft_org["training_duration_days"].as_i64().unwrap()
+            < draft_plain["training_duration_days"].as_i64().unwrap(),
+        "P0.3: MilitaryOrganization + skilled strata must accelerate training"
+    );
+
+    // P0.4: Skilled strata drive complex-sector productivity (HiTech) without affecting raw Mining;
+    // CorporateGovernance property_registry + cross_audit lowers bank lending spread!
+    let pe_unskilled = super::effects::PlanetSocietyEffects {
+        skilled_plus_bp: 500,
+        literate_plus_bp: 1_200,
+        ..Default::default()
+    };
+    let pe_skilled = super::effects::PlanetSocietyEffects {
+        skilled_plus_bp: 5_500,
+        literate_plus_bp: 8_500,
+        ..Default::default()
+    };
+    let mine_lo = super::effects::sector_skill_productivity_bp(&w, crate::v2::types::FirmSector::Mining, &pe_unskilled, false);
+    let mine_hi = super::effects::sector_skill_productivity_bp(&w, crate::v2::types::FirmSector::Mining, &pe_skilled, false);
+    let ht_lo = super::effects::sector_skill_productivity_bp(&w, crate::v2::types::FirmSector::HiTech, &pe_unskilled, false);
+    let ht_hi = super::effects::sector_skill_productivity_bp(&w, crate::v2::types::FirmSector::HiTech, &pe_skilled, false);
+    assert_eq!(mine_lo, 10_000);
+    assert_eq!(mine_hi, 10_000);
+    assert!(ht_hi > ht_lo, "P0.4: skilled strata must raise HiTech productivity ({ht_hi} vs {ht_lo})");
+
+    let rate_weak = eval_data_lua_policy(
+        &data,
+        "economy/finance_and_contracts.lua",
+        "evaluate_firm_credit_offer",
+        &json!({
+            "expected_milli": 500_000, "last_revenue_milli": 800_000, "last_net_profit_milli": 100_000,
+            "capital_stock_milli": 2_000_000, "bank_cash_milli": 5_000_000, "deposits_milli": 2_000_000,
+            "active_loans_milli": 0, "corp_gov_kpi_bp": 7_500, "stranger_trust_bp": 2_500,
+            "has_property_registry": false, "has_corp_cross_audit": false
+        }),
+    )
+    .unwrap()["rate_bp"]
+        .as_i64()
+        .unwrap();
+    let rate_audited = eval_data_lua_policy(
+        &data,
+        "economy/finance_and_contracts.lua",
+        "evaluate_firm_credit_offer",
+        &json!({
+            "expected_milli": 500_000, "last_revenue_milli": 800_000, "last_net_profit_milli": 100_000,
+            "capital_stock_milli": 2_000_000, "bank_cash_milli": 5_000_000, "deposits_milli": 2_000_000,
+            "active_loans_milli": 0, "corp_gov_kpi_bp": 12_500, "stranger_trust_bp": 8_000,
+            "has_property_registry": true, "has_corp_cross_audit": true
+        }),
+    )
+    .unwrap()["rate_bp"]
+        .as_i64()
+        .unwrap();
+    assert!(rate_audited < rate_weak, "P0.4: audited CorporateGovernance must compress bank credit spread");
+
+    // P1.1: Silicon coprocessor + extra council channels expand direct_limit; concession skim obeys GovernorIntegrityEnv!
+    let base_dom = crate::v2::planetary::compute_polity_domain_stats(&w, &pid).direct_limit;
+    if let Some(ps) = w.society.polities.get_mut(&pid) {
+        ps.runtime.silicon_coprocessor_online = true;
+        ps.runtime.minister_channels_total = 4;
+    }
+    let upgraded_dom = crate::v2::planetary::compute_polity_domain_stats(&w, &pid).direct_limit;
+    assert!(upgraded_dom > base_dom, "P1.1: council channels + silicon coprocessor must expand direct_limit");
+
+    let skim_unmonitored = eval_data_lua_policy(
+        &data,
+        "economy/finance_and_contracts.lua",
+        "evaluate_concession_month",
+        &json!({
+            "is_blockaded_or_occupied": false, "infra_level": 1, "ship_rig_bonus_bp": 0,
+            "base_capacity_milli": 100_000, "planet_stability_bp": 8000, "refused_active": false,
+            "remaining_reserve_milli": 5_000_000, "price_prev_milli": 10_000, "royalty_bp": 2000,
+            "holder_balance_milli": 1_000_000, "gov_kind": "appointed_gov", "gov_present": true,
+            "effective_hops": 2, "gov_term_rem_months": 36, "lord_tenure_ema_months": 36,
+            "gov_olson_h0": 12, "gov_audited": false, "gov_has_proven_illicit": false,
+            "gov_greed_bp": 1500, "inst_oversight_bp": 0, "salary_adequacy_bp": 2000, "civic_norm_bp": 2500,
+            "max_gov_retention_bp": 6000, "local_retention_bp": 1500, "committed_output_milli": 50_000, "underperform_months": 0
+        }),
+    )
+    .unwrap()["skim_bp"]
+        .as_i64()
+        .unwrap();
+    let skim_audited = eval_data_lua_policy(
+        &data,
+        "economy/finance_and_contracts.lua",
+        "evaluate_concession_month",
+        &json!({
+            "is_blockaded_or_occupied": false, "infra_level": 1, "ship_rig_bonus_bp": 0,
+            "base_capacity_milli": 100_000, "planet_stability_bp": 8000, "refused_active": false,
+            "remaining_reserve_milli": 5_000_000, "price_prev_milli": 10_000, "royalty_bp": 2000,
+            "holder_balance_milli": 1_000_000, "gov_kind": "appointed_gov", "gov_present": true,
+            "effective_hops": 2, "gov_term_rem_months": 36, "lord_tenure_ema_months": 36,
+            "gov_olson_h0": 12, "gov_audited": true, "gov_has_proven_illicit": false,
+            "gov_greed_bp": 1500, "inst_oversight_bp": 9000, "salary_adequacy_bp": 8500, "civic_norm_bp": 8500,
+            "max_gov_retention_bp": 6000, "local_retention_bp": 5000, "committed_output_milli": 50_000, "underperform_months": 0
+        }),
+    )
+    .unwrap()["skim_bp"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        skim_audited < skim_unmonitored && skim_audited < 600,
+        "P1.1: concession skim must drop below legacy 6% floor under clean GovernorIntegrityEnv ({skim_audited} vs {skim_unmonitored})"
+    );
+
+    // P1.2: Property registry guards NPC tech diffusion while openness boosts lab fitting speed
+    let lab_weak_ip = eval_data_lua_policy(
+        &data,
+        "science/component_and_lab.lua",
+        "evaluate_lab_monthly_and_royalties",
+        &json!({
+            "mode": "monthly_lab", "is_skunkworks": false, "paid_basic_milli": 500_000,
+            "energy_catalyst": false, "laws": [{"fit_bp": 3000, "weight_bp": 10000, "emp_tests": 2}],
+            "paid_mat_milli": 0, "materials": [], "open_mature_count": 4,
+            "novelty_openness_bp": 2500, "edu_openness_bp": -1000, "orthodoxy_convergence_bp": 2000,
+            "has_peer_review_autonomy": false, "has_property_registry": false, "has_corp_cross_audit": false
+        }),
+    )
+    .unwrap();
+    let lab_open_ip = eval_data_lua_policy(
+        &data,
+        "science/component_and_lab.lua",
+        "evaluate_lab_monthly_and_royalties",
+        &json!({
+            "mode": "monthly_lab", "is_skunkworks": false, "paid_basic_milli": 500_000,
+            "energy_catalyst": false, "laws": [{"fit_bp": 3000, "weight_bp": 10000, "emp_tests": 2}],
+            "paid_mat_milli": 0, "materials": [], "open_mature_count": 4,
+            "novelty_openness_bp": 8500, "edu_openness_bp": 2000, "orthodoxy_convergence_bp": 0,
+            "has_peer_review_autonomy": true, "has_property_registry": true, "has_corp_cross_audit": true
+        }),
+    )
+    .unwrap();
+    assert!(
+        lab_open_ip["laws"][0]["next_fit_bp"].as_i64().unwrap()
+            > lab_weak_ip["laws"][0]["next_fit_bp"].as_i64().unwrap(),
+        "P1.2: open epistemology + peer review must accelerate lab law fitting"
+    );
+    assert!(
+        lab_open_ip["npc_tech_diffusion_bp"].as_i64().unwrap()
+            < lab_weak_ip["npc_tech_diffusion_bp"].as_i64().unwrap(),
+        "P1.2: audited property registry must curb unauthorized NPC tech diffusion"
+    );
+
+    // P1.3: Deference + hereditary council slows noble generational loyalty decay; status sensitivity amplifies honors
+    let loy_weak = eval_data_lua_policy(
+        &data,
+        "governance/court_and_policy.lua",
+        "compute_noble_target_loyalty",
+        &json!({
+            "decay_bp": 9000, "generation": 3, "effective_hops": 1, "due_bp": 3000, "honors_bp": 800,
+            "tyranny_bp": 0, "deference_bp": 2500, "orthodoxy_convergence_bp": 0,
+            "status_sensitivity_bp": 2500, "has_hereditary_council": false
+        }),
+    )
+    .unwrap()["target_loyalty_bp"]
+        .as_i64()
+        .unwrap();
+    let loy_strong = eval_data_lua_policy(
+        &data,
+        "governance/court_and_policy.lua",
+        "compute_noble_target_loyalty",
+        &json!({
+            "decay_bp": 9000, "generation": 3, "effective_hops": 1, "due_bp": 3000, "honors_bp": 800,
+            "tyranny_bp": 0, "deference_bp": 8500, "orthodoxy_convergence_bp": 1800,
+            "status_sensitivity_bp": 8500, "has_hereditary_council": true
+        }),
+    )
+    .unwrap()["target_loyalty_bp"]
+        .as_i64()
+        .unwrap();
+    assert!(loy_strong > loy_weak, "P1.3: deference + council seat + status sensitivity must retain noble loyalty");
+
+    // Hot-reload proof: mutating JSON `society_couplings` in memory immediately alters runtime behavior without Rust recompile!
+    let mut mod_data = (*data).clone();
+    mod_data.bundle_hash = "stage2_hot_reload_couplings_test".into();
+    mod_data.merged_json_root["society"]["practices_and_strata"]["society_couplings"]
+        ["savings_to_deposit_scale_bp"] = json!(15_000);
+    mod_data.merged_json_root["society"]["practices_and_strata"]["society_couplings"]
+        ["complex_sector_skill_weight_bp"] = json!(9_000);
+    let mod_arc = std::sync::Arc::new(mod_data);
+    let hot_dep = eval_data_lua_policy(
+        &mod_arc,
+        "economy/finance_and_contracts.lua",
+        "evaluate_bank_genesis_and_rebalance",
+        &json!({
+            "liquid_margin_milli": 1_000_000,
+            "saved_milli": 0,
+            "savings_bp": 2_000,
+            "stranger_trust_bp": 8_000,
+        }),
+    )
+    .unwrap()["rebalance_target_milli"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        hot_dep > high_sav_dep,
+        "Hot-reload override of savings_to_deposit_scale_bp must shift bank deposit target immediately ({hot_dep} vs {high_sav_dep})"
+    );
+
+    let (mod_luts, _) = sc_v2_lua::host::bake_luts_on_transient_truth_host(&mod_arc).expect("rebake luts");
+    w.bind_runtime(mod_arc, mod_luts);
+    let ht_hot = super::effects::sector_skill_productivity_bp(
+        &w,
+        crate::v2::types::FirmSector::HiTech,
+        &pe_skilled,
+        false,
+    );
+    assert!(
+        ht_hot > ht_hi,
+        "Hot-reload override of complex_sector_skill_weight_bp must immediately raise HiTech skill productivity ({ht_hot} vs {ht_hi})"
+    );
+}

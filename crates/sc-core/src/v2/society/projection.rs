@@ -831,7 +831,10 @@ fn build_society_engineering_view(
             recommended_domain: "research_and_talent".into(),
         });
     }
-    if planets.len() > 1 && ps.active_compact.is_none() {
+    let has_resource_consortium = ps
+        .enacted_by_domain
+        .contains_key(&crate::v2::society::institutions::InstitutionDomain::ResourceConsortium);
+    if planets.len() > 1 && ps.active_compact.is_none() && !has_resource_consortium {
         top_systemic_gaps.push(ViewSystemicGapCard {
             gap_id: "periphery_ore_coordination".into(),
             title_zh: "外围封地资源协作薄弱".into(),
@@ -843,7 +846,8 @@ fn build_society_engineering_view(
     }
     if top_systemic_gaps.len() < 2 {
         let total_disc_b: i64 = ps.research_plan.discipline_budgets_cr.values().copied().sum();
-        if total_disc_b == 0 {
+        let all_methods_unlocked = ps.research_plan.unlocked_methods.len() >= 8;
+        if total_disc_b == 0 && !all_methods_unlocked {
             top_systemic_gaps.push(ViewSystemicGapCard {
                 gap_id: "disciplines_unfunded".into(),
                 title_zh: "社会科学五大学科尚未拨款".into(),

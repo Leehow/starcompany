@@ -820,13 +820,14 @@ mod tests {
     const SRC_COSMOS_EVAL: &str = include_str!("../../../scripts/v2/cosmos/eval.lua");
     const SRC_CORP_SCIENCE_AI: &str = include_str!("../../../scripts/v2/ai/corp_science_ai.lua");
 
-    const CANONICAL_DOMAINS: [&str; 6] = [
+    const CANONICAL_DOMAINS: [&str; 7] = [
         "keel_gravity_materials",
         "thermal_superconductors",
         "magnetic_torch_propulsion",
         "fire_control_supercomputing",
         "heavy_naval_ordnance",
         "closed_loop_biosphere",
+        "spacetime_fold_and_comms",
     ];
 
     const CANONICAL_MATERIALS: [&str; 4] = [
@@ -865,11 +866,12 @@ mod tests {
                 fallback_count += 1;
             }
 
-            // 1. Fixed 6-domain topological order & complete material tables.
+            // 1. Fixed canonical domain topological order & complete material tables (7 domains incl. SpaceFoldAndComms).
             assert_eq!(
                 truth.domain_order.len(),
-                6,
-                "seed {seed_idx} must have 6 domains"
+                CANONICAL_DOMAINS.len(),
+                "seed {seed_idx} must have {} domains",
+                CANONICAL_DOMAINS.len()
             );
             for (i, &dom_id) in CANONICAL_DOMAINS.iter().enumerate() {
                 assert_eq!(truth.domain_order[i], dom_id);
@@ -914,13 +916,15 @@ mod tests {
                 "seed {seed_idx} must span all 4 orthogonal surface families, got {families:?}"
             );
 
-            // 3. Sparse acyclic 6x6 coupling DAG invariants + zero reactor<->thermal antagonism!
-            let mut in_deg = [0u8; 7];
+            // 3. Sparse acyclic NxN coupling DAG invariants + zero reactor<->thermal antagonism!
+            let mut in_deg = [0u8; 8];
             let mut syn_cnt = 0u8;
             let mut antag_cnt = 0u8;
             for edge in &truth.couplings {
                 assert!(
-                    edge.src_idx >= 1 && edge.src_idx < edge.dst_idx && edge.dst_idx <= 6,
+                    edge.src_idx >= 1
+                        && edge.src_idx < edge.dst_idx
+                        && (edge.dst_idx as usize) <= CANONICAL_DOMAINS.len(),
                     "seed {seed_idx} non-topological edge {} -> {}",
                     edge.src_idx,
                     edge.dst_idx

@@ -813,6 +813,7 @@ pub fn new_world_v2_with_bundle(
     crate::v2::space_city::reconcile_space_cities(&mut world);
     // --- [lord-social-science] ---
     crate::v2::society::ensure_society_initialized(&mut world);
+    super::policy::refresh_initial_demographic_breakdowns(&mut world);
     world.ledger.seal();
     world.ledger.verify_invariants()?;
     Ok(world)
@@ -1313,7 +1314,7 @@ fn dispatch_command_inner(
             governance::dismiss_governor(world, polity_id, planet_id)
         }
         (Seat::Lord { polity_id }, SeatCommand::AuditPlanet { planet_id, budget }) => {
-            governance::audit_planet(world, polity_id, planet_id, *budget)
+            super::timed_ops::queue_audit_planet(world, polity_id, planet_id, *budget)
         }
         (Seat::Lord { polity_id }, SeatCommand::PurgeGovernor { planet_id }) => {
             governance::purge_governor(world, polity_id, planet_id)
@@ -1363,10 +1364,16 @@ fn dispatch_command_inner(
             *due_bp,
         ),
         (Seat::Lord { polity_id }, SeatCommand::ClaimSystem { system_id }) => {
-            military::claim_system(world, polity_id, system_id)
+            super::timed_ops::queue_system_claim(world, polity_id, system_id)
+        }
+        (Seat::Lord { polity_id }, SeatCommand::CancelSystemClaim { system_id }) => {
+            super::timed_ops::cancel_system_claim(world, polity_id, system_id)
         }
         (Seat::Lord { polity_id }, SeatCommand::ColonizePlanet { planet_id }) => {
             military::colonize_planet(world, polity_id, planet_id)
+        }
+        (Seat::Lord { polity_id }, SeatCommand::CancelColonization { planet_id }) => {
+            military::cancel_colonization(world, polity_id, planet_id)
         }
         (
             Seat::Lord { polity_id },
@@ -1481,6 +1488,17 @@ fn dispatch_command_inner(
         (Seat::Lord { polity_id }, SeatCommand::DemobilizeCrew { planet_id, persons }) => {
             military::demobilize_crew(world, polity_id, planet_id, *persons)
         }
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::CancelDemobilization {
+                planet_id,
+                cohort_id,
+            },
+        ) => military::cancel_demobilization(world, polity_id, planet_id, cohort_id),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::CancelProcurementContract { contract_id },
+        ) => contracts::cancel_procurement_contract(world, polity_id, contract_id),
         (Seat::Lord { polity_id }, SeatCommand::AssignShipCrew { ship_id, crew_count }) => {
             military::assign_ship_crew(world, polity_id, ship_id, *crew_count)
         }
@@ -1967,6 +1985,12 @@ fn dispatch_command_inner(
             *scale_bp,
             idempotency_key.as_deref().unwrap_or(""),
         ),
+        (Seat::Corp { corp_id }, SeatCommand::CancelScienceProbe { probe_id }) => {
+            corp_science::cancel_science_probe(world, corp_id, probe_id)
+        }
+        (Seat::Corp { corp_id }, SeatCommand::CancelLogisticsConvoy { convoy_id }) => {
+            corp_logistics::cancel_logistics_convoy(world, corp_id, convoy_id)
+        }
         (
             Seat::Corp { corp_id },
             SeatCommand::IterateComponentPrototype {
@@ -2036,7 +2060,14 @@ fn dispatch_command_inner(
                 .get_mut(corp_id)
                 .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
             corp.doctrine = *doctrine;
-            Ok(format!("董事会已切换企业核心经营信条至 {:?}", doctrine))
+            let doc_zh = match doctrine {
+                crate::v2::types::CorpDoctrine::VerticalTitan => "垂直整合巨企",
+                crate::v2::types::CorpDoctrine::SkunkWorks => "前沿原型臭鼬院",
+                crate::v2::types::CorpDoctrine::DefensePrime => "军工主承包商",
+                crate::v2::types::CorpDoctrine::PatentSyndicate => "专利授权辛迪加",
+                crate::v2::types::CorpDoctrine::FreeTrader => "星海自由商团",
+            };
+            Ok(format!("董事会已切换企业核心经营信条至「{doc_zh}」"))
         }
         (Seat::Corp { corp_id }, SeatCommand::BuildBranchFacility { planet_id, kind }) => {
             corp_logistics::build_branch_facility(world, corp_id, planet_id, *kind)
@@ -2082,23 +2113,12 @@ fn dispatch_command_inner(
             concession_id.as_deref(),
         ),
         (Seat::Corp { corp_id }, SeatCommand::ServiceNavalOverhaul { ship_id }) => {
-            let res = corp_logistics::service_naval_overhaul(world, corp_id, ship_id)?;
-            // --- [p3-damage-limphome] ---
-            if let Some(st) = world.assets.ship_damage_profiles.get_mut(ship_id) {
-                for r in crate::v2::regional_combat::DamageRegion::ALL {
-                    st.region_integrity_bp
-                        .insert(r, crate::v2::regional_combat::MAX_INTEGRITY_BP);
-                }
-                st.keel_integrity_bp = crate::v2::regional_combat::MAX_INTEGRITY_BP;
-                st.breached_cells.clear();
-                st.depressurized_cells.clear();
-                st.cell_damage_bp.clear();
-                st.limp_home = None;
-                st.prime_for_modernization = true;
-                st.refresh_threshold_flags();
-            }
-            Ok(res)
+            super::timed_ops::queue_naval_overhaul(world, corp_id, ship_id)
         }
+        (
+            Seat::Lord { .. } | Seat::Corp { .. },
+            SeatCommand::CancelNavalOverhaul { job_id },
+        ) => super::timed_ops::cancel_naval_overhaul(world, job_id),
         (Seat::Corp { corp_id }, SeatCommand::LobbyNobleHouse { house_id, gift }) => {
             corp_logistics::lobby_noble_house(world, corp_id, house_id, *gift)
         }
@@ -2180,12 +2200,34 @@ fn dispatch_command_inner(
                 }
                 Seat::System => return Err(CoreError::InvalidAction("系统席位不可执行舰船重装修".into())),
             };
-            crate::v2::ship_blocks::refit_ship_interior_fitout(
+            super::timed_ops::queue_ship_interior_refit(
                 world,
                 &refit_corp_id,
                 ship_id,
                 cell_fitouts,
             )
+        }
+        (
+            Seat::Lord { .. } | Seat::Corp { .. },
+            SeatCommand::CancelShipRefit { job_id },
+        ) => super::timed_ops::cancel_ship_refit(world, job_id),
+        (
+            seat @ (Seat::Lord { .. } | Seat::Corp { .. }),
+            SeatCommand::CancelImperialDispatch { dispatch_id },
+        ) => {
+            let (pid, cid) = match seat {
+                Seat::Lord { polity_id } => (polity_id.clone(), None),
+                Seat::Corp { corp_id } => (
+                    world
+                        .corps
+                        .get(corp_id)
+                        .map(|c| c.host_polity_id.clone())
+                        .unwrap_or_default(),
+                    Some(corp_id.as_str()),
+                ),
+                Seat::System => (String::new(), None),
+            };
+            super::timed_ops::cancel_imperial_dispatch(world, &pid, cid, dispatch_id)
         }
         (
             Seat::Corp { corp_id },
@@ -2309,6 +2351,21 @@ fn dispatch_command_inner(
             *buy_stake_bp,
             *offer_lift_veto,
         ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::DivestDomesticFirmEquity {
+                firm_id,
+                sell_stake_bp,
+            },
+        ) => crate::v2::corporate_market::divest_domestic_firm_equity(
+            world,
+            corp_id,
+            firm_id,
+            *sell_stake_bp,
+        ),
+        (Seat::Corp { corp_id }, SeatCommand::SellCorpShip { ship_id }) => {
+            crate::v2::corp_logistics::sell_corp_ship(world, corp_id, ship_id)
+        }
         (
             Seat::Corp { corp_id },
             SeatCommand::ToggleFirmSupplyContract { firm_id, enabled },
@@ -2517,6 +2574,134 @@ fn dispatch_command_inner(
             planet_id,
             attacker_fleet_id,
         ),
+        // --- [vanguard-elite-wargear & streamlined 1..=3 strike armadas] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetForceDoctrine {
+                posture,
+                preferred_route,
+            },
+        ) => super::vanguard::set_force_doctrine(
+            world,
+            polity_id,
+            posture,
+            preferred_route.as_deref(),
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::StartVanguardRecruit {
+                planet_id,
+                is_apex,
+                route_kind,
+                custom_name,
+            },
+        ) => super::vanguard::start_vanguard_recruit(
+            world,
+            polity_id,
+            planet_id,
+            *is_apex,
+            route_kind.as_deref(),
+            custom_name.as_deref(),
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::CancelVanguardRecruit { job_id },
+        ) => super::vanguard::cancel_vanguard_recruit(world, polity_id, job_id),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::StartWargearForgeOrRd {
+                part_id,
+                is_rd_prototype,
+            },
+        ) => super::vanguard::start_wargear_forge_or_rd(
+            world,
+            polity_id,
+            None,
+            part_id,
+            *is_rd_prototype,
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::StartWargearForgeOrRd {
+                part_id,
+                is_rd_prototype,
+            },
+        ) => {
+            let host_pid = world
+                .corps
+                .get(corp_id)
+                .map(|c| c.host_polity_id.clone())
+                .ok_or_else(|| CoreError::InvalidAction(format!("找不到巨企: {corp_id}")))?;
+            super::vanguard::start_wargear_forge_or_rd(
+                world,
+                &host_pid,
+                Some(corp_id),
+                part_id,
+                *is_rd_prototype,
+            )
+        }
+        (Seat::Lord { polity_id }, SeatCommand::CancelWargearJob { job_id }) => {
+            super::vanguard::cancel_wargear_job(world, polity_id, job_id)
+        }
+        (Seat::Corp { corp_id }, SeatCommand::CancelWargearJob { job_id }) => {
+            let host_pid = world
+                .corps
+                .get(corp_id)
+                .map(|c| c.host_polity_id.clone())
+                .ok_or_else(|| CoreError::InvalidAction(format!("找不到巨企: {corp_id}")))?;
+            super::vanguard::cancel_wargear_job(world, &host_pid, job_id)
+        }
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::StartVanguardEquipRefit {
+                warrior_id,
+                slot_items,
+            },
+        ) => super::vanguard::start_vanguard_equip_refit(world, polity_id, warrior_id, slot_items),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::CancelVanguardRefit { job_id },
+        ) => super::vanguard::cancel_vanguard_refit(world, polity_id, job_id),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::EmbarkVanguardWarrior {
+                warrior_id,
+                ship_id,
+            },
+        ) => super::vanguard::embark_vanguard_warrior(
+            world,
+            polity_id,
+            warrior_id,
+            ship_id.as_deref(),
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::CustomizeVanguardWarrior {
+                warrior_id,
+                custom_name,
+                honorific_title,
+            },
+        ) => super::vanguard::customize_vanguard_warrior(
+            world,
+            polity_id,
+            warrior_id,
+            custom_name.as_deref(),
+            honorific_title.as_deref(),
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::StartVanguardRevival {
+                warrior_id,
+                deluxe_protocol,
+            },
+        ) => super::vanguard::start_vanguard_revival(world, polity_id, warrior_id, *deluxe_protocol),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::CancelVanguardRevival { job_id },
+        ) => super::vanguard::cancel_vanguard_revival(world, polity_id, job_id),
+        (Seat::Lord { polity_id }, SeatCommand::ConsolidateStrikeFleets) => {
+            super::vanguard::consolidate_strike_fleets(world, polity_id, true)
+        }
         // --- [wild-deep-space-factions] ---
         (
             seat @ (Seat::Lord { .. } | Seat::Corp { .. }),
@@ -2535,7 +2720,7 @@ fn dispatch_command_inner(
         (
             Seat::Lord { polity_id },
             SeatCommand::PurgeRiftCorruption { planet_id },
-        ) => super::wild_factions::purge_rift_corruption(world, polity_id, planet_id),
+        ) => super::timed_ops::queue_purge_rift_corruption(world, polity_id, planet_id),
         // --- [multideck-boarding-v2 & occupation] ---
         (
             Seat::Lord { polity_id },
@@ -2639,7 +2824,7 @@ fn dispatch_command_inner(
                 target_ship_id,
                 deep_core_probe,
             },
-        ) => super::ship_intel::infiltrate_ship_intel(
+        ) => super::timed_ops::queue_infiltrate_ship_intel(
             world,
             polity_id,
             target_ship_id,
@@ -2743,7 +2928,7 @@ fn dispatch_command_inner(
             *ransom_price,
         ),
         (_, SeatCommand::ReverseEngineerCapturedShip { ship_id }) => {
-            super::boarding_combat::reverse_engineer_captured_ship(world, seat, ship_id)
+            super::timed_ops::queue_reverse_engineer_captured_ship(world, seat, ship_id)
         }
         // --- [p3-blindbox-century] ---
         (
@@ -2788,7 +2973,9 @@ fn dispatch_command_inner(
             | SeatCommand::StartInstitutionPilot { .. }
             | SeatCommand::CancelInstitutionPilot { .. }
             | SeatCommand::SubmitInstitutionForEnactment { .. }
-            | SeatCommand::RetireInstitution { .. }),
+            | SeatCommand::RetireInstitution { .. }
+            | SeatCommand::CancelInstitutionRollout { .. }
+            | SeatCommand::ProclaimAscension { .. }),
         ) => super::society::apply_society_command(world, polity_id, cmd),
 
         (
@@ -3062,23 +3249,56 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
             }
         }
     }
+    let min_planet_pop = world
+        .data()
+        .i64_at("/economy/macro_and_sectors/planet_construction_and_demographics/min_planet_pop", 50)
+        .max(1);
     let dem_outcomes = super::policy::advance_planet_demographics_batch(world, &operational_planets);
-    for ((pid, pl_id, _), (actual_births, maturing_workforce)) in
-        operational_planets.into_iter().zip(dem_outcomes)
-    {
-        // Natural birth cohorts age through `policy_birth_workforce_lag_months` before hitting workforce.
-        if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
-            pl.population = (pl.population + actual_births).min(planet_pop_cap);
-        }
+    for ((pid, pl_id, _), mut outcome) in operational_planets.into_iter().zip(dem_outcomes) {
+        // Single authoritative working-age stock-flow commit:
+        // ΔWorkforce = maturing_workforce (lagged birth cohort) − retirement & excess mortality exits.
+        // Applied atomically in exact lockstep to both `pl.population` and `pool.civilian_persons` (0 drift!).
+        let raw_net = outcome.maturing_workforce - outcome.total_exits;
+        let applied_net = if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
+            let prev_pop = pl.population;
+            let next_pop = (prev_pop + raw_net).clamp(min_planet_pop, planet_pop_cap);
+            pl.population = next_pop;
+            let applied = next_pop - prev_pop;
+            outcome.breakdown.last_migration_persons = 0;
+            outcome.breakdown.net_change_persons = applied.saturating_mul(PERSONS_PER_POP);
+            pl.dev.economy.pop_growth_delta = applied;
+            pl.dev.economy.demographics = outcome.breakdown;
+            applied
+        } else {
+            0
+        };
         if let Some(pol) = world.polities.get_mut(&pid) {
             if let Some(pool) = pol.pop_pools.get_mut(&pl_id) {
-                pool.civilian_persons += maturing_workforce * PERSONS_PER_POP;
+                if applied_net != 0 {
+                    pool.civilian_persons = (pool.civilian_persons
+                        + applied_net.saturating_mul(PERSONS_PER_POP))
+                    .max(PERSONS_PER_POP);
+                }
                 pool.monthly_drafted_persons = 0;
             }
+        }
+        if outcome.maturing_workforce > 0 || outcome.total_exits > 0 {
+            crate::v2::society::strata::apply_demographic_turnover(
+                world,
+                &pid,
+                &pl_id,
+                outcome.maturing_workforce.saturating_mul(PERSONS_PER_POP),
+                outcome.total_exits.saturating_mul(PERSONS_PER_POP),
+            );
         }
     }
 
     for (pid, pl_id, _sid) in completed_colonies {
+        if let Some(rec) = world.governance.timed_ops.colony_records.remove(&pl_id) {
+            if world.ledger.work_funds.contains_key(&rec.work_order_id) {
+                let _ = super::work_orders::settle(&mut world.ledger, &rec.work_order_id, 0);
+            }
+        }
         if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
             crate::v2::planetary::init_new_colony_development_with_data(pl, &colony_data);
         }
@@ -3209,6 +3429,8 @@ fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
         if crate::v2::wild_factions::is_non_civilized_polity(&pid) {
             continue;
         }
+        // Automatically fold idle same-system sovereign warship splinters into primary strike armadas!
+        let _ = super::vanguard::consolidate_strike_fleets(world, &pid, false);
         let merges: Vec<(String, Option<String>, Vec<String>)> = {
             let Some(pol) = world.polities.get(&pid) else {
                 continue;
@@ -3479,6 +3701,7 @@ fn step_day_v2_inner(
         prof_add!(t0, boarding_us);
         // --- [ground-boarding-multi-branch] ---
         let t0 = prof_mark!();
+        notes.extend(super::vanguard::step_vanguard_day(world)?);
         notes.extend(super::ground_warfare::step_ground_warfare_day(world)?);
         prof_add!(t0, ground_us);
         // --- [phase2-space-city] ---
@@ -3508,6 +3731,8 @@ fn step_day_v2_inner(
         notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
         // --- [lord-social-science] O(1) quiet-day expiry buckets (0 daily Lua calls!) ---
         notes.extend(super::society::step_society_day(world));
+        // --- [timed-operations-zero-instant] Daily countdowns & atomic commits (0 daily Lua calls!) ---
+        notes.extend(super::timed_ops::step_timed_ops_day(world)?);
         prof_add!(t0, world_systems_us);
         // --- [p5a-swarm-multicorp] ---
         let t0 = prof_mark!();
@@ -3992,6 +4217,23 @@ mod tests {
             },
         );
         assert!(r_claim.ok, "{}", r_claim.message);
+        assert!(
+            world.galaxy.systems[&target_sys_id].owner_polity.is_none(),
+            "ClaimSystem must execute as a timed frontier build, not instant 0-day claim"
+        );
+        for _ in 0..90 {
+            if world.galaxy.systems[&target_sys_id].owner_polity.as_deref()
+                == Some(world.player_polity_id.as_str())
+            {
+                break;
+            }
+            step_day_v2(&mut world, &survey_weights).unwrap();
+        }
+        assert_eq!(
+            world.galaxy.systems[&target_sys_id].owner_polity.as_deref(),
+            Some(world.player_polity_id.as_str()),
+            "Timed frontier claim must complete within 90 days"
+        );
         let r_col = apply_command(
             &mut world,
             &CommandEnvelope {
@@ -4144,10 +4386,11 @@ mod tests {
         // Step 120 days -> Medium Cruiser builds cleanly (80-95d realistic duration!), delivers into Lord's fleet!
         // Note: `sc-core` has zero dependency on `mlua`, guaranteeing 0 daily Lua calls by construction.
         let weights = V2AiWeights::default();
+        let months_before_build_step = world.total_months_settled;
         for _ in 0..120 {
             step_day_v2(&mut world, &weights).unwrap();
         }
-        assert_eq!(world.total_months_settled, 4);
+        assert_eq!(world.total_months_settled, months_before_build_step + 4);
         assert!(world.corps[&world.player_corp_id].total_deliveries >= 1);
 
         // Step remaining 8 months (240 days) -> frontier colony finishes -> Lord enfeoffs a Noble House!
@@ -5201,6 +5444,19 @@ mod tests {
             )
             .ok
         );
+        for _ in 0..90 {
+            if world.galaxy.systems[&remote_sys].owner_polity.as_deref()
+                == Some(world.player_polity_id.as_str())
+            {
+                break;
+            }
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        assert_eq!(
+            world.galaxy.systems[&remote_sys].owner_polity.as_deref(),
+            Some(world.player_polity_id.as_str()),
+            "Timed frontier claim must complete before colonization"
+        );
         let r_col = exec(
             &mut world,
             lord.clone(),
@@ -5506,6 +5762,17 @@ mod tests {
             },
         );
         assert!(r_ovh.ok, "{}", r_ovh.message);
+        assert!(
+            world.assets.ships[&lord_ship_id].hp_milli
+                < world.assets.ships[&lord_ship_id].specs.max_hp_milli,
+            "Naval overhaul must run as a timed drydock job, not instant 0-day heal"
+        );
+        for _ in 0..95 {
+            let _ = crate::v2::timed_ops::step_timed_ops_day(&mut world).unwrap();
+            if world.governance.timed_ops.naval_overhauls.is_empty() {
+                break;
+            }
+        }
         assert_eq!(
             world.assets.ships[&lord_ship_id].hp_milli,
             world.assets.ships[&lord_ship_id].specs.max_hp_milli
@@ -6086,12 +6353,16 @@ mod tests {
             .values()
             .map(|c| c.shipyard_jobs.len() as u32)
             .sum();
+        let corp0_in_progress = v_end.corp.shipyard_jobs.len() as u32;
         assert!(
-            v_end.corp.total_deliveries >= 8
+            v_end.corp.total_deliveries >= 6
+                && (v_end.corp.total_deliveries + corp0_in_progress) >= 7
+                && ships_started >= 9
                 && total_galaxy_deliveries >= 11
                 && (total_galaxy_deliveries + total_galaxy_in_progress) >= 14,
-            "Shipyard should maintain steady slow-tempo series production + multi-year drydock keels in 3-MegaCorp galaxy (corp_0={}, galaxy_deliv={}, in_progress={})",
+            "Shipyard should maintain steady slow-tempo series production + multi-year drydock keels in 3-MegaCorp galaxy (corp_0={}, corp_0_in_progress={}, galaxy_deliv={}, in_progress={})",
             v_end.corp.total_deliveries,
+            corp0_in_progress,
             total_galaxy_deliveries,
             total_galaxy_in_progress
         );

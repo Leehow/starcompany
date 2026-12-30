@@ -106,10 +106,22 @@ function M.evaluate_ground_recruitment(ctx)
     output_heads = gw.paladin_crucible_output_heads
   end
 
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local mil_kpi = ctx.mil_org_kpi_bp or 10000
+  local res_pool = math.max(0, ctx.mil_reserve_persons or 0)
+  local res_cover_bp = (draft_persons > 0) and CTX.clamp((res_pool * 10000) // math.max(1, draft_persons), 0, 10000) or 0
+  local res_disc_w = cpl.mil_reserve_draft_discount_bp or 3000
+  local honor_disc = (ctx.has_mil_honor_citation == true) and 500 or 0
+  local cost_soc_bp = CTX.clamp(10000 - ((res_cover_bp * res_disc_w) // 10000) - honor_disc, 6000, 12500)
+  local days_soc_bp = CTX.clamp(10000 - ((res_cover_bp * res_disc_w) // 15000) - ((mil_kpi - 10000) // 4), 6000, 12500)
+  if is_paladin and ctx.asc_bio_proclaimed == true then
+    output_heads = (output_heads * 125) // 100
+  end
+
   local base_cost_mcr = ctx.base_recruit_cost_mcr or 0
   local base_days = ctx.base_train_days or 30
-  local total_cost_milli = (base_cost_mcr * eff_batches * mult_bp + 5000) // 10000
-  local raw_days = (base_days * mult_bp + 5000) // 10000
+  local total_cost_milli = CTX.mul_bp((base_cost_mcr * eff_batches * mult_bp + 5000) // 10000, cost_soc_bp)
+  local raw_days = CTX.mul_bp((base_days * mult_bp + 5000) // 10000, days_soc_bp)
   local train_days = CTX.clamp(raw_days, gw.train_days_min or 1, gw.train_days_max or 900)
 
   return {

@@ -98,6 +98,7 @@ function M.build_baked_rules()
       default_market_prices_milli = contract_default_prices,
       npc_anchor_common = fcs.npc_anchor_common,
       npc_anchor_hulls = fcs.npc_anchor_hulls,
+      rfq_and_requisition = fcs.rfq_and_requisition,
       rolling_milestone = fcs.rolling_milestone,
       buyers = fcs.buyers,
       public_finance = fcs.public_finance,

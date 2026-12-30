@@ -504,6 +504,24 @@ function M.evaluate_lab_monthly_and_royalties(ctx)
   end
 
   -- `"monthly_lab"`
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local open_w = cpl.openness_to_lab_vel_bp or 3500
+  local ip_w = cpl.property_registry_ip_guard_bp or 3500
+  local nov_bp = ctx.novelty_openness_bp or 5000
+  local edu_open = ctx.edu_openness_bp or 0
+  local ort_bp = ctx.orthodoxy_convergence_bp or 0
+  local res_bp = ctx.researcher_bp or 200
+  local rt_kpi = ctx.research_talent_kpi_bp or 10000
+  local has_peer = ctx.has_peer_review_autonomy == true
+  -- Open epistemology, novelty openness, researcher strata & peer-reviewed ResearchAndTalent accelerate lab velocity;
+  -- strong doctrinal orthodoxy slightly dampens heterodox breakthrough speed (two-sided trade-off!).
+  local lab_soc_bp = CTX.clamp(
+    10000
+      + (((nov_bp - 5000) + edu_open - (ort_bp // 2) + (rt_kpi - 10000) + (has_peer and 1000 or 0) + (res_bp - 200) * 2) * open_w) // 15000,
+    7000,
+    15000
+  )
+
   local doc_bp = 10000
   if ctx.is_skunkworks then
     doc_bp = lr.skunkworks_sci_mult_bp
@@ -525,7 +543,7 @@ function M.evaluate_lab_monthly_and_royalties(ctx)
       local dom_spend = (paid_basic * math.max(0, l.weight_bp or 0)) // 10000
       if dom_spend > 0 then
         local raw_vel = CTX.isqrt(dom_spend)
-        local vel = scale_val(scale_val(raw_vel, doc_bp), e_cat_bp)
+        local vel = scale_val(scale_val(scale_val(raw_vel, doc_bp), e_cat_bp), lab_soc_bp)
         local cap = math.min(10000, lr.basic_armchair_base_bp + math.max(0, l.emp_tests or 0) * lr.basic_armchair_per_test_bp)
         if cur_fit < cap then
           next_fit = math.min(cap, cur_fit + vel)
@@ -553,7 +571,7 @@ function M.evaluate_lab_monthly_and_royalties(ctx)
           m_cat_bp = lr.material_catalyst_mult_bp
         end
         local raw_vel = CTX.isqrt(fam_spend)
-        local vel = scale_val(scale_val(raw_vel, doc_bp), m_cat_bp)
+        local vel = scale_val(scale_val(scale_val(raw_vel, doc_bp), m_cat_bp), lab_soc_bp)
         local cap = math.min(10000, lr.material_armchair_base_bp + math.max(0, m.emp_tests or 0) * lr.material_armchair_per_test_bp)
         if cur_char < cap then
           next_char = math.min(cap, cur_char + vel)
@@ -569,10 +587,15 @@ function M.evaluate_lab_monthly_and_royalties(ctx)
     }
   end
 
-  local diff_bp = math.min(
+  -- Audited property registry guards proprietary IP against unauthorized NPC tech diffusion;
+  -- weak IP protection accelerates catch-up diffusion to local/regional shipyards.
+  local ip_guard_bp = (ctx.has_property_registry == true and ip_w or 0) + (ctx.has_corp_cross_audit == true and (ip_w // 2) or 0)
+  local diff_mult_bp = CTX.clamp(10000 - ip_guard_bp, 4500, 10000)
+  local raw_diff = math.min(
     lr.max_npc_tech_diffusion_bp,
     math.max(0, ctx.open_mature_count or 0) * lr.diffusion_per_mature_bp
   )
+  local diff_bp = CTX.mul_bp(raw_diff, diff_mult_bp)
 
   return {
     laws = out_laws,

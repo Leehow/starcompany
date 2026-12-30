@@ -55,7 +55,7 @@ use crate::v2::wild_factions::{
 };
 
 const FOREIGN_PRIZE_TAG_PREFIX: &str = "[FOREIGN_PRIZE_FROM:";
-const REVERSE_ENGINEERED_MARKER: &str = "【逆向工程完成】";
+pub const REVERSE_ENGINEERED_MARKER: &str = "【逆向工程完成】";
 
 #[inline]
 fn round_div_i128(num: i128, den: i128) -> i128 {
@@ -5155,8 +5155,19 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
     }
 
     // 1. Tactical AI auto-boarding (Human <-> Human/Wild + Human -> VoidSwarm Cruiser/Battleship via `boarding_policy`!)
+    let is_player_boarding = |w: &WorldV2, att_pid: &str, target_sid: &str| -> bool {
+        if att_pid == w.player_polity_id {
+            return true;
+        }
+        w.assets.ships.get(target_sid).is_some_and(|s| match &s.owner {
+            OwnerId::Polity(pid) => pid == &w.player_polity_id,
+            OwnerId::Corp(cid) => cid == &w.player_corp_id,
+            _ => false,
+        })
+    };
     let auto_launches = plan_tactical_ai_boarding_launches(world);
     for (att_pid, att_fid, target_sid, plan) in auto_launches {
+        let player_involved = is_player_boarding(world, &att_pid, &target_sid);
         let res = if is_wild_faction_polity(&att_pid) {
             launch_wild_boarding_assault(world, &att_pid, &att_fid, &target_sid, plan)
         } else {
@@ -5166,7 +5177,9 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             if let Some(camp) = world.assets.active_boardings.get_mut(&target_sid) {
                 camp.keyframe_alert_pending = false;
             }
-            notes.push(alert);
+            if player_involved {
+                notes.push(alert);
+            }
         }
     }
 
@@ -5225,6 +5238,17 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             };
 
         for (target_sid, snap) in prebuilt_snaps {
+            let player_involved = world
+                .assets
+                .active_boardings
+                .get(&target_sid)
+                .is_some_and(|c| c.attacker_polity == world.player_polity_id)
+                || world.assets.ships.get(&target_sid).is_some_and(|s| match &s.owner {
+                    OwnerId::Polity(pid) => pid == &world.player_polity_id,
+                    OwnerId::Corp(cid) => cid == &world.player_corp_id,
+                    _ => false,
+                });
+
             // Prune cleanly via `conclude_boarding_on_ship_destroyed` if target hull was destroyed externally (`0` drift!)
             let target_alive = world
                 .assets
@@ -5235,12 +5259,14 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                 if let Some(msg) =
                     conclude_boarding_on_ship_destroyed(world, &target_sid, "外部战损沉毁")
                 {
-                    notes.push(msg);
+                    if player_involved {
+                        notes.push(msg);
+                    }
                 }
                 continue;
             }
 
-            // Emit deferred keyframe alert into daily tick events so RoomActor auto-slows >1x clock to 1x!
+            // Emit deferred keyframe alert into daily tick events ONLY for player-involved boardings!
             let alert_info = world
                 .assets
                 .active_boardings
@@ -5253,17 +5279,19 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                         None
                     }
                 });
-            if let Some(seized_len) = alert_info {
-                let t_name = world
-                    .assets
-                    .ships
-                    .get(&target_sid)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| target_sid.clone());
-                let total_c = snap.graph.as_ref().map(|g| g.cell_count).unwrap_or(12);
-                notes.push(format!(
-                    "【跳帮警报】「{t_name}」舰内多甲板红蓝巷战持续激战中（已夺 {seized_len}/{total_c} 舱段）！"
-                ));
+            if player_involved {
+                if let Some(seized_len) = alert_info {
+                    let t_name = world
+                        .assets
+                        .ships
+                        .get(&target_sid)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| target_sid.clone());
+                    let total_c = snap.graph.as_ref().map(|g| g.cell_count).unwrap_or(12);
+                    notes.push(format!(
+                        "【跳帮警报】「{t_name}」舰内多甲板红蓝巷战持续激战中（已夺 {seized_len}/{total_c} 舱段）！"
+                    ));
+                }
             }
 
             if let Some(step_note) = advance_single_boarding_campaign_day_with_snap(
@@ -5273,7 +5301,9 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                 snap,
                 &bd_params,
             )? {
-                notes.push(step_note);
+                if player_involved {
+                    notes.push(step_note);
+                }
             }
         }
     }
@@ -7290,6 +7320,59 @@ fn advance_single_boarding_campaign_day_with_snap(
     let mut any_open_bay_collateral = false;
     let mut pushed_back_all_att = true;
 
+    // Hoist society effects, gradual Lv.1..Lv.5 evolution, and deployed Vanguard Apex/Warriors ONCE per ship battle!
+    let att_mil_fx =
+        crate::v2::society::effects::authoritative_polity_effects(world, &camp.attacker_polity);
+    let def_owner_pid = world.assets.ships.get(target_ship_id).and_then(|s| match &s.owner {
+        OwnerId::Polity(pid) => Some(pid.as_str()),
+        OwnerId::Corp(cid) => world.corps.get(cid).map(|c| c.host_polity_id.as_str()),
+        _ => None,
+    });
+    let def_mil_fx = def_owner_pid
+        .map(|pid| crate::v2::society::effects::authoritative_polity_effects(world, pid))
+        .unwrap_or_default();
+    let tc_board_w = crate::v2::society::effects::coupling_i64(
+        world,
+        "task_command_boarding_bonus_bp",
+        1_200,
+    );
+    let dread_res_w = crate::v2::society::effects::coupling_i64(
+        world,
+        "deference_orthodoxy_dread_resist_bp",
+        1_400,
+    );
+    let att_evo = if crate::v2::wild_factions::is_non_civilized_polity(&camp.attacker_polity) {
+        crate::v2::vanguard::resolve_crisis_faction_evolution(world, &camp.attacker_polity)
+    } else {
+        crate::v2::vanguard::resolve_polity_army_evolution(world, &camp.attacker_polity)
+    };
+    let def_evo = if crate::v2::wild_factions::is_non_civilized_polity(&camp.defender_polity) {
+        crate::v2::vanguard::resolve_crisis_faction_evolution(world, &camp.defender_polity)
+    } else {
+        crate::v2::vanguard::resolve_polity_army_evolution(world, &camp.defender_polity)
+    };
+    let att_fleet_sids: Vec<String> = world
+        .polities
+        .get(&camp.attacker_polity)
+        .and_then(|p| p.fleets.get(&camp.attacker_fleet_id))
+        .map(|f| f.ship_ids.clone())
+        .unwrap_or_default();
+    let att_vanguard = crate::v2::vanguard::collect_deployed_vanguard_for_fleet(
+        world,
+        &camp.attacker_polity,
+        &att_fleet_sids,
+    );
+    let def_vanguard = def_owner_pid
+        .map(|pid| {
+            crate::v2::vanguard::collect_deployed_vanguard_for_fleet(
+                world,
+                pid,
+                &[target_ship_id.to_string()],
+            )
+        })
+        .unwrap_or_default();
+    let mut vanguard_deployed_this_day = false;
+
     for cid in active_cells {
         let bit = BoardingGraph::cell_bit(cid);
         let att_heads: i64 = camp
@@ -7562,10 +7645,17 @@ fn advance_single_boarding_campaign_day_with_snap(
             fr_std
         };
 
-        // Attacker multiplier: intel bonuses/penalties + SpearheadCore
+        // Attacker multiplier: intel bonuses/penalties + SpearheadCore + hoisted society effects
         let mut att_mult_bp: i128 = 10_000;
         if probing_unknown_cells.contains(&cid) {
-            att_mult_bp = (att_mult_bp * att_prob_bp) / 10_000;
+            // Task-command delegation + novelty openness boost adaptive unknown-corridor boarding;
+            // rigid centralized low-openness forces pay steeper unknown-corridor probing friction.
+            let probe_shift = if att_mil_fx.has_task_command { tc_board_w } else { 0 }
+                - if att_mil_fx.is_centralized_mil { tc_board_w / 3 } else { 0 }
+                + crate::v2::society::effects::bp_delta(att_mil_fx.theta_bp[4] - 5_000, tc_board_w)
+                + (att_mil_fx.mil_org_kpi_bp - 10_000) / 5;
+            let eff_prob_bp = (att_prob_bp + i128::from(probe_shift)).clamp(6_000, 11_500);
+            att_mult_bp = (att_mult_bp * eff_prob_bp) / 10_000;
         } else if (att_known_mask_before & bit) != 0
             && ((graph.citadel_mask | graph.power_engine_mask() | graph.magazine_mask) & bit) != 0
         {
@@ -7575,8 +7665,16 @@ fn advance_single_boarding_campaign_day_with_snap(
             att_mult_bp = (att_mult_bp * att_spear_bp) / 10_000;
         }
 
-        // Defender multiplier: strictly from unified `effective_defense()` (ZERO double-counting!)
-        let mut def_mult_bp: i128 = def_eval.defender_mult_bp;
+        // Defender multiplier: strictly from unified `effective_defense()` + MilitaryOrganization / deference resilience
+        let def_soc_shift = crate::v2::society::effects::bp_delta(
+            def_mil_fx.hooks.orthodoxy_convergence_bp
+                + (def_mil_fx.theta_bp[1] - 5_000) / 2
+                + (def_mil_fx.mil_org_kpi_bp - 10_000) / 2,
+            dread_res_w,
+        );
+        let mut def_mult_bp: i128 =
+            (def_eval.defender_mult_bp * (10_000 + i128::from(def_soc_shift)).clamp(8_500, 12_000))
+                / 10_000;
         if is_open_bay {
             def_mult_bp = (def_mult_bp * def_open_bp) / 10_000;
         } else if is_open_atrium_flanked {
@@ -7631,10 +7729,26 @@ fn advance_single_boarding_campaign_day_with_snap(
         };
         let att_rem = camp.att_cell_rem.entry(cid).or_default();
         let def_rem = camp.def_cell_rem.entry(cid).or_default();
-        let mut outcome = ground_warfare::resolve_front_round_with_data_and_luts(
+        let cell_vanguard_addon = ground_warfare::VanguardRoundAddon {
+            att_evo: att_evo.clone(),
+            def_evo: def_evo.clone(),
+            att_vanguard: if !vanguard_deployed_this_day {
+                att_vanguard.clone()
+            } else {
+                Default::default()
+            },
+            def_vanguard: if !vanguard_deployed_this_day {
+                def_vanguard.clone()
+            } else {
+                Default::default()
+            },
+        };
+        vanguard_deployed_this_day = true;
+        let mut outcome = ground_warfare::resolve_front_round_with_vanguard(
             &data,
             world.try_luts(),
             &input,
+            &cell_vanguard_addon,
             att_rem,
             def_rem,
         );
@@ -8802,7 +8916,7 @@ pub fn compute_suggested_ransom_price(prisoner_persons: i64) -> Milli {
 
 // ============================= 9. Command 3: ReverseEngineerCapturedShip =============================
 
-fn extract_captured_foreign_source(
+pub fn extract_captured_foreign_source(
     world: &WorldV2,
     ship_id: &str,
     viewer_host_polity: &str,
@@ -8836,7 +8950,7 @@ fn extract_captured_foreign_source(
     None
 }
 
-fn is_already_reverse_engineered(world: &WorldV2, ship_id: &str) -> bool {
+pub fn is_already_reverse_engineered(world: &WorldV2, ship_id: &str) -> bool {
     world
         .assets
         .ship_chronicles
@@ -8844,7 +8958,7 @@ fn is_already_reverse_engineered(world: &WorldV2, ship_id: &str) -> bool {
         .is_some_and(|entries| entries.iter().any(|e| e.contains(REVERSE_ENGINEERED_MARKER)))
 }
 
-fn is_ship_docked_at_friendly_starport(
+pub fn is_ship_docked_at_friendly_starport(
     world: &WorldV2,
     ship_id: &str,
     host_polity_id: &str,
@@ -9153,6 +9267,43 @@ pub fn reverse_engineer_captured_ship(
         .push(format!("{} · {msg}", world.clock.format_date()));
 
     Ok(msg)
+}
+
+/// Inspect a captured vessel's chassis and top two technological frontiers for timed reverse engineering.
+pub fn inspect_captured_ship_reverse_plan(
+    world: &WorldV2,
+    ship_id: &str,
+) -> Option<(BlockChassisTier, TechFrontier, TechFrontier)> {
+    let topo = build_ship_topology(world, ship_id)?;
+    let mut primary_frontier = match topo.chassis {
+        BlockChassisTier::Capital | BlockChassisTier::Titan => TechFrontier::KeelGravityMaterials,
+        BlockChassisTier::Medium => TechFrontier::MagneticTorchPropulsion,
+        BlockChassisTier::Small => TechFrontier::HeavyNavalOrdnance,
+    };
+    let mut secondary_frontier = TechFrontier::MagneticTorchPropulsion;
+    if topo
+        .cells
+        .iter()
+        .any(|c| c.fitout == Some(FitOutKind::FireControlSupercomputer))
+    {
+        secondary_frontier = TechFrontier::FireControlSupercomputing;
+    } else if topo
+        .cells
+        .iter()
+        .any(|c| c.fitout == Some(FitOutKind::HeavyTurretOrSpinalMount))
+    {
+        secondary_frontier = TechFrontier::HeavyNavalOrdnance;
+    } else if topo
+        .cells
+        .iter()
+        .any(|c| c.fitout == Some(FitOutKind::ThermalRadiatorWing))
+    {
+        secondary_frontier = TechFrontier::ThermalSuperconductors;
+    }
+    if secondary_frontier == primary_frontier {
+        primary_frontier = TechFrontier::HeavyNavalOrdnance;
+    }
+    Some((topo.chassis, primary_frontier, secondary_frontier))
 }
 
 // ============================= 10. Projection Builders for Web UI & CLI =============================
@@ -11525,7 +11676,21 @@ mod tests {
             },
         );
         assert!(r_rev.ok, "{}", r_rev.message);
-        assert!(r_rev.message.contains("【逆向工程完成】"));
+        assert!(
+            !is_already_reverse_engineered(&w, "ship_enemy_titan"),
+            "Reverse engineering must run as a timed campaign, not instant 0-day completion"
+        );
+        let mut rev_done_notes = Vec::new();
+        for _ in 0..80 {
+            rev_done_notes.extend(crate::v2::timed_ops::step_timed_ops_day(&mut w).unwrap());
+            if is_already_reverse_engineered(&w, "ship_enemy_titan") {
+                break;
+            }
+        }
+        assert!(
+            rev_done_notes.iter().any(|n| n.contains("【逆向工程完成】")),
+            "Timed reverse-engineering dispatch must complete and emit 【逆向工程完成】: {rev_done_notes:?}"
+        );
 
         let keel_gen_after = w
             .contracts

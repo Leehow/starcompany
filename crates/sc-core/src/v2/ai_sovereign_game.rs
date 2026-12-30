@@ -4018,14 +4018,24 @@ pub fn plan_stackelberg_internal_governance(
                     }
                     "audit_planet" => {
                         if let Some(pid) = act.get("planet_id").and_then(Value::as_str) {
-                            let b = Milli(act.get("budget_milli").and_then(Value::as_i64).unwrap_or(110_000));
-                            cmds.push((
-                                seat.clone(),
-                                SeatCommand::AuditPlanet {
-                                    planet_id: pid.to_string(),
-                                    budget: b,
-                                },
-                            ));
+                            let pending_audit = world.governance.timed_ops.dispatches.iter().any(|d| {
+                                d.polity_id == polity.id
+                                    && matches!(
+                                        &d.payload,
+                                        crate::v2::timed_ops::ImperialDispatchPayload::AuditPlanet { planet_id, .. }
+                                            if planet_id == pid
+                                    )
+                            });
+                            if !pending_audit {
+                                let b = Milli(act.get("budget_milli").and_then(Value::as_i64).unwrap_or(110_000));
+                                cmds.push((
+                                    seat.clone(),
+                                    SeatCommand::AuditPlanet {
+                                        planet_id: pid.to_string(),
+                                        budget: b,
+                                    },
+                                ));
+                            }
                         }
                     }
                     "set_governor_retention" => {
@@ -4085,9 +4095,23 @@ fn compute_minimum_whip_grant_for_bill_baked_with_cfg(
         return None;
     }
     let st = world.governance.regime_book.polities.get(polity_id)?;
-    let und_per = baked_cfg_i64(dp_cfg, "whip_undecided_per_seat_milli", 25_000);
+    let soc_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
+    let lit_bp = soc_fx.hooks.literate_plus_bp;
+    let open_bp = soc_fx.hooks.edu_openness_bp;
+    let lit_w = crate::v2::society::effects::coupling_i64(world, "literacy_feudal_grievance_bp", 2_500);
+    let whip_mult_bp = (10_000 + (((lit_bp - 5_000).max(0) + open_bp.max(0)) * lit_w) / 15_000)
+        .clamp(9_000, 16_000);
+    let und_per = sc_v2_data::ops::math::mul_div_round(
+        baked_cfg_i64(dp_cfg, "whip_undecided_per_seat_milli", 25_000),
+        whip_mult_bp,
+        10_000,
+    );
     let und_min = baked_cfg_i64(dp_cfg, "whip_undecided_planet_min_milli", 40_000);
-    let nay_per = baked_cfg_i64(dp_cfg, "whip_nay_per_seat_milli", 55_000);
+    let nay_per = sc_v2_data::ops::math::mul_div_round(
+        baked_cfg_i64(dp_cfg, "whip_nay_per_seat_milli", 55_000),
+        whip_mult_bp,
+        10_000,
+    );
 
     let seats_needed = bill.majority_seats.saturating_sub(bill.yea_seats);
     let mut flip_steps: Vec<(u16, i64)> = Vec::new();
@@ -4165,6 +4189,29 @@ pub fn compute_minimum_whip_grant_for_bill(
         }
     }
 
+    let (lit_bp, open_bp) = {
+        let mut tot = 0i64;
+        let mut lit = 0i64;
+        let mut opn_sum = 0i128;
+        let mut pop_w = 0i128;
+        for pl in world.galaxy.planets.values() {
+            if pl.owner_polity.as_deref() == Some(polity_id)
+                && pl.stage == ColonizationStage::Operational
+            {
+                let pe = crate::v2::society::effects::planet_society_effects(world, polity_id, &pl.id);
+                let w_p = i128::from(pl.population.max(1));
+                pop_w += w_p;
+                opn_sum += w_p * i128::from(pe.edu_openness_bp);
+                if let Some(sv) = world.society.strata.planet_civilians.get(&pl.id) {
+                    tot += sv.total();
+                    lit += sv.literate + sv.skilled + sv.researcher;
+                }
+            }
+        }
+        let l = if tot > 0 { ((i128::from(lit) * 10_000) / i128::from(tot)) as i64 } else { 3_000 };
+        let o = if pop_w > 0 { (opn_sum / pop_w) as i64 } else { 0 };
+        (l, o)
+    };
     let ctx = json!({
         "bill_kind": bill.bill_kind,
         "yea_seats": bill.yea_seats,
@@ -4173,6 +4220,8 @@ pub fn compute_minimum_whip_grant_for_bill(
         "undecided_bloc_seats": u_blocs,
         "nay_planet_seats": n_planets,
         "nay_bloc_seats": n_blocs,
+        "literate_plus_bp": lit_bp,
+        "edu_openness_bp": open_bp,
     });
     if let Ok(val) = eval_world_lua_policy(world, GEO_SCRIPT, "compute_parliament_whip_plan", &ctx) {
         if !val.get("needed").and_then(Value::as_bool).unwrap_or(false) {

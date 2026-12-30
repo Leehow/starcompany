@@ -681,41 +681,81 @@ function M.plan_sovereign_monthly_operations(ctx)
   local at_war = (ctx.at_war == true)
   local is_rival = (ctx.is_rival == true)
 
-  -- 1) 母国巨企破产接管纾困 / 预警补贴
+  -- 1) 母国巨企破产接管纾困 / 困境早期救助 / 0欠薪复工注资（严格守住国库国防底线，仅动用真实盈余）
   local receivership_action = "none"
   local subsidy_milli = 0
   if ctx.host_corp ~= nil then
     local hc = ctx.host_corp
     local wages = hc.wages_payable_milli or 0
     local arrears = hc.arrears_milli or 0
+    local corp_cash = hc.cash_milli or 0
+    local recovery_floor = hc.recovery_cash_floor_milli or w_cfg("receivership_recap_buffer_milli", 450000)
+    local cash_gap = recovery_floor - corp_cash
+    if cash_gap < 0 then cash_gap = 0 end
+    local partial_min = w_cfg("receivership_partial_min_milli", 250000)
+
     if hc.receivership_active == true then
-      local need = wages + w_cfg("receivership_wage_buffer_milli", 1200000)
-      local min_need = w_cfg("receivership_min_need_milli", 1500000)
+      local buf = w_cfg("receivership_wage_buffer_milli", 500000)
+      local need = wages + buf
+      local min_need = w_cfg("receivership_min_need_milli", 600000)
       if need < min_need then need = min_need end
       need = need + arrears
-      if treasury >= need + pub_reserve and (wages > 0 or arrears > 0) then
+
+      -- 若已无欠薪无逾期、仅缺复工安全垫，且和平期（或战时盈余充裕）国库有真实盈余，精准补齐复工现金解除托管
+      if wages == 0 and arrears == 0 then
+        local recap_need = cash_gap + 50000
+        if recap_need < partial_min then recap_need = partial_min end
+        if (not at_war and spendable >= recap_need) or (at_war and spendable >= recap_need * 2) then
+          subsidy_milli = recap_need
+          spendable = spendable - recap_need
+          if spendable < 0 then spendable = 0 end
+          receivership_action = "subsidize_only"
+        elseif (not at_war and spendable >= need) or (at_war and spendable >= need * 2) then
+          receivership_action = "branch_1"
+          spendable = spendable - need
+          if spendable < 0 then spendable = 0 end
+        else
+          receivership_action = "branch_3"
+        end
+      elseif (not at_war and spendable >= need) or (at_war and spendable >= need * 2) then
         receivership_action = "branch_1"
         spendable = spendable - need
         if spendable < 0 then spendable = 0 end
       else
-        if spendable >= w_cfg("receivership_partial_min_milli", 500000) and wages > 0 then
-          local part = spendable
-          if wages < part then part = wages end
+        -- 仅在国库有真实盈余且未处于战时军费紧缺时，用不超过一半盈余做部分清欠救助
+        local rescue_cap = spendable // 2
+        if (not at_war) and rescue_cap >= partial_min and (wages > 0 or arrears > 0) then
+          local want = wages + arrears
+          local max_g = w_cfg("distress_max_grant_milli", 900000)
+          if want > max_g then want = max_g end
+          local part = rescue_cap
+          if want < part then part = want end
           subsidy_milli = part
           spendable = spendable - part
+          if spendable < 0 then spendable = 0 end
         end
         receivership_action = "branch_3"
       end
-    elseif (hc.distress_months or 0) >= w_cfg("distress_preempt_months", 2)
-      and spendable >= w_cfg("distress_min_spendable_milli", 1400000)
-    then
-      local grant = wages + w_cfg("distress_wage_extra_milli", 850000)
-      local max_g = w_cfg("distress_max_grant_milli", 1200000)
-      if grant > max_g then grant = max_g end
-      subsidy_milli = grant
-      spendable = spendable - grant
-      if spendable < 0 then spendable = 0 end
-      receivership_action = "subsidize_only"
+    else
+      -- 事前救助仅在巨企真实出现欠薪困境或银行逾期且国库有充裕盈余时触发（战时优先下军购订单造血）
+      local distress_m = hc.distress_months or 0
+      local real_distress = (distress_m >= w_cfg("distress_preempt_months", 1))
+        or (wages > 0)
+        or (arrears > 0)
+      local min_sp = w_cfg("distress_min_spendable_milli", 400000)
+      if real_distress and (not at_war) and spendable >= min_sp then
+        local grant = wages + arrears + w_cfg("distress_wage_extra_milli", 450000)
+        local max_g = w_cfg("distress_max_grant_milli", 900000)
+        if grant > max_g then grant = max_g end
+        local cap = spendable // 2
+        if grant > cap then grant = cap end
+        if grant >= partial_min then
+          subsidy_milli = grant
+          spendable = spendable - grant
+          if spendable < 0 then spendable = 0 end
+          receivership_action = "subsidize_only"
+        end
+      end
     end
   end
 

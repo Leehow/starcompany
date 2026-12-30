@@ -38,6 +38,7 @@ const FRONTIER_OPTIONS = [
   { id: 'FireControlSupercomputing', label: '分布式抗扰火控超算' },
   { id: 'HeavyNavalOrdnance', label: '脊柱电磁重炮与近防阵列' },
   { id: 'ClosedLoopBiosphere', label: '百万人口闭环生态穹顶' },
+  { id: 'SpaceFoldAndComms', label: '空间折越与亚空间通讯' },
 ];
 
 const LOOT_RES_ZH = {

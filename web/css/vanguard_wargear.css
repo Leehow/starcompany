@@ -1,0 +1,510 @@
+/* Both seats share the same instruments, with different metal finishes. */
+.vg {
+  --metal: #d4af37;
+  --shine: #f6e3b4;
+  --rim: color-mix(in srgb, var(--metal) 32%, #172136);
+  --glass: linear-gradient(125deg, #1b2a3eeb, #0c1423f5 80%);
+  container-type: inline-size;
+  background: linear-gradient(145deg, #161c2c, #090e1c 38%);
+  border: 1px solid var(--rim);
+  border-radius: 12px;
+  padding: clamp(8px, 1.2vw, 18px);
+  margin-bottom: 14px;
+  color: #d0dcee;
+  font: 13px/1.5 var(--v2-sans);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  box-shadow:
+    inset 0 1px #ffffff12,
+    0 10px 25px #0003;
+}
+.vg-corp {
+  --metal: #38bdf8;
+  --shine: #b5efff;
+}
+.vg *,
+.vg {
+  box-sizing: border-box;
+  min-width: 0;
+}
+.vg small {
+  font-size: 12px;
+  color: #aec1d6;
+}
+.vg strong {
+  color: #f1f6ff;
+  font-size: 14px;
+}
+.vg b,
+.vg .vg-title {
+  color: var(--shine);
+}
+.vg .vg-title {
+  font: 700 clamp(17px, 2.4cqw, 25px)/1.4 var(--v2-serif);
+  letter-spacing: 0.05em;
+}
+.vg .vg-blue {
+  color: #78dfff;
+}
+.vg .vg-amber {
+  color: #ffd077;
+}
+.vg .v2-good {
+  color: #76e9c2;
+}
+.vg .v2-warn {
+  color: #ffb28b;
+}
+.vg .v2-btn {
+  white-space: normal;
+  height: auto;
+}
+.vg .v2-input {
+  width: 132px;
+}
+.vg .v2-select {
+  max-width: min(220px, 78cqw);
+}
+.vg-stack,
+.vg-grid,
+.vg-stations,
+.vg-actions,
+.vg-gauges {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.vg-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+}
+.vg-grid:empty,
+.vg-roster:empty,
+.vg [hidden],
+.vg-plan small:empty {
+  display: none;
+}
+.vg-line,
+.vg-between,
+.vg-chips,
+.vg-grade {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.vg-between {
+  justify-content: space-between;
+}
+.vg-tile,
+.vg-plan,
+.vg-shelf article,
+.vg-job,
+.vg-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px;
+  background: var(--glass);
+  border-radius: 7px;
+  border: 1px solid #7795b445;
+  box-shadow:
+    inset 0 1px #ffffff0e,
+    0 4px 10px #0002;
+}
+.vg .vg-tile {
+  align-items: flex-start;
+  justify-content: center;
+  text-align: left;
+  cursor: pointer;
+  color: #bed0e3;
+  font: inherit;
+  transition:
+    border-color 0.16s,
+    box-shadow 0.16s;
+}
+.vg .vg-tile:is(:hover, :focus-visible, [aria-pressed='true']) {
+  border-color: var(--metal);
+  color: var(--shine);
+  box-shadow:
+    inset 3px 0 var(--metal),
+    inset 0 0 25px color-mix(in srgb, var(--metal) 12%, transparent),
+    0 0 12px #0006;
+}
+.vg-icon {
+  width: 29px;
+  height: 29px;
+  fill: currentColor;
+  fill-opacity: 0.09;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  color: var(--shine);
+}
+.vg-roster,
+.vg-berths {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 1px 5px;
+}
+.vg-roster .vg-tile {
+  flex: 0 0 212px;
+  gap: 3px;
+}
+.vg-roster [draggable='true'] {
+  cursor: grab;
+}
+.vg-dock {
+  background: #0b1828;
+}
+.vg-dock [data-vg-drop-ship] {
+  flex: 0 0 auto;
+  border: 1px dashed #58c6ff80;
+  padding: 6px 12px;
+  border-radius: 5px;
+  color: #91dafa;
+  align-content: center;
+}
+.vg-berths small {
+  display: block;
+}
+.vg-rig {
+  display: grid;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  grid-template-columns: 1fr clamp(268px, 46cqw, 450px) 1fr;
+  grid-template-rows: repeat(3, 1fr);
+  padding-inline: clamp(5px, 2cqw, 32px);
+  background:
+    radial-gradient(ellipse at 50% 38%, color-mix(in srgb, var(--light) 21%, transparent), transparent 54%),
+    repeating-linear-gradient(90deg, #739bbb0c 0 1px, transparent 1px 32px),
+    repeating-linear-gradient(#739bbb0c 0 1px, transparent 1px 32px), #060c17;
+  border-block: 1px solid var(--rim);
+  box-shadow: inset 0 0 46px #020510;
+}
+.vg-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.32;
+  z-index: -1;
+  color: transparent;
+}
+.vg-axis {
+  position: relative;
+  grid-area: 1 / 2 / 4 / 3;
+  aspect-ratio: 5/6;
+  width: 100%;
+  align-self: center;
+  isolation: isolate;
+}
+.vg-suit,
+.vg-links {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  width: 100%;
+}
+.vg-suit {
+  filter: drop-shadow(0 8px 7px #02050e);
+}
+.vg-links {
+  pointer-events: none;
+}
+.vg-links g {
+  color: #a2bad1;
+  stroke: currentColor;
+  fill: #0b172d;
+  stroke-width: 1.6;
+}
+.vg-links path {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1;
+}
+.vg-links circle {
+  cursor: pointer;
+  pointer-events: all;
+}
+.vg-links .fitted {
+  color: #7aeeca;
+}
+.vg-links .chosen,
+.vg-links g:hover {
+  color: #ffdd7b;
+  filter: drop-shadow(0 0 4px #ffbf42);
+}
+.vg-links .chosen path {
+  stroke-width: 2;
+}
+.vg-caption {
+  position: absolute;
+  bottom: 1%;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  color: var(--shine);
+  font: 700 13px var(--v2-serif);
+  letter-spacing: 0.17em;
+}
+.vg .vg-slot {
+  align-self: center;
+  position: relative;
+  gap: 4px;
+  padding: clamp(6px, 1.2cqw, 16px);
+  min-height: 76%;
+}
+.vg-slot .vg-line {
+  color: var(--shine);
+  font-weight: 700;
+}
+.vg-chips,
+.vg-grade {
+  font-size: 12px;
+  gap: 5px;
+}
+.vg-chips span,
+.vg-grade b {
+  background: #83abcf18;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+.vg-gauges {
+  grid-template-columns: repeat(4, 1fr);
+  padding: 8px;
+  gap: 16px;
+}
+.vg-gauges b {
+  color: var(--ink);
+  font: 700 16px var(--v2-mono);
+}
+.vg progress {
+  display: block;
+  width: 100%;
+  height: 7px;
+  border: 0;
+  border-radius: 3px;
+  overflow: hidden;
+  appearance: none;
+  background: #030914;
+  margin: 5px 0;
+}
+.vg progress::-webkit-progress-bar {
+  background: #030914;
+}
+.vg progress::-webkit-progress-value {
+  background: var(--ink);
+}
+.vg progress::-moz-progress-bar {
+  background: var(--ink);
+}
+.vg-casket {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 30% 1fr;
+  gap: 15px;
+  padding: 20px;
+  background: radial-gradient(circle at 20% 50%, #71212f, #180f1a 55%);
+  border: 1px solid #e68161;
+}
+.vg-casket svg {
+  width: 100%;
+  max-height: 260px;
+  filter: drop-shadow(0 0 9px #ff5245);
+}
+.vg-header {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding: 22px;
+  background: linear-gradient(110deg, #070e19, #162c40);
+  border: 1px solid var(--rim);
+  border-radius: 9px;
+}
+.vg-header .vg-title {
+  margin: 6px 0;
+}
+.vg-header > div {
+  text-shadow:
+    0 2px 4px #000,
+    0 0 8px #000;
+}
+.vg-hall {
+  position: absolute;
+  right: 0;
+  top: 0;
+  height: 100%;
+  z-index: -1;
+  color: var(--metal);
+  mask-image: linear-gradient(90deg, transparent, #000 45%);
+}
+.vg-stations {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+.vg .vg-station {
+  align-items: center;
+  justify-content: flex-start;
+  text-align: center;
+  padding: 11px 3px;
+  border-bottom: 3px solid var(--rim);
+}
+.vg-station .vg-icon {
+  width: 42px;
+  height: 42px;
+}
+.vg-station b {
+  display: block;
+}
+.vg-station span {
+  margin-top: auto;
+}
+.vg-job {
+  --ink: #ffb964;
+  border-left: 3px solid var(--ink);
+}
+.vg-rd {
+  --ink: #52d5ff;
+}
+.vg-job strong {
+  color: var(--ink);
+}
+.vg-line > .vg-tile {
+  padding: 6px 15px;
+}
+.vg-plans {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 272px), 1fr));
+}
+.vg-plan {
+  background:
+    linear-gradient(135deg, #21344c9c, #0b1424), repeating-linear-gradient(90deg, #92cdf914 0 1px, transparent 1px 18px);
+}
+.vg-plan .vg-icon {
+  width: 38px;
+  height: 38px;
+}
+.vg-actions {
+  margin-top: auto;
+  padding-top: 8px;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.vg-actions .v2-btn {
+  font-size: 12px;
+  line-height: 1.65;
+  padding: 6px 2px;
+}
+.vg-shelf {
+  max-height: 390px;
+  overflow: auto;
+}
+.vg-shelf article {
+  border-bottom: 4px double var(--rim);
+}
+@container (max-width:740px) {
+  .vg-stations {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .vg-hall {
+    right: -105px;
+    opacity: 0.55;
+  }
+  .vg-slot .vg-icon {
+    display: none;
+  }
+  .vg .vg-slot {
+    font-size: 11px;
+  }
+  .vg-slot strong,
+  .vg-slot small,
+  .vg-grade,
+  .vg-slot .vg-chips {
+    font-size: 11px;
+  }
+  .vg-gauges {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@container (max-width:550px) {
+  .vg-rig {
+    grid-template-columns: repeat(2, 1fr);
+    grid-template-rows: auto;
+    gap: 6px;
+    padding: 6px;
+  }
+  .vg-axis {
+    grid-area: 1/1/2/3;
+    width: min(90%, 320px);
+    justify-self: center;
+  }
+  .vg .vg-slot {
+    grid-area: auto !important;
+    min-height: 100%;
+  }
+  .vg-links path {
+    display: none;
+  }
+  .vg-caption {
+    top: 0;
+    bottom: auto;
+    text-shadow: 0 1px 4px #000;
+  }
+  .vg-header {
+    padding: 12px;
+  }
+  .vg-station strong {
+    font-size: 12px;
+  }
+  .vg-casket {
+    grid-template-columns: 1fr;
+  }
+  .vg-casket svg {
+    height: 140px;
+  }
+}
+/* A missing image collapses this clipping box, revealing the sculpted rig and its own sights. */
+.vg-portrait {
+  position: absolute;
+  inset: 0 0 auto;
+  max-height: 100%;
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, #000 6% 94%, transparent);
+}
+.vg-portrait .vg-art {
+  position: static;
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-block: -6.66667%;
+  opacity: 1;
+  mask-image: none;
+}
+.vg-portrait .vg-links {
+  height: auto;
+  aspect-ratio: 5/6;
+}
+.vg-axis:has([data-morph-key='portrait-silicon']) .vg-suit {
+  transform: scaleX(-1);
+}
+.vg-apex .vg-axis::after {
+  content: '♛';
+  position: absolute;
+  inset: 0;
+  text-align: center;
+  color: #ffde89;
+  font: 32px/1.15 var(--v2-serif);
+  text-shadow: 0 0 12px #ffbf55;
+  background:
+    radial-gradient(ellipse at 50% 15%, transparent 20%, #f9bd4c40 21%, transparent 22%),
+    linear-gradient(90deg, #edaf402b, transparent 18% 82%, #edaf402b);
+  pointer-events: none;
+}
+.vg-caption {
+  padding: 3px 12px;
+  background: linear-gradient(90deg, transparent, #060b15e8 15% 85%, transparent);
+}
+.vg-shelf {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr));
+}

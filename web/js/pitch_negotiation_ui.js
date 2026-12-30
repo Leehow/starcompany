@@ -134,7 +134,7 @@ function renderCalibrationDiffHtml(p) {
     return `
       <div class="v2-row v2-mono" style="font-size:11.5px;color:#cbd5e1;gap:12px;flex-wrap:wrap">
         <span>理论预测：火力 <b>${fmt(num(p.predicted_firepower_milli) / 1000, 1)}</b></span>
-        <span>航程 Δv <b>${num(p.predicted_dv_milli)}</b></span>
+        <span>航程 Δv <b>${fmt(num(p.predicted_dv_milli) / 1000, 0)}</b></span>
         <span>装甲 <b>${fmt(num(p.predicted_armor_milli) / 1000, 1)}</b></span>
         <span>舰员 <b>${num(p.predicted_crew_nominal)}</b></span>
         <span class="v2-pill">置信区间 ±${fmtBp(p.uncertainty_bp)}</span>
@@ -156,7 +156,7 @@ function renderCalibrationDiffHtml(p) {
       </div>
       <div class="v2-row v2-mono" style="font-size:11.5px;gap:12px;flex-wrap:wrap">
         <span>火力：${fmt(num(p.predicted_firepower_milli) / 1000, 1)} → <b>${fmt(num(p.measured_firepower_milli) / 1000, 1)}</b> (${fmtSignedBp(p.firepower_delta_bp)})</span>
-        <span>Δv：${num(p.predicted_dv_milli)} → <b>${num(p.measured_dv_milli)}</b> (${fmtSignedBp(p.dv_delta_bp)})</span>
+        <span>Δv：${fmt(num(p.predicted_dv_milli) / 1000, 0)} → <b>${fmt(num(p.measured_dv_milli) / 1000, 0)}</b> (${fmtSignedBp(p.dv_delta_bp)})</span>
         <span>装甲：${fmt(num(p.predicted_armor_milli) / 1000, 1)} → <b>${fmt(num(p.measured_armor_milli) / 1000, 1)}</b> (${fmtSignedBp(p.armor_delta_bp)})</span>
         <span>真实造价偏差：<b>${fmtSignedBp(p.real_cost_delta_bp)}</b></span>
       </div>

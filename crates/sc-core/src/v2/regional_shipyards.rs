@@ -1990,9 +1990,18 @@ fn clamp_for_diffusion(world: &WorldV2, hull_class: HullClass, specs: &mut Froze
         t3_ref.delta_v_milli = t3_ref.delta_v_milli.max(num(fl, "delta_v_milli"));
         t3_ref.accel_milli = t3_ref.accel_milli.max(num(fl, "accel_milli"));
     }
-    let max_boost_bp = world.rules_cfg.regional_yard_max_boost_bp.clamp(
-        num(cfg, "t3_min_boost_bp") as _,
-        num(cfg, "t3_max_boost_bp") as _,
+    // Emergent tech-generation scaling: regional shipyards advance with actual galactic public-pool
+    // physics maturity rather than hitting an artificial fixed 1.85x ceiling.
+    let avg_pub_gen: u32 = {
+        let pe = &world.contracts.patent_ecosystem;
+        let sum: u32 = pe.public_pool_gen.values().map(|&g| u32::from(g)).sum();
+        let cnt = pe.public_pool_gen.len().max(1) as u32;
+        (sum / cnt).clamp(1, 6)
+    };
+    let gen_headroom = i64::from(avg_pub_gen.saturating_sub(1)) * 1_600;
+    let max_boost_bp = (world.rules_cfg.regional_yard_max_boost_bp + gen_headroom).clamp(
+        num(cfg, "t3_min_boost_bp"),
+        num(cfg, "t3_max_boost_bp").max(28_000),
     );
     let max_kin_bp = 10_000 + ((max_boost_bp - 10_000) * num(cfg, "t3_kinematics_pct")) / 100;
 
@@ -3140,10 +3149,14 @@ pub fn evaluate_rfq_competitive_bids(
                         "proficiency_bp": imp_prof_bp,
                     }),
                 );
+                imp_price_opt = Some(q_price);
+                imp_days_opt = Some(num(&out, "delivery_days_per_ship").max(1) as u32);
                 if flag(&out, "valid") {
-                    imp_price_opt = Some(q_price);
-                    imp_days_opt = Some(num(&out, "delivery_days_per_ship") as u32);
                     imp_raw = i128::from(num(&out, "raw_score_bp"));
+                } else if q_price <= tender.spec.price_cap_per_ship {
+                    // Corp submitted an in-cap bid that Lord can award (`可授标`), even if current
+                    // slipway backlog makes projected ETA tight; keep it visible with penalized score.
+                    imp_raw = i128::from(num(&out, "raw_score_bp").max(2_500));
                 }
             }
         }
@@ -3903,9 +3916,27 @@ fn build_troop_draft_ctx(
     } else {
         num(config(world), "default_reserved_labor_bp")
     };
+    let used_districts: u32 = pl.dev.districts.values().map(|&v| u32::from(v)).sum();
+    let at_war = pol
+        .diplomacy
+        .values()
+        .any(|d| matches!(d, crate::v2::types::DiplomaticState::War { .. }));
+    let local_fleet_crew_need: i64 = match gov {
+        Some(PlanetGovernance::FeudalFief { house_id, .. }) => world
+            .assets
+            .ships
+            .values()
+            .filter(|s| matches!(&s.owner, OwnerId::NobleHouse(h) if h == house_id))
+            .map(|s| i64::from(s.specs.crew_nominal))
+            .sum(),
+        _ => 0,
+    };
     let ctx = json!({
         "mode": "troop_draft",
         "total_persons": total_persons,
+        "used_districts": used_districts,
+        "local_fleet_crew_need": local_fleet_crew_need,
+        "at_war": at_war,
         "is_noble": matches!(sponsor_acc, AccountId::NobleHouse(_)),
         "has_fortress": pl.dev.buildings.contains(&PlanetBuildingKind::PlanetaryFortress),
         "reserved_labor_bp": reserved_bp,

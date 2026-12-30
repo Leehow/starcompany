@@ -8,12 +8,14 @@ function M.build_baked_rules()
   local ca = DATA.society.compact_and_ascension
   local eco = ps.ecology_rules
   local str = ps.strata_rules
+  local cpl = ps.society_couplings or {}
   local cmp = ca.compact_rules
   local cnc = ca.council_rules
   local ai = ca.ai_strategy
   local up = cnc.silicon_coprocessor_monthly_upkeep or {}
 
   return {
+    society_couplings = cpl,
     society_daily = {
       autocrat_base_channels = cnc.autocrat_base_channels or 2,
       max_crony_extra_channels = cnc.max_crony_extra_channels or 1,
@@ -43,7 +45,7 @@ function M.build_baked_rules()
       notable_surnames = cnc.notable_surnames,
       notable_givens = cnc.notable_givens,
       noble_art_buy_max_cash_div = cnc.noble_art_buy_max_cash_div or 10,
-      brain_drain_min_remaining_civilians = cnc.brain_drain_min_remaining_civilians or 10000,
+      brain_drain_min_remaining_pops = cnc.brain_drain_min_remaining_pops or 1,
       living_deity_defeat_faith_shock_bp = cnc.living_deity_defeat_faith_shock_bp or 1800,
       living_deity_famine_faith_shock_bp = cnc.living_deity_famine_faith_shock_bp or 1400,
       charter_force_override_grievance_bp = cnc.charter_force_override_grievance_bp or 2200,

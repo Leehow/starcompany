@@ -60,16 +60,30 @@ function M.compute_single_planet_mood(p, war_delta, poll_tax_happiness_arr)
     pm.infra_bonus_max_bp
   )
 
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local ut_w = cpl.unrest_tol_weight_bp or 6500
+  local def_w = cpl.deference_to_unrest_tol_bp or 3000
+  local ut_bp = p.unrest_tolerance_bp or 0
+  local def_bp = p.deference_bp or 5000
+  local open_bp = p.edu_openness_bp or 0
+  local satire_bp = p.satire_spark_bp or 0
+  -- Orthogonal trade-off: high unrest tolerance & authority deference stabilize mood under shocks,
+  -- while high openness amplifies tax-hike sensitivity and self-crown satire destabilizes urban mood.
+  local soc_stab_shift = ((ut_bp * ut_w) // 25000) + (((def_bp - 5000) * def_w) // 30000) - (satire_bp // 6)
+  local open_tax_drag = (city_pen > 0 and open_bp > 0) and ((city_pen * open_bp) // 10000) or 0
+
   local happy = CTX.clamp(
     pm.base_happiness_bp
       + tax_happy_delta
+      - open_tax_drag
       + ind_happy_delta
       + ctax_happy_delta
       + war_delta
       + blockade_delta
       + infra_bonus
       + (palace_bonus // pm.palace_happiness_share_div)
-      + shortage_pen,
+      + shortage_pen
+      + (soc_stab_shift // 2),
     pm.happiness_min_bp,
     pm.happiness_max_bp
   )
@@ -91,7 +105,8 @@ function M.compute_single_planet_mood(p, war_delta, poll_tax_happiness_arr)
       + pm.stability_base_offset_bp
       + palace_bonus
       + spires * pm.spire_stability_bonus_bp
-      + forts * pm.fort_stability_bonus_bp,
+      + forts * pm.fort_stability_bonus_bp
+      + (soc_stab_shift // 2),
     pm.stability_min_bp,
     pm.stability_max_bp
   )
@@ -132,10 +147,24 @@ function M.compute_civilian_demand_and_ctax(ctx)
   local total_ctax_milli = 0
   local basket = cd.basket_per_baseline_pop or {}
 
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local sav_bp = ctx.savings_bp or 0
+  local lux_bp = ctx.luxury_demand_bp or 0
+  local status_bp = ctx.status_sensitivity_bp or 5000
+  local cg_mult_bp = CTX.clamp(10000 - ((sav_bp * (cpl.savings_to_cg_drag_bp or 5000)) // 10000), 6500, 13500)
+  local lux_mult_bp = CTX.clamp(
+    10000 + ((lux_bp * (cpl.luxury_to_demand_scale_bp or 8000)) // 10000) + (((status_bp - 5000) * (cpl.status_to_luxury_scale_bp or 4000)) // 10000),
+    4500,
+    17500
+  )
+
   for i = 1, #basket do
     local item = basket[i]
     local res = item.resource
     local qty_milli = (pop_total * item.units * 1000) // base_pop
+    if res == "consumer_goods" then
+      qty_milli = CTX.mul_bp(qty_milli, cg_mult_bp)
+    end
     demands[i] = {
       resource = res,
       qty_milli = qty_milli,
@@ -148,7 +177,7 @@ function M.compute_civilian_demand_and_ctax(ctx)
   end
 
   if ctax_set.luxury_goods == true then
-    local lux_qty = (pop_total * (cd.luxury_ctax_milli_per_baseline_pop or 6000)) // base_pop
+    local lux_qty = CTX.mul_bp((pop_total * (cd.luxury_ctax_milli_per_baseline_pop or 6000)) // base_pop, lux_mult_bp)
     local ref_res = cd.luxury_ref_commodity or "consumer_goods"
     local ref_p = prices[ref_res] or 3800
     local lux_p = CTX.mul_bp(ref_p, cd.luxury_price_mult_bp or 15000)
@@ -510,39 +539,13 @@ function M.evaluate_polity_demographics_and_migration(ctx)
 
     local pop_persons = pop * persons_per_pop
     local headroom = math.max(0, housing_cap - pop_persons)
-    local growth_bp = dm.base_pop_growth_bp
-    if (p.net_food_milli or 0) >= 0 then
-      growth_bp = growth_bp + dm.food_surplus_growth_bp
-    else
-      growth_bp = growth_bp + dm.food_deficit_growth_bp
-    end
-
+    -- 自然增减统一由第一性原理存量-流量人口管道（court_and_policy.lua）唯一结算，此处严禁二次叠算！
+    local pop_delta = 0
+    local applied_delta = 0
     local happy = p.happiness_bp or 7200
-    if happy >= dm.high_happy_threshold_bp then
-      growth_bp = growth_bp + dm.high_happy_growth_bp
-    elseif happy < dm.low_happy_threshold_bp then
-      growth_bp = growth_bp + dm.low_happy_growth_bp
-    end
-
     local city_tax_bp = p.city_tax_bp or 1000
-    if city_tax_bp <= dm.low_city_tax_threshold_bp then
-      growth_bp = growth_bp + dm.low_city_tax_growth_bp
-    elseif city_tax_bp >= dm.high_city_tax_threshold_bp then
-      growth_bp = growth_bp + dm.high_city_tax_growth_bp
-    end
-
-    if headroom < dm.tight_housing_headroom_persons and growth_bp > dm.tight_housing_max_growth_bp then
-      growth_bp = dm.tight_housing_max_growth_bp
-    end
-
-    local pop_delta = idiv_trunc(pop * growth_bp, 10000)
-    if growth_bp > 0 and pop_delta == 0 and headroom >= dm.min_headroom_for_single_pop_persons then
-      pop_delta = 1
-    end
-    local applied_delta = pop_delta
     local infra_gain = (p.academy_lv or 0) * dm.academy_monthly_infra_gain_per_lv_bp
     if is_bootstrap then
-      applied_delta = 0
       infra_gain = 0
     end
 
@@ -818,16 +821,28 @@ function M.evaluate_sector_ma(ctx)
     return { approved = false }
   end
 
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local cg_kpi = ctx.corp_gov_kpi_bp or 10000
+  local trust_bp = ctx.stranger_trust_bp or 5000
+  local ma_w = cpl.corp_gov_to_ma_transfer_bp or 3000
+  local transfer_mult_bp = CTX.clamp(
+    10000 + (((cg_kpi - 10000) + ((trust_bp - 5000) // 2)) * ma_w) // 10000,
+    6500,
+    14500
+  )
+
   local transferred_learn_bp = 0
   local new_learn_bp = best_target.learning_bonus_bp
   if best_buyer.learning_bonus_bp > best_target.learning_bonus_bp then
-    transferred_learn_bp = (best_buyer.learning_bonus_bp - best_target.learning_bonus_bp) // ma.ma_craft_learn_transfer_div
+    local base_tr = (best_buyer.learning_bonus_bp - best_target.learning_bonus_bp) // ma.ma_craft_learn_transfer_div
+    transferred_learn_bp = math.min(best_buyer.learning_bonus_bp - best_target.learning_bonus_bp, CTX.mul_bp(base_tr, transfer_mult_bp))
     new_learn_bp = math.min(lv.max_total_learning_bp, best_target.learning_bonus_bp + transferred_learn_bp)
   end
 
   local new_eff_bp = best_target.efficiency_bp
   if best_buyer.efficiency_bp > best_target.efficiency_bp then
-    local add_eff = (best_buyer.efficiency_bp - best_target.efficiency_bp) // ma.ma_eff_transfer_div
+    local base_eff = (best_buyer.efficiency_bp - best_target.efficiency_bp) // ma.ma_eff_transfer_div
+    local add_eff = math.min(best_buyer.efficiency_bp - best_target.efficiency_bp, CTX.mul_bp(base_eff, transfer_mult_bp))
     new_eff_bp = math.min(best_buyer.efficiency_bp, best_target.efficiency_bp + add_eff)
   end
 

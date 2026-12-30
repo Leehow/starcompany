@@ -13,11 +13,12 @@
       "researcher": 100
     },
     "max_promotions_per_person_per_month": 1,
-    "education_unit_persons": 100000,
-    "oral_baseline_persons_per_academy": 600000,
-    "oral_baseline_persons_per_city": 180000,
-    "teacher_capacity_per_academy": 4000000,
-    "teacher_capacity_per_city": 1200000,
+    "education_unit_pops": 1,
+    "oral_baseline_pops_per_academy": 6,
+    "oral_baseline_pops_per_city": 2,
+    "teacher_capacity_pops_per_academy": 40,
+    "teacher_capacity_pops_per_city": 12,
+    "mentor_capacity_share_bp": 600,
     "media_milli_per_1000_students": {
       "unskilled_to_literate": 450,
       "literate_to_skilled": 850,
@@ -30,12 +31,12 @@
     },
     "max_releasable_share_bp": 450,
     "base_applicant_share_bp": {
-      "unskilled_to_literate": 220,
-      "literate_to_skilled": 160,
-      "skilled_to_researcher": 90
+      "unskilled_to_literate": 110,
+      "literate_to_skilled": 75,
+      "skilled_to_researcher": 40
     },
-    "base_teacher_capacity_floor": 400000,
-    "base_oral_capacity_floor": 120000,
+    "base_teacher_capacity_pops_floor": 4,
+    "base_oral_capacity_pops_floor": 1,
     "savant_capital_edu_bonus_bp": 1500,
     "compact_fief_edu_penalty_bp": -3500,
     "motivation_mult_min_bp": 2000,
@@ -71,6 +72,40 @@
     "armaments_cover_ref_milli_per_planet": 12000,
     "food_surplus_ref_milli_per_planet": 25000,
     "ai_cores_ref_milli_per_planet": 8000
+  },
+  "society_couplings": {
+    "savings_to_cg_drag_bp": 5000,
+    "luxury_to_demand_scale_bp": 8000,
+    "status_to_luxury_scale_bp": 4000,
+    "savings_to_deposit_scale_bp": 7500,
+    "trust_to_deposit_scale_bp": 3500,
+    "literacy_to_media_scale_bp": 6000,
+    "savings_to_war_bond_scale_bp": 5000,
+    "unrest_tol_weight_bp": 6500,
+    "deference_to_unrest_tol_bp": 3000,
+    "orthodoxy_to_rally_bp": 4000,
+    "literacy_feudal_grievance_bp": 2500,
+    "trust_audit_secrecy_pen_bp": 3000,
+    "risk_to_rebellion_thresh_bp": 2500,
+    "mil_kpi_to_training_bp": 5000,
+    "skilled_to_naval_training_bp": 2500,
+    "task_command_boarding_bonus_bp": 1200,
+    "deference_orthodoxy_dread_resist_bp": 1400,
+    "mil_reserve_draft_discount_bp": 3000,
+    "centralized_draft_rate_bonus_bp": 1500,
+    "complex_sector_skill_weight_bp": 4500,
+    "corp_gov_kpi_to_capex_bp": 4500,
+    "corp_gov_to_credit_spread_bp": 2000,
+    "corp_gov_to_ma_transfer_bp": 3000,
+    "channel_per_extra_domain": 4,
+    "fiscal_admin_hop_relief_bp": 2500,
+    "fiscal_admin_smuggle_heat_bp": 4000,
+    "openness_to_lab_vel_bp": 3500,
+    "risk_trust_to_vc_bp": 3000,
+    "property_registry_ip_guard_bp": 3500,
+    "deference_orthodoxy_decay_relief_bp": 500,
+    "status_honors_amp_bp": 4000,
+    "risk_savings_vassal_reinvest_bp": 2500
   },
   "ecology_rules": {
     "layer_tau_months": {
@@ -350,6 +385,7 @@
     },
     "l1_silicon_transcendence": {
       "id": "l1_silicon_transcendence",
+      "ecology_driver": "cybernetic",
       "layer": "ontology_faith",
       "label_zh": "意识离壳与硅基永生观",
       "exclusive_group": "cosmology_root",
@@ -366,6 +402,7 @@
     },
     "l1_somatic_perfection": {
       "id": "l1_somatic_perfection",
+      "ecology_driver": "eugenics",
       "layer": "ontology_faith",
       "label_zh": "生命淬炼与血脉演化论",
       "exclusive_group": "cosmology_root",
@@ -382,6 +419,7 @@
     },
     "l1_noospheric_awakening": {
       "id": "l1_noospheric_awakening",
+      "ecology_driver": "void_meditation",
       "layer": "ontology_faith",
       "label_zh": "星海集体心智共鸣论",
       "exclusive_group": "cosmology_root",
@@ -398,6 +436,7 @@
     },
     "l2_courtly_patronage": {
       "id": "l2_courtly_patronage",
+      "ecology_driver": "humanist",
       "layer": "culture_epistemology",
       "label_zh": "宫廷人文与奢华赞助",
       "exclusive_group": "",
@@ -414,6 +453,7 @@
     },
     "l2_vernacular_print": {
       "id": "l2_vernacular_print",
+      "ecology_driver": "vernacular_print",
       "layer": "culture_epistemology",
       "label_zh": "母语大众刊印与识字普及",
       "exclusive_group": "epistemic_access",
@@ -462,6 +502,7 @@
     },
     "l2_humanist_eminence": {
       "id": "l2_humanist_eminence",
+      "ecology_driver": "humanist",
       "layer": "culture_epistemology",
       "label_zh": "人文英才与名士表率风尚",
       "exclusive_group": "",
@@ -478,6 +519,7 @@
     },
     "l2_night_school_craft": {
       "id": "l2_night_school_craft",
+      "ecology_driver": "night_school",
       "layer": "culture_epistemology",
       "label_zh": "矿区夜校与工匠技训",
       "exclusive_group": "",
@@ -494,6 +536,7 @@
     },
     "l2_cybernetic_pragmatism": {
       "id": "l2_cybernetic_pragmatism",
+      "ecology_driver": "cybernetic",
       "layer": "culture_epistemology",
       "label_zh": "义体实用主义与机具崇拜",
       "exclusive_group": "",
@@ -510,6 +553,7 @@
     },
     "l2_adaptive_eugenics": {
       "id": "l2_adaptive_eugenics",
+      "ecology_driver": "eugenics",
       "layer": "culture_epistemology",
       "label_zh": "躯体适应优化与长寿风尚",
       "exclusive_group": "",
@@ -526,6 +570,7 @@
     },
     "l2_void_meditation": {
       "id": "l2_void_meditation",
+      "ecology_driver": "void_meditation",
       "layer": "culture_epistemology",
       "label_zh": "深空冥想与秘传共鸣社",
       "exclusive_group": "",
@@ -558,6 +603,7 @@
     },
     "l3_mercantilist_core": {
       "id": "l3_mercantilist_core",
+      "ecology_driver": "mercantilist",
       "layer": "political_ideology",
       "label_zh": "重商核心-边缘秩序论",
       "exclusive_group": "economic_order",
@@ -574,6 +620,7 @@
     },
     "l3_social_contract": {
       "id": "l3_social_contract",
+      "ecology_driver": "social_contract",
       "layer": "political_ideology",
       "label_zh": "纳税人契约与宪政自由",
       "exclusive_group": "legitimacy_compact",
@@ -622,6 +669,7 @@
     },
     "l3_mutual_aid_commune": {
       "id": "l3_mutual_aid_commune",
+      "ecology_driver": "mutual_aid",
       "layer": "political_ideology",
       "label_zh": "矿工互助与均产公社暗流",
       "exclusive_group": "economic_order",
@@ -670,6 +718,7 @@
     },
     "l4_capital_charter_monopoly": {
       "id": "l4_capital_charter_monopoly",
+      "ecology_driver": "mercantilist",
       "layer": "institutional_decree",
       "label_zh": "首都高阶产业特许专营令",
       "exclusive_group": "",
@@ -686,6 +735,7 @@
     },
     "l4_periphery_labor_attachment": {
       "id": "l4_periphery_labor_attachment",
+      "ecology_driver": "labor_attachment",
       "layer": "institutional_decree",
       "label_zh": "封地户籍与劳工依附条例",
       "exclusive_group": "labor_mobility",

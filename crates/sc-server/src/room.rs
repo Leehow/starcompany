@@ -561,6 +561,12 @@ pub enum RoomMsg {
         horizon_months: u16,
         reply: oneshot::Sender<Result<sc_core::v2::society::SocietyPreview, String>>,
     },
+    PreviewWargearLoadout {
+        seat: Seat,
+        warrior_id: String,
+        slot_items: std::collections::BTreeMap<String, Option<String>>,
+        reply: oneshot::Sender<sc_core::v2::vanguard::WargearPreviewResponse>,
+    },
     RollbackLastVerified {
         reason: String,
     },
@@ -1573,6 +1579,28 @@ impl RoomManager {
             .map_err(|_| "房间协程未响应社会预演请求".to_string())?
     }
 
+    /// Authoritative Pure-Rust/Lua Live 6-Slot Wargear Loadout Preview (`POST /api/v2/wargear.preview`, zero JS math!).
+    pub async fn preview_wargear_loadout(
+        &self,
+        room_id: &str,
+        token: &str,
+        warrior_id: String,
+        slot_items: std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<sc_core::v2::vanguard::WargearPreviewResponse, String> {
+        let auth = self
+            .resolve_token(room_id, token)
+            .ok_or_else(|| "无效的房间或席位访问令牌".to_string())?;
+        let (tx, rx) = oneshot::channel();
+        auth.handle.send(RoomMsg::PreviewWargearLoadout {
+            seat: auth.seat,
+            warrior_id,
+            slot_items,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间协程未响应单兵战甲预演请求".to_string())
+    }
+
     /// Trigger manual rollback to last verified monthly snapshot (e.g. after fault freeze).
     pub fn rollback_room(&self, room_id: &str, token: &str) -> Result<String, String> {
         let auth = self
@@ -1614,6 +1642,7 @@ struct ClockController {
     auto_paused_by_disconnect: bool,
     last_accounting: Instant,
     next_day_tick: Option<Instant>,
+    last_keyframe_slowdown_day: u64,
 }
 
 struct TimedLeaseActions {
@@ -1641,6 +1670,7 @@ impl ClockController {
             auto_paused_by_disconnect: false,
             last_accounting: Instant::now(),
             next_day_tick: None,
+            last_keyframe_slowdown_day: 0,
         }
     }
 
@@ -1821,8 +1851,11 @@ impl ClockController {
         let (paused, speed) = self.effective(lord_is_ai, corp_is_ai, frozen, game_over);
         if paused {
             self.next_day_tick = None;
-        } else if self.next_day_tick.is_none() {
-            self.next_day_tick = Some(now + speed_interval(speed));
+        } else {
+            let desired = now + speed_interval(speed);
+            if self.next_day_tick.map_or(true, |cur| cur > desired) {
+                self.next_day_tick = Some(desired);
+            }
         }
     }
 
@@ -2530,17 +2563,35 @@ impl RoomActor {
 
                 // Day-boundary smart keyframe slowdown: drop any >1× speed vote down to 1×
                 // whenever a stepped day emits a critical decision event (read directly from active
-                // hot-reloaded `ux_and_tutorials.critical_keyframe_tags` with 0 ordinary-day VM calls!).
+                // hot-reloaded `ux_and_tutorials.critical_keyframe_tags` with 0 ordinary-day VM calls!),
+                // with a 15-day cooldown and explicit player-visible notice so co-op fast speed never locks up silently.
                 let new_lord_evs = &lord_events[prev_lord_len..];
                 let new_corp_evs = &corp_events[prev_corp_len..];
-                if !new_lord_evs.is_empty() || !new_corp_evs.is_empty() {
+                let cur_day = self.world.clock.day;
+                let (_, eff_speed) = self.clock.effective(
+                    is_lord_ai(&self.world),
+                    is_corp_ai(&self.world),
+                    self.frozen_fault.is_some(),
+                    self.world.game_over_reason.is_some(),
+                );
+                if eff_speed > MIN_SPEED
+                    && (self.clock.last_keyframe_slowdown_day == 0
+                        || cur_day >= self.clock.last_keyframe_slowdown_day.saturating_add(15))
+                    && (!new_lord_evs.is_empty() || !new_corp_evs.is_empty())
+                {
                     let tags = &self.world.data().ux_and_tutorials.critical_keyframe_tags;
                     let has_critical_keyframe = new_lord_evs
                         .iter()
                         .chain(new_corp_evs.iter())
                         .any(|ev| tags.iter().any(|t| !t.is_empty() && ev.contains(t.as_str())));
-                    if has_critical_keyframe {
-                        let _ = self.clock.drop_speed_to_baseline();
+                    if has_critical_keyframe && self.clock.drop_speed_to_baseline() {
+                        self.clock.last_keyframe_slowdown_day = cur_day;
+                        let notice = format!(
+                            "{} · ⏱ 触发关键决策事件，时间流速已自动降至 1×（可随时重新提速）",
+                            self.world.clock.format_date()
+                        );
+                        lord_events.push(notice.clone());
+                        corp_events.push(notice);
                     }
                 }
 
@@ -3052,6 +3103,21 @@ impl RoomActor {
                     .execute_step_days(&seat, days, pause_first)
                     .map_err(|(_, msg)| msg);
                 let _ = reply.send(res);
+            }
+
+            RoomMsg::PreviewWargearLoadout {
+                seat,
+                warrior_id,
+                slot_items,
+                reply,
+            } => {
+                let resp = sc_core::v2::vanguard::preview_wargear_loadout(
+                    &self.world,
+                    &seat,
+                    &warrior_id,
+                    &slot_items,
+                );
+                let _ = reply.send(resp);
             }
 
             RoomMsg::UpdateRules {

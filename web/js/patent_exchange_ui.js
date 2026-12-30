@@ -40,6 +40,7 @@ const FRONTIER_COLOR = {
   FireControlSupercomputing: '#a855f7',
   HeavyNavalOrdnance: '#f87171',
   ClosedLoopBiosphere: '#34d399',
+  SpaceFoldAndComms: '#818cf8',
 };
 
 function fmtFom(bp) {
@@ -66,11 +67,11 @@ function renderFrontierSelectorHtml(pe) {
       <div class="v2-between" style="flex-wrap:wrap;gap:10px;margin-bottom:10px">
         <div>
           <div class="v2-card-title" style="margin:0">
-            <span>🏛️ 六大工程领域统一研发与组织专注度天花板控制台（0 额外罚款 · 客观工程指标达标定代 · 高专注冲刺世界顶尖）</span>
+            <span>🏛️ 七大工程领域统一研发控制台（含空间折越与亚空间通讯 · 客观物理指标定代 · 无人为多领域断崖）</span>
           </div>
           <div class="v2-muted" style="font-size:11.5px;margin-top:3px">
             当前已达标解锁承力龙骨：
-            ${keels.map((k) => `<span class="v2-pill v2-pill-cyan" style="margin-right:4px">${escapeHtml(k)}</span>`).join('')}
+            ${keels.map((k) => `<span class="v2-pill v2-pill-cyan" style="margin-right:4px">${escapeHtml(k)}</span>`).join(' · ')}
           </div>
         </div>
         <div class="v2-row" style="gap:10px;flex-wrap:wrap">

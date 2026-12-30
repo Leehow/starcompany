@@ -777,6 +777,7 @@ fn politics_snapshot(world: &WorldV2, polity_id: &str) -> Option<Value> {
         (cnt, avg_g, closed_loop, gov_cnt, nob_cnt)
     };
 
+    let soc_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
     let ctx = serde_json::json!({
         "is_republic": is_republic,
         "at_war": at_war,
@@ -787,6 +788,10 @@ fn politics_snapshot(world: &WorldV2, polity_id: &str) -> Option<Value> {
         "pact_has_closed_supply_loop": pact_has_closed_supply_loop,
         "governor_member_count": governor_member_count,
         "noble_member_count": noble_member_count,
+        "unrest_tolerance_bp": soc_fx.hooks.unrest_tolerance_bp,
+        "risk_tolerance_bp": soc_fx.theta_bp[5],
+        "literate_plus_bp": soc_fx.hooks.literate_plus_bp,
+        "edu_openness_bp": soc_fx.hooks.edu_openness_bp,
     });
     Some(ctx)
 }
@@ -2181,12 +2186,15 @@ fn build_pact_solve_ctx_with_overrides(
                     .contains_key(*pid)
         })
         .count();
+    let soc_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
     let ctx = json!({
         "op": "pact_solve",
         "members": members,
         "total_op_planets": total_op_planets,
         "living_human_polities": living_human_polities,
-        "is_republic": regime == RegimeKind::ParliamentaryRepublic
+        "is_republic": regime == RegimeKind::ParliamentaryRepublic,
+        "stranger_trust_bp": soc_fx.theta_bp[2],
+        "has_fiscal_cross_audit": soc_fx.has_fiscal_cross_audit,
     });
     Some((dissatisfied_planets, dissatisfied_houses, ctx))
 }
@@ -2357,7 +2365,75 @@ pub fn on_audit_planet_for_pacts(
     None
 }
 
-// ============================= 7. Secession & Usurpation Execution =============================
+/// Pre-evaluate underground-pact detection odds at command-submission time (`queue_audit_planet`),
+/// so timed audit arrival runs purely in Rust (`DailyLuaCalls == 0`).
+pub fn eval_audit_pact_detection_odds(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    budget: Milli,
+) -> Option<(String, u16)> {
+    update_underground_pacts_for_polity(world, polity_id);
+    let target_pact_id = world
+        .governance
+        .regime_book
+        .underground_pacts
+        .iter()
+        .find(|(_, p)| {
+            p.polity_id == polity_id
+                && !p.detected_by_lord
+                && matches!(
+                    p.stage,
+                    UndergroundPactStage::Forming | UndergroundPactStage::ClosedLoopReady
+                )
+                && p.member_planets.contains(planet_id)
+        })
+        .map(|(id, _)| id.clone())?;
+    let secrecy_bp = world.governance.regime_book.underground_pacts[&target_pact_id].secrecy_bp;
+    let effective_chance_bp = pact_policy(
+        world,
+        json!({
+            "op": "audit_detect",
+            "budget_milli": budget.raw(),
+            "secrecy_bp": secrecy_bp
+        }),
+    )
+    .ok()
+    .and_then(|v| v["effective_chance_bp"].as_u64())
+    .unwrap_or(0) as u16;
+    Some((target_pact_id, effective_chance_bp))
+}
+
+/// Pure-Rust arrival commit for timed audit underground-pact detection (`DailyLuaCalls == 0`).
+pub fn commit_audit_pact_detection_no_lua(
+    world: &mut WorldV2,
+    planet_id: &str,
+    target_pact_id: &str,
+    effective_chance_bp: u16,
+) -> Option<String> {
+    let salt = fnv1a64(planet_id.as_bytes()) ^ world.clock.day;
+    let mut rng = DetRng::from_parts(&world.rng_secret, "audit_pact_detect", salt);
+    let roll_bp = (rng.next_u64() % 10_000) as u16;
+    if roll_bp < effective_chance_bp {
+        let pact = world
+            .governance
+            .regime_book
+            .underground_pacts
+            .get_mut(target_pact_id)?;
+        if !pact.detected_by_lord {
+            pact.detected_by_lord = true;
+            pact.secrecy_bp = 0;
+            let done = pact.closed_loop_checklist.completed_count();
+            return Some(format!(
+                "【密探侦破地下同盟】钦差在 {planet_id} 搜获加密串联盟书！破获地下同盟 `{}`（目标：{}，成员星 {} 颗，战备生产闭环 {done}/4 项）",
+                pact.pact_id,
+                pact.goal.label_zh(),
+                pact.member_planets.len()
+            ));
+        }
+    }
+    None
+}
 
 fn make_domestic_market_book_from_parent(world: &WorldV2, parent_polity_id: &str) -> MarketBook {
     let mut prices = BTreeMap::new();
@@ -4337,14 +4413,28 @@ fn parliament_decision(
         }
         let buildings = |kind| super::planetary::count_building(&pl.dev, kind);
         let districts = |kind| pl.dev.districts.get(&kind).copied().unwrap_or_default();
+        let firm_scale = |sec: crate::v2::types::FirmSector| -> u64 {
+            pl.dev
+                .firms
+                .get(&sec)
+                .map(|f| u64::from(f.level.min(6)))
+                .unwrap_or(0)
+        };
+        let fortress_civic = u64::from(
+            pl.dev
+                .civic_projects
+                .get(&crate::v2::types::ImperialProjectKind::PlanetaryFortress)
+                .copied()
+                .unwrap_or(0),
+        );
         let mut item = json!({
             "planet_id": pid,
             "population": pl.population,
             "is_capital": pol.is_some_and(|p|pid==&p.capital_planet_id),
-            "foundry_cnt": buildings(PlanetBuildingKind::AlloyFoundry),
-            "hitech_cnt": buildings(PlanetBuildingKind::HiTechFab),
-            "consumer_cnt": buildings(PlanetBuildingKind::ConsumerPlant),
-            "fortress_cnt": buildings(PlanetBuildingKind::PlanetaryFortress),
+            "foundry_cnt": (buildings(PlanetBuildingKind::AlloyFoundry) as u64).max(firm_scale(crate::v2::types::FirmSector::HeavyAlloy) + firm_scale(crate::v2::types::FirmSector::OrdnanceWorks)),
+            "hitech_cnt": (buildings(PlanetBuildingKind::HiTechFab) as u64).max(firm_scale(crate::v2::types::FirmSector::HiTech) + firm_scale(crate::v2::types::FirmSector::AiCompute)),
+            "consumer_cnt": (buildings(PlanetBuildingKind::ConsumerPlant) as u64).max(firm_scale(crate::v2::types::FirmSector::LightConsumer) + firm_scale(crate::v2::types::FirmSector::MachineWorks)),
+            "fortress_cnt": (buildings(PlanetBuildingKind::PlanetaryFortress) as u64).max(fortress_civic),
             "mining_cnt": districts(PlanetDistrictKind::Mining),
             "energy_cnt": districts(PlanetDistrictKind::Energy),
             "agri_cnt": districts(PlanetDistrictKind::Agri),
@@ -4365,10 +4455,12 @@ fn parliament_decision(
         }
         planets.push(item);
     }
+    let soc_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
     let mut ctx = json!({
         "planets": planets,
         "fleet_ship_count": fleet_ship_count,
-        "bill_kind": bill_kind
+        "bill_kind": bill_kind,
+        "risk_tolerance_bp": soc_fx.theta_bp[5],
     });
     if !bill_kind.is_empty() {
         ctx["war_bond_cap_milli"] = json!(pol.map_or(0, |p| p.war_bond_cap.raw()));
@@ -4750,21 +4842,41 @@ pub fn whip_parliament_vote(
                 fb,
             )
         };
+        let soc_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
+        let lit_w = crate::v2::society::effects::coupling_i64(
+            world,
+            "literacy_feudal_grievance_bp",
+            2_500,
+        );
+        let whip_mult_bp = (10_000
+            + (((soc_fx.hooks.literate_plus_bp - 5_000).max(0)
+                + soc_fx.hooks.edu_openness_bp.max(0))
+                * lit_w)
+                / 15_000)
+            .clamp(9_000, 16_000);
         let mut pool = grant_amount.raw().max(0);
-        let und_cost = pw(
-            "whip_undecided_cost_per_seat_milli",
-            "parliament/whip_undecided_cost_per_seat_milli",
-            25_000,
+        let und_cost = sc_v2_data::ops::math::mul_div_round(
+            pw(
+                "whip_undecided_cost_per_seat_milli",
+                "parliament/whip_undecided_cost_per_seat_milli",
+                25_000,
+            ),
+            whip_mult_bp,
+            10_000,
         );
         let und_min_pool = pw(
             "whip_undecided_min_pool_milli",
             "parliament/whip_undecided_min_pool_milli",
             40_000,
         );
-        let nay_cost = pw(
-            "whip_nay_cost_per_seat_milli",
-            "parliament/whip_nay_cost_per_seat_milli",
-            55_000,
+        let nay_cost = sc_v2_data::ops::math::mul_div_round(
+            pw(
+                "whip_nay_cost_per_seat_milli",
+                "parliament/whip_nay_cost_per_seat_milli",
+                55_000,
+            ),
+            whip_mult_bp,
+            10_000,
         );
         let und_relief = pw(
             "whip_undecided_grievance_relief_bp",
@@ -4961,12 +5073,15 @@ pub fn whip_parliament_vote(
                 json!({ "bloc_id": b.bloc_id, "seats": b.seats, "vote": vote })
             })
             .collect();
+        let soc_fx = crate::v2::society::effects::authoritative_polity_effects(world, polity_id);
         let mut ctx = json!({
             "planets": planets,
             "blocs": groups,
             "grant_milli": grant_amount.raw(),
             "majority_seats": bill_snap.majority_seats,
-            "war_bond_cap_milli": world.polities.get(polity_id).map_or(0, |p| p.war_bond_cap.raw())
+            "war_bond_cap_milli": world.polities.get(polity_id).map_or(0, |p| p.war_bond_cap.raw()),
+            "literate_plus_bp": soc_fx.hooks.literate_plus_bp,
+            "edu_openness_bp": soc_fx.hooks.edu_openness_bp,
         });
         if let Some(bp) = bill_snap.param_bp {
             ctx["param_bp"] = json!(bp);
@@ -5092,7 +5207,19 @@ pub fn enforce_parliament_command_gate(
     let is_republic = polity_regime(world, polity_id) == RegimeKind::ParliamentaryRepublic;
     let charter_gated =
         crate::v2::society::council::charter_requires_assembly_mandate(world, polity_id, cmd);
-    if !is_republic && charter_gated.is_none() {
+    // Respect explicit modular `CouncilCharter` domain allocation when chambers exist:
+    // if the charter explicitly grants the Crown unilateral authority over this domain, do NOT let
+    // legacy binary `RegimeKind` override it!
+    let charter_explicitly_allows_crown = world
+        .society
+        .polities
+        .get(polity_id)
+        .is_some_and(|ps| {
+            !ps.charter.authority_rules.is_empty()
+                && ps.charter.derived_regime_kind() != RegimeKind::ParliamentaryRepublic
+                && charter_gated.is_none()
+        });
+    if charter_explicitly_allows_crown || (!is_republic && charter_gated.is_none()) {
         return Ok(());
     }
 
@@ -5397,10 +5524,15 @@ pub fn enforce_parliament_rfq_award_gate(
     if !to_corp || polity_regime(world, polity_id) != RegimeKind::ParliamentaryRepublic {
         return Ok(());
     }
+    let charter_open_proc = world
+        .society
+        .polities
+        .get(polity_id)
+        .is_some_and(|ps| ps.charter.open_procurement_mandate);
     let Some(st) = world.governance.regime_book.polities.get(polity_id) else {
         return Ok(());
     };
-    if !st.parliament.open_procurement_mandate {
+    if !st.parliament.open_procurement_mandate && !charter_open_proc {
         return Ok(());
     }
     let pref_cap_bp = i64::from(st.parliament.imperial_yard_preference_cap_bp);
@@ -6067,6 +6199,8 @@ pub fn settle_rebellion_and_parliament_month(
                         }
                     }
                     let avg_g = if g_cnt > 0 { g_sum / g_cnt } else { 0 };
+                    let soc_fx_w2 =
+                        crate::v2::society::effects::authoritative_polity_effects(world, pid);
                     let pol_ctx = json!({
                         "is_republic": is_rep,
                         "at_war": at_war,
@@ -6077,6 +6211,10 @@ pub fn settle_rebellion_and_parliament_month(
                         "pact_has_closed_supply_loop": true,
                         "governor_member_count": gov_cnt,
                         "noble_member_count": nob_cnt,
+                        "unrest_tolerance_bp": soc_fx_w2.hooks.unrest_tolerance_bp,
+                        "risk_tolerance_bp": soc_fx_w2.theta_bp[5],
+                        "literate_plus_bp": soc_fx_w2.hooks.literate_plus_bp,
+                        "edu_openness_bp": soc_fx_w2.hooks.edu_openness_bp,
                     });
                     if let Ok(pol_out) = eval_data_lua_policy(
                         &data_arc,
@@ -7389,7 +7527,23 @@ mod tests {
             },
         );
         assert!(rec.ok, "{}", rec.message);
-        assert!(rec.message.contains("密探侦破地下同盟"));
+        let mut audit_notes = Vec::new();
+        for _ in 0..80 {
+            audit_notes.extend(crate::v2::timed_ops::step_timed_ops_day(&mut world).unwrap());
+            if world
+                .governance
+                .regime_book
+                .underground_pacts
+                .values()
+                .any(|p| p.detected_by_lord)
+            {
+                break;
+            }
+        }
+        assert!(
+            audit_notes.iter().any(|n| n.contains("密探侦破地下同盟")),
+            "Timed imperial audit must arrive and uncover underground pact: {audit_notes:?}"
+        );
 
         let lord_view_after = project_seat_view(&world, &lord_seat);
         assert_eq!(

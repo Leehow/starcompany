@@ -144,7 +144,7 @@
       "cost_trade": 220,
       "build_months": 2,
       "jobs_persons": 240,
-      "housing_persons": 120000000,
+      "housing_persons": 1200000000,
       "energy_upkeep": 3,
       "primary_output_res": "",
       "primary_output_units": 0,
@@ -155,7 +155,7 @@
       "cost_trade": 180,
       "build_months": 2,
       "jobs_persons": 200,
-      "housing_persons": 15000000,
+      "housing_persons": 150000000,
       "energy_upkeep": 2,
       "primary_output_res": "minerals",
       "primary_output_units": 18,
@@ -166,7 +166,7 @@
       "cost_trade": 180,
       "build_months": 2,
       "jobs_persons": 180,
-      "housing_persons": 15000000,
+      "housing_persons": 150000000,
       "energy_upkeep": 0,
       "primary_output_res": "energy",
       "primary_output_units": 22,
@@ -177,7 +177,7 @@
       "cost_trade": 160,
       "build_months": 2,
       "jobs_persons": 200,
-      "housing_persons": 20000000,
+      "housing_persons": 200000000,
       "energy_upkeep": 1,
       "primary_output_res": "food",
       "primary_output_units": 20,
@@ -284,6 +284,14 @@
       "level_cost_step_bp": 3500,
       "summary": "征兵效率 +40%/级、治安犯罪 -6%/级、强化本星防御",
       "contractor_materials": [["alloys", 14], ["armor_plate", 8], ["energy", 8]]
+    },
+    "subspace_relay": {
+      "cost_trade": 360,
+      "build_months": 2,
+      "max_level": 2,
+      "level_cost_step_bp": 4000,
+      "summary": "接入星区折越通讯骨干网：相邻中继星系间政令与奏报以超光速折越微脉冲直传，大幅压缩星际延迟",
+      "contractor_materials": [["superconductors", 10], ["alloys", 10], ["energy", 12]]
     }
   },
   "empire_wonders": {

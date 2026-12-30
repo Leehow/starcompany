@@ -1385,8 +1385,25 @@ fn run_benchmark() {
                         && matches!(&s.owner, sc_core::v2::types::OwnerId::Polity(p) if p == pid)
                 })
                 .count();
+            let mut pol_pop = 0i64;
+            let mut pol_ann_w = 0i128;
+            for pl in world.galaxy.planets.values() {
+                if pl.owner_polity.as_deref() == Some(pid.as_str())
+                    && pl.stage == sc_core::v2::types::ColonizationStage::Operational
+                {
+                    let p = pl.population.max(0);
+                    pol_pop += p;
+                    pol_ann_w += i128::from(p) * i128::from(pl.dev.economy.demographics.annualized_natural_bp);
+                }
+            }
+            let pol_ann_pct = if pol_pop > 0 {
+                (pol_ann_w / i128::from(pol_pop)) as f64 / 100.0
+            } else {
+                0.0
+            };
+            let pop_yi = (pol_pop as f64) * (sc_core::v2::types::PERSONS_PER_POP as f64) / 100_000_000.0;
             pol_parts.push(format!(
-                "{pid}(cash={cash}Cr,hh={hh}Cr,bonds={}/{},tax={},ships={warships},ryJobs={y_jobs})",
+                "{pid}(pop={pop_yi:.1}亿[{pol_ann_pct:+.2}%/y],cash={cash}Cr,hh={hh}Cr,bonds={}/{},tax={},ships={warships},ryJobs={y_jobs})",
                 pol.war_bonds_issued.raw() / 1_000,
                 pol.war_bond_cap.raw() / 1_000,
                 pol.last_monthly_tax_revenue.raw() / 1_000

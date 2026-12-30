@@ -42,7 +42,17 @@ function M.evaluate_polity_politics(ctx)
     return { restricted = ctx.gate == "declare_war" or ctx.gate == "shutdown_yard"
       or ctx.gate == "feudal_fief" or ctx.gate == "revoke_house" or ctx.gate == "enfeoff_noble" }
   end
-  local low_sup = reb_cfg("peace_petition_low_support_bp", 3800)
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local lit_w = cpl.literacy_feudal_grievance_bp or 2500
+  local lit_bp = ctx.literate_plus_bp or 3000
+  local open_bp = ctx.edu_openness_bp or 0
+
+  -- Continuous observable civic engagement effect on war-peace petition sensitivity (zero artificial deadbands or hidden-truth spray).
+  local low_sup = CTX.clamp(
+    reb_cfg("peace_petition_low_support_bp", 3800) + (((lit_bp - 3000) + open_bp) * lit_w) // 25000,
+    2000,
+    6500
+  )
   local high_fat = reb_cfg("peace_petition_high_fatigue_bp", 5500)
   local launch_griev = reb_cfg("rebellion_launch_grievance_bp", 7800)
   local min_mem = reb_cfg("rebellion_min_members", 2)
@@ -471,10 +481,15 @@ function M.evaluate_closed_loop_and_pact(ctx)
       goal = "usurpation"
     end
 
+    local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+    local trust_aud_w = cpl.trust_audit_secrecy_pen_bp or 3000
+    local trust_bp = ctx.stranger_trust_bp or 5000
+    local has_aud = ctx.has_fiscal_cross_audit == true
+    local soc_sec_pen = (((trust_bp - 5000) * trust_aud_w) // 20000) + (has_aud and (trust_aud_w // 4) or 0)
     local member_pen = math.max(0, #members - 1) * (ps.secrecy_per_member_pen_bp or 350)
     local secrecy_bp = math.max(
       ps.secrecy_min_bp or 3500,
-      math.max(0, (ps.secrecy_base_bp or 8000) - member_pen)
+      math.max(0, (ps.secrecy_base_bp or 8000) - member_pen - soc_sec_pen)
     )
 
     return {
@@ -669,7 +684,8 @@ function M.evaluate_parliament_apportionment_and_bill(ctx)
       if is_cap then
         cap_b = pm.war_cap_bonus or 2200
       end
-      score = (support_bp - (pm.war_support_anchor_bp or 5200)) - trunc_div(fat, 2) - trunc_div(griev, 2) + cap_b
+      local risk_shift = (((ctx.risk_tolerance_bp or 5000) - 5000) * 1800) // 10000
+      score = (support_bp - (pm.war_support_anchor_bp or 5200)) - trunc_div(fat, 2) - trunc_div(griev, 2) + cap_b + risk_shift
     elseif bill_kind == "tax_reform" then
       local req_bp = param_bp or pm.default_tax_bp
       local cap_b = pm.tax_prov_pen or -700
@@ -776,10 +792,18 @@ end
 -- 6. 议会党鞭地方基建拨款拉票翻盘计算 (`evaluate_whip_vote`)
 function M.evaluate_whip_vote(ctx)
   local pm = rp_root().parliament or {}
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local lit_w = cpl.literacy_feudal_grievance_bp or 2500
+  local lit_bp = ctx.literate_plus_bp or 3000
+  local open_bp = ctx.edu_openness_bp or 0
+  -- Continuous observable civic-scrutiny scaling (matches AI whip planner with zero hidden truth).
+  local lit_excess = math.max(0, lit_bp - 5000)
+  local open_excess = math.max(0, open_bp)
+  local whip_mult_bp = CTX.clamp(10000 + ((lit_excess + open_excess) * lit_w) // 15000, 9000, 16000)
   local pool = math.max(0, ctx.grant_milli or 0)
-  local und_cost = pm.whip_undecided_cost_per_seat_milli or 25000
+  local und_cost = CTX.mul_bp(pm.whip_undecided_cost_per_seat_milli or 25000, whip_mult_bp)
   local und_min_pool = pm.whip_undecided_min_pool_milli or 40000
-  local nay_cost = pm.whip_nay_cost_per_seat_milli or 55000
+  local nay_cost = CTX.mul_bp(pm.whip_nay_cost_per_seat_milli or 55000, whip_mult_bp)
   local und_relief = pm.whip_undecided_grievance_relief_bp or 250
   local nay_relief = pm.whip_nay_grievance_relief_bp or 350
 

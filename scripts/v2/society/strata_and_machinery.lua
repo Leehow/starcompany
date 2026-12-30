@@ -10,13 +10,36 @@ local M = {}
 -- 3) 仅当领主通过凡尔赛外围附庸契约或思想压制法令刻意封锁民间办学时，市场教培开放度才会被压低！
 function M.evaluate_polity_education(ctx)
   local rules = DATA.society.practices_and_strata.strata_rules
-  local unit_persons = math.max(1000, rules.education_unit_persons or 100000)
-  local oral_per_acad = math.max(0, rules.oral_baseline_persons_per_academy or 600000)
-  local oral_per_city = math.max(0, rules.oral_baseline_persons_per_city or 180000)
-  local teach_per_acad = math.max(1, rules.teacher_capacity_per_academy or 4000000)
-  local teach_per_city = math.max(1, rules.teacher_capacity_per_city or 1200000)
-  local teach_floor = math.max(0, rules.base_teacher_capacity_floor or 400000)
-  local oral_floor = math.max(0, rules.base_oral_capacity_floor or 120000)
+  local persons_per_pop = math.max(1, ctx.persons_per_pop or 1000000)
+  local unit_persons = math.max(
+    1,
+    rules.education_unit_persons or ((rules.education_unit_pops or 1) * persons_per_pop)
+  )
+  local oral_per_acad = math.max(
+    0,
+    rules.oral_baseline_persons_per_academy or ((rules.oral_baseline_pops_per_academy or 6) * persons_per_pop)
+  )
+  local oral_per_city = math.max(
+    0,
+    rules.oral_baseline_persons_per_city or ((rules.oral_baseline_pops_per_city or 2) * persons_per_pop)
+  )
+  local teach_per_acad = math.max(
+    1,
+    rules.teacher_capacity_per_academy or ((rules.teacher_capacity_pops_per_academy or 40) * persons_per_pop)
+  )
+  local teach_per_city = math.max(
+    1,
+    rules.teacher_capacity_per_city or ((rules.teacher_capacity_pops_per_city or 12) * persons_per_pop)
+  )
+  local teach_floor = math.max(
+    0,
+    rules.base_teacher_capacity_floor or ((rules.base_teacher_capacity_pops_floor or 4) * persons_per_pop)
+  )
+  local oral_floor = math.max(
+    0,
+    rules.base_oral_capacity_floor or ((rules.base_oral_capacity_pops_floor or 1) * persons_per_pop)
+  )
+  local mentor_share_bp = CTX.clamp(rules.mentor_capacity_share_bp or 600, 0, 5000)
   local releasable_bp = CTX.clamp(rules.max_releasable_share_bp or 450, 50, 2000)
   local savant_bonus_bp = rules.savant_capital_edu_bonus_bp or 1500
   local compact_pen_bp = rules.compact_fief_edu_penalty_bp or -3500
@@ -130,11 +153,15 @@ function M.evaluate_polity_education(ctx)
 
     local academies = math.max(0, pl.academies or 0)
     local cities = math.max(0, pl.cities or 0)
-    local base_teachers = academies * teach_per_acad + cities * teach_per_city + teach_floor
+    -- 尺度无关教学席位：既含学院/城市固定硬件席位（随标准人口单位自动缩放），又含本地受教育群体的师徒传帮带比例席位，
+    -- 确保百亿人口超级都会或大规模移民潮都能自然承接教育，不撞硬编码人头墙！
+    local educated_pool = pops[2] + pops[3] + math.max(0, pl.researcher or 0)
+    local mentor_seats = (educated_pool * mentor_share_bp) // 10000
+    local base_teachers = academies * teach_per_acad + cities * teach_per_city + teach_floor + mentor_seats
     -- 开放市场 + 商业教培与企业实训基地同样提供额外教学席位！
     local market_seat_mult_bp = 10000 + ((openness_bp * (firm_budget > 0 and 6000 or 3000)) // 10000)
     local rem_teachers = (((base_teachers * ai_thr_bp) // 10000) * market_seat_mult_bp) // 10000
-    local oral_base = ((academies * oral_per_acad + cities * oral_per_city + oral_floor) * ai_thr_bp) // 10000
+    local oral_base = ((academies * oral_per_acad + cities * oral_per_city + oral_floor + (mentor_seats // 4)) * ai_thr_bp) // 10000
     local avail_media = math.max(0, pl.avail_media_milli or 0)
 
     local rem_firm_b = firm_budget

@@ -3240,6 +3240,31 @@ pub(super) fn quote_with_advance_daily(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn quote_with_advance_with_ctx(
+    world: &WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    contract_id: Option<&str>,
+    deployment_mode: Option<&str>,
+    channel_pref: JitProcurementChannel,
+    advance: Milli,
+    force_baked: bool,
+    pre_plan_ctx: Option<&super::mobilization::OwnedDomesticPlanCtx>,
+) -> ShipBuildQuoteV2 {
+    quote_with_advance_ex(
+        world,
+        corp_id,
+        blueprint_id,
+        contract_id,
+        deployment_mode,
+        channel_pref,
+        advance,
+        force_baked,
+        pre_plan_ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn quote_with_advance_ex(
     world: &WorldV2,
     corp_id: &str,
@@ -5340,16 +5365,56 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     .ok_or_else(|| CoreError::InvalidAction(format!("找不到军购合同: {ctr_id}")))?
                     .buyer_polity.clone();
                 contracts::complete_lot_delivery(world, &ctr_id, &lid, ship_id.clone())?;
-                if let Some(pol) = world.polities.get_mut(&buyer) {
-                    if let Some(s) = world.assets.ships.get_mut(&ship_id) {
-                        s.location = LocationId::System(pol.capital_system_id.clone());
-                    }
-                    if let Some(flt) = pol.fleets.values_mut().find(|f| f.owner_house.is_none()) {
-                        flt.ship_ids.push(ship_id.clone());
-                        if let Some(s) = world.assets.ships.get_mut(&ship_id) {
-                            s.fleet_id = Some(flt.id.clone());
+                let retreat_bp = world.data().u16_at(
+                    "/economy/finance_contracts_supply/rfq_and_requisition/capital_fleet_retreat_threshold_bp",
+                    3_500,
+                );
+                let buyer_cap_sys = world
+                    .polities
+                    .get(&buyer)
+                    .map(|p| p.capital_system_id.clone())
+                    .unwrap_or_default();
+                if let Some(s) = world.assets.ships.get_mut(&ship_id) {
+                    s.location = LocationId::System(buyer_cap_sys.clone());
+                }
+                let existing_fid = world.polities.get(&buyer).and_then(|pol| {
+                    pol.fleets
+                        .values()
+                        .find(|f| f.owner_house.is_none() && f.system_id == buyer_cap_sys)
+                        .or_else(|| pol.fleets.values().find(|f| f.owner_house.is_none()))
+                        .map(|f| f.id.clone())
+                });
+                let target_fid = match existing_fid {
+                    Some(fid) => fid,
+                    None => {
+                        let fid = world.ids.alloc("flt");
+                        if let Some(pol) = world.polities.get_mut(&buyer) {
+                            pol.fleets.insert(
+                                fid.clone(),
+                                FleetV2 {
+                                    id: fid.clone(),
+                                    name: "帝国首都舰队".into(),
+                                    owner_polity: buyer.clone(),
+                                    owner_house: None,
+                                    system_id: buyer_cap_sys,
+                                    route: vec![],
+                                    travel_days_left: 0,
+                                    ship_ids: vec![],
+                                    doctrine: FleetDoctrine::BattleLine,
+                                    retreat_threshold_bp: u32::from(retreat_bp),
+                                },
+                            );
                         }
+                        fid
                     }
+                };
+                if let Some(pol) = world.polities.get_mut(&buyer) {
+                    if let Some(flt) = pol.fleets.get_mut(&target_fid) {
+                        flt.ship_ids.push(ship_id.clone());
+                    }
+                }
+                if let Some(s) = world.assets.ships.get_mut(&ship_id) {
+                    s.fleet_id = Some(target_fid);
                 }
                 notes.push(format!(
                     "军购舰「{ship_name}」交付入列，订单已付清，待领主配员"

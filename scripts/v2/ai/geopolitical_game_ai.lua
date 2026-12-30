@@ -1443,6 +1443,14 @@ function M.compute_parliament_whip_plan(ctx)
   if yea >= maj then
     return { needed = false }
   end
+  local cpl = (DATA.society and DATA.society.practices_and_strata and DATA.society.practices_and_strata.society_couplings) or {}
+  local lit_w = cpl.literacy_feudal_grievance_bp or 2500
+  local lit_bp = ctx.literate_plus_bp or 3000
+  local open_bp = ctx.edu_openness_bp or 0
+  local whip_mult_bp = CTX.clamp(10000 + ((math.max(0, lit_bp - 5000) + math.max(0, open_bp)) * lit_w) // 15000, 9000, 16000)
+  local und_per = CTX.mul_bp(wcfg.undecided_per_seat_milli, whip_mult_bp)
+  local nay_per = CTX.mul_bp(wcfg.nay_per_seat_milli, whip_mult_bp)
+
   local seats_needed = maj - yea
   local acc_seats = 0
   local acc_cost = 0
@@ -1451,7 +1459,7 @@ function M.compute_parliament_whip_plan(ctx)
   for i = 1, #u_planets do
     if acc_seats >= seats_needed then break end
     local s = u_planets[i]
-    local c = s * wcfg.undecided_per_seat_milli
+    local c = s * und_per
     if c < wcfg.undecided_planet_min_milli then
       c = wcfg.undecided_planet_min_milli
     end
@@ -1464,7 +1472,7 @@ function M.compute_parliament_whip_plan(ctx)
     if acc_seats >= seats_needed then break end
     local s = u_blocs[i]
     acc_seats = acc_seats + s
-    acc_cost = acc_cost + s * wcfg.undecided_per_seat_milli
+    acc_cost = acc_cost + s * und_per
   end
 
   local n_planets = ctx.nay_planet_seats or {}
@@ -1472,7 +1480,7 @@ function M.compute_parliament_whip_plan(ctx)
     if acc_seats >= seats_needed then break end
     local s = n_planets[i]
     acc_seats = acc_seats + s
-    acc_cost = acc_cost + s * wcfg.nay_per_seat_milli
+    acc_cost = acc_cost + s * nay_per
   end
 
   local n_blocs = ctx.nay_bloc_seats or {}
@@ -1480,7 +1488,7 @@ function M.compute_parliament_whip_plan(ctx)
     if acc_seats >= seats_needed then break end
     local s = n_blocs[i]
     acc_seats = acc_seats + s
-    acc_cost = acc_cost + s * wcfg.nay_per_seat_milli
+    acc_cost = acc_cost + s * nay_per
   end
 
   if acc_cost <= 0 then

@@ -16,13 +16,14 @@ pub use crate::v2::ship_cohorts::{ShipCohortRole, ShipOriginCohort};
 
 pub const V2_SCHEMA_VERSION: u32 = 2;
 pub const GALAXY_GEN_VERSION: u32 = 1;
-/// Interstellar macro population scale: `1 POP = 100,000` (`100k` / `10万`) residents.
-/// New colony (`800 POP`) = `80M` (`8,000万`), starting capital (`3,500–4,500 POP`) = `350M–450M` (`3.5亿–4.5亿`),
-/// developed metropolis (`12,000 POP`) = `1.2B` (`12亿`).
-pub const PERSONS_PER_POP: i64 = 100_000;
-/// Industrial macro labor unit (`1` unit = `10,000` workers, i.e. `10` labor units = `1 POP`),
-/// keeping planetary employment, wages, land rent, and subsistence baselines invariant at billion scale.
-pub const LABOR_PERSONS_PER_UNIT: i64 = 10_000;
+/// Interstellar macro working-age population scale (excluding children, elderly & infirm):
+/// `1 POP = 1,000,000` (`1M` / `100万`) working-age residents.
+/// New colony (`800 POP`) = `800M` (`8.0亿`), starting capital (`2,400–2,600 POP`) = `2.4B–2.6B` (`24亿–26亿`),
+/// developed megapolis (`10,000 POP`) = `10.0B` (`100亿`).
+pub const PERSONS_PER_POP: i64 = 1_000_000;
+/// Industrial macro labor unit (`1` unit = `100,000` workers, i.e. exact `10` labor units = `1 POP`),
+/// keeping planetary employment, wages, land rent, and subsistence baselines invariant across all sectors.
+pub const LABOR_PERSONS_PER_UNIT: i64 = 100_000;
 /// Military & shipboard watch-crew minimum quantization step (`1k` = `1,000` personnel).
 pub const MILITARY_PERSON_QUANTUM: i64 = 1_000;
 pub const BASELINE_COLONY_POP: i64 = 2000;
@@ -764,15 +765,17 @@ pub enum ImperialProjectKind {
     AdminSpire,
     ImperialAcademy,
     PlanetaryFortress,
+    SubspaceRelay,
 }
 
 impl ImperialProjectKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::OrbitalTradeHub,
         Self::PlanetaryLogisticsGrid,
         Self::AdminSpire,
         Self::ImperialAcademy,
         Self::PlanetaryFortress,
+        Self::SubspaceRelay,
     ];
 
     pub fn zh_name(self) -> &'static str {
@@ -782,6 +785,7 @@ impl ImperialProjectKind {
             Self::AdminSpire => "帝国行政官邸",
             Self::ImperialAcademy => "帝国科学研究院",
             Self::PlanetaryFortress => "行星防卫堡垒",
+            Self::SubspaceRelay => "折越通讯中继站",
         }
     }
 }
@@ -881,6 +885,37 @@ impl Default for PlanetTaxPolicy {
     }
 }
 
+/// Transparent monthly stock-flow factor breakdown for planetary working-age population
+/// (`ΔWorkforce = lagged_maturing_births - career_retirement - excess_mortality + net_migration`).
+/// Every rate is stored in pure-integer monthly parts-per-million (`ppm`, where `1,000 ppm/mo ≈ 1.20%/yr`)
+/// so UI and CLI can expose every single driver without duplicating gameplay math.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanetDemographicBreakdown {
+    pub working_career_months: u32,
+    pub lag_months: u32,
+    pub base_entry_ppm: i32,
+    pub weighted_skill_bp: u16,
+    pub rearing_drag_ppm: i32,
+    pub housing_occupancy_bp: u16,
+    pub housing_effect_ppm: i32,
+    pub food_effect_ppm: i32,
+    pub happiness_effect_ppm: i32,
+    pub city_tax_effect_ppm: i32,
+    pub war_fatigue_bp: u16,
+    pub war_fatigue_drag_ppm: i32,
+    pub peacetime_entry_ppm: i32,
+    pub effective_birth_entry_ppm: i32,
+    pub maturing_inflow_ppm: i32,
+    pub retirement_outflow_ppm: i32,
+    pub excess_mortality_ppm: i32,
+    pub net_natural_ppm: i32,
+    pub annualized_natural_bp: i32,
+    pub last_maturing_persons: i64,
+    pub last_exits_persons: i64,
+    pub last_migration_persons: i64,
+    pub net_change_persons: i64,
+}
+
 /// Monthly calculated planetary fiscal & corporate macroeconomic telemetry (pure Rust).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanetEconomySnapshot {
@@ -908,6 +943,8 @@ pub struct PlanetEconomySnapshot {
     pub corporate_profit_total: Milli,
     #[serde(default)]
     pub corporate_tax_total: Milli,
+    #[serde(default)]
+    pub demographics: PlanetDemographicBreakdown,
 }
 
 /// Planetary domestic corporate ecosystem & Credit-funded civic infrastructure state.
@@ -972,7 +1009,7 @@ pub struct PlanetNode {
     pub habitable: bool,
     pub stage: ColonizationStage,
     pub owner_polity: Option<PolityId>,
-    /// Pop units (`1 POP = PERSONS_PER_POP = 100,000` residents).
+    /// Working-age pop units (`1 POP = PERSONS_PER_POP = 1,000,000` working-age residents).
     pub population: i64,
     /// Planet infrastructure multiplier in bp (10000 = 1.0x, grows via Noble reinvestment or Academy).
     pub infra_score_bp: u32,
@@ -1011,6 +1048,9 @@ pub struct SystemNode {
     pub blockaded_days: u32,
     pub planet_ids: Vec<PlanetId>,
     pub surveyed_by: BTreeSet<PolityId>,
+    /// Iterative survey discovery stage per polity (`0` = fog, `1` = star/lanes, `2` = planets, `3` = full deposits).
+    #[serde(default)]
+    pub partial_survey_stage_by: BTreeMap<PolityId, u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1253,6 +1293,8 @@ pub struct SurveyShip {
     /// `"initial"` | `"shipyard_built"` | `"commercial"`
     pub origin: String,
     pub assigned_system_id: Option<SystemId>,
+    #[serde(default)]
+    pub current_system_id: Option<SystemId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1268,6 +1310,14 @@ pub struct SurveyOrder {
     pub progress_bp: u32,
     pub assigned_ship_id: Option<String>,
     pub ordered_day: u64,
+    /// Physical interstellar flight days remaining before orbital survey scanning begins.
+    #[serde(default)]
+    pub transit_days_left: u32,
+    #[serde(default)]
+    pub transit_total_days: u32,
+    /// Progressive discovery stage reached (`0` transit/start, `1` >=25%, `2` >=60%, `3` = 100%).
+    #[serde(default)]
+    pub discovery_stage: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1433,6 +1483,12 @@ pub struct GovernanceBook {
     pub occupation: crate::v2::occupation::OccupationBook,
     #[serde(default)]
     pub ship_intel: crate::v2::ship_intel::ShipInteriorIntelBook,
+    // --- [vanguard-elite-wargear] ---
+    #[serde(default)]
+    pub vanguard: crate::v2::vanguard::VanguardBook,
+    // --- [timed-operations-zero-instant] ---
+    #[serde(default)]
+    pub timed_ops: crate::v2::timed_ops::TimedOpsBook,
 }
 
 // ============================= Military, Ships & Blueprints =============================
@@ -3146,6 +3202,36 @@ pub struct CorpScienceBook {
     /// Persisted daily wreckage & daily-completing sea-trial observations awaiting month-end `TruthHost` batch flush.
     #[serde(default)]
     pub pending_daily_observations: Vec<PendingDailyScienceObsV2>,
+    /// Timed 3-stage iterative physical science probe campaigns (sealed checkpoints committed daily with 0 Lua calls).
+    #[serde(default)]
+    pub active_probes: Vec<ActiveScienceProbe>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeCheckpointSample {
+    pub stage_idx: u8,
+    pub noise_tier: u8,
+    pub weight_bp: u32,
+    pub outcome: crate::v2::policy_host::ObservationOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveScienceProbe {
+    pub probe_id: String,
+    pub domain_id: String,
+    pub intensity_bp: u16,
+    pub tuning_bp: u16,
+    pub material_family: MaterialFamily,
+    pub scale_bp: u32,
+    pub sample_seq: u64,
+    pub pub_u1: i64,
+    pub pub_u2: i64,
+    pub cost_escrowed: Milli,
+    pub idempotency_key: String,
+    pub total_days: u32,
+    pub days_left: u32,
+    pub stage_completed: u8,
+    pub sealed_checkpoints: Vec<ProbeCheckpointSample>,
 }
 
 impl Default for CorpScienceBook {
@@ -3168,6 +3254,7 @@ impl Default for CorpScienceBook {
             wreckage_domain_weight_bp: BTreeMap::new(),
             staged_bench_outcomes: BTreeMap::new(),
             pending_daily_observations: Vec::new(),
+            active_probes: Vec::new(),
         }
     }
 }
@@ -4279,6 +4366,13 @@ pub enum SeatCommand {
         #[serde(default)]
         offer_lift_veto: bool,
     },
+    DivestDomesticFirmEquity {
+        firm_id: String,
+        sell_stake_bp: u16,
+    },
+    SellCorpShip {
+        ship_id: String,
+    },
     /// Player B toggles a priority direct-supply contract (<=40% post-survival output at fair transfer price)
     /// on a domestic planetary firm where Player B holds >=25% equity.
     ToggleFirmSupplyContract {
@@ -4782,6 +4876,98 @@ pub enum SeatCommand {
     RetireInstitution {
         institution_id: String,
     },
+    ProclaimAscension {
+        route_id: String,
+    },
+
+    // --- [vanguard-elite-wargear & streamlined 1..=3 strike armadas] ---
+    SetForceDoctrine {
+        posture: String,
+        #[serde(default)]
+        preferred_route: Option<String>,
+    },
+    StartVanguardRecruit {
+        planet_id: String,
+        #[serde(default)]
+        is_apex: bool,
+        #[serde(default)]
+        route_kind: Option<String>,
+        #[serde(default)]
+        custom_name: Option<String>,
+    },
+    CancelVanguardRecruit {
+        job_id: String,
+    },
+    StartWargearForgeOrRd {
+        part_id: String,
+        #[serde(default)]
+        is_rd_prototype: bool,
+    },
+    CancelWargearJob {
+        job_id: String,
+    },
+    StartVanguardEquipRefit {
+        warrior_id: String,
+        #[serde(default)]
+        slot_items: BTreeMap<String, Option<String>>,
+    },
+    CancelVanguardRefit {
+        job_id: String,
+    },
+    EmbarkVanguardWarrior {
+        warrior_id: String,
+        #[serde(default)]
+        ship_id: Option<String>,
+    },
+    CustomizeVanguardWarrior {
+        warrior_id: String,
+        #[serde(default)]
+        custom_name: Option<String>,
+        #[serde(default)]
+        honorific_title: Option<String>,
+    },
+    StartVanguardRevival {
+        warrior_id: String,
+        #[serde(default)]
+        deluxe_protocol: bool,
+    },
+    CancelVanguardRevival {
+        job_id: String,
+    },
+    ConsolidateStrikeFleets,
+
+    // --- [timed-operations-zero-instant] Fair Cancellation & Regret Controls ---
+    CancelSystemClaim {
+        system_id: SystemId,
+    },
+    CancelColonization {
+        planet_id: PlanetId,
+    },
+    CancelDemobilization {
+        planet_id: PlanetId,
+        cohort_id: String,
+    },
+    CancelScienceProbe {
+        probe_id: String,
+    },
+    CancelNavalOverhaul {
+        job_id: String,
+    },
+    CancelShipRefit {
+        job_id: String,
+    },
+    CancelImperialDispatch {
+        dispatch_id: String,
+    },
+    CancelLogisticsConvoy {
+        convoy_id: String,
+    },
+    CancelProcurementContract {
+        contract_id: ContractId,
+    },
+    CancelInstitutionRollout {
+        runtime_id: String,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -4880,6 +5066,17 @@ impl SeatCommand {
             | SeatCommand::SetOrbitalOperation { .. }
             // --- [p4b-regional-yards] ---
             | SeatCommand::SetGovernorShipyardShutdown { .. }
+            // --- [vanguard-elite-wargear] ---
+            | SeatCommand::SetForceDoctrine { .. }
+            | SeatCommand::StartVanguardRecruit { .. }
+            | SeatCommand::CancelVanguardRecruit { .. }
+            | SeatCommand::StartVanguardEquipRefit { .. }
+            | SeatCommand::CancelVanguardRefit { .. }
+            | SeatCommand::EmbarkVanguardWarrior { .. }
+            | SeatCommand::CustomizeVanguardWarrior { .. }
+            | SeatCommand::StartVanguardRevival { .. }
+            | SeatCommand::CancelVanguardRevival { .. }
+            | SeatCommand::ConsolidateStrikeFleets
             // --- [p4c-rebellion-parliament] ---
             | SeatCommand::RespondPeacePetition { .. }
             | SeatCommand::ProposeParliamentBill { .. }
@@ -4914,7 +5111,13 @@ impl SeatCommand {
             | SeatCommand::StartInstitutionPilot { .. }
             | SeatCommand::CancelInstitutionPilot { .. }
             | SeatCommand::SubmitInstitutionForEnactment { .. }
-            | SeatCommand::RetireInstitution { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::RetireInstitution { .. }
+            | SeatCommand::CancelInstitutionRollout { .. }
+            | SeatCommand::CancelSystemClaim { .. }
+            | SeatCommand::CancelColonization { .. }
+            | SeatCommand::CancelDemobilization { .. }
+            | SeatCommand::CancelProcurementContract { .. }
+            | SeatCommand::ProclaimAscension { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -4940,11 +5143,14 @@ impl SeatCommand {
             | SeatCommand::AssignRdTeams { .. }
             | SeatCommand::ExpandShipyardBay
             | SeatCommand::InvestInDomesticFirm { .. }
+            | SeatCommand::DivestDomesticFirmEquity { .. }
+            | SeatCommand::SellCorpShip { .. }
             | SeatCommand::ToggleFirmSupplyContract { .. }
             | SeatCommand::ConfigureScienceBudgets { .. }
             | SeatCommand::DesignComponentPrototype { .. }
             | SeatCommand::RunComponentBenchTest { .. }
             | SeatCommand::ScheduleScienceProbe { .. }
+            | SeatCommand::CancelScienceProbe { .. }
             | SeatCommand::IterateComponentPrototype { .. }
             | SeatCommand::RegisterPatent { .. }
             | SeatCommand::SetPatentPolicy { .. }
@@ -4955,6 +5161,7 @@ impl SeatCommand {
             | SeatCommand::SetCorpDoctrine { .. }
             | SeatCommand::BuildBranchFacility { .. }
             | SeatCommand::DispatchWarehouseHaul { .. }
+            | SeatCommand::CancelLogisticsConvoy { .. }
             | SeatCommand::SetAutoHaulConcessions { .. }
             | SeatCommand::AssignMiningVessel { .. }
             | SeatCommand::ServiceNavalOverhaul { .. }
@@ -5002,6 +5209,12 @@ impl SeatCommand {
             | SeatCommand::RedeemBlindBoxSampleForRd { .. }
             // --- [wild-deep-space-factions] ---
             | SeatCommand::InteractWildFaction { .. }
+            // --- [vanguard-elite-wargear] Both Lord Armory and Host MegaCorp Lab can R&D/Forge Wargear! ---
+            | SeatCommand::StartWargearForgeOrRd { .. }
+            | SeatCommand::CancelWargearJob { .. }
+            | SeatCommand::CancelNavalOverhaul { .. }
+            | SeatCommand::CancelShipRefit { .. }
+            | SeatCommand::CancelImperialDispatch { .. }
             // --- [option2-zero-recompile-ux] Fine-grained seat check enforced inside custom_actions.lua ---
             | SeatCommand::CustomAction { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
@@ -5094,6 +5307,8 @@ impl SeatCommand {
             SeatCommand::AssignRdTeams { .. } => "assign_rd_teams",
             SeatCommand::ExpandShipyardBay => "expand_shipyard_bay",
             SeatCommand::InvestInDomesticFirm { .. } => "invest_in_domestic_firm",
+            SeatCommand::DivestDomesticFirmEquity { .. } => "divest_domestic_firm_equity",
+            SeatCommand::SellCorpShip { .. } => "sell_corp_ship",
             SeatCommand::ToggleFirmSupplyContract { .. } => "toggle_firm_supply_contract",
             SeatCommand::ConfigureScienceBudgets { .. } => "configure_science_budgets",
             SeatCommand::DesignComponentPrototype { .. } => "design_component_prototype",
@@ -5201,6 +5416,29 @@ impl SeatCommand {
             SeatCommand::CancelInstitutionPilot { .. } => "cancel_institution_pilot",
             SeatCommand::SubmitInstitutionForEnactment { .. } => "submit_institution_for_enactment",
             SeatCommand::RetireInstitution { .. } => "retire_institution",
+            SeatCommand::ProclaimAscension { .. } => "proclaim_ascension",
+            SeatCommand::SetForceDoctrine { .. } => "set_force_doctrine",
+            SeatCommand::StartVanguardRecruit { .. } => "start_vanguard_recruit",
+            SeatCommand::CancelVanguardRecruit { .. } => "cancel_vanguard_recruit",
+            SeatCommand::StartWargearForgeOrRd { .. } => "start_wargear_forge_or_rd",
+            SeatCommand::CancelWargearJob { .. } => "cancel_wargear_job",
+            SeatCommand::StartVanguardEquipRefit { .. } => "start_vanguard_equip_refit",
+            SeatCommand::CancelVanguardRefit { .. } => "cancel_vanguard_refit",
+            SeatCommand::EmbarkVanguardWarrior { .. } => "embark_vanguard_warrior",
+            SeatCommand::CustomizeVanguardWarrior { .. } => "customize_vanguard_warrior",
+            SeatCommand::StartVanguardRevival { .. } => "start_vanguard_revival",
+            SeatCommand::CancelVanguardRevival { .. } => "cancel_vanguard_revival",
+            SeatCommand::ConsolidateStrikeFleets => "consolidate_strike_fleets",
+            SeatCommand::CancelSystemClaim { .. } => "cancel_system_claim",
+            SeatCommand::CancelColonization { .. } => "cancel_colonization",
+            SeatCommand::CancelDemobilization { .. } => "cancel_demobilization",
+            SeatCommand::CancelScienceProbe { .. } => "cancel_science_probe",
+            SeatCommand::CancelNavalOverhaul { .. } => "cancel_naval_overhaul",
+            SeatCommand::CancelShipRefit { .. } => "cancel_ship_refit",
+            SeatCommand::CancelImperialDispatch { .. } => "cancel_imperial_dispatch",
+            SeatCommand::CancelLogisticsConvoy { .. } => "cancel_logistics_convoy",
+            SeatCommand::CancelProcurementContract { .. } => "cancel_procurement_contract",
+            SeatCommand::CancelInstitutionRollout { .. } => "cancel_institution_rollout",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::CustomAction { .. } => "custom_action",
@@ -5662,6 +5900,17 @@ impl SeatCommand {
                   f("offer_lift_veto", "bool", false, "若目标星有反收购保护令，true=支付25%溢价和解金解除保护"),
               ],
               r#"{"type":"invest_in_domestic_firm","firm_id":"firm:pl_0:mining","buy_stake_bp":3000,"offer_lift_veto":false}"#),
+            c("divest_domestic_firm_equity", "corp", "supply", "减持或清仓已持有的国内独立企业股权以回笼公司现金（按估值与流动性折价结算）",
+              vec![
+                  f("firm_id", "string", true, "已持股国内企业 ID (形如 firm:pl_0:mining)"),
+                  f("sell_stake_bp", "u16(500..10000)", true, "拟减持股权基点 (2500=25%, 10000=清仓)"),
+              ],
+              r#"{"type":"divest_domestic_firm_equity","firm_id":"firm:pl_0:mining","sell_stake_bp":2500}"#),
+            c("sell_corp_ship", "corp", "supply", "在二手船市出售或拆解闲置的公司自营舰船（采矿船/货船/展舰）以回笼现金",
+              vec![
+                  f("ship_id", "string", true, "公司自营舰船 ID"),
+              ],
+              r#"{"type":"sell_corp_ship","ship_id":"shp_1"}"#),
             c("toggle_firm_supply_contract", "corp", "supply", "对已持股 >=25% 的国内实体企业开启或关闭优先直供协议（每月按公允价直供最多40%剩余产出入总部仓库）",
               vec![
                   f("firm_id", "string", true, "已参股国内企业 ID"),
@@ -5694,7 +5943,7 @@ impl SeatCommand {
               r#"{"type":"run_component_bench_test","design_id":"comp_1"}"#),
             c("schedule_science_probe", "corp", "science", "在指定未来物理域的坐标点付费执行实证探针实验（原子扣费入池，更新 Q30 LDLᵀ 拟合模型与反常复测）",
               vec![
-                  f("domain_id", "enum(keel_gravity_materials|thermal_superconductors|magnetic_torch_propulsion|fire_control_supercomputing|heavy_naval_ordnance|closed_loop_biosphere)", true, "六大未来物理域 ID"),
+                  f("domain_id", "enum(keel_gravity_materials|thermal_superconductors|magnetic_torch_propulsion|fire_control_supercomputing|heavy_naval_ordnance|closed_loop_biosphere|spacetime_fold_and_comms)", true, "七大未来物理域 ID"),
                   f("intensity_bp", "u16(1800..10000)", true, "驱动工况强度 x1 基点"),
                   f("tuning_bp", "u16(1000..10000)", true, "谐振/几何调谐 x2 基点"),
                   f("material_family", "enum(superalloy|nanocomposite|superconductor|metamaterial_armor)", true, "实验载体材料族"),
@@ -5897,9 +6146,9 @@ impl SeatCommand {
               r#"{"type":"configure_shipboard_workshop","ship_id":"shp_1","target_component_kind":"propulsion_kit","enabled":true}"#),
 
             // --- [phase2-patent-ecosystem] Specialized Multi-Frontier R&D, PatentExchange & 3-Tier Supply Flywheel ---
-            c("set_active_rd_frontiers", "corp", "science", "配置六大核心工程领域统一研发预算（0 额外管理罚款；按组织专注度份额与实证样本飞轮决定稳态工程天花板，跨过客观物理 FoM 标尺自动定代）",
+            c("set_active_rd_frontiers", "corp", "science", "配置七大核心工程领域统一研发预算（按资源稀缺度与实证样本飞轮推进基础科学突破，跨过客观物理 FoM 标尺自动定代）",
               vec![
-                  f("frontiers", "array<enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere)>", true, "当前激活的前沿科研战线列表 (建议专精 1-2 项)"),
+                  f("frontiers", "array<enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere|SpaceFoldAndComms)>", true, "当前激活的前沿科研战线列表 (含空间折越与亚空间通讯)"),
                   f("monthly_budget_per_frontier", "number", true, "每条战线基础月度科研预算 (信用币，实付本国居民科研薪资)"),
               ],
               r#"{"type":"set_active_rd_frontiers","frontiers":["KeelGravityMaterials","MagneticTorchPropulsion"],"monthly_budget_per_frontier":120}"#),
@@ -5980,7 +6229,7 @@ impl SeatCommand {
             c("redeem_blind_box_sample_for_rd", "shared", "science", "将深空奇遇捕获的盲盒限定珍稀生物晶格/引力髓核/远古火控核心样本兑换为指定专精科研战线的跨代突破进度",
               vec![
                   f("sample_id", "string", true, "未兑换的深空科研样本 ID (如 relic_1)"),
-                  f("target_frontier", "enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere)", true, "注入的目标专精科研战线（匹配样本推荐战线可获 1.35x 共振科研突破倍率）"),
+                  f("target_frontier", "enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere|SpaceFoldAndComms)", true, "注入的目标专精科研战线（匹配样本推荐战线可获 1.35x 共振科研突破倍率）"),
               ],
               r#"{"type":"redeem_blind_box_sample_for_rd","sample_id":"relic_1","target_frontier":"ClosedLoopBiosphere"}"#),
             // --- [p4b-regional-yards] ---
@@ -6258,6 +6507,99 @@ impl SeatCommand {
             c("retire_institution", "lord", "society", "废止现行生效中的某项制度方案",
               vec![f("institution_id", "string", true, "制度运行 ID")],
               r#"{"type":"retire_institution","institution_id":"inst_law_1"}"#),
+            c("proclaim_ascension", "lord", "society", "在飞升星途满足三层共振、物质承载与持续月数条件后，正式宣告开启该文明飞升相变",
+              vec![f("route_id", "enum(silicon_forge|bio_evolution|noosphere_resonance|cosmopolitan_ark)", true, "就绪的飞升星途 ID")],
+              r#"{"type":"proclaim_ascension","route_id":"silicon_forge"}"#),
+            c("set_force_doctrine", "lord", "military", "切换五档建军质量路线（大众守土/合成均衡/精兵超凡）与偏好的陆军渐进演化路线",
+              vec![
+                  f("posture", "enum(mass_levy|balanced_arms|elite_spearhead)", true, "建军质量倾向"),
+                  f("preferred_route", "enum(gene_splicing|silicon_singularity|noosphere_resonance|mortal_sovereign)", false, "偏好演化路线"),
+              ],
+              r#"{"type":"set_force_doctrine","posture":"elite_spearhead","preferred_route":"silicon_singularity"}"#),
+            c("start_vanguard_recruit", "lord", "military", "排入国家战神（每国至多1人）或独立星际战士（至多10人）的定时托管遴选/觉醒试炼工单",
+              vec![
+                  f("planet_id", "string", true, "遴选星球 ID"),
+                  f("is_apex", "bool", false, "true=觉醒国家顶点战神，false=遴选星际战士"),
+                  f("route_kind", "string", false, "路线（留空自动沿用当前演化路线）"),
+                  f("custom_name", "string", false, "自定义战神/战士名号"),
+              ],
+              r#"{"type":"start_vanguard_recruit","planet_id":"pl_0","is_apex":false,"route_kind":"silicon_singularity","custom_name":"铁卫一号"}"#),
+            c("cancel_vanguard_recruit", "lord", "military", "取消进行中的战神或星际战士试炼工单并全额守恒退还剩余托管资金与兵源",
+              vec![f("job_id", "string", true, "试炼工单 ID")],
+              r#"{"type":"cancel_vanguard_recruit","job_id":"vwarr_1"}"#),
+            c("start_wargear_forge_or_rd", "shared", "military", "由领主军械库或母国巨企排入单兵战甲六槽部件的迭代试制研发或实体锻造工单",
+              vec![
+                  f("part_id", "string", true, "单兵战甲部件目录 ID"),
+                  f("is_rd_prototype", "bool", false, "true=迭代研发提升品质，false=锻造实体装备入库"),
+              ],
+              r#"{"type":"start_wargear_forge_or_rd","part_id":"wg_carapace_mk1","is_rd_prototype":false}"#),
+            c("cancel_wargear_job", "shared", "military", "取消进行中的单兵战甲研发或锻造工单并按剩余工期公平退还托管资金",
+              vec![f("job_id", "string", true, "单兵战甲工单 ID")],
+              r#"{"type":"cancel_wargear_job","job_id":"wgfg_1"}"#),
+            c("start_vanguard_equip_refit", "lord", "military", "为指定战神或星际战士排入六槽位战斗部件换装调试工单（自动计算光年送件与军械库调试工期）",
+              vec![
+                  f("warrior_id", "string", true, "战神或星际战士 ID"),
+                  f("slot_items", "object(map<slot,item_id|null>)", true, "六槽位装备件映射"),
+              ],
+              r#"{"type":"start_vanguard_equip_refit","warrior_id":"swar_1","slot_items":{"armor_shell":"wgit_1"}}"#),
+            c("cancel_vanguard_refit", "lord", "military", "取消进行中的战神或星际战士六槽换装工单",
+              vec![f("job_id", "string", true, "换装工单 ID")],
+              r#"{"type":"cancel_vanguard_refit","job_id":"wgrf_1"}"#),
+            c("embark_vanguard_warrior", "lord", "military", "将单名战神或星际战士拖拽登舰或下舰驻防星球（轻装极速跳帮，可乘高速护卫舰直插敌后）",
+              vec![
+                  f("warrior_id", "string", true, "战神或星际战士 ID"),
+                  f("ship_id", "string", false, "目标同星系战舰 ID（留空表示下舰驻防）"),
+              ],
+              r#"{"type":"embark_vanguard_warrior","warrior_id":"swar_1","ship_id":"ship_1"}"#),
+            c("customize_vanguard_warrior", "lord", "military", "为单名战神或星际战士修改名号并赐予专属个人称号/封号",
+              vec![
+                  f("warrior_id", "string", true, "战神或星际战士 ID"),
+                  f("custom_name", "string", false, "新名号"),
+                  f("honorific_title", "string", false, "赐予的专属称号（如「破星之刃」）"),
+              ],
+              r#"{"type":"customize_vanguard_warrior","warrior_id":"swar_1","custom_name":"凯恩","honorific_title":"破星之刃"}"#),
+            c("start_vanguard_revival", "lord", "military", "投入重金启动陨落战神或星际战士的复活抢救工单（按基础科学代际与核心完好度计算真实成功率，带失败风险）",
+              vec![
+                  f("warrior_id", "string", true, "陨落战神或星际战士 ID"),
+                  f("deluxe_protocol", "bool", false, "true=圣匣高配抢救（代价更高、成功率更高），false=标准复活"),
+              ],
+              r#"{"type":"start_vanguard_revival","warrior_id":"swar_1","deluxe_protocol":true}"#),
+            c("cancel_vanguard_revival", "lord", "military", "中止进行中的战神或星际战士复活工单并退回剩余托管资金",
+              vec![f("job_id", "string", true, "复活工单 ID")],
+              r#"{"type":"cancel_vanguard_revival","job_id":"vrev_1"}"#),
+            c("consolidate_strike_fleets", "lord", "military", "一键将零散皇家战舰归拢编组为 1~3 支精锐主力远征舰队，减少多线操作负担",
+              vec![],
+              r#"{"type":"consolidate_strike_fleets"}"#),
+            c("cancel_system_claim", "lord", "map", "取消在途星系前哨宣称工单并按剩余工期退还托管金",
+              vec![f("system_id", "string", true, "星系 ID")],
+              r#"{"type":"cancel_system_claim","system_id":"sys_1"}"#),
+            c("cancel_colonization", "lord", "map", "中止建设中的行星殖民并全额召回拓荒公民与未耗托管金",
+              vec![f("planet_id", "string", true, "殖民中行星 ID")],
+              r#"{"type":"cancel_colonization","planet_id":"pl_1"}"#),
+            c("cancel_demobilization", "lord", "military", "紧急中止进行中的海军预备役复员批次，全员召回现役预备役池",
+              vec![f("planet_id", "string", true, "行星 ID"), f("cohort_id", "string", true, "复员批次 ID")],
+              r#"{"type":"cancel_demobilization","planet_id":"pl_0","cohort_id":"demob_1"}"#),
+            c("cancel_science_probe", "corp", "rd", "中止进行中的分阶段物理科学探针，保留已回传阶段数据并按剩余工期退费",
+              vec![f("probe_id", "string", true, "探针工单 ID")],
+              r#"{"type":"cancel_science_probe","probe_id":"prb_1"}"#),
+            c("cancel_naval_overhaul", "shared", "military", "取消在途干船坞军舰大修工单并按剩余工期退还托管金",
+              vec![f("job_id", "string", true, "大修工单 ID")],
+              r#"{"type":"cancel_naval_overhaul","job_id":"ovh_1"}"#),
+            c("cancel_ship_refit", "shared", "military", "取消在途舰舱内饰重装工单并按剩余工期退还托管金",
+              vec![f("job_id", "string", true, "重装工单 ID")],
+              r#"{"type":"cancel_ship_refit","job_id":"rft_1"}"#),
+            c("cancel_imperial_dispatch", "shared", "governance", "撤回在途星际政务/审计/谍报/逆向/净化派遣并按剩余工期退费",
+              vec![f("dispatch_id", "string", true, "派遣工单 ID")],
+              r#"{"type":"cancel_imperial_dispatch","dispatch_id":"dsp_1"}"#),
+            c("cancel_logistics_convoy", "corp", "logistics", "召回在途企业星际物流船队并将货物与货船退回出发星港",
+              vec![f("convoy_id", "string", true, "物流船队 ID")],
+              r#"{"type":"cancel_logistics_convoy","convoy_id":"cvy_1"}"#),
+            c("cancel_procurement_contract", "lord", "contracts", "违约解除未履约的帝国军购合同，退还未交付托管款并清理待建船台队列",
+              vec![f("contract_id", "string", true, "军购合同 ID")],
+              r#"{"type":"cancel_procurement_contract","contract_id":"ctr_1"}"#),
+            c("cancel_institution_rollout", "lord", "society", "紧急中止进行中的跨星社会制度推行并恢复原制度",
+              vec![f("runtime_id", "string", true, "制度运行实例 ID")],
+              r#"{"type":"cancel_institution_rollout","runtime_id":"inst_law_1"}"#),
             c("custom_action", "shared", "ux_custom", "零重编译动态脚本指令通用信封（配合 data/v2/commands/custom_commands.json 与 scripts/v2/commands/custom_actions.lua 热生效）",
               vec![
                   f("action_id", "string", true, "动态命令标识符"),
@@ -6907,6 +7249,13 @@ mod schema_tests {
                 buy_stake_bp: 3000,
                 offer_lift_veto: false,
             },
+            SeatCommand::DivestDomesticFirmEquity {
+                firm_id: "firm:pl_0:mining".into(),
+                sell_stake_bp: 2500,
+            },
+            SeatCommand::SellCorpShip {
+                ship_id: "shp_1".into(),
+            },
             SeatCommand::ToggleFirmSupplyContract {
                 firm_id: "firm:pl_0:mining".into(),
                 enabled: true,
@@ -7347,6 +7696,84 @@ mod schema_tests {
             },
             SeatCommand::RetireInstitution {
                 institution_id: "inst_law_1".into(),
+            },
+            SeatCommand::ProclaimAscension {
+                route_id: "silicon_forge".into(),
+            },
+            SeatCommand::SetForceDoctrine {
+                posture: "elite_spearhead".into(),
+                preferred_route: Some("silicon_singularity".into()),
+            },
+            SeatCommand::StartVanguardRecruit {
+                planet_id: "pl_0".into(),
+                is_apex: false,
+                route_kind: Some("silicon_singularity".into()),
+                custom_name: Some("铁卫一号".into()),
+            },
+            SeatCommand::CancelVanguardRecruit {
+                job_id: "vwarr_1".into(),
+            },
+            SeatCommand::StartWargearForgeOrRd {
+                part_id: "wg_carapace_mk1".into(),
+                is_rd_prototype: false,
+            },
+            SeatCommand::CancelWargearJob {
+                job_id: "wgfg_1".into(),
+            },
+            SeatCommand::StartVanguardEquipRefit {
+                warrior_id: "swar_1".into(),
+                slot_items: BTreeMap::from([("armor_shell".into(), Some("wgit_1".into()))]),
+            },
+            SeatCommand::CancelVanguardRefit {
+                job_id: "wgrf_1".into(),
+            },
+            SeatCommand::EmbarkVanguardWarrior {
+                warrior_id: "swar_1".into(),
+                ship_id: Some("ship_1".into()),
+            },
+            SeatCommand::CustomizeVanguardWarrior {
+                warrior_id: "swar_1".into(),
+                custom_name: Some("凯恩".into()),
+                honorific_title: Some("破星之刃".into()),
+            },
+            SeatCommand::StartVanguardRevival {
+                warrior_id: "swar_1".into(),
+                deluxe_protocol: true,
+            },
+            SeatCommand::CancelVanguardRevival {
+                job_id: "vrev_1".into(),
+            },
+            SeatCommand::ConsolidateStrikeFleets,
+            SeatCommand::CancelSystemClaim {
+                system_id: "sys_1".into(),
+            },
+            SeatCommand::CancelColonization {
+                planet_id: "pl_1".into(),
+            },
+            SeatCommand::CancelDemobilization {
+                planet_id: "pl_0".into(),
+                cohort_id: "demob_1".into(),
+            },
+            SeatCommand::CancelScienceProbe {
+                probe_id: "prb_1".into(),
+            },
+            SeatCommand::CancelNavalOverhaul {
+                job_id: "ovh_1".into(),
+            },
+            SeatCommand::CancelShipRefit {
+                job_id: "rft_1".into(),
+            },
+            SeatCommand::CancelImperialDispatch {
+                dispatch_id: "dsp_1".into(),
+            },
+            SeatCommand::CancelLogisticsConvoy {
+                convoy_id: "cvy_1".into(),
+            },
+            SeatCommand::CancelProcurementContract {
+                contract_id: "ctr_1".into(),
+            },
+            SeatCommand::CancelInstitutionRollout {
+                runtime_id: "inst_law_1".into(),
             },
             SeatCommand::CustomAction {
                 action_id: "set_seat_custom_note".into(),
