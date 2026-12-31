@@ -1,6 +1,7 @@
 //! Web HTTP + WebSocket server hosting the native `web/` frontend and the V2 Asymmetric
 //! Two-Player Multiplayer Authoritative Room Server (`/api/room.*` + `/ws/rooms/{room_id}`).
 
+mod dev_reload;
 mod room;
 mod ws;
 
@@ -10,7 +11,7 @@ use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
 use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -19,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::services::ServeDir;
 
+use crate::dev_reload::{UiHotReloadHub, UiReloadKind};
 use crate::room::{
     CreateRoomReq, JoinRoomReq, RoomClockReq, RoomCmdReq, RoomManager, RoomStepReq, RoomToggleAiReq,
 };
@@ -28,6 +30,7 @@ use crate::ws::OriginPolicy;
 pub struct ServerState {
     pub rooms: Arc<RoomManager>,
     pub origin_policy: Arc<OriginPolicy>,
+    pub ui_reload: Arc<UiHotReloadHub>,
 }
 
 #[derive(Debug, Parser)]
@@ -48,6 +51,12 @@ struct Cli {
     /// 额外信任的 WebSocket Origin 白名单（可重复传入，例如 --allow-origin https://game.example.com）
     #[arg(long = "allow-origin")]
     allow_origins: Vec<String>,
+    /// 显式开启前端 UI 热重载（监听 web/ 并提供 SSE 推送与无缓存 ESM/CSS 热替换；本机回环默认开启）
+    #[arg(long, conflicts_with = "no_ui_hot_reload")]
+    ui_hot_reload: bool,
+    /// 显式关闭前端 UI 热重载
+    #[arg(long, conflicts_with = "ui_hot_reload")]
+    no_ui_hot_reload: bool,
 }
 
 async fn health(State(st): State<ServerState>) -> impl IntoResponse {
@@ -57,7 +66,64 @@ async fn health(State(st): State<ServerState>) -> impl IntoResponse {
         "v2_multiplayer": true,
         "cpu_threads": rayon::current_num_threads(),
         "lua_v2_revision": st.rooms.lua_revision(),
+        "ui_hot_reload": st.ui_reload.enabled(),
+        "ui_hot_gen": st.ui_reload.current_gen(),
     }))
+}
+
+async fn dev_ui_status(State(st): State<ServerState>) -> impl IntoResponse {
+    Json(st.ui_reload.status())
+}
+
+async fn dev_ui_events(State(st): State<ServerState>) -> Response {
+    Arc::clone(&st.ui_reload).sse_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DevUiReloadReq {
+    #[serde(default)]
+    kind: Option<UiReloadKind>,
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+async fn dev_ui_reload(
+    State(st): State<ServerState>,
+    MaybePeerAddr(peer): MaybePeerAddr,
+    body: Option<Json<DevUiReloadReq>>,
+) -> Response {
+    if !st.ui_reload.enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "hot_reload_disabled", "message": "前端热重载未开启" } })),
+        )
+            .into_response();
+    }
+    if peer.is_some_and(|addr| !addr.ip().is_loopback()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": { "code": "loopback_only", "message": "仅允许本机触发前端热重载" } })),
+        )
+            .into_response();
+    }
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let event = match req.kind {
+        Some(kind) => st.ui_reload.emit_manual(kind, req.files),
+        None => {
+            if !req.files.is_empty() {
+                st.ui_reload
+                    .emit_files(req.files)
+                    .unwrap_or_else(|| st.ui_reload.emit_manual(UiReloadKind::Js, Vec::new()))
+            } else {
+                st.ui_reload.emit_manual(UiReloadKind::Js, Vec::new())
+            }
+        }
+    };
+    (StatusCode::OK, Json(json!({ "ok": true, "event": event }))).into_response()
+}
+
+async fn serve_hot_web(State(st): State<ServerState>, method: Method, uri: Uri) -> Response {
+    st.ui_reload.serve_web_request(&method, &uri).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +250,7 @@ async fn v2_schema(State(st): State<ServerState>) -> impl IntoResponse {
             "ship_deck_preview": "POST /api/v2/ship_deck.preview",
             "ship_refit_preview": "POST /api/v2/ship_refit.preview",
             "society_preview": "POST /api/v2/society.preview",
+            "explain": "POST /api/v2/explain",
             "order_quote": "POST /api/v2/order.quote",
             "ws_stream": "GET /ws/rooms/{room_id}"
         },
@@ -198,6 +265,21 @@ async fn v2_catalog(State(st): State<ServerState>) -> impl IntoResponse {
 async fn room_list(State(st): State<ServerState>) -> impl IntoResponse {
     let rooms = st.rooms.list_rooms();
     Json(json!({ "rooms": rooms }))
+}
+
+#[derive(Deserialize)]
+struct ExplainRequest {
+    room_id: String,
+    token: String,
+    kind: String,
+    id: String,
+}
+
+async fn v2_explain(State(st): State<ServerState>, Json(req): Json<ExplainRequest>) -> Response {
+    match st.rooms.explain(&req.room_id, &req.token, req.kind, req.id).await {
+        Some(response) => Json(response).into_response(),
+        None => (StatusCode::FORBIDDEN, Json(json!({"error":{"message":"当前席位无此项情报"}}))).into_response(),
+    }
 }
 
 async fn room_snapshot(
@@ -483,6 +565,8 @@ async fn v2_ship_layout_preview(
 
 #[derive(Debug, Deserialize)]
 struct ShipDeckPreviewReq {
+    room_id: Option<String>,
+    token: Option<String>,
     #[serde(default)]
     chassis: Option<sc_core::v2::ship_blocks::BlockChassisTier>,
     #[serde(default)]
@@ -499,7 +583,8 @@ async fn v2_ship_deck_preview(
     State(st): State<ServerState>,
     Json(req): Json<ShipDeckPreviewReq>,
 ) -> impl IntoResponse {
-    let active_data = st.rooms.current_data();
+    let ((active_data, _), _) =
+        st.rooms.preview_context(req.room_id.as_deref(), req.token.as_deref());
     let target_chassis = req
         .chassis
         .or_else(|| req.deck_layout.as_ref().map(|l| l.chassis))
@@ -800,8 +885,12 @@ async fn rpc_dispatch(
 }
 
 pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
-    Router::new()
+    let hot_reload = state.ui_reload.enabled();
+    let api = Router::new()
         .route("/api/health", get(health))
+        .route("/api/dev/ui-status", get(dev_ui_status))
+        .route("/api/dev/ui-events", get(dev_ui_events))
+        .route("/api/dev/ui-reload", post(dev_ui_reload))
         .route("/api/v2/schema", get(v2_schema))
         .route("/api/v2/catalog", get(v2_catalog))
         .route("/api/room.create", post(room_create))
@@ -821,11 +910,17 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/v2/ship_refit.preview", post(v2_ship_refit_preview))
         .route("/api/v2/wargear.preview", post(v2_wargear_preview))
         .route("/api/v2/society.preview", post(v2_society_preview))
+        .route("/api/v2/explain", post(v2_explain))
         .route("/api/v2/order.quote", post(v2_order_quote))
         .route("/ws/rooms/{room_id}", get(ws_room_route))
-        .route("/api/{method}", post(rpc_dispatch))
-        .with_state(state)
-        .fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
+        .route("/api/{method}", post(rpc_dispatch));
+
+    if hot_reload {
+        api.fallback(serve_hot_web).with_state(state)
+    } else {
+        api.with_state(state)
+            .fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
+    }
 }
 
 #[tokio::main]
@@ -841,26 +936,40 @@ async fn main() {
         .parse()
         .expect("无效的监听地址");
     let allow_lan = cli.allow_lan_origins || !addr.ip().is_loopback();
+    let ui_hot_reload_enabled = if cli.no_ui_hot_reload {
+        false
+    } else if cli.ui_hot_reload {
+        true
+    } else {
+        addr.ip().is_loopback()
+    };
     let origin_policy = Arc::new(OriginPolicy {
         allow_lan,
         extra_origins: cli.allow_origins,
     });
 
     let rooms = Arc::new(RoomManager::new(v2_db_path, scripts_dir));
+    let ui_reload = UiHotReloadHub::new(web_dir.clone(), ui_hot_reload_enabled);
     let restored_count = rooms.list_rooms().len();
     let state = ServerState {
         rooms,
         origin_policy,
+        ui_reload,
     };
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("端口绑定失败");
     println!(
-        "StarCompany V2 双人联机与 Web 控制台已启动: http://{addr}/ (CPU 线程: {}, 恢复持久化房间: {}, LAN Origin: {})",
+        "StarCompany V2 双人联机与 Web 控制台已启动: http://{addr}/ (CPU 线程: {}, 恢复持久化房间: {}, LAN Origin: {}, 前端热重载: {})",
         rayon::current_num_threads(),
         restored_count,
-        if allow_lan { "已开启" } else { "仅本机" }
+        if allow_lan { "已开启" } else { "仅本机" },
+        if ui_hot_reload_enabled {
+            "已开启 (监听 web/)"
+        } else {
+            "已关闭"
+        }
     );
     axum::serve(
         listener,

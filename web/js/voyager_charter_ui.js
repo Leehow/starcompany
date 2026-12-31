@@ -105,33 +105,33 @@ function renderVoyagerRdAndUpgradeStripHtml(ch, role, licensedIdsSet) {
   }
 
   return `
-    <div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(15,23,42,0.55);border:1px solid rgba(192,132,252,0.28)">
-      <div class="v2-between" style="flex-wrap:wrap;gap:6px;font-size:11px">
-        <div class="v2-row v2-mono" style="gap:6px;flex-wrap:wrap">
+    <div class="brief">
+      <div class="v2-between">
+        <div class="v2-row v2-mono">
           <span class="v2-pill v2-pill-cyan">🧬 世家实证代际 Gen.${gen}</span>
           <span class="v2-pill ${blocksUp > 0 ? 'v2-pill-good' : ''}">Block ${blkNum} (自研进坞迭代 +${blocksUp})</span>
           ${cellCnt > 0 ? `<span class="v2-pill">${cellCnt}格${isTitan ? '泰坦方舟' : '大型巨轮'} (3A船壳格数恒定)</span>` : ''}
           ${ch.active_titan_commission_id ? `<span class="v2-pill v2-pill-gold">🏗 已发布16格泰坦整舰大单 ${escapeHtml(ch.active_titan_commission_id)}</span>` : ''}
         </div>
-        <span class="v2-mono" style="color:#d8b4fe">深空研发积累 <b>${rdPts}</b> / ${rdReq} (${rdPct}%)</span>
+        <span class="v2-mono">深空研发积累 <b>${rdPts}</b> / ${rdReq} (${rdPct}%)</span>
       </div>
-      <div class="v2-bar" style="height:5px;margin-top:4px">
-        <div class="v2-bar-fill" style="width:${rdPct}%;background:#c084fc"></div>
+      <div class="v2-bar">
+        <div class="v2-bar-fill" style="width:${rdPct}%"></div>
       </div>
       ${ch.pending_upgrade_title_zh ? `
-        <div class="v2-mono" style="font-size:10.8px;color:#e9d5ff;margin-top:4px">
+        <div class="v2-mono">
           🔬 待进坞改装方案：<b>${escapeHtml(ch.pending_upgrade_title_zh)}</b>
           ${pendingComps.length > 0 ? ` · 随舰自造备件需求 ${pendingComps.map(([k, q]) => `${escapeHtml(k)}×${num(q, 0)}`).join(' + ')}` : ''}
         </div>
       ` : ''}
       ${customBps.length > 0 ? `
-        <div class="v2-muted v2-mono" style="font-size:10.5px;margin-top:3px">
+        <div class="v2-muted v2-mono">
           自研特化型号：${customBps.slice(-3).map((b) => escapeHtml(b)).join(' · ')}
         </div>
       ` : ''}
       ${patents.length > 0 ? `
-        <div class="v2-row" style="gap:6px;flex-wrap:wrap;margin-top:5px;align-items:center">
-          <span class="v2-mono" style="font-size:10.8px;color:#fde68a">📜 世家挂牌深空专利：</span>
+        <div class="v2-row">
+          <span class="v2-mono">📜 世家挂牌深空专利：</span>
           ${patents.map((pid) => {
             const alreadyLicensed = licensedIdsSet && (licensedIdsSet.has(pid) || licensedIdsSet.has(`voyager:${ch.house_id}`));
             if (role === 'corp') {
@@ -161,15 +161,15 @@ export function renderLordVoyagerChartersHtml(view) {
   const readyCandidates = candidates.filter((c) => c.ready_to_grant);
 
   return `
-    <div class="v2-card" data-morph-key="lord-voyager-charter-panel" style="border-color:rgba(56,189,248,0.38)">
-      <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+    <div class="v2-card" data-morph-key="lord-voyager-charter-panel">
+      <div class="v2-between">
         <div>
-          <strong style="font-size:15px;color:#7dd3fc">⚓ 特许远洋行商世家 ·《星海行商皇状》与星海自由游商船团</strong>
-          <div class="v2-muted" style="font-size:11.5px;margin-top:2px">
+          <strong>⚓ 特许远洋行商世家 ·《星海行商皇状》与星海自由游商船团</strong>
+          <div class="v2-muted">
             未受封的富贵世家可向皇室缴纳特许金，定制远洋巨轮跨星系跑商套利并按净利上缴贡税（与世袭星球封地二选一）。
           </div>
         </div>
-        <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+        <div class="v2-row">
           <span class="v2-pill ${vb.capital_ark_unlocked ? 'v2-pill-good' : 'v2-pill-warn'} v2-mono">
             重坞泊位 空闲 ${num(vb.capital_berths_free)}/${num(vb.capital_berths_total)} · 巨轮估价 ~${fmt(vb.estimated_capital_ark_price, 0)} Cr
           </span>
@@ -178,21 +178,21 @@ export function renderLordVoyagerChartersHtml(view) {
       </div>
 
       ${petitions.length > 0 ? `
-        <div class="v2-col" style="gap:8px;margin-bottom:10px">
+        <div class="v2-col">
           ${petitions.map((p) => `
-            <div class="v2-bay-card" data-morph-key="lord-voyager-pet-${escapeHtml(p.house_id)}" style="border-color:rgba(251,191,36,0.55);background:rgba(30,41,59,0.65)">
-              <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+            <div class="v2-bay-card" data-morph-key="lord-voyager-pet-${escapeHtml(p.house_id)}">
+              <div class="v2-between">
                 <div>
-                  <strong style="font-size:14px;color:#fde68a">📜 ${escapeHtml(p.house_name)}</strong>
-                  <span class="v2-pill v2-pill-gold" style="margin-left:6px">${escapeHtml(p.stage_label)}</span>
+                  <strong>📜 ${escapeHtml(p.house_name)}</strong>
+                  <span class="v2-pill v2-pill-gold">${escapeHtml(p.stage_label)}</span>
                 </div>
-                <span class="v2-mono" style="font-size:12px">
+                <span class="v2-mono">
                   氏族现金 <b>${fmt(p.cash, 1)} Cr</b>
                 </span>
               </div>
-              <div class="v2-muted" style="font-size:11.5px;margin-top:4px">${escapeHtml(p.last_status_note)}</div>
-              <div class="v2-row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
-                <select class="v2-select" data-voyager-due-select="${escapeHtml(p.house_id)}" style="flex:1;min-width:240px">
+              <div class="v2-muted">${escapeHtml(p.last_status_note)}</div>
+              <div class="v2-row">
+                <select class="v2-select" data-voyager-due-select="${escapeHtml(p.house_id)}">
                   ${renderDueBpOptionsHtml(schedule, p.voyage_due_bp || 2500)}
                 </select>
                 <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-review-voyage-charter="${escapeHtml(p.house_id)}" data-approve="false">驳回留京</button>
@@ -204,20 +204,20 @@ export function renderLordVoyagerChartersHtml(view) {
       ` : ''}
 
       ${readyCandidates.length > 0 ? `
-        <div class="v2-col" style="gap:6px;margin-bottom:10px">
+        <div class="v2-col">
           ${readyCandidates.map((c) => `
             <div class="v2-bay-card" data-morph-key="lord-voyager-cand-${escapeHtml(c.house_id)}">
-              <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+              <div class="v2-between">
                 <div>
                   <strong>${escapeHtml(c.house_name)}</strong>
-                  <span class="v2-pill v2-pill-cyan" style="margin-left:6px">财力达标可主动赐状</span>
+                  <span class="v2-pill v2-pill-cyan">财力达标可主动赐状</span>
                 </div>
-                <span class="v2-mono" style="font-size:11.5px">
+                <span class="v2-mono">
                   现金 ${fmt(c.cash, 0)} + 可变现 ${fmt(c.liquidatable_proceeds, 0)} = <b class="v2-good">${fmt(c.total_liquidatable, 0)} Cr</b>
                 </span>
               </div>
-              <div class="v2-row" style="gap:8px;margin-top:6px;flex-wrap:wrap">
-                <select class="v2-select" data-voyager-due-select="${escapeHtml(c.house_id)}" style="flex:1;min-width:240px">
+              <div class="v2-row">
+                <select class="v2-select" data-voyager-due-select="${escapeHtml(c.house_id)}">
                   ${renderDueBpOptionsHtml(schedule, 2500)}
                 </select>
                 <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-review-voyage-charter="${escapeHtml(c.house_id)}" data-approve="true">⚓ 特旨颁授星海行商皇状</button>
@@ -230,37 +230,37 @@ export function renderLordVoyagerChartersHtml(view) {
       ${activeCharters.length === 0 && petitions.length === 0 ? `
         <div class="v2-empty">当前尚无启航的特许远洋行商世家。待首都未受封氏族积累足够净值且特许船厂解锁大型船壳后，将自动呈递《星海行商皇状》请愿。</div>
       ` : activeCharters.length > 0 ? `
-        <div class="v2-col" style="gap:8px">
+        <div class="v2-col">
           ${activeCharters.map((ch) => {
             const cls = STAGE_PILL_CLS[ch.stage_kind] || '';
             const dueLbl = ch.voyage_due_bp != null ? (DUE_BP_LABELS[ch.voyage_due_bp] || `${ch.voyage_due_bp} bp`) : '-';
             return `
               <div class="v2-bay-card" data-morph-key="lord-voyager-active-${escapeHtml(ch.house_id)}">
-                <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                <div class="v2-between">
                   <div>
-                    <strong style="color:#f6e3b4">${escapeHtml(ch.house_name)}</strong>
-                    <span class="v2-pill ${cls}" style="margin-left:6px">${escapeHtml(ch.stage_label)}</span>
-                    <span class="v2-pill" style="margin-left:4px">${escapeHtml(dueLbl)}</span>
+                    <strong>${escapeHtml(ch.house_name)}</strong>
+                    <span class="v2-pill ${cls}">${escapeHtml(ch.stage_label)}</span>
+                    <span class="v2-pill">${escapeHtml(dueLbl)}</span>
                   </div>
-                  <span class="v2-mono" style="font-size:11.5px">
+                  <span class="v2-mono">
                     已缴特许金 <b class="v2-gold">${fmt(ch.charter_fee_paid, 1)}</b>
                     · 累计贡税 <b class="v2-good">${fmt(ch.cumulative_tribute_paid, 1)} Cr</b>
                     ${ch.cash != null ? ` · 现金 <b>${fmt(ch.cash, 1)}</b>` : ''}
                   </span>
                 </div>
                 ${ch.flagship_name ? `
-                  <div class="v2-between v2-mono" style="font-size:11.5px;margin-top:5px;color:#cbd5e1;flex-wrap:wrap;gap:8px">
+                  <div class="v2-between v2-mono">
                     <span>🚢 旗舰：<b>${escapeHtml(ch.flagship_name)}</b> · 随舰 <b>${num(ch.embarked_persons)}</b> 人 · 装修升级 ${num(ch.fitout_upgrades_count)} 次</span>
                     <span>航线：${escapeHtml(ch.current_system_name || '-')} → <b>${escapeHtml(ch.dest_system_name || '-')}</b> (${num(ch.travel_days_left)}d)</span>
                   </div>
                 ` : ch.build_job_or_ship_id ? `
-                  <div class="v2-mono" style="font-size:11.5px;margin-top:5px;color:#93c5fd">
+                  <div class="v2-mono">
                     🏗 造舰单号：<b>${escapeHtml(ch.build_job_or_ship_id)}</b> · 合同价 ${fmt(ch.contracted_price, 1)} Cr
                     ${ch.build_progress_pct != null ? ` · 船台进度 <b>${num(ch.build_progress_pct)}%</b>` : ' · 待特许船厂排产接单'}
                   </div>
                 ` : ''}
                 ${(ch.stage_kind === 'operating' || ch.stage_kind === 'distressed') ? `
-                  <div class="v2-between" style="font-size:11px;margin-top:5px;flex-wrap:wrap;gap:6px">
+                  <div class="v2-between">
                     <div>${renderCargoLotsStripHtml(ch.cargo_lots)}</div>
                     <span class="v2-mono v2-muted">
                       上月净利 <b>${fmt(ch.last_month_net_profit, 1)}</b> · 抵亏结转 <b>${fmt(ch.loss_carry, 1)}</b> · 实缴贡税 <b class="v2-good">${fmt(ch.last_month_tribute_paid, 1)}</b>
@@ -269,14 +269,14 @@ export function renderLordVoyagerChartersHtml(view) {
                   </div>
                 ` : ''}
                 ${renderVoyagerRdAndUpgradeStripHtml(ch, 'lord', null)}
-                <div class="v2-muted" style="font-size:11px;margin-top:4px">${escapeHtml(ch.last_status_note)}</div>
+                <div class="v2-muted">${escapeHtml(ch.last_status_note)}</div>
               </div>
             `;
           }).join('')}
         </div>
       ` : ''}
 
-      <details class="v2-fold" data-fold-key="lord_nomad_guilds" style="margin-top:10px">
+      <details class="v2-fold" data-fold-key="lord_nomad_guilds">
         <summary>
           <div class="v2-row">
             <strong>🌌 过境星海自由游商船团动态</strong>
@@ -292,10 +292,10 @@ export function renderLordVoyagerChartersHtml(view) {
                   <strong>${escapeHtml(g.name)}</strong>
                   <span class="v2-pill v2-mono">${num(g.ship_count)} 艘巨轮 · ${num(g.embarked_persons)} 人</span>
                 </div>
-                <div class="v2-mono v2-muted" style="font-size:11px;margin-top:3px">
+                <div class="v2-mono v2-muted">
                   旗舰 ${escapeHtml(g.flagship_name)} · ${escapeHtml(g.current_system_name)} → ${escapeHtml(g.dest_system_name)} (${num(g.travel_days_left)}d)
                 </div>
-                <div class="v2-mono" style="font-size:11px;margin-top:3px">
+                <div class="v2-mono">
                   船团资本 <b>${fmt(g.cash, 0)} Cr</b> · 累计向各国缴关税/港务税 <b class="v2-good">${fmt(g.cumulative_tariffs_and_dues_paid, 1)} Cr</b>
                 </div>
               </div>
@@ -333,11 +333,11 @@ export function renderCorpVoyagerCommissionsHtml(view) {
   const totalBerths = num(vb.capital_berths_total, 0);
 
   return `
-    <div class="v2-card" data-morph-key="corp-voyager-commissions-panel" style="border-color:rgba(56,189,248,0.42)">
-      <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+    <div class="v2-card" data-morph-key="corp-voyager-commissions-panel">
+      <div class="v2-between">
         <div>
-          <strong style="font-size:15px;color:#7dd3fc">🚢 远洋特许巨轮 & 星海自由游商船团高毛利定制大单 (${commissions.length} 份)</strong>
-          <div class="v2-muted" style="font-size:11.5px;margin-top:2px">
+          <strong>🚢 远洋特许巨轮 & 星海自由游商船团高毛利定制大单 (${commissions.length} 份)</strong>
+          <div class="v2-muted">
             特许远洋行商世家变产后与星海自由游商船团攒满 8,500 Cr 后将在此发布高溢价「远洋特许巨轮」大单（签约立收 75% 首付备料入坞，完工交舰自动释放 25% 托管尾款）。
           </div>
         </div>
@@ -349,25 +349,25 @@ export function renderCorpVoyagerCommissionsHtml(view) {
       ${commissions.length === 0 ? `
         <div class="v2-empty">当前暂无待接的远洋特许巨轮或游商方舟悬赏单。下方可实时追踪各游商船团资本积累进度与行商世家动态！</div>
       ` : `
-        <div class="v2-col" style="gap:8px;margin-bottom:10px">
+        <div class="v2-col">
           ${commissions.map((c) => {
             const isNomad = c.client_kind === 'nomad_guild';
             return `
-              <div class="v2-bay-card" data-morph-key="corp-vcomm-${escapeHtml(c.commission_id)}" style="border-color:rgba(52,211,153,0.48)">
-                <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+              <div class="v2-bay-card" data-morph-key="corp-vcomm-${escapeHtml(c.commission_id)}">
+                <div class="v2-between">
                   <div>
-                    <strong style="color:#fde68a">${escapeHtml(c.title_zh)}</strong>
-                    <span class="v2-pill ${isNomad ? 'v2-pill-cyan' : 'v2-pill-gold'}" style="margin-left:6px">
+                    <strong>${escapeHtml(c.title_zh)}</strong>
+                    <span class="v2-pill ${isNomad ? 'v2-pill-cyan' : 'v2-pill-gold'}">
                       ${isNomad ? '🌌 星海自由游商团' : '👑 特许远洋行商世家'}
                     </span>
                   </div>
-                  <span class="v2-mono" style="font-size:12.5px">
+                  <span class="v2-mono">
                     总报价 <b class="v2-good">${fmt(c.offered_price, 1)} Cr</b>
-                    <span class="v2-muted" style="font-size:11px">(首付 ${fmt(c.advance_tranche, 1)} + 尾款托管 ${fmt(c.delivery_retention, 1)} · 剩 ${num(c.days_left)}d)</span>
+                    <span class="v2-muted">(首付 ${fmt(c.advance_tranche, 1)} + 尾款托管 ${fmt(c.delivery_retention, 1)} · 剩 ${num(c.days_left)}d)</span>
                   </span>
                 </div>
-                <div class="v2-row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
-                  <select class="v2-select" data-vcomm-bp="${escapeHtml(c.commission_id)}" style="flex:1;min-width:220px">
+                <div class="v2-row">
+                  <select class="v2-select" data-vcomm-bp="${escapeHtml(c.commission_id)}">
                     <option value="">自动合成积木式「远洋特许武装商船方舟」</option>
                     ${bps.map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.name)} (Block ${num(b.block_number, 1)}${b.estimated_cost != null ? ` · 工料~${fmt(b.estimated_cost, 0)}` : ''})</option>`).join('')}
                   </select>
@@ -385,8 +385,8 @@ export function renderCorpVoyagerCommissionsHtml(view) {
                     .filter((s) => s && s.capabilities?.can_voyage_flagship);
                   if (readyShips.length === 0) return '';
                   return `
-                    <div class="v2-row" style="margin-top:6px;gap:6px;flex-wrap:wrap">
-                      <select class="v2-select" data-vcomm-existing-ship="${escapeHtml(c.commission_id)}" style="flex:1;min-width:220px">
+                    <div class="v2-row">
+                      <select class="v2-select" data-vcomm-existing-ship="${escapeHtml(c.commission_id)}">
                         ${readyShips.map((s) => `<option value="${escapeHtml(s.id)}">现船：${escapeHtml(s.name)} (${escapeHtml(s.block_eval?.dynamic_class_name || s.hull_class)} · 锁骨架改行商旗舰)</option>`).join('')}
                       </select>
                       <button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-sell-existing-voyager-comm="${escapeHtml(c.commission_id)}">
@@ -411,20 +411,20 @@ export function renderCorpVoyagerCommissionsHtml(view) {
         </summary>
         <div class="v2-fold-body">
           ${activeVoyagers.length > 0 ? `
-            <div class="v2-col" style="gap:8px;margin-bottom:10px">
+            <div class="v2-col">
               ${activeVoyagers.map((ch) => `
                 <div class="v2-bay-card" data-morph-key="corp-voyager-vip-${escapeHtml(ch.house_id)}">
-                  <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                  <div class="v2-between">
                     <div>
-                      <strong style="color:#fde68a">👑 ${escapeHtml(ch.house_name)}</strong>
-                      <span class="v2-pill ${STAGE_PILL_CLS[ch.stage_kind] || ''}" style="margin-left:6px">${escapeHtml(ch.stage_label)}</span>
+                      <strong>👑 ${escapeHtml(ch.house_name)}</strong>
+                      <span class="v2-pill ${STAGE_PILL_CLS[ch.stage_kind] || ''}">${escapeHtml(ch.stage_label)}</span>
                     </div>
-                    <span class="v2-mono" style="font-size:11.5px">
+                    <span class="v2-mono">
                       ${ch.flagship_name ? `旗舰 <b>${escapeHtml(ch.flagship_name)}</b> · ` : ''}累计资本开支 <b class="v2-good">${fmt(ch.cumulative_capex_spent, 1)} Cr</b>
                     </span>
                   </div>
                   ${renderVoyagerRdAndUpgradeStripHtml(ch, 'corp', licensedIdsSet)}
-                  <div class="v2-muted" style="font-size:11px;margin-top:4px">${escapeHtml(ch.last_status_note)}</div>
+                  <div class="v2-muted">${escapeHtml(ch.last_status_note)}</div>
                 </div>
               `).join('')}
             </div>
@@ -438,10 +438,10 @@ export function renderCorpVoyagerCommissionsHtml(view) {
                     订舰蓄资 ${num(g.threshold_progress_pct)}% (${fmt(g.cash, 0)}/${fmt(g.commission_threshold, 0)} Cr)
                   </span>
                 </div>
-                <div class="v2-mono v2-muted" style="font-size:11px;margin-top:4px">
+                <div class="v2-mono v2-muted">
                   现役巨轮 ${num(g.ship_count)} 艘 (已交付定制 ${num(g.commissions_completed)} 艘) · ${escapeHtml(g.current_system_name)} → ${escapeHtml(g.dest_system_name)}
                 </div>
-                <div class="v2-muted" style="font-size:11px;margin-top:2px">${escapeHtml(g.last_status_note)}</div>
+                <div class="v2-muted">${escapeHtml(g.last_status_note)}</div>
               </div>
             `).join('')}
           </div>

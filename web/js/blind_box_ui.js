@@ -66,7 +66,7 @@ function renderFrontierSelectHtml(sampleId, recommendedFrontier) {
     const tag = isRec ? `${fr.label} (★1.35x 共振推荐)` : fr.label;
     return `<option value="${escapeHtml(fr.id)}" ${isRec ? 'selected' : ''}>${escapeHtml(tag)}</option>`;
   }).join('');
-  return `<select class="v2-select" data-bbx-frontier-sel="${escapeHtml(sampleId)}" style="font-size:11.5px;padding:3px 6px">${opts}</select>`;
+  return `<select class="v2-select" data-bbx-frontier-sel="${escapeHtml(sampleId)}">${opts}</select>`;
 }
 
 function renderLootPillsHtml(report) {
@@ -102,38 +102,38 @@ export function renderBlindBoxStarMapAlertsHtml(view) {
   }
 
   return `
-    <div class="v2-card" data-morph-key="blind-box-starmap-panel" style="border-color:${pending.length > 0 ? 'rgba(245,158,11,0.58)' : 'rgba(56,189,248,0.36)'}">
-      <div class="v2-between" style="gap:6px;flex-wrap:wrap;margin-bottom:6px">
+    <div class="v2-card" data-morph-key="blind-box-starmap-panel">
+      <div class="v2-between">
         <div>
-          <strong style="font-size:13.5px;color:${pending.length > 0 ? '#fcd34d' : '#7dd3fc'}">
+          <strong>
             🔭 深空神秘盲盒预警与异星科研样本库
           </strong>
-          <div class="v2-muted" style="font-size:11px;margin-top:2px">
+          <div class="v2-muted">
             深空航段不刷固定明牌目标，由航线偏远度、热辐射与自引力特征暗算触发，直接按舰体真实积木拓扑与承力龙骨结算。
           </div>
         </div>
-        <div class="v2-row" style="gap:4px;flex-wrap:wrap">
+        <div class="v2-row">
           ${pending.length > 0 ? `<span class="v2-pill v2-pill-warn v2-mono">待决预警 ${pending.length}</span>` : ''}
           ${unredeemedSamples.length > 0 ? `<span class="v2-pill v2-pill-cyan v2-mono">待破译样本 ${unredeemedSamples.length}</span>` : ''}
         </div>
       </div>
 
       ${pending.map((a) => `
-        <div class="v2-bay-card" data-morph-key="bbx-alert-${escapeHtml(a.id)}" style="padding:9px 10px;margin-top:7px;border-color:rgba(245,158,11,0.45);background:rgba(120,53,15,0.16)">
-          <div class="v2-between" style="gap:6px;flex-wrap:wrap">
-            <strong style="color:#fde68a;font-size:12.5px">⚠ 【深空奇遇】${escapeHtml(a.fuzzy_signature_title_zh)}</strong>
+        <div class="v2-bay-card" data-morph-key="bbx-alert-${escapeHtml(a.id)}">
+          <div class="v2-between">
+            <strong>⚠ 【深空奇遇】${escapeHtml(a.fuzzy_signature_title_zh)}</strong>
             <span class="v2-pill v2-pill-warn v2-mono">D${num(a.expires_day)} 前抉择</span>
           </div>
-          <div class="v2-muted" style="font-size:11.5px;margin-top:3px">
+          <div class="v2-muted">
             舰船：<b>${escapeHtml(a.primary_ship_name)}</b> · 航段：${escapeHtml(a.from_system_name)} → ${escapeHtml(a.to_system_name)} (偏远度 ${fmtBpPct(a.route_remoteness_bp)} · 传感 ${fmtBpPct(a.sensor_rating_bp)})
           </div>
-          <div style="font-size:11.5px;color:#e2e8f0;margin-top:4px;line-height:1.45">
+          <div>
             ${escapeHtml(a.fuzzy_sensor_hint_zh)}
           </div>
-          <div class="v2-muted v2-mono" style="font-size:10.5px;margin-top:3px">
+          <div class="v2-muted v2-mono">
             传感置信度：${escapeHtml(a.confidence_band_zh)}
           </div>
-          <div class="v2-row" style="gap:5px;flex-wrap:wrap;margin-top:7px">
+          <div class="v2-row">
             <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-bbx-resolve="${escapeHtml(a.id)}" data-bbx-tactic="investigate_and_engage">
               ⚔ 抵近勘测与迎击 (夺样本/缉私)
             </button>
@@ -148,20 +148,20 @@ export function renderBlindBoxStarMapAlertsHtml(view) {
       `).join('')}
 
       ${unredeemedSamples.length > 0 ? `
-        <div style="margin-top:8px;padding-top:7px;border-top:1px dashed rgba(125,211,252,0.24)">
-          <div class="v2-mono" style="font-size:11px;color:#7dd3fc;margin-bottom:5px">
+        <div>
+          <div class="v2-mono">
             🧬 盲盒限定异星珍稀科研样本库 (${unredeemedSamples.length} 份可注入专精前沿突破)
           </div>
           ${unredeemedSamples.map((sp) => `
-            <div class="v2-bay-card" data-morph-key="bbx-relic-${escapeHtml(sp.id)}" style="padding:8px 9px;margin-top:5px">
-              <div class="v2-between" style="gap:6px;flex-wrap:wrap">
-                <strong style="font-size:12px;color:#bae6fd">✦ ${escapeHtml(sp.label_zh)}</strong>
+            <div class="v2-bay-card" data-morph-key="bbx-relic-${escapeHtml(sp.id)}">
+              <div class="v2-between">
+                <strong>✦ ${escapeHtml(sp.label_zh)}</strong>
                 <span class="v2-pill v2-pill-cyan v2-mono">+${fmt(sp.rd_work_bonus, 0)} 科研功${sp.bio_lab_catalyzed ? ' · 生物实验室催化' : ''}</span>
               </div>
-              <div class="v2-muted" style="font-size:11px;margin-top:2px">
+              <div class="v2-muted">
                 采集舰：${escapeHtml(sp.source_ship_name)} · 推荐共振方向：${escapeHtml(sp.recommended_frontier_label_zh)}
               </div>
-              <div class="v2-row" style="gap:5px;flex-wrap:wrap;margin-top:6px">
+              <div class="v2-row">
                 ${renderFrontierSelectHtml(sp.id, sp.recommended_frontier)}
                 <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-bbx-redeem="${escapeHtml(sp.id)}">
                   🔬 破译兑换跨代突破
@@ -173,25 +173,25 @@ export function renderBlindBoxStarMapAlertsHtml(view) {
       ` : ''}
 
       ${reports.length > 0 ? `
-        <details class="v2-fold" data-morph-key="bbx-history-fold" style="margin-top:8px">
-          <summary style="font-size:11.5px">
+        <details class="v2-fold" data-morph-key="bbx-history-fold">
+          <summary>
             <span>📜 近期深空奇遇与积木拓扑抗冲击记录 (${reports.length} 条)</span>
             <span class="v2-fold-chevron"></span>
           </summary>
-          <div class="v2-fold-body" style="padding-top:6px">
+          <div class="v2-fold-body">
             ${reports.slice(0, 5).map((r) => `
-              <div style="padding:6px 0;border-bottom:1px dashed rgba(148,163,184,0.15);font-size:11.5px">
-                <div class="v2-between" style="gap:6px;flex-wrap:wrap">
+              <div>
+                <div class="v2-between">
                   <strong>D${num(r.day)} · ${escapeHtml(r.primary_ship_name)} · 【${escapeHtml(r.archetype_title_zh)}】</strong>
                   <span class="v2-pill v2-mono">龙骨峰值应力 ${fmtBpPct(r.post_impact_edge_util_bp)}</span>
                 </div>
-                <div class="v2-muted" style="margin-top:2px">
+                <div class="v2-muted">
                   战术：${escapeHtml(r.tactic_label_zh)} · 船体损耗 ${Math.round(num(r.hull_damage_milli) / 1000)} HP · 人员减员 ${num(r.casualties_persons)} 人
                 </div>
                 ${Array.isArray(r.topology_highlights_zh) && r.topology_highlights_zh.length > 0 ? `
-                  <div style="color:#cbd5e1;margin-top:2px">• ${escapeHtml(r.topology_highlights_zh[0])}</div>
+                  <div>• ${escapeHtml(r.topology_highlights_zh[0])}</div>
                 ` : ''}
-                <div class="v2-row" style="gap:4px;flex-wrap:wrap;margin-top:3px">
+                <div class="v2-row">
                   ${renderLootPillsHtml(r)}
                 </div>
               </div>

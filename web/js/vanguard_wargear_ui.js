@@ -160,7 +160,7 @@ function emblem(slot) {
   return `<svg class="vg-icon" viewBox="0 0 40 40" aria-hidden="true"><path d="${symbols[SLOT_META.findIndex((s) => s.key === slot)] || ''}"/></svg>`;
 }
 function art(name) {
-  return `<img class="vg-art" data-morph-key="${name}" src="assets/vanguard/${name}.jpg" decoding="sync" alt="" onerror="this.style.display='none'">`;
+  return `<img class="vg-art" data-morph-key="${name}" src="assets/vanguard/${name}.jpg" decoding="sync" alt="" onerror="this.hidden=true">`;
 }
 
 function sculpture(route, apex) {
@@ -413,7 +413,7 @@ function rig(w, route, draft, items, parts) {
     ${SLOT_META.map(({ key, label }, i) => {
       const item = items.get(draft[key]);
       const current = w?.slots?.find((s) => s.slot === key)?.item_id;
-      return `<button type="button" class="vg-tile vg-slot" style="grid-area:${mountRows[i]} / ${mountColumn(i, reversed)}"
+      return `<button type="button" class="vg-tile vg-slot" style="--row:${mountRows[i]};--col:${mountColumn(i, reversed)}"
         aria-pressed="${key === selectedSlotKey}" data-vanguard-select-slot="${key}" data-morph-key="mount-${key}">
         <span class="vg-line">${gearArt(item?.part_id, key)}${label}${(current || null) !== (draft[key] || null) ? '<b>试装</b>' : ''}</span>
         ${item ? piece(item, parts.get(item.part_id)) : `<strong>${draft[key] ? '库存已变动' : '空置'}</strong><small>${w ? '选取军械' : '待战士入列'}</small>`}
@@ -608,14 +608,7 @@ function casket(w, pending) {
 }
 
 export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], openFoldKeys = new Set(), ownedPlanets = []) {
-  if (currentRoom !== undefined && view?.room_id !== currentRoom) {
-    selectedSlotKey = filters.lord = 'armor_shell';
-    selectedRecruitRouteKey = null;
-    selectedWarriorId = null;
-    baselines.clear();
-    pendingDraftSlotsByWarrior.clear();
-    livePreviewCache.clear();
-  }
+  if (currentRoom !== undefined && view?.room_id !== currentRoom) resetWargear();
   currentRoom = view?.room_id;
   const vg = view?.military?.vanguard;
   if (!vg || typeof vg !== 'object') return '';
@@ -741,28 +734,27 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
       <summary>军团战法 · ${h(vg.doctrine_label_zh)} ／ ${h(evo.stage_label_zh)} · 第${num(evo.level)}阶 · 补给 ${pct(evo.supply_scale_bp)}</summary>
       <div class="v2-fold-body">
         <!-- 1. Force Quality Doctrine + 4 Gradual Evolution Paths -->
-      <div class="v2-grid-3" data-morph-key="vg-posture-grid" style="gap:8px;margin-bottom:8px">
+      <div class="v2-grid-3" data-morph-key="vg-posture-grid">
         ${POSTURE_CARDS.map((pc) => {
           const active = vg.doctrine_posture === pc.key;
           return `
-            <button type="button" class="v2-stage-glass" data-morph-key="posture-${pc.key}" data-vg-set-posture="${pc.key}"
-              style="text-align:left;padding:9px 10px;cursor:pointer;border:${active ? '1.5px solid rgba(250,204,21,0.85)' : '1px solid var(--v2-border)'}">
-              <div class="v2-between"><strong style="font-size:13px;color:${active ? '#fde047' : '#e2e8f0'}">${pc.icon} ${pc.title}</strong>${active ? '<span class="v2-pill v2-pill-gold" style="font-size:10px">现行</span>' : ''}</div>
-              <div class="v2-muted" style="font-size:11px;margin-top:4px;line-height:1.35">${pc.desc}</div>
+            <button type="button" class="v2-stage-glass" data-morph-key="posture-${pc.key}" data-vg-set-posture="${pc.key}" aria-pressed="${active}">
+              <div class="v2-between"><strong>${pc.icon} ${pc.title}</strong>${active ? '<span class="v2-pill v2-pill-gold">现行</span>' : ''}</div>
+              <div class="v2-muted">${pc.desc}</div>
             </button>
           `;
         }).join('')}
       </div>
 
-      <div class="v2-stage-glass v2-between" style="padding:7px 10px;margin-bottom:10px;flex-wrap:wrap;gap:6px">
-        <div class="v2-row" style="gap:5px;flex-wrap:wrap">
-          <span style="font-size:11.5px;color:#cbd5e1">演化偏向：</span>
+      <div class="v2-stage-glass v2-between">
+        <div class="v2-row">
+          <span>演化偏向：</span>
           ${ROUTE_PILLS.map((rp) => {
             const on = (vg.preferred_route || evo.route_key) === rp.key;
             return `<button type="button" class="v2-btn v2-btn-sm ${on ? 'v2-btn-primary' : ''}" data-morph-key="route-${rp.key}" data-vg-set-route="${rp.key}">${rp.label}</button>`;
           }).join('')}
         </div>
-        <div class="v2-mono v2-muted" style="font-size:11px">
+        <div class="v2-mono v2-muted">
           ${escapeHtml(evo.army_flavor_zh || '')}（甲+${num(evo.armor_add)} / 穿+${num(evo.pen_add)} / 破防+${Math.round(num(evo.fort_breach_add_bp) / 100)}% / 无视甲${Math.round(num(evo.armor_bypass_bp) / 100)}%）
         </div>
       </div>
@@ -774,15 +766,15 @@ export function renderLordVanguardStudioHtml(view, myFleets = [], myShips = [], 
     ${
       crisisEvos.length
         ? `
-        <details class="v2-fold" data-fold-key="vg_crisis_evos" data-morph-key="vg_crisis_evos" ${openFoldKeys.has('vg_crisis_evos') ? 'open' : ''} style="margin-top:6px">
+        <details class="v2-fold" data-fold-key="vg_crisis_evos" data-morph-key="vg_crisis_evos" ${openFoldKeys.has('vg_crisis_evos') ? 'open' : ''}>
           <summary>☣ 五大星海危机势力渐进演化情报（按真实战历与星海进程动态升级）</summary>
-          <div class="v2-fold-body v2-grid-2" style="gap:6px">
+          <div class="v2-fold-body v2-grid-2">
             ${crisisEvos
               .map(
                 (ce) => `
-              <div class="v2-stage-glass" data-morph-key="crisis-${h(ce.faction_tag)}" style="padding:7px 9px">
+              <div class="v2-stage-glass" data-morph-key="crisis-${h(ce.faction_tag)}">
                 <div class="v2-between"><strong>${escapeHtml(ce.label_zh)}</strong><span class="v2-pill v2-pill-danger">第${num(ce.level, 1)}阶 · ${escapeHtml(ce.stage_label_zh)}</span></div>
-                <div class="v2-muted" style="font-size:11px;margin-top:3px">顶点首领：<b>${escapeHtml(ce.boss_title_zh)}</b> · 累计战历 ${num(ce.battle_xp)} 战</div>
+                <div class="v2-muted">顶点首领：<b>${escapeHtml(ce.boss_title_zh)}</b> · 累计战历 ${num(ce.battle_xp)} 战</div>
               </div>
             `,
               )
@@ -942,7 +934,7 @@ async function fetchWargearPreview(getRoomAuth, warriorId, draftSlots, onDone) {
   let result;
   try {
     if (!auth?.roomId || !auth?.token || !warriorId) throw new Error();
-    const res = await fetch('/api/v2/wargear.preview', {
+    const res = await auth.request('/api/v2/wargear.preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1136,20 +1128,57 @@ export function bindVanguardDragAndDrop(rootEl, sendCmd) {
     if (!zone) return;
     ev.preventDefault();
     ev.dataTransfer.dropEffect = 'move';
-    zone.style.outline = '2px solid #facc15';
+    zone.classList.add('vg-drop-active');
   });
   rootEl.addEventListener('dragleave', (ev) => {
     const zone = ev.target?.closest?.('[data-vg-drop-ship]');
-    if (zone) zone.style.outline = '';
+    if (zone) zone.classList.remove('vg-drop-active');
   });
   rootEl.addEventListener('drop', (ev) => {
     const zone = ev.target?.closest?.('[data-vg-drop-ship]');
     if (!zone) return;
     ev.preventDefault();
-    zone.style.outline = '';
+    zone.classList.remove('vg-drop-active');
     const wid = ev.dataTransfer?.getData('text/sc-vanguard-warrior');
     if (!wid) return;
     const shipId = zone.dataset.vgDropShip || null;
     sendCmd?.({ type: 'embark_vanguard_warrior', warrior_id: wid, ship_id: shipId });
   });
+}
+
+export function captureWargearState() {
+  return {
+    currentRoom,
+    selectedRecruitRouteKey,
+    selectedWarriorId,
+    selectedSlotKey,
+    filters: { ...filters },
+    baselines: Array.from(baselines.entries()),
+    drafts: Array.from(pendingDraftSlotsByWarrior.entries()).map(([k, v]) => [k, { ...v }]),
+  };
+}
+
+export function restoreWargearState(saved) {
+  if (!saved || typeof saved !== 'object') return;
+  currentRoom = saved.currentRoom;
+  selectedRecruitRouteKey = saved.selectedRecruitRouteKey ?? null;
+  selectedWarriorId = saved.selectedWarriorId ?? null;
+  if (saved.selectedSlotKey && SLOT_META.some((s) => s.key === saved.selectedSlotKey)) {
+    selectedSlotKey = saved.selectedSlotKey;
+  }
+  if (saved.filters?.corp) filters.corp = saved.filters.corp;
+  if (saved.filters?.lord) filters.lord = saved.filters.lord;
+  baselines.clear();
+  for (const [k, v] of saved.baselines || []) baselines.set(k, v);
+  pendingDraftSlotsByWarrior.clear();
+  for (const [k, v] of saved.drafts || []) pendingDraftSlotsByWarrior.set(k, { ...v });
+}
+
+export function resetWargear() {
+  currentRoom = undefined;
+  selectedSlotKey = filters.corp = filters.lord = 'armor_shell';
+  selectedRecruitRouteKey = selectedWarriorId = null;
+  baselines.clear();
+  pendingDraftSlotsByWarrior.clear();
+  livePreviewCache.clear();
 }

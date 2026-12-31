@@ -1,12 +1,9 @@
 // Per-seat drafts and display geometry only. Outcomes and version identities come from the room.
-import { LORD_ART } from './lord_art.js';
-import { esc, key, art, badge, row, fold, button } from './lord_society_controls.js';
+import { esc, key, badge, row, fold, button } from './lord_society_controls.js';
 
 const pages = [
-  ['portrait', '文明画像', LORD_ART.throne],
-  ['academy', '社会科研院', 'assets/corp_science_lab.jpg'],
-  ['blueprint', '制度蓝图台', LORD_ART.charter],
-  ['horizon', '飞升星图', LORD_ART.cosmopolitan_ark],
+  ['academy', '社会科研院'],
+  ['blueprint', '制度蓝图台'],
 ];
 const pick = (args, ...rest) => button(['engineering', ...args], ...rest);
 const percent = n => Number((n / 100).toFixed(1)) + '%';
@@ -55,18 +52,13 @@ export function syncEngineering(view, ctx, preview) {
   if (slot === 'blueprint' && prior?.domain === cmd.domain) state.previews[slot].institution_preview = prior;
 }
 
-export function renderEngineering(view, state, culture, horizon) {
-  const e = view.society.engineering, u = state.engineering, p = state.previews[u.page];
-  const nav = pages.map(([id, title, src], i) => pick(['page', id],
-    `${art(src)}<span>0${i + 1}</span><strong>${title}</strong>`, 'ie-tab', u.page === id)).join('');
-  let body;
-  switch (u.page) {
-    case 'portrait': body = portrait(e, u) + fold('culture', '四层文化与政令 · 思潮、调研、试点与档案', culture()); break;
-    case 'academy': body = academy(e, u, p, view.day); break;
-    case 'blueprint': body = blueprint(view.society, u, p); break;
-    case 'horizon': body = horizon(); break;
-  }
-  return `<nav class="ie-nav" aria-label="主体思想" ${key('engineering-nav')}>${nav}</nav>
+export function renderEngineering(view, state, fixed) {
+  const e = view.society.engineering, u = state.engineering;
+  if (fixed === 'portrait') return portrait(e, u);
+  const nav = pages.map(([id, title]) => pick(['page', id], title, 'ie-tab', u.page === id)).join('');
+  const p = state.previews[u.page];
+  const body = u.page === 'academy' ? academy(e, u, p, view.day) : blueprint(view.society, u, p);
+  return `<nav class="line" aria-label="社科院" ${key('engineering-nav')}>${nav}</nav>
     <div class="ie-body" ${key(u.page)}>${body}</div>`;
 }
 
@@ -368,7 +360,7 @@ function blueprint(s, u, p) {
       <strong>${esc(domainFor(e, r.domain)?.short_zh)}</strong>
       串联可靠度 ${percent(r.series_reliability_bp)}
       ${pilot ? '· 第 ' + r.completes_day + ' 日届满' : ''}
-      ${rolling ? `· 已覆盖 ${r.rollout_planets_done || 1}/${r.rollout_planets_total || 1} 星 · 剩 ${r.rollout_days_left} 日 <progress value="${doneD}" max="${totalD}" style="width:90px;vertical-align:middle"></progress>` : ''}
+      ${rolling ? `· 已覆盖 ${r.rollout_planets_done || 1}/${r.rollout_planets_total || 1} 星 · 剩 ${r.rollout_days_left} 日 <progress value="${doneD}" max="${totalD}"></progress>` : ''}
       ${pick([pilot ? 'stop' : rolling ? 'cancelRollout' : 'retire', r.runtime_id], pilot ? '终止试点' : rolling ? '中止推行' : '废止制度', 'danger')}</article>`;
   }).join('');
   return `${domains(e, u)}${telemetry(e, d.domain)}
@@ -497,8 +489,9 @@ export function engineeringAction([action, a, b], stage, ctx) {
     case 'council': ctx.openCouncil(); return true;
     default: return false;
   }
+  if (['domain','research','topic'].includes(action) && ctx.openAcademy()) return true;
   ctx.rerender();
-  if (previous !== u.page) window.scrollTo(0, 0);
+  if (previous !== u.page) stage.closest('.desk')?.scrollTo?.(0, 0);
   if (u.highlight) {
     const control = stage.querySelector('.ie-methods .chosen button');
     control?.focus({ preventScroll: true });

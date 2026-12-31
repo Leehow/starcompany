@@ -442,7 +442,7 @@
     justify-self: center;
   }
   .vg .vg-slot {
-    grid-area: auto !important;
+    grid-area: auto;
     min-height: 100%;
   }
   .vg-header {

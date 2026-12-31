@@ -3769,14 +3769,19 @@ fn quote_with_advance_ex(
     let mut sig = String::with_capacity(256);
     let _ = write!(
         &mut sig,
-        "v23|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}",
+        // Bind the settlement period and active rules, not the day a player opened the drawer.
+        "v24|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         corp_id,
         bp.id,
         bp.created_day,
         scale,
         channel_pref,
         contract_id.unwrap_or("-"),
-        world.clock.day,
+        world.clock.month_index(),
+        world.rules_cfg.lua_revision,
+        berths,
+        busy_on_scale,
+        effective_labor_hours,
         workshop_wait_days,
         assembly_days,
         grand_total_cash_due.raw(),
@@ -5948,6 +5953,37 @@ mod staging_tests {
             false,
             V2RulesConfig::default(),
         ).unwrap()
+    }
+
+    #[test]
+    fn jit_lock_survives_ordinary_ticks_but_not_settlement_or_rule_reload() {
+        let mut w = world();
+        let cid = w.player_corp_id.clone();
+        let bp = "bp_corvette_mk1";
+        let quote = |w: &WorldV2| {
+            quote_ship_build_jit(w, &cid, bp, None, Some("export"), JitProcurementChannel::AutoCheapest)
+        };
+        let first = quote(&w);
+        assert!(first.valid && first.affordable);
+        for _ in 0..3 {
+            crate::v2::engine::step_day_v2(&mut w, &Default::default()).unwrap();
+            assert_eq!(quote(&w).quote_hash, first.quote_hash);
+        }
+        let submit = |w: &mut WorldV2| {
+            start_ship_build_v2(w, &cid, bp, None, None, None, Some("export"), None,
+                None, Some(first.grand_total_cash_due), Some(&first.quote_hash))
+        };
+        let mut changed = w.clone();
+        changed.rules_cfg.lua_revision += 1;
+        let tx = changed.ledger.tx_count;
+        assert!(submit(&mut changed).unwrap_err().to_string().contains("QuoteStale"));
+        changed.rules_cfg.lua_revision = w.rules_cfg.lua_revision;
+        changed.clock.day += crate::v2::types::DAYS_PER_MONTH_V2;
+        assert!(submit(&mut changed).unwrap_err().to_string().contains("QuoteStale"));
+        assert_eq!(changed.ledger.tx_count, tx);
+        assert!(changed.corps[&cid].shipyard_jobs.is_empty());
+        submit(&mut w).unwrap();
+        w.ledger.verify_invariants().unwrap();
     }
 
     #[test]

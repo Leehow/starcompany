@@ -7,11 +7,10 @@
  *   `/api/v2/blueprint.preview`, and `/api/v2/order.quote`.
  */
 
-import { createGalaxyV2Map } from './galaxy_v2_map.js';
+
 import { governorSealSvg, nobleShieldLegendSvg } from './lord_art.js';
 import { morphHtml, resetMorphCache } from './dom_morph.js';
 import { mountCorpDrydockScene } from './corp_v2_scene.js';
-import { createCorpTutorialOverlay } from './corp_tutorial.js';
 import { renderMarketPricesHtml } from './market_prices_panel.js';
 // --- [lego-ship-architect] ---
 import { createCorpLegoDesigner } from './corp_lego_ui.js';
@@ -47,7 +46,6 @@ import {
 } from './voyager_charter_ui.js';
 // --- [p3-blindbox-century] ---
 import {
-  countBlindBoxAlerts,
   handleBlindBoxUiClick,
   renderBlindBoxStarMapAlertsHtml,
 } from './blind_box_ui.js';
@@ -210,7 +208,7 @@ function hullLabel(hc) {
   return HULL_META[hc]?.label || String(hc || '');
 }
 
-function corpDockIconSvg(kind) {
+export function corpDockIconSvg(kind) {
   const paths = {
     starmap: '<circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="17" cy="17" r="1.8"/><path d="M7.8 16.2 16.2 7.8M8.2 17.8l7-.6"/>',
     shipyard: '<path d="M3 20h18"/><path d="M5 20V8l7-4 7 4v12"/><path d="M9 20v-6h6v6"/><path d="M9 10h6"/>',
@@ -501,7 +499,7 @@ function normalizeCorpView(view) {
   };
 }
 
-export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOtherRole } = {}) {
+export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOtherRole, onRoute, onSystem, onBank, onContext } = {}) {
   let activeTab = 'shipyard';
   let lastView = null;
   let pendingRender = false;
@@ -509,9 +507,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
   // Retained Canvas/SVG controllers
   let drydockScene = null;
-  let corpMap = null;
+
   let selectedMapSystemId = '';
-  let mapOverlay = 'polity';
+
 
   // V2.3 Live JIT Order Quote State (strictly fetched from Rust `POST /api/v2/order.quote`)
   const quoteIntent = {
@@ -526,7 +524,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   let liveQuoteError = '';
   let liveQuoteLoading = false;
   let liveQuoteSeq = 0;
-  let lastQuoteDay = -1;
+  let quoteTicket;
 
   // Local workshop line-editor expanded state (so user can inspect/configure any of the 7 workshops cleanly)
   const wsDraftMode = new Map();
@@ -637,7 +635,6 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
   rootEl.innerHTML = `
     <div class="v2-shell">
-      <nav class="v2-dock" data-corp-dock aria-label="垄断公司主指挥坞"></nav>
       <section class="v2-stage" data-corp-stage>
         <div data-corp-sections hidden></div>
         <div data-corp-map-mount hidden></div>
@@ -647,7 +644,6 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     </div>
   `;
 
-  const dockEl = rootEl.querySelector('[data-corp-dock]');
   const stageEl = rootEl.querySelector('[data-corp-stage]');
   const sectionsEl = rootEl.querySelector('[data-corp-sections]');
   const sections = {
@@ -658,12 +654,6 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   const mapMountEl = rootEl.querySelector('[data-corp-map-mount]');
   const sceneMountEl = rootEl.querySelector('[data-corp-scene-mount]');
   const bodyMountEl = rootEl.querySelector('[data-corp-body]');
-
-  const tutorial = createCorpTutorialOverlay(rootEl, {
-    sendCmd,
-    getActiveTab: () => activeTab,
-    setTab: (t, stepId) => setTab(t, stepId),
-  });
 
   // --- [lego-ship-architect] ---
   const legoDesigner = createCorpLegoDesigner({
@@ -712,7 +702,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     liveQuoteLoading = true;
     liveQuoteError = '';
     try {
-      const res = await fetch('/api/v2/order.quote', {
+      const res = await auth.request('/api/v2/order.quote', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         cache: 'no-store',
@@ -734,7 +724,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       } else {
         liveQuote = data;
         liveQuoteError = '';
-        lastQuoteDay = num(lastView?.day, -1);
+        quoteTicket = res.ticket;
       }
       if (activeTab === 'shipyard' && !isUserEditing()) renderCurrentTab(true);
     } catch (err) {
@@ -755,12 +745,11 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     liveQuote = null;
     liveQuoteError = '';
     subTabs.shipyard = 'assembly_slipways';
-    if (activeTab !== 'shipyard') {
-      resetMorphCache(bodyMountEl);
-      activeTab = 'shipyard';
-    }
-    fetchLiveOrderQuote();
-    renderCurrentTab(true);
+    onContext({blueprintId, orderId:contractId, opId:lotId});
+    if (activeTab === 'shipyard') {
+      fetchLiveOrderQuote();
+      renderCurrentTab(true);
+    } else onRoute('shipyard', 'assembly_slipways');
     requestAnimationFrame(() => {
       stageEl.querySelector('[data-jit-quote-panel]')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
@@ -774,7 +763,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const sub = currentProtoSub();
     const auth = getRoomAuth?.() || {};
     return [
-      auth.roomId || '',
+      auth.roomId || '', auth.stamp('component.preview'),
       sub.category,
       sub.subtype,
       protoDraft.material_family,
@@ -787,11 +776,12 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   async function requestComponentPreview() {
     const key = compDraftKey();
     if (key === compPreviewKey && compPreview) return;
+    compPreview = null;
     const seq = ++compPreviewSeq;
     const sub = currentProtoSub();
     const auth = getRoomAuth?.() || {};
     try {
-      const res = await fetch('/api/v2/component.preview', {
+      const res = await auth.request('/api/v2/component.preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         cache: 'no-store',
@@ -808,7 +798,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      if (destroyed || seq !== compPreviewSeq) return;
+      if (destroyed || seq !== compPreviewSeq || !data?.predicted_specs) return;
       compPreview = data;
       compPreviewKey = key;
       if (activeTab === 'rd_design' && subTabs.rd_design !== 'blueprints' && !isUserEditing()) renderCurrentTab(true);
@@ -822,12 +812,13 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const slotsStr = Array.isArray(bpDraft.slots)
       ? bpDraft.slots.map((s) => `${s.slot_id}:${s.component_id}`).join(',')
       : `preset:${bpDraft.pending_preset}`;
-    return `${auth.roomId || ''}|${bpDraft.hull_class}|${bpDraft.process_id}|${slotsStr}`;
+    return `${auth.roomId || ''}|${auth.stamp('blueprint.preview')}|${bpDraft.hull_class}|${bpDraft.process_id}|${slotsStr}`;
   }
 
   async function requestBlueprintPreview() {
     const key = bpDraftKey();
     if (key === bpPreviewKey && bpPreviewSpecs) return;
+    bpPreviewSpecs = null;
     const seq = ++bpPreviewSeq;
     const auth = getRoomAuth?.() || {};
     bpPreviewError = '';
@@ -843,7 +834,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       } else {
         body.auto_preset = bpDraft.pending_preset || 'balanced';
       }
-      const res = await fetch('/api/v2/blueprint.preview', {
+      const res = await auth.request('/api/v2/blueprint.preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         cache: 'no-store',
@@ -866,120 +857,11 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
   }
 
-  function renderDock(ctx) {
-    const openOrders =
-      ctx.tenders.filter((t) => t.status === 'open' || t.status === 'corp_quoted').length +
-      ctx.houseDeals.length +
-      ctx.surveyShipOrders.length +
-      ctx.damagedNavalShips.length;
-    const protoAttention = ctx.componentsList.filter(
-      (c) => !c.is_baseline_gen0 && (c.stage?.state === 'needs_iteration' || c.stage === 'needs_iteration'),
-    ).length;
-    const concAlerts =
-      ctx.kickbacks.length +
-      (ctx.corp.receivership_active ? 1 : 0) +
-      (ctx.charter?.pending_proposal?.proposer?.kind === 'lord' ? 1 : 0);
-
-    const badges = {
-      starmap: countBlindBoxAlerts(ctx.raw) + ctx.auctions.length,
-      shipyard: ctx.shipyardJobs.length + ctx.workshopTasks.length,
-      rd_design: protoAttention,
-      orders: openOrders,
-      supply: ctx.convoys.length,
-      finance: concAlerts,
-    };
-
-    morphHtml(dockEl, CORP_TABS.map((t) => `
-      <button type="button" class="v2-dock-btn ${activeTab === t.id ? 'is-active' : ''}" data-tab="${t.id}" title="${escapeHtml(t.title)}">
-        ${corpDockIconSvg(t.icon)}
-        <span>${t.label}</span>
-        ${badges[t.id] > 0 ? `<span class="v2-dock-badge">${badges[t.id]}</span>` : ''}
-      </button>
-    `).join(''));
-  }
-
-  function renderCorpTimedOpsStripHtml(rawView) {
-    const ops = toList(rawView?.timed_ops);
-    if (!ops.length) return '';
-    return `
-      <details class="v2-fold" open style="margin-bottom:10px;border:1px solid rgba(56,189,248,0.28);background:rgba(15,23,42,0.55);border-radius:8px;padding:6px 10px">
-        <summary style="cursor:pointer;font-size:12px;color:#7dd3fc">
-          ⏳ 在途实验室探针与船坞工单（${ops.length} 项 · 实时进度 / 可随时中止退费）
-        </summary>
-        <div class="v2-col" style="gap:6px;margin-top:7px">
-          ${ops.map((op) => {
-            const pct = Math.max(0, Math.min(100, Math.round((num(op.completed_days, 0) / Math.max(1, num(op.total_days, 1))) * 100)));
-            const refCr = num(op.refundable, 0);
-            return `
-              <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;background:rgba(0,0,0,0.3);border:1px solid rgba(148,163,184,0.18);font-size:11.5px">
-                <span style="min-width:170px;font-weight:600;color:#e2e8f0">${escapeHtml(op.label_zh)}</span>
-                <progress value="${num(op.completed_days, 0)}" max="${Math.max(1, num(op.total_days, 1))}" style="flex:1;height:10px"></progress>
-                <span class="v2-mono v2-cyan" style="min-width:86px;text-align:right">${pct}% · 剩${num(op.days_left, 0)}日</span>
-                ${refCr > 0 ? `<span class="v2-mono" style="color:#fde68a;font-size:11px">退~${fmt(refCr, 0)}Cr</span>` : ''}
-                <button type="button" class="v2-btn v2-btn-sm v2-btn-danger"
-                  data-cancel-timed-op="${escapeHtml(op.cancel_command)}"
-                  data-job-id="${escapeHtml(op.job_id)}"
-                  data-target-id="${escapeHtml(op.target_id)}">✕ 取消</button>
-              </div>
-            `;
-          }).join('')}
-        </div>
-      </details>
-    `;
-  }
-
   function paintBody(html) {
-    const strip = html ? renderCorpTimedOpsStripHtml(lastView || getView?.()) : '';
-    morphHtml(bodyMountEl, strip + html);
+    morphHtml(bodyMountEl, html);
   }
-
-  // ==================== TAB 1: SECTOR TRADE ROUTE & ORE STAR MAP ====================
   function ensureMapMounted(ctx) {
-    if (!corpMap) {
-      mapMountEl.innerHTML = `
-        <div class="v2-corp-map-layout">
-          <div class="v2-corp-map-stage">
-            <canvas class="v2-corp-map-canvas" data-corp-map-canvas></canvas>
-            <div class="v2-corp-map-hud">
-              <div class="v2-seg">
-                <button type="button" data-map-ov="polity" class="is-active">疆域与矿区</button>
-                <button type="button" data-map-ov="governance">封臣商机</button>
-                <button type="button" data-map-ov="distance">首都跳数</button>
-                <button type="button" data-map-ov="war">封锁与咽喉</button>
-              </div>
-              <button type="button" class="v2-btn v2-btn-sm" data-map-fit>⌖ 居中总览</button>
-            </div>
-            <div class="v2-map-legend" data-corp-map-legend><span class="v2-res-legend-item" style="color:#f6dc9b">${nobleShieldLegendSvg(12)}<span>分封世家</span></span><span class="v2-res-legend-item" style="color:#bae6fd">${governorSealSvg(12)}<span>流官总督</span></span><span style="opacity:.35">|</span>${renderMapResourceLegendHtml()}</div>
-          </div>
-          <div class="v2-col" data-corp-map-dossier></div>
-        </div>
-      `;
-      const canvas = mapMountEl.querySelector('[data-corp-map-canvas]');
-      corpMap = createGalaxyV2Map(canvas, {
-        role: 'corp',
-        onSelectSystem: (sys) => {
-          selectedMapSystemId = (typeof sys === 'string' ? sys : sys?.id) || '';
-          if (lastView) renderMapDossier(normalizeCorpView(lastView));
-        },
-      });
-      mapMountEl.addEventListener('click', (ev) => {
-        const ovBtn = ev.target.closest('[data-map-ov]');
-        if (ovBtn) {
-          mapOverlay = ovBtn.dataset.mapOv;
-          corpMap?.setOverlay(mapOverlay);
-          mapMountEl.querySelectorAll('[data-map-ov]').forEach((b) =>
-            b.classList.toggle('is-active', b.dataset.mapOv === mapOverlay),
-          );
-          return;
-        }
-        if (ev.target.closest('[data-map-fit]')) corpMap?.fitToScreen();
-      });
-    }
-    if (!selectedMapSystemId) {
-      selectedMapSystemId = ctx.corp.hq_system_id || Array.from(ctx.systemsMap.keys())[0] || '';
-      if (selectedMapSystemId) corpMap.setSelected(selectedMapSystemId);
-    }
-    corpMap.update(ctx.raw);
+    morphHtml(mapMountEl, '<div data-corp-map-dossier></div>');
     renderMapDossier(ctx);
   }
 
@@ -1203,14 +1085,15 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   function renderShipyardTab(ctx) {
     if (!drydockScene) {
       drydockScene = mountCorpDrydockScene(sceneMountEl, {
+        onInspectJob: orderId => onContext({ orderId, blueprintId: null }),
         onUpgradeWorkshop: (wsId) => sendCmd?.({ type: 'upgrade_workshop', workshop_id: wsId }),
       });
     }
     drydockScene.update(ctx);
 
-    // Refresh open JIT quote automatically when simulation day advances!
-    if (quoteIntent.open && lastQuoteDay !== ctx.day && !liveQuoteLoading) {
-      fetchLiveOrderQuote();
+    if (liveQuote && !getRoomAuth().fresh(quoteTicket)) {
+      liveQuote = null;
+      liveQuoteError = '行情或泊位已变，请刷新报价。';
     }
 
     const jobs = ctx.shipyardJobs;
@@ -1757,14 +1640,14 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                     <span class="v2-mono v2-cyan">${protoDraft.tuning_bp} bp</span>
                   </div>
                   <input type="range" min="2000" max="9500" step="100" value="${protoDraft.tuning_bp}" data-proto-tuning style="width:100%;margin:5px 0">
-                  <small class="v2-muted">对准定律谐振甜点（~${compPreview?.estimated_sweet_spot_bp || 6000} bp）可激发额外效率。</small>
+                  <small class="v2-muted">谐振参考点 · ${compPreview?.estimated_sweet_spot_bp ?? "待验算"}</small>
                 </div>
               </div>
 
               ${compPreview ? `
                 <div style="padding:8px 11px;border-radius:8px;background:rgba(14,35,56,0.55);border:1px solid rgba(56,189,248,0.32);margin-bottom:10px">
                   <div class="v2-between" style="font-size:12px;margin-bottom:5px">
-                    <strong class="v2-cyan">⚡ Rust 经验拟合预测（误差带 ±${fmtBp(compPreview.uncertainty_band_bp)} · 失稳风险 ${fmtBp(compPreview.p_fail_est_bp)}）</strong>
+                    <strong class="v2-cyan">⚡ 台架经验拟合预测（误差带 ±${fmtBp(compPreview.uncertainty_band_bp)} · 失稳风险 ${fmtBp(compPreview.p_fail_est_bp)}）</strong>
                     <span class="v2-mono">预计创新指数 <b>${(num(compPreview.predicted_specs?.innovation_score_bp) / 10000).toFixed(2)}x</b> · ${compPreview.has_cert_coverage ? '<span class="v2-good">✓ ≤250bp已实测</span>' : '<span class="v2-warn">⚠ 未覆盖定型邻域</span>'}</span>
                   </div>
                   <div class="v2-row v2-mono" style="font-size:11.5px;color:#e2e8f0;gap:10px;flex-wrap:wrap">
@@ -2967,7 +2850,6 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       return;
     }
     const ctx = normalizeCorpView(view);
-    renderDock(ctx);
     const items = sections[activeTab];
     const badges = {};
     if (activeTab === 'rd_design') {
@@ -2987,7 +2869,6 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     if (!mapMountEl.hidden) {
       paintBody('');
       ensureMapMounted(ctx);
-      tutorial.render(view);
       return;
     }
 
@@ -3010,10 +2891,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     else if (activeTab === 'starmap') renderMines(ctx);
     else if (activeTab === 'finance' && subTabs.finance === 'prices') renderPricesTab(ctx);
     else if (activeTab === 'finance') renderFilings(ctx);
-    tutorial.render(view);
   }
 
-  function setTab(tabId, stepHint = '', section = '') {
+  function setTab(tabId, stepHint = '', section = '', fromShell = false) {
     const alias = {
       science: ['rd_design', 'patents_vendors'], blueprints: ['rd_design', 'blueprints'],
       prices: ['finance', 'prices'], concessions: ['finance', 'filings'],
@@ -3027,18 +2907,15 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     else if (stepHint === 'drydock_launch') subTabs.shipyard = 'assembly_slipways';
     else if (stepHint === 'science_budget') subTabs.rd_design = 'patents_vendors';
     else if (stepHint === 'prototype_bench') subTabs.rd_design = 'laws_bench';
+    if (!fromShell) return onRoute(tabId, subTabs[tabId], stepHint);
     if (activeTab !== tabId) resetMorphCache(bodyMountEl);
     activeTab = tabId;
     window.scrollTo(0, 0);
-    if (activeTab === 'shipyard' && quoteIntent.open) fetchLiveOrderQuote();
+    if (activeTab === 'shipyard' && quoteIntent.open && !liveQuoteLoading) fetchLiveOrderQuote();
     renderCurrentTab(true);
   }
 
   // ==================== EVENT DELEGATION ====================
-  dockEl.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('[data-tab]');
-    if (btn) setTab(btn.dataset.tab);
-  });
 
   stageEl.addEventListener('focusout', () => {
     if (pendingRender && !isUserEditing()) {
@@ -3143,13 +3020,16 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   });
 
   stageEl.addEventListener('click', (ev) => {
+    const ship = ev.target.closest('[data-cutaway-ship]');
+    if (ship) onContext({ shipId: ship.dataset.cutawayShip });
     const subBtn = ev.target.closest('[data-corp-subtab]');
     if (subBtn) {
       const grp = subBtn.dataset.corpSubtabGroup || activeTab;
       const nextSub = subBtn.dataset.corpSubtab;
       if (nextSub && subTabs[grp] !== nextSub) {
         subTabs[grp] = nextSub;
-        renderCurrentTab(true);
+        if (grp === activeTab) onRoute(activeTab, nextSub);
+        else renderCurrentTab(true);
       }
       return;
     }
@@ -3165,6 +3045,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const btn = ev.target.closest('button');
     if (!btn) return;
 
+    if (btn.dataset.benchTest) onContext({componentId:btn.dataset.benchTest});
     if (btn.dataset.corpDismissGuide !== undefined) {
       hideGuidanceStrip = true;
       renderCurrentTab(true);
@@ -3175,7 +3056,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       return;
     }
     if (btn.hasAttribute('data-open-bank')) {
-      rootEl.parentElement.querySelector('[data-hud-action="bank"]')?.click();
+      onBank();
       return;
     }
     if (btn.dataset.jumpTab) { setTab(btn.dataset.jumpTab, '', btn.dataset.jumpSection); return; }
@@ -3228,7 +3109,6 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     if (btn.dataset.openOther !== undefined) { onOpenOtherRole?.(); return; }
     if (btn.dataset.reopenTut !== undefined) {
-      tutorial.expand?.();
       sendCmd?.({ type: 'update_corp_tutorial', active: true, skipped: false });
       return;
     }
@@ -3294,13 +3174,16 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       const details = btn.dataset.blueprintDetails !== undefined;
       const id = btn.dataset.buildShip;
       if (btn.disabled || waitingBlueprint(normalizeCorpView(lastView).shipyardJobs, id)) return;
-      if (details && (!liveQuote || !(liveQuote.valid || liveQuote.can_stage) || !liveQuote.affordable)) return;
+      if (!details) return openQuotePanel({blueprintId:id, deploy:btn.dataset.deploy});
+      if (!liveQuote?.quote_hash || liveQuoteLoading || !getRoomAuth().fresh(quoteTicket) ||
+          !(liveQuote.valid || liveQuote.can_stage) || !liveQuote.affordable) return;
       sendCmd?.({
         type: 'start_ship_build',
         blueprint_id: id,
-        deployment_mode: details ? quoteIntent.deployment_mode : btn.dataset.deploy,
-        hull_custom_name: details ? quoteIntent.hull_custom_name.trim() || null : null,
-        ...(details ? { max_quote_total: liveQuote.grand_total_cash_due, expected_quote_hash: liveQuote.quote_hash } : {}),
+        deployment_mode: quoteIntent.deployment_mode,
+        hull_custom_name: quoteIntent.hull_custom_name.trim() || null,
+        max_quote_total: liveQuote.grand_total_cash_due,
+        expected_quote_hash: liveQuote.quote_hash,
       });
       quoteIntent.open = false;
       liveQuote = null;
@@ -3547,15 +3430,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [p5a-swarm-multicorp] ---
     if (handleVoidSwarmUiClick(btn, stageEl, sendCmd, (sysId) => {
-      selectedMapSystemId = sysId;
-      if (mapMountEl.hidden) {
-        subTabs.starmap = 'routes';
-        activeTab = 'starmap';
-        renderCurrentTab(true);
-      } else if (lastView) {
-        corpMap?.setSelected(sysId);
-        renderMapDossier(normalizeCorpView(lastView));
-      }
+      onSystem(sysId);
     })) {
       return;
     }
@@ -3765,15 +3640,20 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       }
       renderCurrentTab(false);
     },
+    activate(view, tab, section, systemId) {
+      lastView = view;
+      selectedMapSystemId = systemId;
+      if (section) subTabs[tab] = section;
+      setTab(tab, '', section, true);
+    },
     setTab,
     getActiveTab: () => activeTab,
     destroy() {
       destroyed = true;
       legoDesigner.destroy?.();
-      tutorial.destroy();
       drydockScene?.destroy();
-      corpMap?.destroy();
-      rootEl.innerHTML = '';
+
+      rootEl.replaceChildren();
     },
   };
 }

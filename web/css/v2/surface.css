@@ -1,0 +1,112 @@
+.sc-v2-root .pv-inline {
+  display: grid;
+  min-height: 0;
+  background: var(--panel);
+  border: var(--line);
+  font-size: 13px;
+  overflow: hidden;
+  & * {
+    min-width: 0;
+  }
+  &
+    :is(
+      .pv-inline-header,
+      .pv-title,
+      .pv-meta,
+      .pv-row,
+      .pv-house,
+      .pv-line,
+      .pv-stage-hud,
+      .pv-switcher,
+      .pv-inline-actions,
+      .pv-legend,
+      .pv-tiles
+    ) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  & :is(.pv-inline-header, .pv-sidebar, .pv-stage-hud) {
+    padding: 10px 14px;
+  }
+  & :is(.pv-meta, .pv-desc) {
+    flex: 1;
+  }
+  & .pv-switcher {
+    max-height: 92px;
+    overflow: auto;
+  }
+  & .pv-stage {
+    display: grid;
+    overflow: hidden;
+    background: radial-gradient(ellipse at 35% 40%, var(--high), var(--base));
+  }
+  & :is(.pv-stage-canvas, .pv-fallback) {
+    grid-area: 1 / 1;
+    min-height: 0;
+    overflow: hidden;
+    position: relative;
+  }
+  & :is(.pv-stage-canvas canvas, .pv-orb) {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+  & .pv-stage-hud {
+    grid-row: 2;
+    background: var(--raised);
+  }
+  & .pv-sidebar {
+    overflow: auto;
+    border-left: var(--line);
+  }
+  & .pv-sidebar section {
+    padding-block: 12px;
+    border-bottom: var(--line);
+  }
+  & :is(.pv-row, .pv-line) {
+    justify-content: space-between;
+  }
+  & :is(.pv-pill, .pv-badge) {
+    color: var(--accent);
+    padding: 3px 6px;
+    background: var(--high);
+  }
+  & .pv-stats {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+  & .pv-stats b {
+    display: block;
+  }
+  & .pv-house svg {
+    width: 54px;
+    height: 54px;
+  }
+  & :is(.pv-legend, .pv-tiles) svg {
+    width: 22px;
+    height: 22px;
+  }
+  & .pv-swatch {
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    border: 1px solid var(--edge);
+  }
+  & .hatch {
+    background-image: repeating-linear-gradient(45deg, transparent 0 3px, #fff7 3px 4px);
+  }
+  & .dots {
+    background-image: radial-gradient(#fffa 1px, transparent 1px);
+    background-size: 4px 4px;
+  }
+  & .pv-gain {
+    color: var(--green);
+  }
+  & .pv-loss {
+    color: var(--red);
+  }
+}

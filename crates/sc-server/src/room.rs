@@ -24,7 +24,7 @@ use sc_core::v2::engine::{
     step_day_v2_with_host, update_runtime_bundle_v2,
 };
 use sc_core::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
-use sc_core::v2::projection::{diff_seat_views, project_both_seats, SeatView};
+use sc_core::v2::projection::{diff_seat_views, project_both_seats, SeatView, ViewExplainResponse};
 use sc_core::v2::types::{
     fnv1a64, ClockMode, CommandEnvelope, CommandReceipt, ControllerKind, CorpId, GalaxySpec,
     PolityId, Seat, SeatCommand, V2RulesConfig, WorldV2,
@@ -177,10 +177,17 @@ fn extract_dirty_sections(
     let obj = full_view.as_object()?;
     let mut map = Map::new();
     for key in dirty_sections {
-        let json_key = if key == "logs" {
-            "recent_logs"
-        } else {
-            key.as_str()
+        let json_key = match key.as_str() {
+            "clock" => {
+                for name in ["day", "date", "month", "day_of_month", "game_over_reason"] {
+                    map.insert(name.into(), obj.get(name)?.clone());
+                }
+                continue;
+            }
+            "logs" => "recent_logs",
+            "hud_pulse" => "hud_pulse",
+            "history_series" => "history_series",
+            name => name,
         };
         if let Some(v) = obj.get(json_key) {
             map.insert(json_key.to_string(), v.clone());
@@ -499,6 +506,12 @@ pub enum RoomMsg {
         paused: bool,
         speed: u8,
         reply: oneshot::Sender<ClockStatePayload>,
+    },
+    Explain {
+        seat: Seat,
+        kind: String,
+        id: String,
+        reply: oneshot::Sender<Option<ViewExplainResponse>>,
     },
     RequestSnapshot {
         seat: Seat,
@@ -1174,6 +1187,13 @@ impl RoomManager {
         })?;
         rx.await
             .map_err(|_| "房间线程在返回命令回执前关闭".to_string())
+    }
+
+    pub async fn explain(&self, room: &str, token: &str, kind: String, id: String) -> Option<ViewExplainResponse> {
+        let auth = self.resolve_token(room, token)?;
+        let (reply, rx) = oneshot::channel();
+        auth.handle.send(RoomMsg::Explain { seat: auth.seat, kind, id, reply }).ok()?;
+        rx.await.ok()?
     }
 
     /// Advance 1..360 simulation days synchronously via `RoomActor`, broadcasting live updates to all browsers.
@@ -2249,7 +2269,7 @@ impl RoomActor {
         corp_events: Vec<String>,
         force_snapshot: bool,
     ) {
-        let lord_events: Vec<String> = lord_events
+        let mut lord_events: Vec<String> = lord_events
             .into_iter()
             .filter(|line| !line.contains("[CORP_ONLY]") && !line.contains("[NPC_INTERNAL]"))
             .map(|line| {
@@ -2257,7 +2277,7 @@ impl RoomActor {
                     .replace("[LORD_ONLY]", "")
             })
             .collect();
-        let corp_events: Vec<String> = corp_events
+        let mut corp_events: Vec<String> = corp_events
             .into_iter()
             .filter(|line| !line.contains("[LORD_ONLY]") && !line.contains("[NPC_INTERNAL]"))
             .map(|line| {
@@ -2266,8 +2286,11 @@ impl RoomActor {
             })
             .collect();
 
-        let (next_lord, next_corp) =
+        let (mut next_lord, mut next_corp) =
             project_both_seats(&self.world, &self.lord_seat, &self.corp_seat);
+        use sc_core::v2::projection::advance_alerts;
+        advance_alerts(&self.prev_lord_view, &mut next_lord, self.lord_rev + 1, &mut lord_events);
+        advance_alerts(&self.prev_corp_view, &mut next_corp, self.corp_rev + 1, &mut corp_events);
 
         let dirty_lord = diff_seat_views(&self.prev_lord_view, &next_lord);
         let dirty_corp = diff_seat_views(&self.prev_corp_view, &next_corp);
@@ -3044,6 +3067,12 @@ impl RoomActor {
                 let _ = reply.send(clock);
             }
 
+            RoomMsg::Explain { seat, kind, id, reply } => {
+                let view = if seat == self.lord_seat { &self.prev_lord_view }
+                    else if seat == self.corp_seat { &self.prev_corp_view }
+                    else { return true; };
+                let _ = reply.send(sc_core::v2::projection::explain(view, &self.world, &kind, &id));
+            }
             RoomMsg::RequestSnapshot { seat, session_id } => {
                 let snap_msg = self.build_seat_snapshot_msg(&seat);
                 self.send_to_session(&seat, &session_id, snap_msg);
@@ -3664,6 +3693,16 @@ mod tests {
 
         let lord_auth = mgr.resolve_token(&created.room_id, &created.lord_token).unwrap();
         let corp_auth = mgr.resolve_token(&created.room_id, &created.corp_token).unwrap();
+
+        for (token, key, allowed) in [
+            (&created.lord_token, "treasury", true),
+            (&created.corp_token, "treasury", false),
+            (&created.lord_token, "cash", false),
+            (&created.corp_token, "cash", true),
+            (&String::from("invalid"), "cash", false),
+        ] {
+            assert_eq!(mgr.explain(&created.room_id, token, "kpi".into(), key.into()).await.is_some(), allowed);
+        }
 
         // 1. Connect a simulated Web UI browser on the Lord seat AND an observer CLI watcher on Corp.
         let (lord_tx, mut lord_rx) = mpsc::unbounded_channel();

@@ -1784,8 +1784,8 @@
 .lobby-tutorial-strip--lord {
   background:
     radial-gradient(circle at 92% 18%, rgba(212, 168, 79, 0.22), transparent 52%),
-    linear-gradient(135deg, rgba(31, 18, 42, 0.94), rgba(16, 11, 24, 0.96)) !important;
-  border-color: rgba(212, 168, 79, 0.52) !important;
+    linear-gradient(135deg, rgba(31, 18, 42, 0.94), rgba(16, 11, 24, 0.96));
+  border-color: rgba(212, 168, 79, 0.52);
 }
 @media (max-width: 960px) {
   .lobby-tutorial-dual { grid-template-columns: 1fr; }
@@ -3082,7 +3082,7 @@
 }
 .studio-dock .fleet-pills { padding:9px 14px; background:#191521; }
 .studio-dock .v2-muted { margin-left:auto; }
-.studio-dock svg[data-multideck-svg] { max-height:660px !important; background:transparent !important; border:none !important; }
+.studio-dock svg[data-multideck-svg] { max-height:660px; background:transparent; border:none; }
 .studio-dock [data-deck-cell]:is(:hover,:focus-visible) { stroke:#fef3be; stroke-width:2; fill:#f4cf7310; outline:none; }
 .studio-columns aside, .studio-panel { display:grid; min-width:0; gap:11px; }
 .studio-panel {

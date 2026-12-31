@@ -42,19 +42,19 @@ export function renderCorpSovereignTitleBannerHtml(view) {
   if (!soc || !soc.sovereign_grand_title_zh) return '';
   const mono = Array.isArray(soc.capital_monopoly_sectors) ? soc.capital_monopoly_sectors : [];
   return `
-    <div class="v2-card" data-morph-key="corp-sovereign-society-banner" style="border-color:rgba(245,158,11,0.42);padding:10px 12px;margin-bottom:10px">
-      <div class="v2-between" style="flex-wrap:wrap;gap:8px">
-        <div class="v2-row" style="gap:8px;flex-wrap:wrap;align-items:center">
+    <div class="v2-card" data-morph-key="corp-sovereign-society-banner">
+      <div class="v2-between">
+        <div class="v2-row">
           <span class="v2-pill v2-pill-gold">👑 御号通告</span>
-          <strong style="color:#fef3c7;font-size:13px">${esc(soc.sovereign_grand_title_zh)}</strong>
+          <strong>${esc(soc.sovereign_grand_title_zh)}</strong>
           ${soc.living_deity_proclaimed ? '<span class="v2-pill v2-pill-danger">⚡ 活体真神宣称</span>' : ''}
         </div>
-        <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+        <div class="v2-row">
           <span class="v2-pill v2-pill-cyan">政体：${esc(soc.emergent_regime_zh || '星际封建君主专制')}</span>
           ${mono.length > 0 ? `<span class="v2-pill v2-pill-warn">首都专营：${esc(mono.map(s => SECTOR_ZH[s] || s).join(' / '))}</span>` : ''}
         </div>
       </div>
-      ${soc.active_compact_summary_zh && mono.length > 0 ? `<div class="v2-muted" style="font-size:11.5px;margin-top:5px">${esc(soc.active_compact_summary_zh)}</div>` : ''}
+      ${soc.active_compact_summary_zh && mono.length > 0 ? `<div class="v2-muted">${esc(soc.active_compact_summary_zh)}</div>` : ''}
     </div>
   `;
 }
@@ -112,7 +112,7 @@ function crest(path) {
 export function createSocietyUiState() {
   return {
     subTab: 'chamber',
-    engineering: { page: 'portrait', designs: {}, studies: {}, vision: {}, budgets: {} },
+    engineering: { page: 'academy', designs: {}, studies: {}, vision: {}, budgets: {} },
     charterDraft: null,
     force: false,
     previews: {},
@@ -363,7 +363,7 @@ function horizon(s) {
         ${r.proclaimed
           ? `<div class="sc-between">${badge(`✦ 已于第 ${r.proclaimed_month ?? 0} 月跨入飞升纪元`, 'mint')}</div>`
           : r.eligible
-            ? `<div class="sc-row" style="margin-top:6px">${button(['cmd', { type: 'proclaim_ascension', route_id: r.route_id }], `✨ 正式开启「${esc(r.label_zh)}」`, 'primary')}</div>`
+            ? `<div class="sc-row">${button(['cmd', { type: 'proclaim_ascension', route_id: r.route_id }], `✨ 正式开启「${esc(r.label_zh)}」`, 'primary')}</div>`
             : ''}
         ${routeLinks(s.engineering, r.route_id)}
         ${r.blockers_zh.length && !r.proclaimed ? fold('route-' + r.route_id, '未达条件', r.blockers_zh.map(t => esc(t.replace(/(\d+)\/(\d+) bp/g, (_, a, b) => pct(a) + '/' + pct(b)))).join('<br>')) : ''}
@@ -428,13 +428,23 @@ function archives(s) {
   );
 }
 
-export function renderLordIdeologyTabHtml(view, u, ctx) {
+export function renderLordIdeologyTabHtml(view, u, ctx, sub) {
   const s = view.society;
   if (!s?.is_lord_view) return '';
-  if (!s.engineering) return `<main class="sc-studio" ${key('ideology')}>${culture(s, u)}${horizon(s)}</main>`;
-  syncEngineering(view, ctx, preview);
-  return `<main class="sc-studio sc-engineering" ${key('ideology')}>
-    ${renderEngineering(view, u, () => culture(s, u), () => horizon(s))}</main>`;
+  const engineering = s.engineering;
+  let body;
+  if (sub === 'horizon') body = horizon(s);
+  else if (sub === 'academy') {
+    if (engineering) {
+      syncEngineering(view, ctx, preview);
+      body = renderEngineering(view, u);
+    } else body = '';
+    body += fold('pilot-workspace','田野调研与思潮试点',culture(s,u));
+  } else {
+    body = culture(s,u);
+    if (engineering) body += fold('portrait','文明画像与愿景',renderEngineering(view,u,'portrait'));
+  }
+  return `<div class="sc-studio sc-engineering" ${key(sub)}>${body}</div>`;
 }
 
 function culture(s, u) {
@@ -983,7 +993,7 @@ export function renderLordCouncilTabHtml(view, u) {
   if (!s?.is_lord_view || !c) return '';
   const ch = u.charterDraft || c.charter;
   const bg = { chamber: LORD_ART.council, wings: LORD_ART.throne };
-  return `<main class="sc-studio" ${key('council')}>
+  return `<section class="sc-studio" ${key('council')}>
     <header class="sc-hero" ${key('hero')}>${art(bg[u.subTab])}
       <h1>皇家议事厅 ${badge(s.emergent_regime_zh, 'gold')}</h1>
       ${u.subTab === 'wings' ? '' : `<strong>${esc(s.sovereign_grand_title_zh)}</strong>`}
@@ -1007,7 +1017,7 @@ export function renderLordCouncilTabHtml(view, u) {
       </section>
       ${appointments(view)}${safety(s, u)}`
     }
-  </main>`;
+  </section>`;
 }
 
 // A pending result belongs to one exact selection/draft. Superseded requests cannot
@@ -1018,11 +1028,11 @@ async function preview(ctx, slot, cmd) {
   const request = { pending: true, cmd };
   u.previews[slot] = request;
   try {
-    const response = await fetch('/api/v2/society.preview', {
+    const response = await auth.request('/api/v2/society.preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ room_id: auth.roomId || auth.room_id, token: auth.token, cmd, horizon_months: 6 }),
-    });
+    }, 'society:' + slot);
     const result = await response.json();
     if (u.destroyed || u.previews[slot] !== request) return;
     u.previews[slot] = response.ok ? { ...result, cmd } : { error: '推演未完成，请重新评估' };
@@ -1261,7 +1271,7 @@ export function handleLordSocietyUiClick(btn, stage, ctx) {
       relevant[action].includes(input.dataset.socField),
     );
     if (invalid) {
-      invalid.closest('details').open = true;
+      invalid.closest('details')?.setAttribute('open', '');
       invalid.reportValidity();
       return true;
     }

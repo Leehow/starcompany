@@ -331,7 +331,7 @@ function renderMacroCrossSectionSvg({
 }
 
 export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, onSaveAndPitch }) {
-  const multiDeck = createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch });
+  const multiDeck = createMultiDeckDesigner({ sendCmd, getRoomAuth, requestRender, onSaveAndPitch });
   const state = {
     mode: 'lego',
     viewKind: 'multideck', // 'multideck' | 'lego2d'
@@ -376,7 +376,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
       for (const [k, v] of draftMap.entries()) {
         cell_fitouts[String(k)] = v;
       }
-      const res = await fetch('/api/v2/ship_refit.preview', {
+      const res = await auth.request('/api/v2/ship_refit.preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         cache: 'no-store',
@@ -391,6 +391,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
       const data = await res.json();
       if (state.refitShipId === shipId) {
         state.refitPreviewResp = data;
+        state.refitFresh = res.fresh;
       }
     } catch (err) {
       if (state.refitShipId === shipId) {
@@ -436,7 +437,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
       if (applyFixIndex !== null) {
         body.apply_fix_index = applyFixIndex;
       }
-      const res = await fetch('/api/v2/ship_layout.preview', {
+      const res = await auth.request('/api/v2/ship_layout.preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         cache: 'no-store',
@@ -447,6 +448,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
       if (seq !== state.previewSeq) return;
       state.previewLoading = false;
       state.previewResp = data;
+      state.previewFresh = res.fresh;
       state.layout = data.layout;
       state.chassis = data.layout?.chassis || state.chassis;
       state.previewKey = currentPreviewKey('');
@@ -616,8 +618,10 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
   }
 
   function renderLegoDesignerHtml(ctx) {
-    if (!state.previewResp && !state.previewLoading) {
-      fetchLayoutPreview({ preset: 'armed_merchantman' });
+    if (state.viewKind === 'multideck') return renderModeToggleBar() + multiDeck.renderHtml();
+    if (state.previewResp && !state.previewFresh()) state.previewResp = null;
+    if (!state.previewResp && !state.previewLoading && !state.previewError) {
+      fetchLayoutPreview(state.layout ? {} : { preset: 'armed_merchantman' });
     }
     const resp = state.previewResp;
     const layout = state.layout || resp?.layout;
@@ -642,12 +646,6 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
     }
     const activeRefitShip = legoShips.find((s) => s.id === state.refitShipId) || null;
 
-    if (state.viewKind === 'multideck') {
-      return `
-        ${renderModeToggleBar()}
-        ${multiDeck.renderHtml()}
-      `;
-    }
 
     const maxUtil = num(ev?.structural?.max_edge_util_bp, 0);
     const launchSafe = ev ? Boolean(ev.structural?.launch_safe) : true;
@@ -1030,7 +1028,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
                 const blks = activeRefitShip.block_layout?.blocks || [];
                 const ir = activeRefitShip.interior_refit || null;
                 const presets = Array.isArray(ir?.presets) ? ir.presets : [];
-                const pv = state.refitPreviewResp && state.refitPreviewResp.ship_id === activeRefitShip.id
+                const pv = state.refitFresh?.() && state.refitPreviewResp && state.refitPreviewResp.ship_id === activeRefitShip.id
                   ? state.refitPreviewResp
                   : null;
                 return `
@@ -1379,6 +1377,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
         state.name = nameInp.value.trim();
       }
       const cleanName = String(state.name || '').trim() || '积木定制巨轮';
+      if (!state.previewFresh?.() || state.previewLoading || state.previewDebounceTimer) return true;
       const evData = state.previewResp?.evaluation;
       const askPrice = Math.max(
         100,
@@ -1503,7 +1502,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
     ev.preventDefault();
     const fd = new FormData(form);
     state.name = String(fd.get('lego_name') || state.name).trim() || '积木定制巨轮';
-    if (state.layout) {
+    if (state.layout && state.previewFresh?.() && !state.previewLoading && !state.previewDebounceTimer) {
       sendCmd?.({
         type: 'design_macro_block_blueprint',
         name: state.name,
@@ -1519,8 +1518,8 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
     renderModeToggleBar,
     renderLegoDesignerHtml,
     ensurePreview: () => {
-      if (state.mode === 'lego' && !state.previewResp && !state.previewLoading) {
-        fetchLayoutPreview({ preset: 'armed_merchantman' });
+      if (state.mode === 'lego' && state.viewKind !== 'multideck' && !state.previewResp && !state.previewLoading && !state.previewError) {
+        fetchLayoutPreview(state.layout ? {} : { preset: 'armed_merchantman' });
       }
     },
     handleInput,

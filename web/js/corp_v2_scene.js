@@ -37,7 +37,7 @@ const HULL_PATHS = {
   survey: 'M -64,-10 L -28,-17 L 34,-14 L 74,-5 L 86,0 L 74,5 L 34,14 L -28,17 L -64,10 L -54,0 Z',
 };
 
-export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
+export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop, onInspectJob } = {}) {
   hostEl.replaceChildren();
 
   const wrap = document.createElement('div');
@@ -71,7 +71,7 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
   const bgG = svgEl('g', {}, svg);
   svgEl('rect', { x: 0, y: 0, width: 1120, height: 392, fill: 'url(#v2CorpSky)' }, bgG);
   svgEl('image', {
-    href: 'assets/drydock_vista_bg.jpg',
+    href: 'assets/drydock_vista_bg.jpg', decoding:'sync',
     x: 0,
     y: -36,
     width: 1120,
@@ -111,8 +111,14 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
   let destroyed = false;
 
   svg.addEventListener('click', (ev) => {
+    const job = ev.target.closest('[data-scene-job]');
+    if (job) return onInspectJob?.(job.dataset.sceneJob);
     const upg = ev.target.closest('[data-scene-upgrade-ws]');
     if (upg) onUpgradeWorkshop?.(upg.getAttribute('data-scene-upgrade-ws'));
+  });
+
+  svg.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && ev.target.dataset.sceneJob) onInspectJob?.(ev.target.dataset.sceneJob);
   });
 
   function update(ctx) {
@@ -127,22 +133,22 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
     for (const scale of ['small', 'medium', 'capital']) {
       const y = yards.find((item) => item.scale === scale);
       const count = Number(y?.berths || 0);
-      const scaleJobs = jobs.filter((j) => (j.yard_scale || 'small') === scale);
+      const scaleJobs = jobs.filter(j => j.yard_scale === scale && !j.milestone_schedule?.in_layup_mooring);
       for (let k = 0; k < Math.max(count, scaleJobs.length); k++) {
         berthSlots.push({
           scale,
           index: k + 1,
           built: k < count,
-          daily: Number(y?.daily_labor_per_berth || 36),
+          daily: y.daily_labor_per_berth,
           job: scaleJobs[k] || null,
         });
       }
     }
     // Always display at least 3 slots (including Capital unbuilt placeholder if Capital=0)
     if (!berthSlots.some((s) => s.scale === 'capital')) {
-      berthSlots.push({ scale: 'capital', index: 1, built: false, daily: 54, job: null });
+      berthSlots.push({ scale: 'capital', index: 1, built: false, daily: null, job: null });
     }
-    const visibleSlots = berthSlots.slice(0, 4);
+    const visibleSlots = berthSlots;
     const slotCount = Math.max(2, visibleSlots.length);
     const bayW = Math.floor(1024 / slotCount);
 
@@ -157,6 +163,12 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
       const sm = YARD_SCALE_MAP.get(slot.scale) || { short: slot.scale, accent: '#38bdf8' };
 
       const g = svgEl('g', {}, baysHost);
+      if (job) {
+        g.dataset.sceneJob = job.id;
+        g.setAttribute('role', 'button');
+        g.setAttribute('aria-label', job.hull_custom_name || job.blueprint_id);
+        g.setAttribute('tabindex', '0');
+      }
       svgEl('rect', {
         x: bx, y: 28, width: bw, height: 192, rx: 7,
         fill: !slot.built
@@ -222,13 +234,13 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
 
         svgEl('rect', { x: bx + 11, y: 194, width: bw - 22, height: 7, rx: 3.5, fill: '#0f172a' }, g);
         svgEl('rect', {
-          x: bx + 11, y: 194, width: Math.max(4, ((bw - 22) * pct) / 100), height: 7, rx: 3.5,
+          x: bx + 11, y: 194, width: ((bw - 22) * pct) / 100, height: 7, rx: 3.5,
           fill: stg === 0 ? '#f59e0b' : sm.accent,
         }, g);
         const foot = svgEl('text', {
           x: bx + 11, y: 186, fill: '#cbd5e1', 'font-family': 'ui-monospace,monospace', 'font-size': 9.8,
         }, g);
-        foot.textContent = `${HULL_META[hull]?.short || hull} · ${job.completed_labor}/${job.total_labor}h (${pct}%)`;
+        foot.textContent = `${HULL_META[hull]?.short || hull} · ${job.completed_labor}/${job.total_labor}h`;
       } else {
         headTxt.textContent = `${sm.short}#${slot.index} · 待命`;
         const idleTxt = svgEl('text', {
@@ -250,12 +262,8 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
     WORKSHOP_META.forEach((slot, idx) => {
       const wx = 16 + idx * (wsW + gap);
       const wy = 266;
-      const ws = wsMap.get(slot.id) || {
-        level: 1,
-        base_daily_labor: 18,
-        line_mode: 'flexible_job_shop',
-        retool_days_left: 0,
-      };
+      const ws = wsMap.get(slot.id);
+      if (!ws) return;
       const myTasks = wsTasks.filter((t) => t.workshop_id === slot.id);
       const front = myTasks[0] || null;
       const modeLbl = MODE_SHORT[ws.line_mode] || '柔性坊';
@@ -277,10 +285,10 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
         x: wx + 8, y: wy + 34, fill: ws.retool_days_left > 0 ? '#fbbf24' : slot.accent,
         'font-family': 'ui-monospace,monospace', 'font-size': 9.4,
       }, g);
-      modeT.textContent = ws.retool_days_left > 0 ? `换模剩 ${ws.retool_days_left}d` : `${modeLbl} · ${ws.base_daily_labor * ws.level}h/d`;
+      modeT.textContent = ws.retool_days_left > 0 ? `换模剩 ${ws.retool_days_left}d` : `${modeLbl} · ${ws.base_daily_labor} 基础工时/日`;
 
-      if (ws.level < 4) {
-        const upgG = svgEl('g', { 'data-scene-upgrade-ws': slot.id, style: 'cursor:pointer' }, g);
+      if (onUpgradeWorkshop) {
+        const upgG = svgEl('g', { 'data-scene-upgrade-ws': slot.id, cursor:'pointer' }, g);
         svgEl('rect', {
           x: wx + wsW - 42, y: wy + 6, width: 35, height: 16, rx: 4,
           fill: 'rgba(56,189,248,0.16)', stroke: slot.accent, 'stroke-width': 0.9,
@@ -289,7 +297,7 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
           x: wx + wsW - 24.5, y: wy + 17, 'text-anchor': 'middle', fill: '#e0f2fe',
           'font-family': 'ui-monospace,monospace', 'font-size': 8.5,
         }, upgG);
-        upgT.textContent = `↑Lv${ws.level + 1}`;
+        upgT.textContent = `升级`;
       }
 
       if (front) {
@@ -301,14 +309,14 @@ export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {
 
         svgEl('rect', { x: wx + 8, y: wy + 68, width: wsW - 16, height: 6, rx: 3, fill: '#0f172a' }, g);
         svgEl('rect', {
-          x: wx + 8, y: wy + 68, width: Math.max(4, ((wsW - 16) * pct) / 100), height: 6, rx: 3,
+          x: wx + 8, y: wy + 68, width: ((wsW - 16) * pct) / 100, height: 6, rx: 3,
           fill: slot.accent,
         }, g);
 
         const qTxt = svgEl('text', {
           x: wx + 8, y: wy + 94, fill: '#94a3b8', 'font-family': 'ui-monospace,monospace', 'font-size': 9.2,
         }, g);
-        qTxt.textContent = `队列 ${myTasks.length} 单 · ${pct}%`;
+        qTxt.textContent = `队列 ${myTasks.length} 单 · ${front.completed_labor}/${front.total_labor}`;
       } else {
         const idle = svgEl('text', {
           x: wx + 8, y: wy + 68, fill: '#64748b', 'font-size': 10,

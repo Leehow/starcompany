@@ -80,6 +80,24 @@ pub fn render_state(snap: &Value, section: &str) -> String {
         if corp_ai { "AI" } else { "human" },
     ));
 
+    if let Some(hud) = view.get("hud_pulse").and_then(|raw|
+        serde_json::from_value::<sc_core::v2::projection::ViewHudPulse>(raw.clone()).ok()) {
+        for k in hud.kpis {
+            let context = match k.id.as_str() {
+                "cash" => "c_safe ",
+                "treasury" => "月净 ",
+                "population" => "年化 ",
+                "fleet" => "兵员 ",
+                _ => "",
+            };
+            out.push_str(&format!("{} [{}] {} {context}{}\n", k.label, k.id, k.value_text, k.delta_text));
+        }
+        for a in hud.alerts {
+            out.push_str(&format!("{:?} [{}] {} → {}/{} {} {}\n", a.severity, a.id, a.title,
+                a.target.domain, a.target.subtab, a.target.focus.map(|f| format!("{}/{}", f.kind, f.id)).unwrap_or_default(),
+                a.target.lens.unwrap_or_default()));
+        }
+    }
     if let Some(reason) = view.get("game_over_reason").and_then(Value::as_str) {
         out.push_str(&format!("!!! GAME OVER: {reason}\n"));
     }
@@ -190,6 +208,15 @@ fn render_orders(out: &mut String, view: &Value, role: &str) {
             }
         }
         for p in rows(view, "/military/pop_pools") {
+            for j in rows(p, "/demob_queue") {
+                out.push_str(&format!(
+                    "复员 {}人 剩{}天 | cancel_demobilization planet_id={} cohort_id={}\n",
+                    i(j, "/persons"),
+                    i(j, "/days_left"),
+                    s(p, "/planet_id"),
+                    s(j, "/id")
+                ));
+            }
             for j in rows(p, "/training_queue") {
                 out.push_str(&format!(
                     "{} {}人 {}/{}天 | cancel_ground_training planet_id={} job_id={}\n",
@@ -2130,6 +2157,9 @@ fn render_fleets(out: &mut String, view: &Value) {
             ));
             for sh in maint_ships {
                 if let Some(mt) = sh.get("maintenance").filter(|v| v.is_object()) {
+                    if let Some(margin) = mt.get("service_margin") {
+                        out.push_str(&format!("    {} SLA net={margin} Cr\n", s(sh, "/id")));
+                    }
                     let parts_len = mt
                         .get("parts")
                         .and_then(Value::as_array)
@@ -2664,6 +2694,9 @@ fn render_corp_science(out: &mut String, view: &Value) {
         out.push_str("[CORP SCIENCE] (not visible from current seat)\n");
         return;
     };
+    if let Some(marks) = sci.get("fom_thresholds_bp") {
+        out.push_str(&format!("  FoM Gen.2–6 (bp) {marks}\n"));
+    }
     let procs: Vec<&str> = sci
         .get("unlocked_processes")
         .and_then(Value::as_array)
@@ -3235,10 +3268,11 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
         out.push_str(&format!("  Blueprints ({}):\n", bps.len()));
         for bp in bps {
             out.push_str(&format!(
-                "    {} ({}) Block-{} hull={} scale={} proc={} pwr={:.0}/{:.0}MW heat={:.0}/{:.0}MW duty={} kinR={} thmR={} eva={} ew={}/{} built={} cost={:.0}\n",
+                "    {} ({}) Block-{} model={} hull={} scale={} proc={} pwr={:.0}/{:.0}MW heat={:.0}/{:.0}MW duty={} kinR={} thmR={} eva={} ew={}/{} built={} cost={:.0}\n",
                 s(bp, "/id"),
                 s(bp, "/name"),
                 i(bp, "/block_number"),
+                s(bp, "/modelKind"),
                 s(bp, "/hull_class"),
                 s(bp, "/yard_scale"),
                 s(bp, "/process_id"),
@@ -3405,6 +3439,9 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
             }
             // --- [lifecycle-sla-maintenance] ---
             if let Some(mt) = sh.get("maintenance").filter(|v| v.is_object()) {
+                if let Some(margin) = mt.get("service_margin") {
+                    out.push_str(&format!("    {} SLA net={margin} Cr\n", s(sh, "/id")));
+                }
                 let parts_len = mt
                     .get("parts")
                     .and_then(Value::as_array)

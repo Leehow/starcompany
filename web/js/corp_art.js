@@ -521,7 +521,7 @@ export function renderInteractiveHullCadSvg({
     if (s?.slot_id) slotInstallMap.set(s.slot_id, s.component_id);
   }
 
-  return `<svg viewBox="0 0 336 152" style="width:100%;max-height:210px;display:block" role="img" aria-label="模块化船体槽位总装图">
+  return `<svg viewBox="0 0 336 152" class="hull-schema" role="img" aria-label="模块化船体槽位总装图">
     <line x1="10" y1="75" x2="326" y2="75" stroke="rgba(56,189,248,0.2)" stroke-dasharray="5 4"/>
     <path d="${shapes[hullClass] || shapes.corvette}" fill="rgba(10,28,46,0.84)" stroke="${accent}" stroke-width="2"/>
     ${[84, 132, 180, 228].map((x) => `<line x1="${x}" y1="36" x2="${x}" y2="114" stroke="rgba(56,189,248,0.14)"/>`).join('')}

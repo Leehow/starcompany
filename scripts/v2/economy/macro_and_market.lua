@@ -396,6 +396,8 @@ function M.compute_corp_monthly_filing(ctx)
     net_profit_milli = net_profit,
     div_this_month_milli = div_this_month,
     c_safe_milli = c_safe,
+    fixed_reserve_milli = active_fixed * fixed_months,
+    rd_reserve_milli = rd_reserve,
     receivership_distress_months = cf.receivership_distress_months,
     recovery_cash_floor_milli = active_fixed * cf.receivership_recovery_opex_mult,
     filing_history_len = cf.filing_history_len,

@@ -421,14 +421,14 @@ test('localization labels, biome groups, and colonization stage parser', () => {
   });
 });
 
-test('POP*10 person formatting, POP units, money, and basis-point formatters', () => {
-  // Exact lord_ui.js parity: population * 10
+test('working-age person formatting, POP units, money, and basis-point formatters', () => {
+  // Match sc_core::v2::types::PERSONS_PER_POP and the lord HUD.
   assert.equal(fmtPopPersons(0), '0');
-  assert.equal(fmtPopPersons(500), '5000');
-  assert.equal(fmtPopPersons(999), '9990');
-  assert.equal(fmtPopPersons(1000), '10.0k');
-  assert.equal(fmtPopPersons(2420), '24.2k');
-  assert.equal(fmtPopPersons(150000), '1.50M');
+  assert.equal(fmtPopPersons(500), '5.00亿');
+  assert.equal(fmtPopPersons(999), '9.99亿');
+  assert.equal(fmtPopPersons(1000), '10.00亿');
+  assert.equal(fmtPopPersons(2420), '24.20亿');
+  assert.equal(fmtPopPersons(150000), '1500.00亿');
 
   assert.equal(fmtPopUnits(0), '0 POP');
   assert.equal(fmtPopUnits(2420), '2,420 POP');
@@ -616,7 +616,7 @@ test('extractPlanetContext sorts own planets, supports string lord seat, and res
 
   const [cap, fief, col] = ctx.planets;
   assert.equal(cap.isCapital, true);
-  assert.equal(cap.populationFormatted, '24.2k');
+  assert.equal(cap.populationFormatted, '24.20亿');
   assert.equal(cap.populationUnitsFormatted, '2,420 POP');
   assert.equal(cap.governance.mode, 'direct_rule');
   assert.equal(cap.governance.house, null);

@@ -1,0 +1,422 @@
+.sc-v2-root .statecraft {
+  --gold: var(--accent);
+  --rim: var(--hair);
+  --jade: var(--green);
+  container-type: inline-size;
+  & * {
+    min-width: 0;
+  }
+  & :is(.lord_doctrine, .lord_diplomacy) {
+    --fade: var(--panel);
+    background: var(--panel);
+    border-left: 3px solid var(--accent);
+  }
+  & .lord_diplomacy {
+    min-height: clamp(184px, 23cqw, 276px);
+    /* The escorts and the bridge span almost the full height of the original. */
+    & > img {
+      width: auto;
+      max-width: 100%;
+      object-fit: contain;
+      object-position: right 58%;
+      mask-image: linear-gradient(to right, transparent, #000 40%, #000 95%, transparent);
+    }
+    &::before {
+      background: linear-gradient(90deg, var(--panel) 34%, transparent 68%);
+    }
+  }
+  &
+    :is(
+      .court-head,
+      .roll-table,
+      .envoys article,
+      .frontier article,
+      .work-cards article,
+      .sc-hero,
+      .sc-panel,
+      .sc-record,
+      .sc-tier,
+      .sc-selected,
+      .sc-blueprint,
+      .sc-horizon article,
+      .ie-panel,
+      .ie-telemetry
+    ) {
+    padding: 16px;
+    background: var(--panel);
+    border: var(--line);
+    border-radius: 8px;
+    margin-bottom: 12px;
+    overflow-wrap: anywhere;
+  }
+  & .court-head {
+    border-left: 3px solid var(--accent);
+  }
+  & .court-head h2 {
+    margin-right: auto;
+  }
+  & .facts {
+    grid-template-columns: repeat(auto-fit, minmax(min(128px, 100%), 1fr));
+    margin-block: 10px;
+  }
+  & .facts > span {
+    padding: 10px 12px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  & .facts b {
+    font-size: 15px;
+  }
+  & .matrix {
+    display: grid;
+    align-items: start;
+    gap: 14px;
+    grid-template-columns: clamp(205px, 27%, 300px) minmax(0, 1fr);
+  }
+  & .matrix table {
+    background: var(--panel);
+  }
+  & .matrix td {
+    padding: 5px;
+  }
+  & .matrix td:first-child button {
+    width: 100%;
+    text-align: left;
+    padding: 12px;
+  }
+  & .matrix small {
+    display: block;
+    margin-top: 5px;
+  }
+  & .envoys {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr));
+    gap: 10px;
+  }
+  & .envoys article {
+    border-top: 2px solid var(--accent);
+  }
+  & .envoys article + article {
+    border-color: var(--cyan);
+  }
+  &
+    :is(
+      .sc-studio,
+      .sc-constitution,
+      .sc-tiers,
+      .sc-group,
+      .sc-result,
+      .ie-body,
+      .ie-results,
+      .ie-editor,
+      .ie-decision
+    ) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  &
+    :is(
+      .sc-row,
+      .sc-between,
+      .sc-confirm,
+      .sc-field,
+      .sc-chips,
+      .ie-legend,
+      .ie-launch,
+      .ie-chips,
+      .ie-effects,
+      .ie-nav
+    ) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+    margin-block: 6px;
+  }
+  & :is(.sc-between, .sc-confirm) {
+    justify-content: space-between;
+  }
+  & :is(.sc-tag, .ie-chip) {
+    border-radius: 4px;
+    padding: 3px 7px;
+    color: var(--muted);
+    font-size: 12px;
+    background: var(--raised);
+  }
+  & :is(.gold, .royal, .sc-dots, .primary) {
+    color: var(--accent);
+  }
+  & :is(.mint, .turquoise, .green) {
+    color: var(--green);
+  }
+  & .red {
+    color: var(--red);
+  }
+  & .sc-btn.primary {
+    background: var(--accent);
+    color: var(--base);
+    border-color: var(--accent);
+    font-weight: 650;
+  }
+  & :is(.sc-hero, .sc-selected, .sc-horizon article, .sc-preset, .sc-blueprint) {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+  }
+  & .sc-art {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    pointer-events: none;
+    z-index: -2;
+  }
+  & :is(.sc-hero, .sc-selected, .sc-horizon article, .sc-preset, .sc-blueprint)::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: linear-gradient(100deg, #100c19fa, #100c19d9 64%, #100c19b8);
+  }
+  & .sc-hero {
+    padding: 22px 26px;
+    border-top: 2px solid var(--accent);
+  }
+  & .sc-hero h1 {
+    font-size: 24px;
+    letter-spacing: 0.1em;
+  }
+  & .sc-hero .v2-fold {
+    width: fit-content;
+  }
+  & .sc-selected h2 {
+    margin: 12px 0;
+  }
+  & :is(.sc-layout, .sc-council-grid, .ie-workbench) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 38%);
+    gap: 14px;
+    align-items: start;
+  }
+  & :is(.sc-blueprint, .sc-desk, .ie-decision) {
+    position: sticky;
+    top: 0;
+  }
+  & :is(.sc-tier, .sc-desk) {
+    border-top: 2px solid var(--accent);
+  }
+  & :is(.sc-tier header, .sc-card-name, .sc-portrait header) {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding-block: 6px;
+  }
+  & .sc-crest {
+    width: 30px;
+    height: 30px;
+    flex: none;
+    color: var(--accent);
+  }
+  &
+    :is(
+      .sc-slots,
+      .sc-gallery,
+      .sc-horizon,
+      .sc-presets,
+      .sc-portraits,
+      .sc-safety,
+      .sc-industries,
+      .sc-actions,
+      .sc-clauses,
+      .sc-verdict,
+      .ie-methods,
+      .ie-ages,
+      .ie-domains,
+      .ie-schools,
+      .ie-funds,
+      .ie-telemetry
+    ) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(172px, 100%), 1fr));
+    gap: 8px;
+  }
+  & .sc-horizon {
+    grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr));
+  }
+  & .sc-idea {
+    text-align: left;
+  }
+  & .sc-adopt {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--green);
+    font-size: 12px;
+  }
+  & .sc-adopt > :last-child {
+    color: var(--amber);
+  }
+  & .sc-track {
+    height: 6px;
+    background: var(--base);
+    flex: 1;
+    position: relative;
+  }
+  & .sc-track i {
+    display: block;
+    height: 100%;
+    background: var(--green);
+  }
+  & .sc-track em {
+    position: absolute;
+    top: -3px;
+    height: 12px;
+    width: 2px;
+    background: var(--amber);
+  }
+  & .wide {
+    grid-column: 1/-1;
+  }
+  & :is(.sc-strata, .ie-stack) {
+    display: flex;
+    height: 9px;
+    overflow: hidden;
+    border-radius: 4px;
+    margin: 8px 0;
+  }
+  & .sc-strata i {
+    background: var(--cyan);
+  }
+  & .sc-strata i:nth-child(2) {
+    background: var(--green);
+  }
+  & .sc-strata i:nth-child(3) {
+    background: var(--amber);
+  }
+  & .sc-strata i:nth-child(4) {
+    background: var(--red);
+  }
+  & .sc-blueprint {
+    padding: 0;
+  }
+  & :is(.sc-blueprint, .ie-radar, .ie-chain, .ie-effect) svg {
+    display: block;
+    width: 100%;
+  }
+  & .sc-blueprint text {
+    text-anchor: middle;
+    font: 600 17px var(--sans);
+    fill: var(--text);
+    paint-order: stroke;
+    stroke: var(--base);
+    stroke-width: 4px;
+  }
+  & .sc-blueprint .sc-small {
+    font-size: 14px;
+  }
+  & .sc-callout {
+    position: absolute;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    top: 18%;
+  }
+  & .sc-callout.cabinet {
+    top: 46%;
+  }
+  & .sc-callout.assembly {
+    top: 77%;
+  }
+  & .sc-matrix {
+    display: grid;
+    grid-template-columns: 1.3fr repeat(4, minmax(0, 1fr));
+    gap: 6px;
+    align-items: center;
+    font-size: 12px;
+  }
+  & .sc-matrix select {
+    width: 100%;
+    padding-inline: 3px;
+  }
+  & .sc-preset {
+    padding: 15px;
+    min-height: 80px;
+  }
+  & .sc-preset b {
+    display: block;
+  }
+  & .ie-portrait {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: minmax(260px, 38%) 1fr;
+  }
+  & .ie-portrait > :last-child {
+    grid-column: 1/-1;
+  }
+  & :is(.ie-vision label, .ie-funds label, .ie-effect) {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    gap: 6px;
+  }
+  & :is(.ie-vision, .ie-funds) input {
+    grid-column: 1/-1;
+    width: 100%;
+    accent-color: var(--accent);
+  }
+  & .ie-radar {
+    position: relative;
+    max-width: 520px;
+    margin: auto;
+  }
+  & button.ie-target {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    width: 22px;
+    height: 22px;
+    border: 0;
+    border-radius: 50%;
+    padding: 5px;
+    background: var(--accent) content-box;
+  }
+  & .ie-target[aria-pressed='true'] {
+    outline: 1px solid var(--accent);
+  }
+  & .ie-legend i {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-right: 4px;
+  }
+  &
+    :is(
+      .ie-axis,
+      .ie-methods article,
+      .ie-ages article,
+      .ie-gap,
+      .ie-funds label,
+      .ie-schools label,
+      .sc-group
+    ) {
+    padding: 10px;
+    background: var(--raised);
+    border: var(--line);
+    margin-bottom: 6px;
+  }
+  & .chosen {
+    outline: 1px solid var(--accent);
+  }
+  & .ie-telemetry b {
+    display: block;
+    color: var(--accent);
+  }
+  @container (max-width:740px) {
+    & :is(.sc-layout, .sc-council-grid, .ie-workbench, .ie-portrait, .matrix) {
+      grid-template-columns: 1fr;
+    }
+    & :is(.sc-blueprint, .sc-desk, .ie-decision) {
+      position: relative;
+    }
+  }
+}

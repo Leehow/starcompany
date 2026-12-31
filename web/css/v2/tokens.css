@@ -1,0 +1,31 @@
+.sc-v2-root {
+  --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, monospace;
+  --green: #75deb0;
+  --red: #ff8d99;
+  --amber: #ffc466;
+  --cyan: #76d4ee;
+  --z-world: 0;
+  --z-stage: 10;
+  --z-chrome: 20;
+  --z-hud: 30;
+  --z-drawer: 40;
+  --z-tip: 50;
+  --z-toast: 60;
+  --rail: 64px;
+  --right: clamp(300px, 21vw, 336px);
+  --line: 1px solid var(--hair);
+  --v2-ink: var(--text);
+  --v2-muted: var(--muted);
+  --v2-primary: var(--accent);
+  --v2-good: var(--green);
+  --v2-warn: var(--amber);
+  --v2-danger: var(--red);
+  --v2-sans: var(--sans);
+  --v2-serif: var(--sans);
+  --v2-mono: var(--mono);
+  --v2-card: var(--panel);
+  --v2-card-hi: var(--raised);
+  --v2-border: var(--hair);
+  --v2-border-strong: var(--edge);
+}

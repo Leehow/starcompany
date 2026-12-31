@@ -1,0 +1,69 @@
+{
+  "art_direction_notes": "星海皇权与工业巨企共享同一套轨道建筑和舰船尺度。领主侧用紫黑石材、哑光古铜与少量蜡封红，巨企侧用冷钢、降饱和电青与琥珀工作灯。主光落在右侧，保留左侧文字区，四边自然融入指定底色。保持中暗部材质层次，避免纯黑死影、大面积辉光、可读文字和界面元素。横幅按中央带裁切，场景图保留四边至少 8% 安全区。",
+  "assets": [
+    {
+      "id": "v2_lobby_hero",
+      "target_path": "web/assets/v2/lobby_hero.jpg",
+      "usage": "双席位大厅横幅。标题落左侧，双阵营在同一颗行星上空会合。",
+      "aspect_ratio": "21:9",
+      "target_bg_hex": "#0b0d16",
+      "prompt": "Original StarCompany production painting, 21:9 landscape. A single orbital dawn shared by two powers. Seen from the shadow of a tall imperial observatory through a vast frameless window, a small bronze surveying armillary on the sill echoes the crescent of a clouded blue planet. Beyond the limb, on the right, a cold steel construction ring embraces a long unfinished carrier, with a few pinpricks of amber welding light. An emissary shuttle crosses the narrow gap between their silhouettes. Keep the left 38 percent nearly empty velvet shadow for a future title. Place the moving shuttle on the lower right third. A long lens compresses the orbital layers, fine rim lighting, no central flare. Low-saturation cinematic lighting with gentle film grain, tactile materials and a clear hierarchy of values. Feather all four outer edges into #0b0d16 without a visible border. No text, no letters, no numbers, no logos, no UI widgets, no watermarks, no frame."
+    },
+    {
+      "id": "v2_lord_doctrine",
+      "target_path": "web/assets/v2/lord_doctrine.jpg",
+      "usage": "社科思潮眉带与社科院调研入口，聚焦档案与人的尺度。",
+      "aspect_ratio": "21:9",
+      "target_bg_hex": "#141020",
+      "prompt": "Original StarCompany production painting, 21:9 landscape. Interior of the imperial social academy at midnight. A cutaway view across concentric terraces of dark plum basalt and brushed copper, circular archive wells under a single long clerestory slit. Small groups of scholars wearing different muted woven ceremonial sashes gather around translucent physical models of city districts. In the right third a senior archivist lowers a luminous thin mineral wafer into a brass sorting rack. One restrained wine-red cord ties the subject to the imperial household. Medium-long architectural lens, layers of dust suspended in raking amber light, center-left kept in deep shadow. The architecture feels inhabited, never like a throne room. Low-saturation cinematic lighting with gentle film grain, tactile materials and a clear hierarchy of values. Feather all four outer edges into #141020 without a visible border. No text, no letters, no numbers, no logos, no UI widgets, no watermarks, no frame."
+    },
+    {
+      "id": "v2_lord_diplomacy",
+      "target_path": "web/assets/v2/lord_diplomacy.jpg",
+      "usage": "列强外交主从视图横幅，预留左侧国名与关系摘要。",
+      "aspect_ratio": "21:9",
+      "target_bg_hex": "#141020",
+      "prompt": "Original StarCompany production painting, 21:9 landscape. An orbital embassy suspended above a snow-dark gas giant. Two delegations in markedly different formal silhouettes approach opposite ends of a slender stone bridge over still black water. Their long reflections almost meet. Through an elliptical aperture, three distant diplomatic cutters wait at different inclinations, physically grounded and small against the planet. Offset the axis of the bridge to the right. Foreground left in deep ink-violet shadow; muted antique brass reliefs on the parapet, cool reflected sky on the far walls. A narrow red silk seal drapes from one envoy's hand. Quiet suspense before a treaty, no combat, no flags or heraldic writing. Low-saturation cinematic lighting with gentle film grain, tactile materials and a clear hierarchy of values. Feather all four outer edges into #141020 without a visible border. No text, no letters, no numbers, no logos, no UI widgets, no watermarks, no frame."
+    },
+    {
+      "id": "v2_lord_investiture",
+      "target_path": "web/assets/v2/lord_investiture.jpg",
+      "usage": "行星治理透镜中的分封、委派诏令与确认区背景。",
+      "aspect_ratio": "16:9",
+      "target_bg_hex": "#1b152a",
+      "prompt": "Original StarCompany production painting, 16:9 landscape. An intimate still life inside a planetary governor's chancery. On the right foreground of a dark walnut desk, a plain heavy bronze signet with a geometric eight-point star presses into oxblood wax on a folded unmarked vellum commission. Beside it rests a thin silver key to an orbital elevator. A defocused terraced capital and its ascending tether are seen beyond rain-streaked glass. True macro material detail on the wax lip, soft matte reflections on tarnished metal, violet dusk fill, a tiny warm highlight where the key meets the wax. No visible writing on any surface. Reserve the left half for negative space. Low-saturation cinematic lighting with gentle film grain, tactile materials and a clear hierarchy of values. Feather all four outer edges into #1b152a without a visible border. No text, no letters, no numbers, no logos, no UI widgets, no watermarks, no frame."
+    },
+    {
+      "id": "v2_corp_design_studio",
+      "target_path": "web/assets/v2/corp_design_studio.jpg",
+      "usage": "舰船设计院选型与蓝图空态，避开甲板编辑画布。",
+      "aspect_ratio": "21:9",
+      "target_bg_hex": "#081018",
+      "prompt": "Original StarCompany production painting, 21:9 landscape. Looking axially down a naval architecture metrology hall in vacuum. A precise exploded assembly of physical unpainted pressure hull rings is held in alignment by massive mechanical jigs, with exposed honeycomb ribs, thermal plumbing and tiny suited inspectors on a truss for scale. The rings recede toward a cool vanishing point at seventy percent of the frame. Use restrained blue-gray titanium, ceramic white insulating blankets, fine cyan laser lines grazing the metal and only two amber safety lamps. No glowing wireframe, no transparent hologram. Foreground left falls into dark gunmetal shadow. Plausible manufactured joints and cable routing, wide architectural photograph. Low-saturation cinematic lighting with gentle film grain, tactile materials and a clear hierarchy of values. Feather all four outer edges into #081018 without a visible border. No text, no letters, no numbers, no logos, no UI widgets, no watermarks, no frame."
+    },
+    {
+      "id": "v2_corp_contracts",
+      "target_path": "web/assets/v2/corp_contracts.jpg",
+      "usage": "合约谈判场景，兼容军购招标与原型路演。",
+      "aspect_ratio": "16:9",
+      "target_bg_hex": "#0e1824",
+      "prompt": "Original StarCompany production painting, 16:9 landscape. A private shipyard negotiation gallery, seen at table height. In the right half, an imperial procurement officer with a small matte gold clasp and a shipyard engineer in a worn graphite pressure jacket face each other in profile across a narrow steel table. Between them a tangible scale model of a prototype corvette on two supports. Through triple glazing behind them, the much larger matching prototype is moored inside a drydock. Precise silhouette echo between model and ship, cool cyan bounce light on faces, warm tungsten edge on the model, understated tension, no handshake. Deep shadows and almost no detail on the left third, natural anatomy, unbranded clothing. Low-saturation cinematic lighting with gentle film grain, tactile materials and a clear hierarchy of values. Feather all four outer edges into #0e1824 without a visible border. No text, no letters, no numbers, no logos, no UI widgets, no watermarks, no frame."
+    },
+    {
+      "id": "v2_corp_exchange",
+      "target_path": "web/assets/v2/corp_exchange.jpg",
+      "usage": "财报与实业、证券大厅眉带，避免与董事会场景重复。",
+      "aspect_ratio": "21:9",
+      "target_bg_hex": "#0e1824",
+      "prompt": "Original StarCompany production painting, 21:9 landscape. A high oblique view into the orbital clearing house where real cargo warrants change custody. Repeating banks of secure blue-black vault drawers, armored pneumatic canisters and suspended brass transfer rails extend above an immense port. At the right focal point a small ivory ceramic bearer capsule is passed between two articulated grippers in a cone of amber light. A narrow window reveals freighters queuing outside at different depths. Composition organized by one strong diagonal from the dark lower left to the upper right. Low-noise steel shadows, fine machining marks, layered reflections, no financial charts, no tickers, no coins. Low-saturation cinematic lighting with gentle film grain, tactile materials and a clear hierarchy of values. Feather all four outer edges into #0e1824 without a visible border. No text, no letters, no numbers, no logos, no UI widgets, no watermarks, no frame."
+    },
+    {
+      "id": "v2_corp_delivery",
+      "target_path": "web/assets/v2/corp_delivery.jpg",
+      "usage": "非模态竣工通知和编年回看共用裁切，交付舰靠右。",
+      "aspect_ratio": "16:9",
+      "target_bg_hex": "#081018",
+      "prompt": "Original StarCompany production painting, 16:9 landscape. A new modular ocean-gray starship has just cleared the amber cradle clamps of a shipyard. Its bow catches the first pale cyan sunlight over a distant atmospheric limb. Two tiny tugboats, their maneuvering plumes almost invisible, peel away below it. In the near foreground a dark structural girder and a small group of silhouetted dockhands behind glass witness the handover. Place the complete ship well inside the middle-right sixty percent, broad and instantly readable at a thumbnail scale. The left third is clean dark steel shadow. Fine copper heat shields and worn ceramic tiles, a single restrained line of amber running lights; quiet engineering pride, no fireworks, no battle. Low-saturation cinematic lighting with gentle film grain, tactile materials and a clear hierarchy of values. Feather all four outer edges into #081018 without a visible border. No text, no letters, no numbers, no logos, no UI widgets, no watermarks, no frame."
+    }
+  ]
+}

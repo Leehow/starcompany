@@ -561,8 +561,8 @@
 }
 
 [data-morph-key="patent-ecosystem-root"] {
-  gap: 9px !important;
-  margin-top: 0 !important;
+  gap: 9px;
+  margin-top: 0;
 }
 
 [data-morph-key="patent-ecosystem-root"] .v2-card {
@@ -570,8 +570,8 @@
 }
 
 [data-morph-key="patent-eco-frontiers"] > div[style*="grid-template-columns"] {
-  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
-  gap: 6px !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
 }
 
 [data-morph-key="patent-eco-exchange"] .v2-col {

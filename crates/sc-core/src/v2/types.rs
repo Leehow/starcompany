@@ -1207,6 +1207,8 @@ pub struct MarketBook {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DualMarketState {
+    #[serde(default)]
+    pub history: super::projection::MonthlyHistory,
     pub domestic: BTreeMap<PolityId, MarketBook>,
     pub international: MarketBook,
     pub price_history_index_bp: Vec<u32>,
@@ -3715,6 +3717,8 @@ fn default_deployment_mode() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpMonthlyFiling {
+    #[serde(default)]
+    pub safety: Option<super::projection::SafetyReserve>,
     pub month: u32,
     pub revenue: Milli,
     pub cogs: Milli,

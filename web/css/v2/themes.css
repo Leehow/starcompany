@@ -1,0 +1,34 @@
+.sc-v2-root,
+[data-role='lord'] .sc-v2-root {
+  --base: #0d0a14;
+  --panel: #141020;
+  --raised: #1b152a;
+  --high: #2a2238;
+  --accent: #d8b15e;
+  --seal: #a33348;
+  --text: #f6eff0;
+  --muted: #bfb5c9;
+  --edge: #8e819e;
+  --hair: #3d334c;
+  --display: 'Songti SC', 'Noto Serif SC', serif;
+  --texture: radial-gradient(ellipse at top left, #26173177, transparent 60%);
+}
+[data-role='corp'] .sc-v2-root {
+  --base: #081018;
+  --panel: #0e1824;
+  --raised: #142232;
+  --high: #1e3042;
+  --accent: #58c4f6;
+  --seal: #e5a440;
+  --text: #e5f1fa;
+  --muted: #adc1d1;
+  --edge: #708ca6;
+  --hair: #2b3d50;
+  --display: var(--sans);
+  --texture:
+    linear-gradient(#58c4f609 1px, transparent 1px) 0 0/26px 26px,
+    linear-gradient(90deg, #58c4f609 1px, transparent 1px) 0 0/26px 26px;
+}
+[data-role='corp'] .sc-v2-root :is(.brand, .clock, .scale) {
+  font-family: var(--mono);
+}

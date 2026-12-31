@@ -316,7 +316,7 @@ function extractNormalized(view) {
   for (const sys of systemsMap.values()) {
     if (Array.isArray(sys.planets)) {
       if (!Array.isArray(sys.planet_ids)) {
-        sys.planet_ids = sys.planets.map((p) => p.id);
+        systemsMap.set(String(sys.id), { ...sys, planet_ids: sys.planets.map((p) => p.id) });
       }
       for (const p of sys.planets) {
         if (p?.id) {
@@ -471,12 +471,19 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
   let chipMode = role === 'lord' ? 'imperial' : 'resources'; // 'imperial' | 'resources' | 'none'
   let selectedId = null;
   let hoveredId = null;
-  let hasFitted = false;
+  let hoverTimer;
+  let lastPointer;
+  function dismissHint() {
+    clearTimeout(hoverTimer);
+    if (tooltipEl) tooltipEl.style.display = 'none';
+  }
+  let hasFitted = Boolean(opts.viewport?.mapCam);
   let animPhase = 0;
   let rafId = 0;
   let destroyed = false;
 
-  const cam = { scale: 0.08, tx: 40, ty: 40 };
+  const cam = opts.viewport?.mapCam ?? { scale: 0.08, tx: 40, ty: 40 };
+  if (opts.viewport) opts.viewport.mapCam = cam;
   let viewW = 800;
   let viewH = 560;
   let dpr = 1;
@@ -690,32 +697,32 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         const pct = Math.max(0, Math.min(100, Math.round(Number(so.progress_bp || 0) / 100)));
         const queued = Boolean(so.queued);
         tooltipEl.innerHTML = `
-          <div class="v2-between" style="margin-bottom:5px">
-            <strong style="font-size:13.5px;color:${queued ? '#fcd34d' : '#7dd3fc'}">🔭 ${escapeHtml(sys.name || '未探明星域')}</strong>
+          <div class="v2-between">
+            <strong>🔭 ${escapeHtml(sys.name || '未探明星域')}</strong>
             <span class="v2-pill ${queued ? 'v2-pill-warn' : 'v2-pill-cyan'}">${queued ? '⏳ 勘探排队中' : '勘探进行中'}</span>
           </div>
-          <div class="v2-bar" style="margin:4px 0 7px">
-            <div class="v2-bar-fill" style="width:${pct}%;background:${queued ? 'linear-gradient(90deg,#d97706,#fbbf24)' : 'linear-gradient(90deg,#38bdf8,#f4d382)'}"></div>
+          <div class="v2-bar">
+            <div class="v2-bar-fill" style="width:${pct}%"></div>
           </div>
-          <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
-            <div>勘探进度：<strong class="v2-mono" style="color:${queued ? '#fcd34d' : '#7dd3fc'}">${pct}%</strong> · 阶段 <strong>${Number(so.discovery_stage || 0)}/3</strong>${Number(so.transit_days_left || 0) > 0 ? ` · 航渡剩 <strong class="v2-mono">${so.transit_days_left} 日</strong>` : ''} · 档位：<strong>${escapeHtml(surveyTierLabel(so.tier))}</strong></div>
+          <div>
+            <div>勘探进度：<strong class="v2-mono">${pct}%</strong> · 阶段 <strong>${Number(so.discovery_stage || 0)}/3</strong>${Number(so.transit_days_left || 0) > 0 ? ` · 航渡剩 <strong class="v2-mono">${so.transit_days_left} 日</strong>` : ''} · 档位：<strong>${escapeHtml(surveyTierLabel(so.tier))}</strong></div>
             <div>执勤船只：<strong>${escapeHtml(so.assigned_ship_name || (queued ? '等待空闲探测船' : '星海探测艇'))}</strong></div>
-            <div>预计剩余：<strong class="v2-mono" style="color:#fde68a">${queued ? '排队调度中' : so.eta_days != null ? `${so.eta_days} 日` : '测算中'}</strong></div>
+            <div>预计剩余：<strong class="v2-mono">${queued ? '排队调度中' : so.eta_days != null ? `${so.eta_days} 日` : '测算中'}</strong></div>
             <div>恒星光谱：${escapeHtml(starClassLabel(sys.star_class))}${sys.capital_hops != null ? ` · 距首都 <strong>${sys.capital_hops} 跳</strong>` : ''}</div>
             ${owner ? `<div>边界侦测：<strong>${escapeHtml(owner.name)}</strong></div>` : ''}
           </div>
         `;
       } else {
         tooltipEl.innerHTML = `
-          <div class="v2-between" style="margin-bottom:5px">
-            <strong style="font-size:13.5px;color:#93c5fd">🔭 ${escapeHtml(sys.name || '未探明星域')}</strong>
+          <div class="v2-between">
+            <strong>🔭 ${escapeHtml(sys.name || '未探明星域')}</strong>
             <span class="v2-pill v2-pill-cyan">待勘探</span>
           </div>
-          <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
+          <div>
             <div>恒星光谱：${escapeHtml(starClassLabel(sys.star_class))}</div>
             ${owner ? `<div>边界侦测：<strong>${escapeHtml(owner.name)}</strong></div>` : ''}
             ${sys.capital_hops != null ? `<div>距首都：<strong>${sys.capital_hops} 跳</strong></div>` : ''}
-            <div style="color:#fde68a;margin-top:3px">点击星系委托星海勘探公司探索</div>
+            <div>点击星系委托星海勘探公司探索</div>
           </div>
         `;
       }
@@ -734,14 +741,14 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       const resList = sortResourcesForDisplay(sys.resource_summary);
 
       const govBadgesHtml = govMarkers.length
-        ? `<div class="v2-row" style="margin-top:4px;gap:5px">${govMarkers.map((m) => {
+        ? `<div class="v2-row">${govMarkers.map((m) => {
             if (m.kind === 'house') {
               const title = m.house?.name || '世袭封地';
               const head = m.house?.head_name ? ` · ${m.house.head_name}` : '';
-              return `<span class="v2-pill v2-res-pill" style="border-color:${m.revolting ? 'rgba(239,68,68,0.8)' : 'rgba(212,168,79,0.65)'};color:${m.revolting ? '#fecaca' : '#f6dc9b'}">${houseCrestSvg(m.houseId, { size: 13, instanceId: `tip-${m.houseId}` })}<span>${escapeHtml(title + head)}${m.revolting ? ' (叛乱)' : ''}</span></span>`;
+              return `<span class="v2-pill v2-res-pill">${houseCrestSvg(m.houseId, { size: 13, instanceId: `tip-${m.houseId}` })}<span>${escapeHtml(title + head)}${m.revolting ? ' (叛乱)' : ''}</span></span>`;
             }
             const gName = m.gov?.name ? `总督 ${m.gov.name}` : '流官总督';
-            return `<span class="v2-pill v2-res-pill" style="border-color:${m.danger ? 'rgba(239,68,68,0.8)' : 'rgba(56,189,248,0.65)'};color:${m.danger ? '#fecaca' : '#bae6fd'}">${governorSealSvg(13, { danger: m.danger })}<span>${escapeHtml(gName)}</span></span>`;
+            return `<span class="v2-pill v2-res-pill">${governorSealSvg(13, { danger: m.danger })}<span>${escapeHtml(gName)}</span></span>`;
           }).join('')}</div>`
         : '';
 
@@ -755,41 +762,41 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       if (sys.blockaded_days > 0) tags.push(`<span class="v2-pill v2-pill-danger">⛔ 封锁 ${sys.blockaded_days}日</span>`);
 
       const resHtml = resList.length
-        ? `<div class="v2-row" style="margin-top:5px;gap:4px">${resList.map((r) => {
+        ? `<div class="v2-row">${resList.map((r) => {
             const st = getResourceSpec(r.resource_id);
-            return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.58)};color:${st.textColor}">${resourceIconSvg(r.resource_id, 12)}<span>${escapeHtml(resLabel(r.resource_id))} ${Math.round(Number(r.total_capacity || 0))}/月</span></span>`;
+            return `<span class="v2-pill v2-res-pill v2-mono" style="--resource:${st.color}">${resourceIconSvg(r.resource_id, 12)}<span>${escapeHtml(resLabel(r.resource_id))} ${Math.round(Number(r.total_capacity || 0))}/月</span></span>`;
           }).join('')}</div>`
         : '';
 
       const impPills = [];
       if (sys.monthly_tax != null) {
         const st = getImperialMetricSpec('tax');
-        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.62)};color:${st.textColor}">${imperialMetricIconSvg('tax', 12)}<span>税收 ${Number(sys.monthly_tax).toFixed(1)}/月</span></span>`);
+        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="--resource:${st.color}">${imperialMetricIconSvg('tax', 12)}<span>税收 ${Number(sys.monthly_tax).toFixed(1)}/月</span></span>`);
       }
       if (Number(sys.total_population_persons || 0) > 0) {
         const st = getImperialMetricSpec('pop');
-        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.62)};color:${st.textColor}">${imperialMetricIconSvg('pop', 12)}<span>人口 ${fmtCompactChipValue(sys.total_population_persons)}</span></span>`);
+        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="--resource:${st.color}">${imperialMetricIconSvg('pop', 12)}<span>人口 ${fmtCompactChipValue(sys.total_population_persons)}</span></span>`);
       }
       if (sys.military_persons != null) {
         const st = getImperialMetricSpec('troops');
-        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.62)};color:${st.textColor}">${imperialMetricIconSvg('troops', 12)}<span>军队 ${fmtCompactChipValue(sys.military_persons)}</span></span>`);
+        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="--resource:${st.color}">${imperialMetricIconSvg('troops', 12)}<span>军队 ${fmtCompactChipValue(sys.military_persons)}</span></span>`);
       }
       const shipCnt = Number(sys.stationed_ship_count ?? sysFleets.reduce((s, f) => s + (f.ship_ids?.length || 0), 0));
       if (shipCnt > 0 || (role === 'lord' && sys.owner_polity === data.playerPolityId)) {
         const st = getImperialMetricSpec('ships');
-        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.62)};color:${st.textColor}">${imperialMetricIconSvg('ships', 12)}<span>舰船 ${shipCnt} 艘</span></span>`);
+        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="--resource:${st.color}">${imperialMetricIconSvg('ships', 12)}<span>舰船 ${shipCnt} 艘</span></span>`);
       }
       const impHtml = impPills.length
-        ? `<div class="v2-row" style="margin-top:5px;gap:4px">${impPills.join('')}</div>`
+        ? `<div class="v2-row">${impPills.join('')}</div>`
         : '';
 
       tooltipEl.innerHTML = `
-        <div class="v2-between" style="margin-bottom:5px">
-          <strong style="font-size:13.5px;color:${role === 'lord' ? '#f6dc9b' : '#7dd3fc'}">${escapeHtml(sys.name || sys.id)}</strong>
-          <span class="v2-mono v2-muted" style="font-size:11px">${escapeHtml(starClassLabel(sys.star_class))}</span>
+        <div class="v2-between">
+          <strong>${escapeHtml(sys.name || sys.id)}</strong>
+          <span class="v2-mono v2-muted">${escapeHtml(starClassLabel(sys.star_class))}</span>
         </div>
-        <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
-          <div>归属：<strong>${escapeHtml(owner?.name || (sys.owner_polity ? sys.owner_polity : '中立无主'))}</strong>${occ ? ` <span class="v2-danger">(🚩 被 ${escapeHtml(occ.name || sys.occupied_by)} 占领)</span>` : orb ? ` <span style="color:#fbbf24">(🛰 ${escapeHtml(orb.name || sys.orbital_control_by)} 制空·待登星)</span>` : ''}</div>
+        <div>
+          <div>归属：<strong>${escapeHtml(owner?.name || (sys.owner_polity ? sys.owner_polity : '中立无主'))}</strong>${occ ? ` <span class="v2-danger">(🚩 被 ${escapeHtml(occ.name || sys.occupied_by)} 占领)</span>` : orb ? ` <span>(🛰 ${escapeHtml(orb.name || sys.orbital_control_by)} 制空·待登星)</span>` : ''}</div>
           ${hop != null ? `<div>距首都：<strong>${sys.distance_from_capital_mly != null ? `${(Number(sys.distance_from_capital_mly) / 1000).toFixed(1)} 光年` : `${hop} 跳`}</strong> (${hop} 跳${effPct != null ? ` · 直辖效率 ${effPct}%` : ''})</div>` : ''}
           ${sys.comm_delay_days != null ? `<div>星际通讯：<strong>${sys.comm_delay_days} 日</strong>（${escapeHtml(sys.comm_channel_zh || '信使')} · 真空光速 ${sys.light_speed_days ?? 0} 日）${sys.fold_transit_days != null ? ` · 舰队折越约 <strong>${sys.fold_transit_days} 日</strong>` : ''}</div>` : ''}
           ${govModes.length ? `<div>治理：<strong>${govModes.map(govModeLabel).join(' / ')}</strong></div>` : ''}
@@ -798,7 +805,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         </div>
         ${govBadgesHtml}
         ${role === 'lord' ? `${impHtml}${resHtml}` : `${resHtml}${impHtml}`}
-        ${tags.length ? `<div class="v2-row" style="margin-top:6px;gap:4px">${tags.join('')}</div>` : ''}
+        ${tags.length ? `<div class="v2-row">${tags.join('')}</div>` : ''}
       `;
     }
 
@@ -2061,7 +2068,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     if (destroyed) return;
     if (hasActiveAnimation() && !rafId) {
       const step = () => {
-        if (destroyed || !hasActiveAnimation()) {
+        if (destroyed || canvasEl.closest('[hidden]') || !hasActiveAnimation()) {
           rafId = 0;
           return;
         }
@@ -2080,6 +2087,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
 
   function onPointerDown(ev) {
     if (ev.button !== 0) return;
+    dismissHint();
     dragging = true;
     dragMoved = false;
     const [sx, sy] = getCanvasPos(ev);
@@ -2104,12 +2112,17 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     }
     const hit = hitTest(sx, sy);
     const nextHover = hit ? hit.id : null;
+    lastPointer = [sx, sy];
     if (nextHover !== hoveredId) {
+      dismissHint();
+      if (hit) hoverTimer = setTimeout(() => {
+        updateTooltip(data?.systemsMap.get(hoveredId), ...lastPointer);
+      }, 220);
       hoveredId = nextHover;
       canvasEl.style.cursor = hit ? 'pointer' : 'grab';
       draw();
     }
-    updateTooltip(hit, sx, sy);
+    if (tooltipEl?.style.display === 'block') updateTooltip(hit, sx, sy);
   }
 
   function onPointerUp(ev) {
@@ -2130,7 +2143,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
   function onPointerLeave() {
     dragging = false;
     hoveredId = null;
-    if (tooltipEl) tooltipEl.style.display = 'none';
+    dismissHint();
     draw();
   }
 
@@ -2202,6 +2215,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       draw();
     },
     focusSystem,
+    dismissHint,
     focusKnownFrontier,
     fitToScreen,
     zoomBy(factor) {
@@ -2209,6 +2223,8 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     },
     destroy() {
       destroyed = true;
+      dismissHint();
+      _houseCrestCanvasCache.clear();
       if (rafId) cancelAnimationFrame(rafId);
       ro?.disconnect();
       canvasEl.removeEventListener('pointerdown', onPointerDown);

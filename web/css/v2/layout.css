@@ -1,0 +1,347 @@
+.sc-v2-root {
+  & .bridge {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    overflow: hidden;
+    background: var(--texture), var(--base);
+  }
+  & .bridge > header {
+    z-index: var(--z-hud);
+    background: var(--panel);
+    border-bottom: var(--line);
+    height: 48px;
+    flex: none;
+  }
+  & .command {
+    display: grid;
+    height: 47px;
+    max-width: 1580px;
+    margin: auto;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    grid-template-columns: minmax(112px, 156px) repeat(4, minmax(0, 1fr)) 326px auto auto auto;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  & .command :is(button, summary),
+  & :is(.brow, footer, .layers, .fold, .queue) button {
+    padding: 4px 7px;
+    font-size: 12px;
+  }
+  & .command summary {
+    list-style: none;
+  }
+  & .identity,
+  & .clock,
+  & .steps,
+  & .compact-steps,
+  & .kpi {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  & .identity i {
+    font: 26px/1 var(--sans);
+    color: var(--accent);
+  }
+  & .identity div {
+    overflow: hidden;
+  }
+  & .identity b,
+  & .command small,
+  & .kpi b,
+  & .kpi span {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  & .command small,
+  & .kpi span {
+    font-size: 11px;
+  }
+  & .kpi {
+    height: 42px;
+    border-left: var(--line);
+    gap: 0;
+  }
+  & .kpi button[data-kpi] {
+    position: relative;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    text-align: left;
+    background: none;
+    border: 0;
+    padding: 0 0 0 7px;
+    line-height: 1.15;
+  }
+  & .kpi b {
+    font-size: 13px;
+  }
+  & .kpi .spark {
+    position: absolute;
+    right: 2px;
+    top: 7px;
+    width: 38px;
+  }
+  & .kpi .gauge {
+    height: 6px;
+  }
+  & .kpi:has(.gauge) span {
+    display: none;
+  }
+  & .why {
+    background: transparent;
+    color: var(--muted);
+    border: 0;
+    padding: 4px;
+  }
+  & :is(h2, h3) .why {
+    display: inline-grid;
+    place-items: center;
+    vertical-align: middle;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid var(--edge);
+    border-radius: 50%;
+    font: 600 13px/1 var(--sans);
+    &:is(:hover, :focus-visible) {
+      background: var(--high);
+      color: var(--accent);
+      border-color: currentColor;
+    }
+  }
+  & .clock {
+    justify-content: center;
+  }
+  & .clock button {
+    padding: 4px;
+  }
+  & .commands {
+    position: relative;
+  }
+  & .commands nav {
+    position: absolute;
+    right: 0;
+    top: 36px;
+    display: grid;
+    gap: 6px;
+    padding: 12px;
+    background: var(--raised);
+    border: var(--line);
+    width: 166px;
+  }
+  & .compact-steps {
+    display: none;
+  }
+  & .ribbon {
+    background: #641929;
+    height: 28px;
+    flex: none;
+    z-index: var(--z-chrome);
+    text-align: center;
+  }
+  & .ribbon button {
+    padding: 3px;
+    color: #fff0f3;
+    background: none;
+    border: 0;
+  }
+  & .board {
+    flex: 1;
+    display: grid;
+    grid-template-columns: var(--rail) minmax(0, 1fr) var(--right);
+    min-height: 0;
+    grid-template-rows: minmax(0, 1fr);
+  }
+  & .collapsed .board {
+    --right: 44px;
+  }
+  & .collapsed :is(.queue, .inspector, .fold b) {
+    display: none;
+  }
+  & .collapsed .fold {
+    flex-direction: column;
+    padding: 7px 2px;
+  }
+  & .rail,
+  & .outliner {
+    z-index: var(--z-chrome);
+    background: var(--panel);
+    overflow: auto;
+  }
+  & .rail {
+    padding-top: 10px;
+    border-right: var(--line);
+  }
+  & .rail button {
+    display: block;
+    width: 100%;
+    font-size: 12px;
+    padding: 12px 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    color: var(--muted);
+  }
+  & .rail button[aria-pressed='true'] {
+    box-shadow: inset 3px 0 var(--accent);
+  }
+  & .rail i {
+    display: block;
+    font: 23px/1.5 var(--sans);
+  }
+  & .board > main {
+    display: grid;
+    min-width: 0;
+    grid-template-rows: 34px minmax(0, 1fr);
+  }
+  & .brow,
+  & .bridge footer,
+  & .fold,
+  & .issue {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  & .brow {
+    padding: 0 12px;
+    background: var(--raised);
+    font-size: 13px;
+    border-bottom: var(--line);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  & .brow strong {
+    color: var(--accent);
+    margin-right: 8px;
+  }
+  & .brow span,
+  & .bridge footer > span {
+    flex: 1;
+  }
+  & .stage {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+  }
+  & :is(.world, .desk, .surface) {
+    position: absolute;
+    inset: 0;
+  }
+  & .world {
+    z-index: var(--z-world);
+    overflow: hidden;
+  }
+  & .world canvas {
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+  & .layers {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    background: var(--panel);
+    display: flex;
+    gap: 4px;
+    padding: 5px;
+    border: var(--line);
+    border-radius: 7px;
+  }
+  & .desk,
+  & .surface {
+    overflow: auto;
+    z-index: var(--z-stage);
+    padding: 14px;
+    overscroll-behavior: contain;
+  }
+  & .outliner {
+    display: flex;
+    flex-direction: column;
+    border-left: var(--line);
+  }
+  & .fold {
+    padding: 8px 14px;
+    color: var(--accent);
+  }
+  & .queue {
+    height: 29%;
+    flex: none;
+    overflow: auto;
+    border-bottom: var(--line);
+    padding: 0 14px;
+  }
+  & .queue h3 {
+    font-size: 13px;
+    color: var(--muted);
+  }
+  & .issue button:first-child {
+    flex: 1;
+    text-align: left;
+  }
+  & .inspector {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 14px;
+    overflow-wrap: anywhere;
+  }
+  & .context {
+    padding-bottom: 12px;
+  }
+  & .order-progress {
+    margin-bottom: 12px;
+    padding-bottom: 12px;
+    border-bottom: var(--line);
+    & h3 { margin-block: 4px; font-size: 14px; color: var(--accent); }
+    & small { display: block; }
+  }
+  & .context h2 {
+    margin: 5px 0 10px;
+  }
+  & .context button {
+    font-size: 12px;
+    margin: 2px;
+  }
+  & .bridge footer {
+    flex: none;
+    height: 34px;
+    z-index: var(--z-chrome);
+    background: var(--panel);
+    border-top: var(--line);
+    padding: 0 12px;
+  }
+  & .bridge footer button {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 145px;
+  }
+  @media (min-width: 1520px) {
+    & .kpi:has(.spark) button[data-kpi] {
+      padding-right: 42px;
+    }
+  }
+  @media (max-width: 1519px) {
+    & .kpi .spark {
+      display: none;
+    }
+  }
+  @media (max-width: 1439px) {
+    & .command {
+      grid-template-columns: 140px repeat(4, minmax(0, 1fr)) 318px auto auto;
+      max-width: 1180px;
+    }
+    & .steps {
+      display: none;
+    }
+    & .compact-steps {
+      display: flex;
+    }
+  }
+}

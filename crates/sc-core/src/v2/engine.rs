@@ -3976,6 +3976,7 @@ fn step_day_v2_inner(
         // strictly evaluated ONCE per month inside the authoritative engine (0 daily Lua calls!),
         // preserving exact post-`clear_market_book` causality and persisting `last_monthly_event_id`.
         settle_monthly_narrative_events(world, host, month)?;
+        super::projection::record_month(world);
         host.gc_collect();
         prof_add!(tm, m_flush_narr_us);
     }

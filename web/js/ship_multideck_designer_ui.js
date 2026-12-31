@@ -121,7 +121,7 @@ function buildCompartmentFromPaletteId(id) {
   }
 }
 
-export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch }) {
+export function createMultiDeckDesigner({ sendCmd, getRoomAuth, requestRender, onSaveAndPitch }) {
   const st = {
     name: '天枢三甲板主力舰 Mk-I',
     chassis: 'capital',
@@ -146,7 +146,8 @@ export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch
     const seq = ++st.seq;
     st.loading = true;
     try {
-      const body = { chassis: st.chassis };
+      const auth = getRoomAuth();
+      const body = { chassis: st.chassis, room_id: auth.roomId, token: auth.token };
       if (preset) {
         body.preset = preset;
       } else if (st.layout) {
@@ -157,7 +158,7 @@ export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch
       if (applyRepairIndex !== null && applyRepairIndex !== undefined) {
         body.apply_repair_index = Number(applyRepairIndex);
       }
-      const res = await fetch('/api/v2/ship_deck.preview', {
+      const res = await auth.request('/api/v2/ship_deck.preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         cache: 'no-store',
@@ -165,8 +166,10 @@ export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch
       });
       const data = await res.json();
       if (seq !== st.seq) return;
-      if (data && data.ok) {
+      if (!data?.ok) throw Error(data?.error_zh || '当前设计未通过验算');
+      if (data.ok) {
         st.resp = data;
+        st.isCurrent = res.fresh;
         st.layout = data.layout;
         const decks = data.geometry?.decks || [];
         if (!decks.some((d) => num(d.z) === num(st.activeDeckZ))) {
@@ -174,6 +177,7 @@ export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch
         }
       }
     } catch (err) {
+      if (seq !== st.seq) return;
       st.noticeText = `蓝图预览失败: ${err?.message || err}`;
     } finally {
       if (seq === st.seq) {
@@ -280,8 +284,12 @@ export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch
   }
 
   function renderHtml() {
-    if (!st.resp && !st.loading) {
-      fetchPreview({ preset: 'dreadnought' });
+    if (st.resp && !st.loading && !st.isCurrent()) {
+      st.resp = null;
+      st.noticeText = '';
+    }
+    if (!st.resp && !st.loading && !st.noticeText) {
+      fetchPreview(st.layout ? {} : { preset: 'dreadnought' });
     }
     const geo = st.resp?.geometry || null;
     const layout = st.layout || st.resp?.layout || null;
@@ -697,7 +705,7 @@ export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch
       return true;
     }
     if (btn.dataset.mdSaveAndPitch) {
-      if (st.layout && st.resp?.evaluation?.valid) {
+      if (!st.loading && st.isCurrent?.() && st.layout && st.resp?.evaluation?.valid) {
         sendCmd?.({
           type: 'design_multi_deck_blueprint',
           name: st.name.trim() || '天枢多甲板主力舰',
@@ -741,7 +749,7 @@ export function createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch
     const form = ev.target?.closest?.('[data-form-md-blueprint]');
     if (!form) return false;
     ev.preventDefault();
-    if (st.layout && st.resp?.evaluation?.valid) {
+    if (!st.loading && st.isCurrent?.() && st.layout && st.resp?.evaluation?.valid) {
       sendCmd?.({
         type: 'design_multi_deck_blueprint',
         name: st.name.trim() || '天枢多甲板主力舰',

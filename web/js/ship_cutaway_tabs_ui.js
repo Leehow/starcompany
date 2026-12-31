@@ -16,10 +16,12 @@ import {
   renderMultiDeckBlueprintSvg,
 } from './ship_deck_svg.js';
 
-const uiState = {
+const initialState = () => ({
   lord: { shipId: '', tab: 'damage', cellId: -1, deckZ: 0, refitDraft: new Map(), refitPreview: null, refitPreviewLoading: false },
   corp: { shipId: '', tab: 'city', cellId: -1, deckZ: 0, refitDraft: new Map(), refitPreview: null, refitPreviewLoading: false },
-};
+});
+const uiState = initialState();
+export function resetCutaways() { Object.assign(uiState, initialState()); }
 
 async function fetchCutawayRefitPreview(role, shipId, draftMap, getRoomAuth, onLocalRerender) {
   const st = uiState[role] || uiState.lord;
@@ -39,7 +41,7 @@ async function fetchCutawayRefitPreview(role, shipId, draftMap, getRoomAuth, onL
     for (const [k, v] of draftMap.entries()) {
       cell_fitouts[String(k)] = v;
     }
-    const res = await fetch('/api/v2/ship_refit.preview', {
+    const res = await auth.request('/api/v2/ship_refit.preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -53,6 +55,7 @@ async function fetchCutawayRefitPreview(role, shipId, draftMap, getRoomAuth, onL
     const data = await res.json();
     if (st.shipId === shipId && st.requestId === requestId) {
       st.refitPreview = data;
+      st.refitFresh = res.fresh;
     }
   } catch (err) {
     if (st.shipId === shipId && st.requestId === requestId) {
@@ -1028,7 +1031,7 @@ function renderTab5InteriorFitOutRefit(entry, role, st) {
   const presets = Array.isArray(ir.presets) ? ir.presets : [];
   const blocks = Array.isArray(ir.blocks) ? ir.blocks : [];
   const draftMap = st.refitDraft instanceof Map ? st.refitDraft : new Map();
-  const pv = st.refitPreview && st.refitPreview.ship_id === entry.id ? st.refitPreview : null;
+  const pv = st.refitFresh?.() && st.refitPreview && st.refitPreview.ship_id === entry.id ? st.refitPreview : null;
 
   return `
     <div data-morph-key="cut-t5-${role}-${escapeHtml(entry.id)}">
@@ -1373,7 +1376,7 @@ function chooseShip(st, shipId) {
 
 function renderQuote(entry, st) {
   if (!st.refitDraft.size) return '';
-  const pv = st.refitPreview;
+  const pv = st.refitFresh?.() ? st.refitPreview : null;
   const ready = pv?.ok && pv.valid && pv.can_afford && entry.interiorRefit.can_refit_now;
   const pair = (label, k) => `<div><span>${label}</span><b>${pv[k + '_before']} → ${pv[k + '_after']}</b></div>`;
   return `<section class="refit-bill" aria-live="polite">
@@ -1576,7 +1579,7 @@ export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender
     const role = btn.dataset.cutawayRefitRole || 'lord';
     const st = uiState[role] || uiState.lord;
     const shipId = btn.dataset.cutawayExecCustomRefit;
-    if (studio && (shipId !== st.shipId || !st.refitPreview?.valid || !st.refitPreview.can_afford)) return true;
+    if (studio && (!st.refitFresh?.() || shipId !== st.shipId || !st.refitPreview?.valid || !st.refitPreview.can_afford)) return true;
     if (st.refitDraft instanceof Map && st.refitDraft.size > 0) {
       const cell_fitouts = {};
       for (const [k, v] of st.refitDraft.entries()) {

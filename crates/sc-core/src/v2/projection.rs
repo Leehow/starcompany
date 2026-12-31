@@ -42,10 +42,17 @@ use crate::v2::types::{
     PLANET_RECLAMATION_COST_TRADE,
 };
 
+mod hud;
+pub use hud::*;
+
 // ============================= Root SeatView =============================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatView {
+    #[serde(default)]
+    pub hud_pulse: ViewHudPulse,
+    #[serde(default)]
+    pub history_series: ViewHistorySeries,
     pub schema_version: u32,
     pub room_id: String,
     pub map_seed: String,
@@ -842,7 +849,19 @@ pub struct ViewMarkets {
 // ============================= Corp Summary =============================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlueprintModel {
+    MultiDeck,
+    MacroBlock,
+    Legacy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewBlueprint {
+    #[serde(default, rename = "modelKind", skip_serializing_if = "Option::is_none")]
+    pub model_kind: Option<BlueprintModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_layout: Option<crate::v2::ship::DeckLayout>,
     pub id: String,
     pub name: String,
     pub hull_class: HullClass,
@@ -1064,6 +1083,8 @@ pub struct ViewCosmicDomain {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewCorpScience {
+    #[serde(default)]
+    pub fom_thresholds_bp: Vec<i64>,
     pub basic_monthly_budget: Milli,
     pub materials_monthly_budget: Milli,
     pub npc_tech_diffusion_bp: u32,
@@ -1110,6 +1131,8 @@ pub struct ViewInstalledPartStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewShipMaintenanceStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_margin: Option<Milli>,
     pub builder_corp_id: String,
     pub builder_corp_name: String,
     pub hull_reliability_bp: u32,
@@ -1625,7 +1648,16 @@ pub struct ViewTraining {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDemob {
+    pub id: String,
+    pub persons: i64,
+    pub days_left: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewPopPool {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub demob_queue: Vec<ViewDemob>,
     #[serde(default)]
     pub training_queue: Vec<ViewTraining>,
     #[serde(default)]
@@ -1701,6 +1733,7 @@ pub struct ViewShip {
 }
 
 fn project_ship_maintenance_status(
+    seat: &Seat,
     world: &WorldV2,
     ship_id: &str,
 ) -> Option<ViewShipMaintenanceStatus> {
@@ -1757,6 +1790,11 @@ fn project_ship_maintenance_status(
         })
         .collect();
     Some(ViewShipMaintenanceStatus {
+        service_margin: match seat {
+            Seat::Corp { corp_id } if *corp_id == rec.builder_corp_id && world.clock.month_index() > 0 =>
+                Some(parts.iter().fold(rec.last_month_sla_paid, |balance, part| balance - part.last_month_upkeep_paid)),
+            _ => None,
+        },
         builder_corp_id: rec.builder_corp_id.clone(),
         builder_corp_name: builder_name,
         hull_reliability_bp: rec.hull_reliability_bp,
@@ -3120,13 +3158,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             .values()
             .filter(|s| {
                 s.owner == OwnerId::Polity(pol.id.clone())
-                    && matches!(
-                        s.specs.hull_class,
-                        HullClass::Corvette
-                            | HullClass::Destroyer
-                            | HullClass::Cruiser
-                            | HullClass::Battleship
-                    )
+                    && hud::hud_warship(s.specs.hull_class)
             })
             .count() as u32;
         let dip_with_player = if pol.id == viewer_polity_id {
@@ -4109,6 +4141,20 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             .blueprints
             .values()
             .map(|bp| ViewBlueprint {
+                // A volumetric design also has a compatibility block_layout.
+                // Never open that lossy projection as its editable source.
+                model_kind: can_see_corp_bom.then(|| {
+                    if world.assets.blueprint_deck_layouts.contains_key(&bp.id) {
+                        BlueprintModel::MultiDeck
+                    } else if bp.block_layout.is_some() {
+                        BlueprintModel::MacroBlock
+                    } else {
+                        BlueprintModel::Legacy
+                    }
+                }),
+                deck_layout: if can_see_corp_private {
+                    world.assets.blueprint_deck_layouts.get(&bp.id).cloned()
+                } else { None },
                 id: bp.id.clone(),
                 name: bp.name.clone(),
                 hull_class: bp.hull_class,
@@ -4531,6 +4577,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 });
             }
             Some(ViewCorpScience {
+                fom_thresholds_bp: crate::v2::patent_ecosystem::resolve_world_rd_gen_thresholds_bp(world).to_vec(),
                 basic_monthly_budget: c.science.basic_monthly_budget,
                 materials_monthly_budget: c.science.materials_monthly_budget,
                 npc_tech_diffusion_bp: c.science.npc_tech_diffusion_bp,
@@ -4669,7 +4716,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         world, &s.id,
                     ),
                     // --- [lifecycle-sla-maintenance] ---
-                    maintenance: project_ship_maintenance_status(world, &s.id),
+                    maintenance: project_ship_maintenance_status(seat, world, &s.id),
                     // --- [interior-fitout-refit-ui] ---
                     interior_refit: crate::v2::ship_blocks::project_ship_interior_refit_summary(
                         world, seat, &s.id,
@@ -5048,18 +5095,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .tenders
         .values()
         .filter(|t| t.status != RfqStatus::Cancelled)
-        .filter(|t| {
-            is_system || (is_corp && t.corp_quote_seller_id.as_deref()==Some(viewer_corp_id))
-                || t.buyer_polity == viewer_polity_id
-                || (is_corp
-                    && (world.ledger.demos.values().any(|d| {
-                        d.home == viewer_polity_id
-                            && d.hull == t.spec.hull_class
-                            && d.visible(world, &t.buyer_polity)
-                    }) || crate::v2::vic3_economy::open_market_partners(world, viewer_polity_id)
-                        .iter()
-                        .any(|p| p == &t.buyer_polity)))
-        })
+        .filter(|t| is_system || hud::tender_visible(world, t, viewer_polity_id, viewer_corp_id, is_corp))
         .map(|t| {
             let quoted_seller = t
                 .corp_quote_seller_id
@@ -5562,6 +5598,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         }));
     }
                         ViewPopPool {
+                            demob_queue: pool.demob_cohorts.iter().map(|c| ViewDemob {
+                                id: c.id.clone(),
+                                persons: c.persons,
+                                days_left: c.days_left,
+                            }).collect(),
                             training_queue,
                             ground_training_persons: pool.ground_training_persons,
                             ground_garrison_persons: pool.ground_garrison_persons,
@@ -5747,7 +5788,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     world, &s.id,
                 ),
                 // --- [lifecycle-sla-maintenance] ---
-                maintenance: project_ship_maintenance_status(world, &s.id),
+                maintenance: project_ship_maintenance_status(seat, world, &s.id),
                 // --- [interior-fitout-refit-ui] ---
                 interior_refit: if can_see_corp_bom || is_owned_by_viewer
                 {
@@ -6208,6 +6249,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     recent_logs.reverse();
 
     let mut view = SeatView {
+        hud_pulse: ViewHudPulse::default(),
+        history_series: world.markets.history.for_seat(seat),
         schema_version: world.schema_version,
         room_id: world.room_id.clone(),
         map_seed: world.map_seed.clone(),
@@ -6287,6 +6330,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         view_hash: String::new(),
     };
 
+    view.hud_pulse = hud::pulse(&view, world);
     let canonical = serde_json::to_string(&view).unwrap_or_default();
     view.view_hash = format!("{:016x}", fnv1a64(canonical.as_bytes()));
     view
@@ -6379,6 +6423,12 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     }
     if prev.lord_tutorial != next.lord_tutorial {
         dirty.push("lord_tutorial".to_string());
+    }
+    if prev.hud_pulse != next.hud_pulse {
+        dirty.push("hud_pulse".into());
+    }
+    if prev.history_series != next.history_series {
+        dirty.push("history_series".into());
     }
     if prev.ui_ext != next.ui_ext {
         dirty.push("ui_ext".to_string());

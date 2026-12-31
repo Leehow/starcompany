@@ -1,0 +1,151 @@
+.sc-v2-root {
+  & :is(button, input, select, textarea, summary):not(.nobles *) {
+    max-width: 100%;
+    padding: 6px 10px;
+    font-size: 13px;
+    background: var(--raised);
+    color: inherit;
+    border: 1px solid var(--edge);
+    border-radius: 5px;
+    line-height: 1.35;
+  }
+  & :is(button, summary) {
+    cursor: pointer;
+    transition: background-color 90ms;
+  }
+  & button:not(:disabled):hover {
+    background-color: var(--high);
+    color: var(--accent);
+  }
+  & button[aria-pressed='true'] {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--high);
+  }
+  & .line {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  & .pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  & .facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px;
+    margin: 16px 0;
+  }
+  & .facts > * {
+    padding: 16px;
+    background: var(--raised);
+    border-top: var(--line);
+  }
+  & .facts b {
+    display: block;
+    color: var(--accent);
+  }
+  & :is(.finance, .planet-list, .statecraft) table {
+    width: 100%;
+    border-collapse: collapse;
+    text-align: left;
+  }
+  & :is(.finance, .planet-list, .statecraft) :is(td, th) {
+    padding: 10px;
+    border-bottom: var(--line);
+    font-size: 13px;
+  }
+  & .planet-list tbody tr:hover {
+    background: var(--raised);
+  }
+  & .spark {
+    height: 24px;
+    width: 48px;
+    color: var(--accent);
+  }
+  & .gauge {
+    display: block;
+    height: 9px;
+    width: 100%;
+    color: var(--text);
+  }
+  & progress {
+    display: block;
+    width: 100%;
+    height: 7px;
+    accent-color: var(--cyan);
+    margin: 7px 0;
+  }
+  & [role='tooltip'],
+  & .drawer {
+    position: fixed;
+    border: 1px solid var(--edge);
+    background: var(--panel);
+    box-shadow: 0 14px 46px #04031088;
+    border-radius: 8px;
+  }
+  & [role='tooltip'] {
+    z-index: var(--z-tip);
+    max-width: 310px;
+    padding: 9px 12px;
+    pointer-events: none;
+    font-size: 13px;
+  }
+  & .drawer {
+    z-index: var(--z-drawer);
+    inset: 82px 12px 44px auto;
+    width: min(430px, 45vw);
+    overflow: auto;
+    padding: 20px;
+  }
+  & .drawer h2 {
+    margin-bottom: 14px;
+  }
+  & .drawer.explain {
+    bottom: auto;
+    max-height: calc(100dvh - 126px);
+    padding: 16px;
+    overflow-wrap: anywhere;
+    & > strong {
+      display: block;
+      color: var(--accent);
+      font: 600 18px/1.4 var(--mono);
+    }
+    & > small {
+      display: block;
+      margin-top: 4px;
+    }
+    & .factor {
+      padding: 8px 0;
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    & :is(.gauge, [data-fix], strong + .factor) {
+      margin-top: 10px;
+    }
+    & progress {
+      margin: 0;
+    }
+  }
+  & .drawer .exit {
+    float: right;
+  }
+  & .drawer p {
+    border-bottom: var(--line);
+    padding: 8px;
+    overflow-wrap: anywhere;
+  }
+  & .factor {
+    padding: 12px 0;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 6px;
+    border-top: var(--line);
+  }
+  & .factor progress {
+    grid-column: 1/-1;
+    accent-color: currentColor;
+  }
+}

@@ -5,7 +5,7 @@ import { createEcosystemController } from './ecosystem.js';
 import { createMacroEconomyController } from './macro_economy.js';
 import { createTutorialController } from './tutorial.js';
 import { iconSvg, hydrateStaticIcons } from './icons.js';
-import { initV2App } from './v2_client.js';
+
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,33 +43,9 @@ let shipCtrl = null;
 let ecoCtrl = null;
 let macroCtrl = null;
 let tutorialCtrl = null;
-let v2Ctrl = null;
-
 function enterV2Mode({ startLordTutorial = false } = {}) {
   pauseClock();
-  const mount = $('v2AppMount');
-  const classicHeader = document.querySelector('header.hud-top');
-  const classicShell = $('appShell');
-  if (classicHeader) classicHeader.hidden = true;
-  if (classicShell) classicShell.hidden = true;
-  if (mount) {
-    mount.hidden = false;
-    if (!v2Ctrl) {
-      v2Ctrl = initV2App(mount, {
-        onReturnClassic: () => {
-          mount.hidden = true;
-          delete document.documentElement.dataset.role;
-          if (classicHeader) classicHeader.hidden = false;
-          if (classicShell) classicShell.hidden = false;
-        },
-      });
-    } else if (!startLordTutorial) {
-      v2Ctrl.openLobby();
-    }
-    if (startLordTutorial) {
-      v2Ctrl.startLordTutorial?.();
-    }
-  }
+  location.href = startLordTutorial ? '/?tutorial=1' : '/';
 }
 
 // Stellaris-style continuous daily clock state (persists speed across auto-pauses & reloads)
@@ -1684,8 +1660,19 @@ async function boot() {
   $('newLordTutorialBtn')?.addEventListener('click', () => enterV2Mode({ startLordTutorial: true }));
   syncSpeedButtons();
   shipCtrl.bind();
-  const urlParams = new URLSearchParams(window.location.search);
-  enterV2Mode({ startLordTutorial: urlParams.get('tutorial') === '1' });
-}
 
+  await runBusy(async () => {
+    try {
+      const [info, catalog, list] = await Promise.all([rpc('system.info'), rpc('rules.catalog'), rpc('saves.list')]);
+      sysInfo = info;
+      rules = catalog;
+      saves = list.saves || [];
+      renderSystemBadges();
+      renderLobby();
+      selectTab('lobby');
+    } catch (err) {
+      showBanner('error', '单人服务未就绪，请使用支持旧版存档的服务器。' + err.message);
+    }
+  });
+}
 boot();

@@ -10,15 +10,6 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 
-function ensureStyle() {
-  if (document.head.querySelector('link[data-pv-style]')) return;
-  const link = document.createElement('link');
-  link.rel = 'stylesheet';
-  link.href = 'css/planet_view.css';
-  link.dataset.pvStyle = '';
-  document.head.append(link);
-}
-
 const closeButton = '<button type="button" data-pv-close aria-label="关闭星球视图">×</button>';
 const demoBadge = '<span class="pv-badge" data-pv-demo-badge>分区演示</span>';
 const stat = (label, value) => `<div><small>${label}</small><b>${value}</b></div>`;
@@ -118,7 +109,7 @@ function districtDetail(detail, prefix) {
   });
   return `<section data-pv-district-detail="${esc(districtId)}">
     <div class="pv-house">${portrait}
-      <div style="flex:1;min-width:0"><small>${esc(districtName)}${detail.houseIsDemoSample ? ' · 样例家族' : ''}</small>
+      <div class="pv-desc"><small>${esc(districtName)}${detail.houseIsDemoSample ? ' · 样例家族' : ''}</small>
         <h3>${esc(house.name)}</h3>${esc(house.rank)} · 第 ${house.generation} 代</div>
       ${houseCrestSvg(house.id, { size: 44, instanceId: prefix + '-detail', className: 'pv-house-crest' })}</div>
     ${regionStrip(detail.region)}
@@ -297,11 +288,6 @@ function inlineDetails(planet, districtHtml, options) {
       ? '<button type="button" class="pv-action" data-pv-inline-colonize>🏛 派遣殖民团建城</button>' : ''}
     ${climateDossier(planet.surfaceSummary)}
     ${deposits ? `<h4 class="pv-section-title">已探明矿脉</h4>${deposits}` : ''}`;
-}
-
-export function createPlanetView() {
-  const { open, update, close } = createPlanetSurface();
-  return { open, update, close };
 }
 
 export function createInlinePlanetPanel(hostEl, options = {}) {
@@ -497,6 +483,7 @@ function createPlanetSurface(hostEl = null, options = {}) {
         return options.onClose?.();
       }
       if (data.pvInlineSwitch) {
+        if(options.onSwitch) return options.onSwitch(data.pvInlineSwitch);
         selectedPlanetId = data.pvInlineSwitch;
         return update(currentView);
       }
@@ -531,8 +518,7 @@ function createPlanetSurface(hostEl = null, options = {}) {
   }
 
   function mountSurface() {
-    ensureStyle();
-    const d = document.createElement(inline ? 'section' : 'dialog');
+    const d = document.createElement('section');
     surface = d;
     d.className = inline ? 'pv pv-inline' : 'pv';
     if (inline) {
@@ -568,22 +554,6 @@ function createPlanetSurface(hostEl = null, options = {}) {
       hostEl.replaceChildren(d);
       return;
     }
-    d.onchange = event => {
-      if (!event.target.matches('[data-pv-planet-select]')) return;
-      selectedPlanetId = event.target.value;
-      update(currentView);
-    };
-    d.onclose = () => { if (surface === d) close(); };
-    document.body.append(d);
-    d.showModal();
-  }
-
-  function open(view, planetId = null, opts = {}) {
-    if (surface && !surface.open) close();
-    clearDemo();
-    selectedPlanetId = planetId == null ? null : String(planetId);
-    if (!surface) mountSurface();
-    update(view, opts.demoMode === true);
   }
 
   function setPlanet(view, planetId, systemPlanets = null) {
@@ -593,5 +563,5 @@ function createPlanetSurface(hostEl = null, options = {}) {
     update(view);
   }
 
-  return { open, setPlanet, update, close, isOpen, getPlanetId: () => selectedPlanetId, getDebug };
+  return { setPlanet, update, close, isOpen, getPlanetId: () => selectedPlanetId, getDebug };
 }

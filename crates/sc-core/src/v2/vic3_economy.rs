@@ -239,6 +239,7 @@ pub fn init_markets_with_data(
         domestic.insert(pid.clone(), make_market_book_with_data(data));
     }
     DualMarketState {
+        history: Default::default(),
         domestic,
         international: make_market_book_with_data(data),
         price_history_index_bp: vec![10_000],
@@ -4172,6 +4173,13 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 }
             }
             c.filings.push(CorpMonthlyFiling {
+                safety: f_val["c_safe_milli"].as_i64().map(|_| super::projection::SafetyReserve {
+                    threshold: c_safe.raw(),
+                    fixed: f_val["fixed_reserve_milli"].as_i64(),
+                    research: f_val["rd_reserve_milli"].as_i64(),
+                    keel: prep.filing_ctx["min_keel_bom_milli"].as_i64(),
+                    prepaid: prep.filing_ctx["queued_prepaid_bom_milli"].as_i64(),
+                }),
                 month: now_month,
                 revenue,
                 cogs,

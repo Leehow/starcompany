@@ -1,0 +1,37 @@
+@layer reset, tokens, themes, base, primitives, layout, domains, states;
+@import url("./v2/tokens.css") layer(tokens);
+@import url("./v2/themes.css") layer(themes);
+@import url("./v2/primitives.css") layer(primitives);
+@import url("./v2/layout.css") layer(layout);
+@import url("./v2/domains.css") layer(domains);
+@import url("./v2/industrial.css") layer(domains);
+@import url("./v2/nobles.css") layer(domains);
+@import url("./v2/surface.css") layer(domains);
+@import url("./v2/statecraft.css") layer(domains);
+@import url("./v2/equipment.css") layer(domains);
+@import url("./v2/dossier.css") layer(domains);
+@layer reset {
+  .sc-v2-root { margin:0; color-scheme:dark }
+  .sc-v2-root, .sc-v2-root *, .sc-v2-root *::before, .sc-v2-root *::after { box-sizing:border-box }
+}
+@layer base {
+  .sc-v2-root {
+    background:var(--base); color:var(--text); font:400 14px/1.5 var(--sans);
+    font-variant-numeric:tabular-nums; scrollbar-color:var(--edge) transparent;
+  }
+  .sc-v2-root :is(button,input,select,textarea,table,.v2-serif) {
+    font-family:var(--sans); font-variant-numeric:tabular-nums; font-weight:500;
+  }
+  .sc-v2-root :is(h1,h2) {font:600 19px/1.3 var(--display); margin:0; color:var(--text)}
+  .sc-v2-root :is(small,.muted) {color:var(--muted); font-size:12px}
+  .sc-v2-root a {color:var(--accent)}
+}
+@layer states {
+  .sc-v2-root [hidden] { display:none }
+  .sc-v2-root :focus-visible {outline:2px solid var(--cyan);outline-offset:-2px}
+  .sc-v2-root :disabled {opacity:.56;cursor:not-allowed}
+  .sc-v2-root .danger {color:var(--red);fill:var(--red)}
+  .sc-v2-root .warn {color:var(--amber);fill:var(--amber)}
+  .sc-v2-root .good {color:var(--green);fill:var(--green)}
+  .sc-v2-root .v2-toast-stack {z-index:var(--z-toast);top:82px}
+}
