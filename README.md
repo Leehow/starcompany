@@ -8,6 +8,82 @@
 
 ---
 
+## 界面预览（V2 双席位实机截图）
+
+![双席位联机大厅](docs/screenshots/01_lobby.jpg)
+
+### 太空领主（Space Lord · 暗紫金皇权主题）
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/02_lord_starmap.jpg" alt="星海疆域星图" width="100%" /><br />
+      <sub><b>星海疆域</b> · 多极势力边界、五重星图图层与星系档案</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03_lord_planet_3d.jpg" alt="3D 行星地貌与五透镜" width="100%" /><br />
+      <sub><b>3D 行星地貌</b> · 构造板块、海洋气候与五透镜统一治理</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04_lord_investiture.jpg" alt="行星分封与流官委派" width="100%" /><br />
+      <sub><b>分封与委派</b> · 直辖超限一键定位、世袭册封与流官总督</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/05_lord_parliament.jpg" alt="皇家议事厅与议会共和" width="100%" /><br />
+      <sub><b>皇家议事厅</b> · 模块化政体、内阁通道与两院议席</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/06_lord_doctrine.jpg" alt="四层主体思想与社科院" width="100%" /><br />
+      <sub><b>社科思潮</b> · 四层自然涌现主体思想、社科院调研与政令</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/07_lord_vanguard.jpg" alt="先锋军四路线与荣勋殿堂" width="100%" /><br />
+      <sub><b>先锋军与荣勋殿堂</b> · 四路线飞升立绘、37 战具与国家冠军</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/08_lord_diplomacy.jpg" alt="列强外交与双国对比" width="100%" /><br />
+      <sub><b>列强外交</b> · 轨道使馆、互市条约与双国并排对比</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/09_lord_swarm.jpg" alt="噬星虫潮三幕与残骸克制" width="100%" /><br />
+      <sub><b>深空噬星虫潮</b> · 三幕演化、残骸弱点破译与母巢定位</sub>
+    </td>
+  </tr>
+</table>
+
+### 特许造船巨企（Chartered MegaCorp · 冷钢电青工业主题）
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/10_corp_ship_studio.jpg" alt="三维多甲板舰船设计院" width="100%" /><br />
+      <sub><b>三维多甲板设计院</b> · 1–4 层甲板、深核直达与实时物理遥测</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/11_corp_jit_quote.jpg" alt="实时走表滑出式 JIT 核价" width="100%" /><br />
+      <sub><b>原地滑出 JIT 核价</b> · 跨日原子锁价，联机免暂停直接开工</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/12_corp_production.jpg" alt="干船坞实景与三级船坞七大车间" width="100%" /><br />
+      <sub><b>船坞与七大车间</b> · 实景干船坞、缺料根因透视与 JIT 排产</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/13_corp_markets.jpg" alt="14 宗星区商品行情与 12 期走势" width="100%" /><br />
+      <sub><b>星区大宗行情</b> · 14 宗商品实时供需、关税与 12 期走势图</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 一、慢节奏三时钟、第一性原理可工作人口与网格仓驱动载员（核心设定）
 
 StarCompany 采用慢节奏长周期大战略工业模拟（基准时钟 `1× = 1 秒 1 天`，`30` 天/月，`360` 天/年，支持多档倍速）。**科技迭代显著快于巨舰建造**，因此造船厂生产线永不停歇，各国倾向于在现役主力舰上持续换代改装而非盲目新建；各类建造与设施升级均采用真实工期队列，并支持随时撤单与按规则退款。
@@ -120,6 +196,7 @@ Web UI（`web/`）与无头 CLI（`crates/sc-cli`）共用同一套 Rust `SeatCo
 ### 设计与接力文档索引
 - **总架构设计、核心理念与 Agent 接力开发指南（首选必读）**：[docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md](docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)
 - 工程与 Agent 协作契约：[AGENTS.md](AGENTS.md)
+- V2 双席位全量 UI 重构硬化架构定稿：[docs/design/ui_refactor/tri-party/06_final_design.md](docs/design/ui_refactor/tri-party/06_final_design.md)
 - 非人野生势力与活体虫舰差异化内构设计定稿：[docs/design/alien-bio-ship-architecture/tri-party/06_final_design.md](docs/design/alien-bio-ship-architecture/tri-party/06_final_design.md)
 - 三维多甲板跳帮、舰内情报迷雾、强制陆战征服与四大野生阵营不对称入侵设计定稿：[docs/design/boarding-ground-wild-invasions/tri-party/06_final_design.md](docs/design/boarding-ground-wild-invasions/tri-party/06_final_design.md)
 - 三维多甲板分层造船、双通道重力与逐舱室战损设计定稿：[docs/design/multideck-ship-architecture/tri-party/06_final_design.md](docs/design/multideck-ship-architecture/tri-party/06_final_design.md)
